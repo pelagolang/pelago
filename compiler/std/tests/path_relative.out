@@ -1,0 +1,11 @@
+some("../c/d")
+some(".")
+some("b/c")
+some("..")
+none
+none
+none
+true
+false
+false
+true

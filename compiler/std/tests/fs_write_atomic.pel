@@ -1,0 +1,23 @@
+/// `fs.writeAtomic` replaces a file whole and leaves no temporary file; `fs.absolute` reads a path against the
+/// current directory.
+import std.fs
+import std.path
+
+fn main() -> void ! io_error {
+    const dir = "pelago_atomic_test"
+    fs.createDirs(dir)?
+    const target = path.join(dir, "data.txt")
+    fs.writeAtomic(target, "first\n")?
+    print(fs.readText(target)?)
+    fs.writeAtomic(target, "second\n")?
+    print(fs.readText(target)?)
+    const names = fs.readDir(dir)?
+    print(names.len())
+    print(fs.writeAtomic(path.join(dir, "missing/x.txt"), "x") is err(_))
+    const again = fs.readDir(dir)?
+    print(again.len())
+    fs.removeFile(target)?
+    fs.removeDir(dir)?
+    print(path.isAbsolute(fs.absolute("a/../b")?))
+    print(path.fileName(fs.absolute("a/../b")?))
+}
