@@ -127,8 +127,9 @@ jobs:
           $arch = if ("${{ matrix.target }}" -like 'aarch64*') { 'arm64' } else { 'x64' }
           $code = if ($arch -eq 'arm64') { '{d9b7eb33-f0dc-4f3b-8d26-6661f5ee86dd}' } else { '{e15b89a0-e7f6-454a-bc73-988bc31e8e7b}' }
           $exe = (Resolve-Path "target/${{ matrix.rust }}/release/pelago.exe").Path
+          $comp = if ($arch -eq 'arm64') { '{d8adb53a-3445-454d-af29-ef01c07c2d12}' } else { '{5b4ad019-d84a-47db-912f-767b4ce9629f}' }
           $out = "dist/pelago-$version-${{ matrix.target }}.msi"
-          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "PelagoExe=$exe" -o $out tools/release/windows/pelago.wxs
+          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "ComponentGuid=$comp" -d "PelagoExe=$exe" -o $out tools/release/windows/pelago.wxs
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
           Get-Item $out
       - name: Install the .msi and run it
