@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Per-user installer for pelago.exe: no administrator prompt.
+  Installs to %LOCALAPPDATA%\Programs\Pelago and adds that folder to the user's PATH.
+  Built by .github/workflows/build-release.yml with WiX v5:
+    wix build -arch x64|arm64 -d Version=X.Y.Z -d UpgradeCode={guid} -d PelagoExe=path\pelago.exe pelago.wxs
+  Each architecture has its own UpgradeCode, so an x64 and an ARM64 install never replace each other.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Pelago" Manufacturer="Pelago" Version="$(Version)" UpgradeCode="$(UpgradeCode)"
+           Scope="perUser" InstallerVersion="500" Compressed="yes">
+    <!-- Every build replaces the one before it, including a nightly over a nightly of the same base version. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Pelago is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://pelagolang.github.io/" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="PelagoPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Pelago" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Pelago" Level="1">
+      <ComponentGroupRef Id="PelagoFiles" />
+    </Feature>
+
+    <ComponentGroup Id="PelagoFiles" Directory="INSTALLFOLDER">
+      <Component Id="PelagoExe" Guid="*">
+        <File Id="PelagoExeFile" Source="$(PelagoExe)" Name="pelago.exe" KeyPath="no" />
+        <!-- A per-user component needs a registry value as its key path. -->
+        <RegistryValue Root="HKCU" Key="Software\Pelago" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        <Environment Id="PelagoPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
+        <RemoveFolder Id="RemovePelagoFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>
