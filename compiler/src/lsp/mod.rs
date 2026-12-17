@@ -75,6 +75,26 @@ fn failure(id: &Json, code: i64, message: &str) -> Json {
     ])
 }
 
+fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
+    obj(vec![
+        ("name", text(item.name.clone())),
+        ("kind", num(item.kind)),
+        ("uri", text_json(uri)),
+        (
+            "range",
+            range_json(map, item.range.start as usize, item.range.end as usize),
+        ),
+        (
+            "selectionRange",
+            range_json(
+                map,
+                item.name_span.start as usize,
+                item.name_span.end as usize,
+            ),
+        ),
+    ])
+}
+
 fn range_json(map: &LineMap, start: usize, end: usize) -> Json {
     let (l1, c1) = map.position(start);
     let (l2, c2) = map.position(end);
@@ -183,7 +203,7 @@ impl Server {
                 let query = params.get("query").and_then(Json::str).unwrap_or("");
                 out.push(reply(id, self.workspace_symbols(query)));
             }
-            (m, Some(id)) if m.starts_with("textDocument/") => {
+            (m, Some(id)) if m.starts_with("textDocument/") || m.starts_with("callHierarchy/") => {
                 let started = std::time::Instant::now();
                 // A bug in one query must not end the server: the editor would show its
                 // "loading" tooltip until it restarted us. The request fails, the server lives.
@@ -332,7 +352,10 @@ impl Server {
                     ("documentFormattingProvider", Json::Bool(true)),
                     (
                         "codeActionProvider",
-                        obj(vec![("codeActionKinds", strs(&["quickfix"]))]),
+                        obj(vec![(
+                            "codeActionKinds",
+                            strs(&["quickfix", "source.organizeImports", "source.fixAll"]),
+                        )]),
                     ),
                     (
                         "renameProvider",
@@ -347,6 +370,11 @@ impl Server {
                     ("workspaceSymbolProvider", Json::Bool(true)),
                     ("foldingRangeProvider", Json::Bool(true)),
                     ("selectionRangeProvider", Json::Bool(true)),
+                    ("callHierarchyProvider", Json::Bool(true)),
+                    (
+                        "codeLensProvider",
+                        obj(vec![("resolveProvider", Json::Bool(false))]),
+                    ),
                     ("typeDefinitionProvider", Json::Bool(true)),
                     ("implementationProvider", Json::Bool(true)),
                     ("inlayHintProvider", Json::Bool(true)),
@@ -591,8 +619,10 @@ impl Server {
     // ---- Requests --------------------------------------------------------------------------------
 
     fn request(&mut self, method: &str, params: &Json) -> Option<Json> {
+        // The call hierarchy hands back the item it gave out instead of a document.
         let uri = params
             .get("textDocument")
+            .or_else(|| params.get("item"))
             .and_then(|d| d.get("uri"))
             .and_then(Json::str)?
             .to_string();
@@ -602,7 +632,9 @@ impl Server {
         let src = a.program.module(m).src.clone();
         let map = LineMap::new(&src);
         let off = || {
-            let pos = params.get("position")?;
+            let pos = params
+                .get("position")
+                .or_else(|| params.get("item")?.get("selectionRange")?.get("start"))?;
             Some(map.offset(
                 pos.get("line")?.int()? as u32,
                 pos.get("character")?.int()? as u32,
@@ -806,6 +838,70 @@ impl Server {
                     a.symbols(m).iter().map(|s| conv(&map, s)).collect(),
                 ))
             }
+            "textDocument/prepareCallHierarchy" => {
+                let item = a.call_hierarchy_item(m, off()?)?;
+                Some(Json::Arr(vec![call_item_json(&map, &uri, &item)]))
+            }
+            "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls" => {
+                let incoming = method == "callHierarchy/incomingCalls";
+                let calls = if incoming {
+                    a.incoming_calls(m, off()?)
+                } else {
+                    a.outgoing_calls(m, off()?)
+                };
+                let mut out = Vec::new();
+                for (item, spans) in calls {
+                    // The item of another file needs that file's uri and text.
+                    let (iuri, imap) = match a.modules.iter().find(|(_, x)| *x == item.module) {
+                        Some((u, _)) => (
+                            self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone()),
+                            LineMap::new(&a.program.module(item.module).src),
+                        ),
+                        None => (
+                            library_uri(&a.program, item.module)?,
+                            LineMap::new(&a.program.module(item.module).src),
+                        ),
+                    };
+                    // The call sites are in this function when the calls go out, and in the
+                    // caller when they come in.
+                    let site_map = if incoming { &imap } else { &map };
+                    let ranges = Json::Arr(
+                        spans
+                            .iter()
+                            .map(|s| range_json(site_map, s.start as usize, s.end as usize))
+                            .collect(),
+                    );
+                    out.push(obj(vec![
+                        (
+                            if incoming { "from" } else { "to" },
+                            call_item_json(&imap, &iuri, &item),
+                        ),
+                        ("fromRanges", ranges),
+                    ]));
+                }
+                Some(Json::Arr(out))
+            }
+            "textDocument/codeLens" => Some(Json::Arr(
+                a.reference_counts(m)
+                    .into_iter()
+                    .map(|(span, n)| {
+                        let title = match n {
+                            1 => "1 reference".to_string(),
+                            n => format!("{n} references"),
+                        };
+                        obj(vec![
+                            (
+                                "range",
+                                range_json(&map, span.start as usize, span.end as usize),
+                            ),
+                            (
+                                "command",
+                                obj(vec![("title", text(title)), ("command", text(""))]),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            )),
             "textDocument/typeDefinition" => {
                 let (fm, s) = a.type_definition(m, off()?)?;
                 location(fm, s)
@@ -920,30 +1016,101 @@ impl Server {
                 let (from, to) = (at("start")?, at("end")?);
                 let mut fixes = a.suggestion_fixes(m);
                 fixes.extend(a.unused_imports(m));
-                Some(Json::Arr(
-                    fixes
-                        .into_iter()
-                        .filter(|f| f.trigger.start <= to && from <= f.trigger.end)
-                        .map(|f| {
-                            let edit = obj(vec![
-                                (
-                                    "range",
-                                    range_json(&map, f.edit.start as usize, f.edit.end as usize),
-                                ),
-                                ("newText", text(f.new_text)),
-                            ]);
-                            obj(vec![
-                                ("title", text(f.title)),
-                                ("kind", text("quickfix")),
-                                (
-                                    "edit",
-                                    obj(vec![(
-                                        "changes",
-                                        obj(vec![(uri.as_str(), Json::Arr(vec![edit]))]),
-                                    )]),
-                                ),
-                            ])
+                let wanted = |kind: &str| {
+                    // `only` lists the kinds the client asks for; a kind matches by prefix.
+                    params
+                        .get("context")
+                        .and_then(|c| c.get("only"))
+                        .and_then(Json::arr)
+                        .is_none_or(|o| {
+                            o.iter()
+                                .filter_map(Json::str)
+                                .any(|k| kind == k || kind.starts_with(&format!("{k}.")))
                         })
+                };
+                // Whole-file actions: they ignore the range, and never offer overlapping edits.
+                let whole = |title: &str, kind: &str, set: &[&analysis::Fix]| -> Option<Json> {
+                    let mut set: Vec<&&analysis::Fix> = set.iter().collect();
+                    set.sort_by_key(|f| f.edit.start);
+                    let mut edits = Vec::new();
+                    let mut end = 0u32;
+                    for f in set {
+                        if f.edit.start < end {
+                            continue;
+                        }
+                        end = f.edit.end;
+                        edits.push(obj(vec![
+                            (
+                                "range",
+                                range_json(&map, f.edit.start as usize, f.edit.end as usize),
+                            ),
+                            ("newText", text(f.new_text.clone())),
+                        ]));
+                    }
+                    if edits.is_empty() || !wanted(kind) {
+                        return None;
+                    }
+                    Some(obj(vec![
+                        ("title", text(title)),
+                        ("kind", text(kind)),
+                        (
+                            "edit",
+                            obj(vec![(
+                                "changes",
+                                obj(vec![(uri.as_str(), Json::Arr(edits))]),
+                            )]),
+                        ),
+                    ]))
+                };
+                let unused = a.unused_imports(m);
+                let mut sources: Vec<Json> = Vec::new();
+                sources.extend(whole(
+                    "Remove all unused imports",
+                    "source.organizeImports",
+                    &unused.iter().collect::<Vec<_>>(),
+                ));
+                sources.extend(whole(
+                    "Apply all fixes",
+                    "source.fixAll",
+                    &fixes.iter().collect::<Vec<_>>(),
+                ));
+                let quick = if wanted("quickfix") {
+                    fixes
+                } else {
+                    Vec::new()
+                };
+                Some(Json::Arr(
+                    sources
+                        .into_iter()
+                        .chain(
+                            quick
+                                .into_iter()
+                                .filter(|f| f.trigger.start <= to && from <= f.trigger.end)
+                                .map(|f| {
+                                    let edit = obj(vec![
+                                        (
+                                            "range",
+                                            range_json(
+                                                &map,
+                                                f.edit.start as usize,
+                                                f.edit.end as usize,
+                                            ),
+                                        ),
+                                        ("newText", text(f.new_text)),
+                                    ]);
+                                    obj(vec![
+                                        ("title", text(f.title)),
+                                        ("kind", text("quickfix")),
+                                        (
+                                            "edit",
+                                            obj(vec![(
+                                                "changes",
+                                                obj(vec![(uri.as_str(), Json::Arr(vec![edit]))]),
+                                            )]),
+                                        ),
+                                    ])
+                                }),
+                        )
                         .collect(),
                 ))
             }

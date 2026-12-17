@@ -1007,3 +1007,88 @@ fn inlay_hints_type_and_implementation_and_range_formatting() {
     assert_eq!(fmt(3, 5).arr().unwrap().len(), 1);
     assert_eq!(fmt(0, 2).arr().unwrap().len(), 0);
 }
+
+#[test]
+fn call_hierarchy_code_lens_and_source_actions() {
+    let mut s = Server::new();
+    let src = "import { sqrt } = std.math\nfn helper(x: int) -> int = x + 1\nfn twice(x: int) -> int {\n    helper(helper(x))\n}\nfn main() {\n    print(twice(1))\n}\n";
+    let uri = "file:///work/calls.pel";
+    open(&mut s, uri, src);
+    // The hierarchy of `twice`: `main` calls it, and it calls `helper`.
+    let item = result(s.handle(&request(
+        1,
+        "textDocument/prepareCallHierarchy",
+        at(uri, 2, 4),
+    )));
+    let item = item.arr().unwrap()[0].clone();
+    assert_eq!(item.get("name").and_then(Json::str), Some("twice"));
+    let incoming = result(s.handle(&request(
+        2,
+        "callHierarchy/incomingCalls",
+        obj(vec![("item", item.clone())]),
+    )));
+    let names: Vec<&str> = incoming
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("from")?.get("name")?.str())
+        .collect();
+    assert_eq!(names, vec!["main"], "{incoming:?}");
+    let outgoing = result(s.handle(&request(
+        3,
+        "callHierarchy/outgoingCalls",
+        obj(vec![("item", item)]),
+    )));
+    let calls = outgoing.arr().unwrap();
+    assert_eq!(calls.len(), 1, "{outgoing:?}");
+    assert_eq!(
+        calls[0].get("to").unwrap().get("name").and_then(Json::str),
+        Some("helper")
+    );
+    // Two calls to `helper` in one place group together.
+    assert_eq!(
+        calls[0]
+            .get("fromRanges")
+            .and_then(Json::arr)
+            .map(<[Json]>::len),
+        Some(2)
+    );
+
+    // Code lens: `helper` is used twice, `twice` once.
+    let lens = result(s.handle(&request(
+        4,
+        "textDocument/codeLens",
+        obj(vec![("textDocument", doc(uri))]),
+    )));
+    let titles: Vec<&str> = lens
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("command")?.get("title")?.str())
+        .collect();
+    assert!(titles.contains(&"2 references"), "{titles:?}");
+    assert!(titles.contains(&"1 reference"), "{titles:?}");
+
+    // The unused import goes with one source action.
+    let acts = result(s.handle(&request(
+        5,
+        "textDocument/codeAction",
+        obj(vec![
+            ("textDocument", doc(uri)),
+            ("range", obj(vec![("start", pos(7, 0)), ("end", pos(7, 0))])),
+            (
+                "context",
+                obj(vec![
+                    ("diagnostics", Json::Arr(vec![])),
+                    ("only", Json::Arr(vec![text("source.organizeImports")])),
+                ]),
+            ),
+        ]),
+    )));
+    let acts = acts.arr().unwrap();
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert_eq!(
+        acts[0].get("kind").and_then(Json::str),
+        Some("source.organizeImports")
+    );
+}

@@ -1455,6 +1455,223 @@ impl Analysis {
     }
 }
 
+// ---- Call hierarchy and code lens -------------------------------------------------------------------
+
+/// A function in the call hierarchy.
+pub struct CallItem {
+    pub module: ModuleId,
+    pub name: String,
+    pub kind: u32,
+    /// The whole function, from its name to the end of its body.
+    pub range: Span,
+    pub name_span: Span,
+}
+
+impl Analysis {
+    /// From the name of a function to the end of its body: the matching `}` of its block, or for
+    /// `fn f() = expr` the end of the line the expression ends on.
+    fn fn_extent(&self, m: ModuleId, name: Span) -> Span {
+        let lex = tokenize(self.text(m));
+        let toks: Vec<_> = lex
+            .tokens
+            .iter()
+            .filter(|t| !t.kind.is_trivia() && t.span.start >= name.end)
+            .collect();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < toks.len() {
+            match toks[i].kind {
+                TokenKind::Punct(Punct::LParen | Punct::LBracket) => depth += 1,
+                TokenKind::Punct(Punct::RParen | Punct::RBracket) => depth -= 1,
+                TokenKind::Punct(Punct::LBrace) if depth <= 0 => {
+                    let mut d = 0i32;
+                    for t in &toks[i..] {
+                        match t.kind {
+                            TokenKind::Punct(Punct::LBrace) => d += 1,
+                            TokenKind::Punct(Punct::RBrace) => {
+                                d -= 1;
+                                if d == 0 {
+                                    return Span::new(name.start, t.span.end);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Span::new(name.start, self.text(m).len() as u32);
+                }
+                TokenKind::Punct(Punct::Eq) if depth <= 0 => {
+                    // An expression body: up to the last token before a line that starts at
+                    // the left edge of a new item.
+                    let src = self.text(m);
+                    let mut end = toks[i].span.end;
+                    for t in &toks[i + 1..] {
+                        let gap = &src[end as usize..t.span.start as usize];
+                        if gap.contains('\n') && depth <= 0 {
+                            break;
+                        }
+                        match t.kind {
+                            TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => {
+                                depth += 1
+                            }
+                            TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
+                                depth -= 1
+                            }
+                            _ => {}
+                        }
+                        end = t.span.end;
+                    }
+                    return Span::new(name.start, end);
+                }
+                // A declaration without a body (an interface method).
+                TokenKind::Ident if depth <= 0 && i > 0 => {}
+                _ => {}
+            }
+            i += 1;
+        }
+        Span::new(name.start, name.end)
+    }
+
+    fn call_item(&self, def: DefId) -> Option<CallItem> {
+        let d = self.resolved.def(def);
+        if d.kind != DefKind::Fn {
+            return None;
+        }
+        let module = d.file?;
+        Some(CallItem {
+            module,
+            name: d.name.clone(),
+            kind: symbol_kind(d.kind, d.parent.is_some()),
+            range: self.fn_extent(module, d.span),
+            name_span: d.span,
+        })
+    }
+
+    /// The function whose name is at `off`, or the function that holds `off`.
+    pub fn call_hierarchy_item(&self, m: ModuleId, off: usize) -> Option<CallItem> {
+        if let Some(id) = self.ident_at(m, off) {
+            if let Some(def) = self.def_of_name(m, id.start) {
+                if let Some(item) = self.call_item(def) {
+                    return Some(item);
+                }
+            }
+        }
+        self.enclosing_fn(m, off as u32)
+            .and_then(|d| self.call_item(d))
+    }
+
+    /// The innermost function of module `m` whose body holds `pos`.
+    fn enclosing_fn(&self, m: ModuleId, pos: u32) -> Option<DefId> {
+        let mut best: Option<(u32, DefId)> = None;
+        for (i, d) in self.resolved.defs.iter().enumerate() {
+            if d.kind != DefKind::Fn || d.file != Some(m) || (d.span.start == 0 && d.span.end == 0)
+            {
+                continue;
+            }
+            let ext = self.fn_extent(m, d.span);
+            if ext.start <= pos && pos <= ext.end {
+                let len = ext.end - ext.start;
+                if best.is_none_or(|(l, _)| len < l) {
+                    best = Some((len, DefId(i as u32)));
+                }
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+
+    /// The functions that call the one named at `off`, each with the places of its calls.
+    pub fn incoming_calls(&self, m: ModuleId, off: usize) -> Vec<(CallItem, Vec<Span>)> {
+        let mut groups: Vec<(DefId, Vec<Span>)> = Vec::new();
+        for (f, s) in self.references(m, off, false) {
+            let Some(caller) = self.enclosing_fn(f, s.start) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(d, _)| *d == caller) {
+                Some((_, v)) => v.push(s),
+                None => groups.push((caller, vec![s])),
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(d, v)| Some((self.call_item(d)?, v)))
+            .collect()
+    }
+
+    /// The functions called inside the one named at `off`, each with the places it is called from.
+    pub fn outgoing_calls(&self, m: ModuleId, off: usize) -> Vec<(CallItem, Vec<Span>)> {
+        let Some(item) = self.call_hierarchy_item(m, off) else {
+            return Vec::new();
+        };
+        let mut groups: Vec<(DefId, Vec<Span>)> = Vec::new();
+        let mut uses: Vec<(&(ModuleId, u32), &DefId)> = self
+            .resolved
+            .uses
+            .iter()
+            .chain(self.typed.member_uses.iter())
+            .filter(|((f, s), _)| {
+                *f == item.module && item.range.start <= *s && *s < item.range.end
+            })
+            .collect();
+        uses.sort_by_key(|((_, s), d)| (*s, d.0));
+        for ((_, s), d) in uses {
+            if self.resolved.def(*d).kind != DefKind::Fn
+                || *d == self.def_at(item.module, item.name_span.start)
+            {
+                continue;
+            }
+            let len = self.resolved.def(*d).name.len() as u32;
+            let span = Span::new(*s, *s + len);
+            match groups.iter_mut().find(|(g, _)| g == d) {
+                Some((_, v)) => v.push(span),
+                None => groups.push((*d, vec![span])),
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(d, v)| Some((self.call_item(d)?, v)))
+            .collect()
+    }
+
+    fn def_at(&self, m: ModuleId, start: u32) -> DefId {
+        self.def_of_name(m, start).unwrap_or(DefId(u32::MAX))
+    }
+
+    /// For each declaration of module `m` that can be used elsewhere: its name and how many
+    /// places use it.
+    pub fn reference_counts(&self, m: ModuleId) -> Vec<(Span, usize)> {
+        let mut counts: HashMap<DefId, usize> = HashMap::new();
+        for d in self
+            .resolved
+            .uses
+            .values()
+            .chain(self.typed.member_uses.values())
+        {
+            *counts.entry(*d).or_default() += 1;
+        }
+        let mut out: Vec<(Span, usize)> = self
+            .resolved
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.file == Some(m)
+                    && !(d.span.start == 0 && d.span.end == 0)
+                    && matches!(
+                        d.kind,
+                        DefKind::Fn
+                            | DefKind::Struct
+                            | DefKind::Obj
+                            | DefKind::Enum
+                            | DefKind::Interface
+                            | DefKind::TypeAlias
+                    )
+            })
+            .map(|(i, d)| (d.span, counts.get(&DefId(i as u32)).copied().unwrap_or(0)))
+            .collect();
+        out.sort_by_key(|(s, _)| s.start);
+        out
+    }
+}
+
 #[cfg(test)]
 mod uri_tests {
     use super::*;
