@@ -1635,19 +1635,26 @@ impl Analysis {
         self.def_of_name(m, start).unwrap_or(DefId(u32::MAX))
     }
 
-    /// For each declaration of module `m` that can be used elsewhere: its name and how many
-    /// places use it.
-    pub fn reference_counts(&self, m: ModuleId) -> Vec<(Span, usize)> {
-        let mut counts: HashMap<DefId, usize> = HashMap::new();
-        for d in self
+    /// Every use of a definition (not its declaration).
+    fn uses_of(&self, def: DefId) -> Vec<(ModuleId, Span)> {
+        let len = self.resolved.def(def).name.len() as u32;
+        let mut out: Vec<(ModuleId, Span)> = self
             .resolved
             .uses
-            .values()
-            .chain(self.typed.member_uses.values())
-        {
-            *counts.entry(*d).or_default() += 1;
-        }
-        let mut out: Vec<(Span, usize)> = self
+            .iter()
+            .chain(self.typed.member_uses.iter())
+            .filter(|(_, d)| **d == def)
+            .map(|((f, s), _)| (*f, Span::new(*s, *s + len)))
+            .collect();
+        out.sort_by_key(|(f, s)| (*f, s.start));
+        out.dedup();
+        out
+    }
+
+    /// For each declaration of module `m` that can be used elsewhere: its name and the places
+    /// that use it; `is_main` marks the program's entry point.
+    pub fn lenses(&self, m: ModuleId) -> Vec<Lens> {
+        let mut out: Vec<Lens> = self
             .resolved
             .defs
             .iter()
@@ -1665,10 +1672,231 @@ impl Analysis {
                             | DefKind::TypeAlias
                     )
             })
-            .map(|(i, d)| (d.span, counts.get(&DefId(i as u32)).copied().unwrap_or(0)))
+            .map(|(i, d)| Lens {
+                span: d.span,
+                uses: self.uses_of(DefId(i as u32)),
+                is_main: d.kind == DefKind::Fn && d.name == "main" && d.parent.is_none(),
+            })
             .collect();
-        out.sort_by_key(|(s, _)| s.start);
+        out.sort_by_key(|l| l.span.start);
         out
+    }
+}
+
+/// A code lens: a declaration, where it is used, and whether it is `main`.
+pub struct Lens {
+    pub span: Span,
+    pub uses: Vec<(ModuleId, Span)>,
+    pub is_main: bool,
+}
+
+/// A refactoring: a title, its kind and the edits (a span and its new text) it makes.
+pub struct Refactor {
+    pub title: String,
+    pub kind: &'static str,
+    pub edits: Vec<(Span, String)>,
+}
+
+impl Analysis {
+    /// The refactorings that fit the selection `from..to` of a module: extract an expression to
+    /// a constant or a function, and inline a constant.
+    pub fn refactors(&self, m: ModuleId, from: usize, to: usize) -> Vec<Refactor> {
+        let src = self.text(m);
+        let mut out = Vec::new();
+        if from < to {
+            // Trim the selection to the expression it covers.
+            let sel = &src[from..to];
+            let lead = sel.len() - sel.trim_start().len();
+            let (from, to) = (from + lead, from + lead + sel.trim().len());
+            out.extend(self.extract_refactors(m, from as u32, to as u32));
+        } else {
+            out.extend(self.inline_refactor(m, from));
+        }
+        out
+    }
+
+    fn line_start(src: &str, at: usize) -> usize {
+        src[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn fresh_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.resolved.defs.iter().any(|d| d.name == n);
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base}{i}"))
+            .find(|n| !taken(n))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    fn extract_refactors(&self, m: ModuleId, from: u32, to: u32) -> Vec<Refactor> {
+        let src = self.text(m);
+        let Some(ty) = self.typed.tys.get(&(m, from, to)).copied() else {
+            return Vec::new();
+        };
+        if self.typed.types.has_vars(ty) || self.enclosing_fn(m, from).is_none() {
+            return Vec::new();
+        }
+        let expr = &src[from as usize..to as usize];
+        let shown = self.typed.show(ty);
+        let ls = Self::line_start(src, from as usize);
+        let indent: String = src[ls..]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let mut out = Vec::new();
+        // To a constant, on the line before: only for a value, on one line.
+        if !expr.contains('\n') && shown != "void" && shown != "never" {
+            let name = self.fresh_name("value");
+            out.push(Refactor {
+                title: "Extract to constant".to_string(),
+                kind: "refactor.extract",
+                edits: vec![
+                    (
+                        Span::new(ls as u32, ls as u32),
+                        format!("{indent}const {name} = {expr}\n"),
+                    ),
+                    (Span::new(from, to), name),
+                ],
+            });
+        }
+        // To a function: what the expression reads from the function around it becomes a
+        // parameter. It goes before the top-level function that holds it.
+        let Some(holder) = self.enclosing_fn(m, from) else {
+            return out;
+        };
+        let hd = self.resolved.def(holder);
+        let hs = Self::line_start(src, hd.span.start as usize);
+        if hd.parent.is_some() || src[hs..].starts_with([' ', '\t']) {
+            return out;
+        }
+        let mut params: Vec<(String, String)> = Vec::new();
+        let mut uses: Vec<(&(ModuleId, u32), &DefId)> = self
+            .resolved
+            .uses
+            .iter()
+            .filter(|((f, s), _)| *f == m && from <= *s && *s < to)
+            .collect();
+        uses.sort_by_key(|((_, s), _)| *s);
+        for (_, d) in uses {
+            let def = self.resolved.def(*d);
+            let outside = def.span.start < from || def.span.start >= to;
+            let local = matches!(def.kind, DefKind::Param | DefKind::Local)
+                || (matches!(def.kind, DefKind::Const | DefKind::Var)
+                    && self.enclosing_fn(m, def.span.start).is_some());
+            if !outside || !local || params.iter().any(|(n, _)| *n == def.name) {
+                continue;
+            }
+            let Some(t) = self.typed.local_tys.get(d) else {
+                return out;
+            };
+            if self.typed.types.has_vars(*t) {
+                return out;
+            }
+            params.push((def.name.clone(), self.typed.show(*t)));
+        }
+        let name = self.fresh_name("extracted");
+        let list = params
+            .iter()
+            .map(|(n, t)| format!("{n}: {t}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let args = params
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret = if shown == "void" {
+            String::new()
+        } else {
+            format!(" -> {shown}")
+        };
+        // Above the attributes and doc comments of the holder.
+        let mut at = hs;
+        while at > 0 {
+            let prev = Self::line_start(src, at - 1);
+            let line = src[prev..at].trim_start();
+            if line.starts_with('@') || line.starts_with("//~") {
+                at = prev;
+            } else {
+                break;
+            }
+        }
+        out.push(Refactor {
+            title: "Extract to function".to_string(),
+            kind: "refactor.extract",
+            edits: vec![
+                (
+                    Span::new(at as u32, at as u32),
+                    format!("fn {name}({list}){ret} {{\n    {expr}\n}}\n\n"),
+                ),
+                (Span::new(from, to), format!("{name}({args})")),
+            ],
+        });
+        out
+    }
+
+    /// Inline a `const` that sits on the cursor: its uses become its value and its line goes.
+    fn inline_refactor(&self, m: ModuleId, off: usize) -> Option<Refactor> {
+        let src = self.text(m);
+        let id = self.ident_at(m, off)?;
+        let def_id = *self.resolved.decls.get(&(m, id.start))?;
+        let def = self.resolved.def(def_id);
+        if !matches!(def.kind, DefKind::Const | DefKind::Local)
+            || self.enclosing_fn(m, id.start).is_none()
+        {
+            return None;
+        }
+        let ls = Self::line_start(src, id.start as usize);
+        let le = src[ls..].find('\n').map_or(src.len(), |i| ls + i + 1);
+        let line = src[ls..le].trim();
+        let rest = line.strip_prefix("const ")?.trim_start();
+        let rest = rest.strip_prefix(def.name.as_str())?;
+        // Skip a written type; the value follows the first `=` that is not `==`.
+        let eq = rest.find('=')?;
+        if rest[eq + 1..].starts_with('=') {
+            return None;
+        }
+        let value = rest[eq + 1..].trim();
+        if value.is_empty() || value.contains("//") {
+            return None;
+        }
+        let uses = self.uses_of(def_id);
+        if uses.is_empty() || uses.iter().any(|(f, _)| *f != m) {
+            return None;
+        }
+        let calls = value.contains('(');
+        if uses.len() > 1 && calls {
+            // Inlining would run the call more than once.
+            return None;
+        }
+        let toks: Vec<_> = tokenize(value)
+            .tokens
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Eof && !t.kind.is_trivia())
+            .collect();
+        let simple = toks.len() == 1
+            || (toks.first().is_some_and(|t| t.kind == TokenKind::Ident)
+                && toks
+                    .get(1)
+                    .is_some_and(|t| t.kind == TokenKind::Punct(Punct::LParen))
+                && toks
+                    .last()
+                    .is_some_and(|t| t.kind == TokenKind::Punct(Punct::RParen)));
+        let text = if simple {
+            value.to_string()
+        } else {
+            format!("({value})")
+        };
+        let mut edits = vec![(Span::new(ls as u32, le as u32), String::new())];
+        edits.extend(uses.into_iter().map(|(_, s)| (s, text.clone())));
+        edits.sort_by_key(|(s, _)| s.start);
+        Some(Refactor {
+            title: format!("Inline constant `{}`", def.name),
+            kind: "refactor.inline",
+            edits,
+        })
     }
 }
 

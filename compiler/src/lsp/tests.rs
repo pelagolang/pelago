@@ -1092,3 +1092,86 @@ fn call_hierarchy_code_lens_and_source_actions() {
         Some("source.organizeImports")
     );
 }
+
+#[test]
+fn refactors_extract_and_inline_and_the_lens_commands() {
+    let mut s = Server::new();
+    let src = "fn main() {\n    const a = 3\n    const b = a * 2 + 1\n    print(b)\n}\n";
+    let uri = "file:///work/refactor.pel";
+    let d = diagnostics(&open(&mut s, uri, src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    let actions = |s: &mut Server, id: i64, a: (i64, i64), b: (i64, i64)| {
+        result(s.handle(&request(
+            id,
+            "textDocument/codeAction",
+            obj(vec![
+                ("textDocument", doc(uri)),
+                (
+                    "range",
+                    obj(vec![("start", pos(a.0, a.1)), ("end", pos(b.0, b.1))]),
+                ),
+                ("context", obj(vec![("diagnostics", Json::Arr(vec![]))])),
+            ]),
+        )))
+    };
+    let titles = |r: &Json| -> Vec<String> {
+        r.arr()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.get("title").and_then(Json::str).map(String::from))
+            .collect()
+    };
+    // `a * 2 + 1` selected: both extractions are offered.
+    let r = actions(&mut s, 1, (2, 14), (2, 23));
+    let t = titles(&r);
+    assert!(t.contains(&"Extract to constant".to_string()), "{t:?}");
+    assert!(t.contains(&"Extract to function".to_string()), "{t:?}");
+    let f = r
+        .arr()
+        .unwrap()
+        .iter()
+        .find(|x| x.get("title").and_then(Json::str) == Some("Extract to function"))
+        .unwrap();
+    let edits = f
+        .get("edit")
+        .unwrap()
+        .get("changes")
+        .unwrap()
+        .get(uri)
+        .unwrap()
+        .arr()
+        .unwrap();
+    let new_text: Vec<&str> = edits
+        .iter()
+        .filter_map(|e| e.get("newText").and_then(Json::str))
+        .collect();
+    assert!(
+        new_text[0].starts_with("fn extracted(a: int) -> int {"),
+        "{new_text:?}"
+    );
+    assert_eq!(new_text[1], "extracted(a)");
+
+    // The cursor on `a` offers to inline it (one use, no call).
+    let r = actions(&mut s, 2, (1, 11), (1, 11));
+    assert!(
+        titles(&r).contains(&"Inline constant `a`".to_string()),
+        "{r:?}"
+    );
+
+    // The lens commands: run `main`, show the references.
+    let lens = result(s.handle(&request(
+        3,
+        "textDocument/codeLens",
+        obj(vec![("textDocument", doc(uri))]),
+    )));
+    let cmds: Vec<&str> = lens
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("command")?.get("command")?.str())
+        .collect();
+    assert!(
+        cmds.contains(&"pelago.run") && cmds.contains(&"pelago.showReferences"),
+        "{cmds:?}"
+    );
+}

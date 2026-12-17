@@ -354,7 +354,13 @@ impl Server {
                         "codeActionProvider",
                         obj(vec![(
                             "codeActionKinds",
-                            strs(&["quickfix", "source.organizeImports", "source.fixAll"]),
+                            strs(&[
+                                "quickfix",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "source.organizeImports",
+                                "source.fixAll",
+                            ]),
                         )]),
                     ),
                     (
@@ -881,27 +887,56 @@ impl Server {
                 }
                 Some(Json::Arr(out))
             }
-            "textDocument/codeLens" => Some(Json::Arr(
-                a.reference_counts(m)
-                    .into_iter()
-                    .map(|(span, n)| {
-                        let title = match n {
-                            1 => "1 reference".to_string(),
-                            n => format!("{n} references"),
-                        };
-                        obj(vec![
-                            (
-                                "range",
-                                range_json(&map, span.start as usize, span.end as usize),
-                            ),
+            "textDocument/codeLens" => {
+                let mut out = Vec::new();
+                for l in a.lenses(m) {
+                    let range = range_json(&map, l.span.start as usize, l.span.end as usize);
+                    let (line, ch) = map.position(l.span.start as usize);
+                    if l.is_main {
+                        out.push(obj(vec![
+                            ("range", range.clone()),
                             (
                                 "command",
-                                obj(vec![("title", text(title)), ("command", text(""))]),
+                                obj(vec![
+                                    ("title", text("\u{25B6} Run")),
+                                    ("command", text("pelago.run")),
+                                    ("arguments", Json::Arr(vec![text_json(&uri)])),
+                                ]),
                             ),
-                        ])
-                    })
-                    .collect(),
-            )),
+                        ]));
+                    }
+                    let title = match l.uses.len() {
+                        1 => "1 reference".to_string(),
+                        n => format!("{n} references"),
+                    };
+                    // Clicking opens the editor's references view (the extension converts the
+                    // arguments); clients that do not know the command show the text only.
+                    let places: Vec<Json> = l
+                        .uses
+                        .iter()
+                        .filter_map(|(f, s)| location(*f, *s))
+                        .collect();
+                    out.push(obj(vec![
+                        ("range", range),
+                        (
+                            "command",
+                            obj(vec![
+                                ("title", text(title)),
+                                ("command", text("pelago.showReferences")),
+                                (
+                                    "arguments",
+                                    Json::Arr(vec![
+                                        text_json(&uri),
+                                        obj(vec![("line", num(line)), ("character", num(ch))]),
+                                        Json::Arr(places),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]));
+                }
+                Some(Json::Arr(out))
+            }
             "textDocument/typeDefinition" => {
                 let (fm, s) = a.type_definition(m, off()?)?;
                 location(fm, s)
@@ -1076,6 +1111,38 @@ impl Server {
                     "source.fixAll",
                     &fixes.iter().collect::<Vec<_>>(),
                 ));
+                let refactors: Vec<Json> = a
+                    .refactors(m, from as usize, to as usize)
+                    .into_iter()
+                    .filter(|r| wanted(r.kind))
+                    .map(|r| {
+                        let edits: Vec<Json> = r
+                            .edits
+                            .into_iter()
+                            .map(|(sp, t)| {
+                                obj(vec![
+                                    (
+                                        "range",
+                                        range_json(&map, sp.start as usize, sp.end as usize),
+                                    ),
+                                    ("newText", text(t)),
+                                ])
+                            })
+                            .collect();
+                        obj(vec![
+                            ("title", text(r.title)),
+                            ("kind", text(r.kind)),
+                            (
+                                "edit",
+                                obj(vec![(
+                                    "changes",
+                                    obj(vec![(uri.as_str(), Json::Arr(edits))]),
+                                )]),
+                            ),
+                        ])
+                    })
+                    .collect();
+                sources.extend(refactors);
                 let quick = if wanted("quickfix") {
                     fixes
                 } else {
