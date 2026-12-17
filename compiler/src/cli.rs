@@ -1,0 +1,397 @@
+//! The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
+
+use crate::span::{LineIndex, Span};
+
+pub fn check_path(path: &str) {
+    let mut program = crate::package::Program::with_core();
+    if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    let resolved = crate::resolve::resolve(&program);
+    let typed = crate::typecheck::check(&program, &resolved);
+    let mut diags = typed.diagnostics.clone();
+    diags.extend(crate::values::check(&program, &resolved, &typed));
+    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.dedup();
+    for d in &diags {
+        let module = program.module(d.module);
+        let index = LineIndex::new(&module.src);
+        let (line, col) = index.line_col(&module.src, d.span.start);
+        let kind = if d.warning { "warning" } else { "error" };
+        eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
+    }
+    let warnings = diags.iter().filter(|d| d.warning).count();
+    let diags: Vec<_> = diags.into_iter().filter(|d| !d.warning).collect();
+    let modules = program.modules.len();
+    println!(
+        "{} module{}, {} definitions, {} error{}",
+        modules,
+        if modules == 1 { "" } else { "s" },
+        resolved.defs.len(),
+        diags.len(),
+        if diags.len() == 1 { "" } else { "s" }
+    );
+    if warnings > 0 {
+        println!("{warnings} warning{}", if warnings == 1 { "" } else { "s" });
+    }
+    if !diags.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+/// Checks the program, lowers it to the IR, verifies it and prints it.
+pub fn ir_or_run(
+    path: &str,
+    cmd: &str,
+    flags: &[&str],
+    out_name: Option<String>,
+    prog_args: Vec<String>,
+) {
+    let run = cmd == "run";
+    let build = cmd == "build";
+    // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
+    // step count only the interpreter has) ask for the interpreter.
+    let interp = flags.contains(&"--interp") || flags.contains(&"--stats");
+    let can_native = matches!(
+        crate::native::Os::host(),
+        Some(crate::native::Os::Linux | crate::native::Os::Windows)
+    ) && crate::native::Arch::host().is_some();
+    let native = build || flags.contains(&"--native") || (run && !interp && can_native);
+    let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
+    let mut program = crate::package::Program::with_core();
+    timer.lap("load core (read, lex, parse)");
+    if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    timer.lap("load program (read, lex, parse)");
+    let resolved = crate::resolve::resolve(&program);
+    timer.lap("resolve names");
+    let typed = crate::typecheck::check(&program, &resolved);
+    timer.lap("type check");
+    let mut diags = typed.diagnostics.clone();
+    diags.extend(crate::values::check(&program, &resolved, &typed));
+    timer.lap("value checks");
+    let mut failed = false;
+    for d in diags.iter().filter(|d| !d.warning) {
+        let module = program.module(d.module);
+        let index = LineIndex::new(&module.src);
+        let (line, col) = index.line_col(&module.src, d.span.start);
+        eprintln!("{}:{line}:{col}: error: {}", module.path, d.message);
+        failed = true;
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    let lowered = crate::lower::lower_with(
+        &program,
+        &resolved,
+        &typed,
+        flags.contains(&"--heap=pelago"),
+    );
+    timer.lap("lower to IR");
+    for d in &lowered.diagnostics {
+        let module = program.module(d.module);
+        let index = LineIndex::new(&module.src);
+        let (line, col) = index.line_col(&module.src, d.span.start);
+        let kind = if d.warning { "note" } else { "error" };
+        eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
+        if !d.warning {
+            failed = true;
+        }
+    }
+    for e in crate::ir::verify_module(&lowered.module) {
+        eprintln!("ir error: {e}");
+        failed = true;
+    }
+    timer.lap("verify IR");
+    let mut module = lowered.module;
+    let before = crate::ir::opt::stats_of(&module);
+    // Native builds optimise unless `--no-opt`; the interpreter and `ir` only with `--opt`.
+    let optimise = if native {
+        !flags.contains(&"--no-opt")
+    } else {
+        flags.contains(&"--opt")
+    };
+    let language_heap = flags.contains(&"--heap=pelago");
+    if language_heap && !optimise {
+        crate::ir::opt::expand_heap(&mut module);
+    }
+    if optimise {
+        if timer.on {
+            crate::ir::opt::time_passes();
+        }
+        crate::ir::opt::optimize(&mut module, crate::ir::opt::Options::default());
+        if language_heap {
+            crate::ir::opt::expand_heap(&mut module);
+        }
+        // `@inline_always` and `@leaf` are promises checked on the optimised code.
+        for (fi, f) in module.funcs.iter().enumerate() {
+            let mut report = |at: Option<(u32, Span)>, what: &str| {
+                let Some((file, span)) = at else {
+                    return;
+                };
+                let module = program.module(crate::package::ModuleId(file));
+                let index = LineIndex::new(&module.src);
+                let (line, col) = index.line_col(&module.src, span.start);
+                eprintln!("{}:{line}:{col}: error: `{}` {what}", module.path, f.name);
+                failed = true;
+            };
+            if f.inline_always.is_some() {
+                let called = module.funcs.iter().enumerate().any(|(gi, g)| {
+                    gi != fi && crate::ir::opt::calls(g, crate::ir::FuncId(fi as u32))
+                });
+                if called || crate::ir::opt::calls(f, crate::ir::FuncId(fi as u32)) {
+                    report(
+                        f.inline_always,
+                        "is `@inline_always` but a call to it is left (it is recursive)",
+                    );
+                }
+            }
+            if f.leaf.is_some() && !crate::ir::opt::is_leaf(f) {
+                report(f.leaf, "is `@leaf` but makes a call or keeps a stack slot");
+            }
+        }
+        crate::ir::opt::prune(&mut module, &["main"]);
+        // `@checkfree` is judged on the optimised code.
+        for f in &module.funcs {
+            let Some((file, span)) = f.checkfree else {
+                continue;
+            };
+            let kept = crate::ir::opt::kept_checks(f);
+            if kept > 0 {
+                let module = program.module(crate::package::ModuleId(file));
+                let index = LineIndex::new(&module.src);
+                let (line, col) = index.line_col(&module.src, span.start);
+                eprintln!(
+                    "{}:{line}:{col}: error: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
+                    module.path, f.name
+                );
+                failed = true;
+            }
+        }
+        timer.lap("optimise IR");
+        if timer.on {
+            for (name, d, runs) in crate::ir::opt::pass_times().iter().take(8) {
+                eprintln!(
+                    "{:>9.3} ms    pass {name} ({runs} runs)",
+                    d.as_secs_f64() * 1e3
+                );
+            }
+        }
+    }
+    if flags.contains(&"--stats") {
+        let after = crate::ir::opt::stats_of(&module);
+        eprintln!("before: {before:?}");
+        eprintln!("after:  {after:?}");
+    }
+    if native {
+        if failed {
+            std::process::exit(1);
+        }
+        native_build(
+            &module, path, build, flags, out_name, &mut timer, &prog_args,
+        );
+        timer.report();
+        return;
+    }
+    if run {
+        if failed {
+            std::process::exit(1);
+        }
+        let env = crate::ir::OsEnv {
+            argv: std::iter::once(path.to_string())
+                .chain(prog_args.iter().cloned())
+                .collect(),
+            env: std::env::vars().map(|(k, v)| format!("{k}={v}")).collect(),
+            stdin: Vec::new(),
+            live_stdin: true,
+        };
+        let out = crate::ir::run_os(&module, "main", &[], env);
+        print!("{}", out.output);
+        eprint!("{}", out.err);
+        if flags.contains(&"--stats") {
+            eprintln!("steps: {}", out.steps);
+        }
+        if let Err(e) = out.result {
+            match &out.stop_at {
+                Some((file, line)) => eprintln!("{file}:{line}: stopped: {e}"),
+                None => eprintln!("stopped: {e}"),
+            }
+            std::process::exit(1);
+        }
+        if out.leaked > 0 {
+            eprintln!("leaked {} allocation(s)", out.leaked);
+        }
+        if out.status != 0 {
+            std::process::exit(out.status);
+        }
+        return;
+    }
+    print!("{}", crate::ir::print_module(&module));
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
+fn native_build(
+    module: &crate::ir::Module,
+    path: &str,
+    build: bool,
+    flags: &[&str],
+    out_name: Option<String>,
+    timer: &mut PhaseTimer,
+    prog_args: &[String],
+) {
+    let os = match flags.iter().find_map(|f| f.strip_prefix("--target=")) {
+        Some("windows") => crate::native::Os::Windows,
+        Some("linux") => crate::native::Os::Linux,
+        Some("macos") => crate::native::Os::MacOs,
+        Some(other) => {
+            eprintln!(
+                "unknown target `{other}` (use --target=linux, --target=windows or --target=macos)"
+            );
+            std::process::exit(2);
+        }
+        None => crate::native::Os::host().unwrap_or(crate::native::Os::Linux),
+    };
+    let arch = match flags.iter().find_map(|f| f.strip_prefix("--arch=")) {
+        Some("x86_64") | Some("x86-64") => crate::native::Arch::X86_64,
+        Some("aarch64") | Some("arm64") => crate::native::Arch::Aarch64,
+        Some(other) => {
+            eprintln!("unknown architecture `{other}` (use --arch=x86_64 or --arch=aarch64)");
+            std::process::exit(2);
+        }
+        None => crate::native::Arch::host().unwrap_or(crate::native::Arch::X86_64),
+    };
+    if !build
+        && (Some(os) != crate::native::Os::host() || Some(arch) != crate::native::Arch::host())
+    {
+        eprintln!("this program was built for another system; use `pelago build` and run it there");
+        std::process::exit(2);
+    }
+    let opts = crate::native::gen::Options {
+        leak_check: flags.contains(&"--leak-check"),
+        target: os,
+        symbols: flags.contains(&"--symbols"),
+    };
+    let compile = match arch {
+        crate::native::Arch::X86_64 => crate::native::gen::compile,
+        crate::native::Arch::Aarch64 => crate::native::gen_a64::compile,
+    };
+    let image = match compile(module, "main", &opts) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("native build failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    timer.lap("native code generation");
+    // On Linux `run` loads the image into this process (no file, no child); if that is not possible
+    // (address taken, mapping refused) the temporary-file path below runs it.
+    #[cfg(target_os = "linux")]
+    // A program that uses the operating system layer wants the kernel's start block (arguments, standard
+    // input), so it runs as a process of its own.
+    if !build
+        && out_name.is_none()
+        && !flags.contains(&"--spawn")
+        && !crate::native::uses_process(module)
+    {
+        // `run` only returns on failure; report the phases first, the program ends the process.
+        timer.report();
+        let Err(e) = crate::native::load::run(&image);
+        if std::env::var_os("PELAGO_VERBOSE").is_some() {
+            eprintln!("in-process run unavailable: {e}");
+        }
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let target = match (&out_name, build) {
+        (Some(o), _) => std::path::PathBuf::from(o),
+        (None, true) => {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .map_or("a".to_string(), |s| s.to_string_lossy().into_owned());
+            std::path::PathBuf::from(if os == crate::native::Os::Windows {
+                format!("{stem}.exe")
+            } else {
+                stem
+            })
+        }
+        (None, false) => std::env::temp_dir().join(format!(
+            "pelago-run-{}{}",
+            std::process::id(),
+            if os == crate::native::Os::Windows {
+                ".exe"
+            } else {
+                ""
+            }
+        )),
+    };
+    if let Err(e) = std::fs::write(&target, &image) {
+        eprintln!("cannot write `{}`: {e}", target.display());
+        std::process::exit(2);
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+    }
+    timer.lap("write executable");
+    if build {
+        println!("wrote {} ({} bytes)", target.display(), image.len());
+        return;
+    }
+    let status = std::process::Command::new(&target).args(prog_args).status();
+    let _ = std::fs::remove_file(&target);
+    match status {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("cannot run the native program: {e} (native code runs on x86-64 Linux only for now)");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Prints how long each compiler phase took when `--timings` is given (to standard error, in milliseconds).
+struct PhaseTimer {
+    on: bool,
+    start: std::time::Instant,
+    last: std::time::Instant,
+    laps: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl PhaseTimer {
+    fn new(on: bool) -> PhaseTimer {
+        let now = std::time::Instant::now();
+        PhaseTimer {
+            on,
+            start: now,
+            last: now,
+            laps: Vec::new(),
+        }
+    }
+
+    /// Ends the current phase under `name`.
+    fn lap(&mut self, name: &'static str) {
+        if self.on {
+            let now = std::time::Instant::now();
+            self.laps.push((name, now - self.last));
+            self.last = now;
+        }
+    }
+
+    fn report(&self) {
+        if !self.on {
+            return;
+        }
+        for (name, d) in &self.laps {
+            eprintln!("{:>9.3} ms  {name}", d.as_secs_f64() * 1e3);
+        }
+        eprintln!(
+            "{:>9.3} ms  total (inside main)",
+            self.start.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}

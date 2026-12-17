@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod ast_print;
 pub mod check;
+pub mod cli;
 pub mod config;
 pub mod deps;
 pub mod derive;

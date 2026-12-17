@@ -12,3 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "pelago"
 path = "src/main.rs"
+
+[[bin]]
+name = "pelagoc"
+path = "src/bin_pelagoc.rs"
