@@ -1213,6 +1213,248 @@ impl Analysis {
     }
 }
 
+// ---- Types, implementations and hints ---------------------------------------------------------------
+
+/// A hint shown inside the text: where, what, and whether it is a type (else a parameter name).
+pub struct InlayHint {
+    pub at: u32,
+    pub label: String,
+    pub is_type: bool,
+}
+
+impl Analysis {
+    /// The declaration of the struct, obj or enum behind the type of the name or expression at
+    /// `off`, looking through `option`, `list`, `box` and the like.
+    pub fn type_definition(&self, m: ModuleId, off: usize) -> Option<(ModuleId, Span)> {
+        let ty = self.type_at(m, off)?;
+        let def = self.adt_of(ty, 0)?;
+        let d = self.resolved.def(def);
+        Some((d.file?, d.span))
+    }
+
+    fn type_at(&self, m: ModuleId, off: usize) -> Option<crate::types::Ty> {
+        if let Some(id) = self.ident_at(m, off) {
+            if let Some(def) = self.def_of_name(m, id.start) {
+                if let Some(t) = self.typed.local_tys.get(&def) {
+                    return Some(*t);
+                }
+                // A type name itself: its own declaration.
+                if matches!(
+                    self.resolved.def(def).kind,
+                    DefKind::Struct | DefKind::Obj | DefKind::Enum | DefKind::Interface
+                ) {
+                    return None;
+                }
+            }
+        }
+        let mut best: Option<(u32, u32, crate::types::Ty)> = None;
+        for ((f, s, e), t) in &self.typed.tys {
+            if *f == m
+                && (*s as usize) <= off
+                && off <= *e as usize
+                && best.is_none_or(|(bs, be, _)| e - s < be - bs)
+            {
+                best = Some((*s, *e, *t));
+            }
+        }
+        best.map(|(_, _, t)| t)
+    }
+
+    fn adt_of(&self, ty: crate::types::Ty, depth: u8) -> Option<DefId> {
+        if depth > 8 {
+            return None;
+        }
+        let types = &self.typed.types;
+        match types.kind(types.shallow(ty)) {
+            TyKind::Adt(d, _) => Some(*d),
+            TyKind::List(t)
+            | TyKind::Slice(t)
+            | TyKind::Option(t)
+            | TyKind::Box(t)
+            | TyKind::Iter(t)
+            | TyKind::Range(t)
+            | TyKind::Set(t)
+            | TyKind::Array(t, _) => self.adt_of(*t, depth + 1),
+            TyKind::Result(t, _) => self.adt_of(*t, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// The implementations of the interface or interface method under `off`: the `impl` blocks
+    /// (or their methods) for it, as the places where the implementing type or method is declared.
+    pub fn implementations(&self, m: ModuleId, off: usize) -> Vec<(ModuleId, Span)> {
+        let Some(id) = self.ident_at(m, off) else {
+            return Vec::new();
+        };
+        let Some(def) = self.def_of_name(m, id.start) else {
+            return Vec::new();
+        };
+        let d = self.resolved.def(def);
+        let (iface, method) = match d.kind {
+            DefKind::Interface => (def, None),
+            DefKind::Fn => match d.parent {
+                Some(p) if self.resolved.def(p).kind == DefKind::Interface => {
+                    (p, Some(d.name.clone()))
+                }
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for imp in &self.typed.impls {
+            if imp.iface != Some(iface) {
+                continue;
+            }
+            let target = match &method {
+                Some(name) => imp.methods.get(name).copied(),
+                None => self.adt_of(imp.self_ty, 0),
+            };
+            if let Some(t) = target {
+                let td = self.resolved.def(t);
+                if let Some(f) = td.file {
+                    out.push((f, td.span));
+                }
+            }
+        }
+        out.sort_by_key(|(f, s)| (*f, s.start));
+        out.dedup();
+        out
+    }
+
+    /// The hints for the bytes `from..to` of a module: the type of each constant, variable and
+    /// pattern name declared without one, and the parameter name before each argument of a call
+    /// that is not already a plain name of the same spelling.
+    pub fn inlay_hints(&self, m: ModuleId, from: usize, to: usize) -> Vec<InlayHint> {
+        let src = self.text(m);
+        let lex = tokenize(src);
+        let toks: Vec<_> = lex.tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+        let mut out = Vec::new();
+        for (i, t) in toks.iter().enumerate() {
+            if t.kind != TokenKind::Ident
+                || (t.span.end as usize) < from
+                || (t.span.start as usize) > to
+            {
+                continue;
+            }
+            let next = toks.get(i + 1).map(|n| n.kind);
+            // A declaration of a local without a written type.
+            if let Some(def) = self.resolved.decls.get(&(m, t.span.start)) {
+                let d = self.resolved.def(*def);
+                if matches!(d.kind, DefKind::Const | DefKind::Var | DefKind::Local)
+                    && next != Some(TokenKind::Punct(Punct::Colon))
+                {
+                    if let Some(ty) = self.typed.local_tys.get(def) {
+                        if !self.typed.types.has_vars(*ty) {
+                            let label = self.typed.show(*ty);
+                            if label != "error" && label != "void" {
+                                out.push(InlayHint {
+                                    at: t.span.end,
+                                    label: format!(": {label}"),
+                                    is_type: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // A call `name(` of a function with named parameters.
+            if next != Some(TokenKind::Punct(Punct::LParen)) {
+                continue;
+            }
+            let Some(def) = self.def_of_name(m, t.span.start) else {
+                continue;
+            };
+            if !matches!(self.resolved.def(def).kind, DefKind::Fn) {
+                continue;
+            }
+            let Some(info) = self.typed.fn_infos.get(&def) else {
+                continue;
+            };
+            let on_value = i > 0 && toks[i - 1].kind == TokenKind::Punct(Punct::Dot);
+            let params: Vec<&crate::typecheck::ParamInfo> = info.params.iter().collect();
+            let params = if info.has_self && on_value && !params.is_empty() {
+                // `self` is not an argument of a call on a value.
+                if params.first().is_some_and(|p| p.name == "self") {
+                    params[1..].to_vec()
+                } else {
+                    params
+                }
+            } else {
+                params
+            };
+            // One parameter says little: `print(text: x)` is noise.
+            if params.len() <= 1 {
+                continue;
+            }
+            // The arguments: the first token of each piece at the top level of the parentheses.
+            let mut depth = 0i32;
+            let mut arg = 0usize;
+            let mut at_start = true;
+            for a in toks.iter().skip(i + 2) {
+                match a.kind {
+                    TokenKind::Punct(Punct::RParen) if depth == 0 => break,
+                    TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => {
+                        if at_start && depth == 0 {
+                            self.param_hint(&params, arg, a.span, from, to, src, &mut out);
+                            at_start = false;
+                        }
+                        depth += 1;
+                        continue;
+                    }
+                    TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
+                        depth -= 1;
+                        continue;
+                    }
+                    TokenKind::Punct(Punct::Comma) if depth == 0 => {
+                        arg += 1;
+                        at_start = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if at_start && depth == 0 {
+                    self.param_hint(&params, arg, a.span, from, to, src, &mut out);
+                    at_start = false;
+                }
+            }
+        }
+        out.sort_by_key(|h| h.at);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn param_hint(
+        &self,
+        params: &[&crate::typecheck::ParamInfo],
+        arg: usize,
+        first: Span,
+        from: usize,
+        to: usize,
+        src: &str,
+        out: &mut Vec<InlayHint>,
+    ) {
+        let Some(p) = params.get(arg) else { return };
+        if p.variadic
+            || p.name.is_empty()
+            || p.name == "_"
+            || (first.start as usize) < from
+            || (first.start as usize) > to
+        {
+            return;
+        }
+        // An argument that is the same word as the parameter says it already.
+        if src[first.start as usize..first.end as usize] == p.name {
+            return;
+        }
+        out.push(InlayHint {
+            at: first.start,
+            label: format!("{}:", p.name),
+            is_type: false,
+        });
+    }
+}
+
 #[cfg(test)]
 mod uri_tests {
     use super::*;

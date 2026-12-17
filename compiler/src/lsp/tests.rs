@@ -943,3 +943,67 @@ fn highlights_workspace_symbols_folding_and_selection() {
     }
     assert!(depth >= 4, "depth {depth}");
 }
+
+#[test]
+fn inlay_hints_type_and_implementation_and_range_formatting() {
+    let mut s = Server::new();
+    open(&mut s, URI, SRC);
+    // `const x = add(1, 2)`: a type after `x`, and the parameter names before the arguments.
+    let r = result(s.handle(&request(
+        1,
+        "textDocument/inlayHint",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            ("range", obj(vec![("start", pos(0, 0)), ("end", pos(5, 0))])),
+        ]),
+    )));
+    let labels: Vec<String> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("label").and_then(Json::str).map(String::from))
+        .collect();
+    assert_eq!(labels, vec![": int", "a:", "b:"], "{r:?}");
+
+    // Type definition and implementations.
+    let src = "interface shape {\n    fn area(self) -> int\n}\nstruct sq { side: int }\nimpl shape for sq {\n    fn area(self) -> int = self.side * self.side\n}\nfn main() {\n    const s = sq { side: 2 }\n    print(s.area())\n}\n";
+    let uri = "file:///work/shapes.pel";
+    let d = diagnostics(&open(&mut s, uri, src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    let r = result(s.handle(&request(2, "textDocument/typeDefinition", at(uri, 8, 10))));
+    assert_eq!(
+        r.get("range")
+            .unwrap()
+            .get("start")
+            .unwrap()
+            .get("line")
+            .and_then(Json::int),
+        Some(3),
+        "{r:?}"
+    );
+    let r = result(s.handle(&request(3, "textDocument/implementation", at(uri, 0, 12))));
+    assert_eq!(r.arr().unwrap().len(), 1, "{r:?}");
+    let r = result(s.handle(&request(4, "textDocument/implementation", at(uri, 1, 8))));
+    assert_eq!(r.arr().unwrap().len(), 1, "{r:?}");
+
+    // Range formatting changes only what the formatter changes, and only near the range.
+    let messy = "fn a() {\n    print(1)\n}\nfn b()   {\nprint(2)\n}\n";
+    let uri2 = "file:///work/messy.pel";
+    open(&mut s, uri2, messy);
+    let mut fmt = |l1: i64, l2: i64| {
+        result(s.handle(&request(
+            5,
+            "textDocument/rangeFormatting",
+            obj(vec![
+                ("textDocument", doc(uri2)),
+                (
+                    "range",
+                    obj(vec![("start", pos(l1, 0)), ("end", pos(l2, 0))]),
+                ),
+                ("options", obj(vec![])),
+            ]),
+        )))
+    };
+    assert_eq!(fmt(3, 5).arr().unwrap().len(), 1);
+    assert_eq!(fmt(0, 2).arr().unwrap().len(), 0);
+}

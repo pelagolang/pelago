@@ -347,6 +347,10 @@ impl Server {
                     ("workspaceSymbolProvider", Json::Bool(true)),
                     ("foldingRangeProvider", Json::Bool(true)),
                     ("selectionRangeProvider", Json::Bool(true)),
+                    ("typeDefinitionProvider", Json::Bool(true)),
+                    ("implementationProvider", Json::Bool(true)),
+                    ("inlayHintProvider", Json::Bool(true)),
+                    ("documentRangeFormattingProvider", Json::Bool(true)),
                     (
                         "completionProvider",
                         obj(vec![("triggerCharacters", strs(&["."]))]),
@@ -801,6 +805,92 @@ impl Server {
                 Some(Json::Arr(
                     a.symbols(m).iter().map(|s| conv(&map, s)).collect(),
                 ))
+            }
+            "textDocument/typeDefinition" => {
+                let (fm, s) = a.type_definition(m, off()?)?;
+                location(fm, s)
+            }
+            "textDocument/implementation" => {
+                let found = a.implementations(m, off()?);
+                Some(Json::Arr(
+                    found
+                        .into_iter()
+                        .filter_map(|(f, s)| location(f, s))
+                        .collect(),
+                ))
+            }
+            "textDocument/inlayHint" => {
+                let r = params.get("range")?;
+                let corner = |k: &str| -> Option<usize> {
+                    let p = r.get(k)?;
+                    Some(map.offset(
+                        p.get("line")?.int()? as u32,
+                        p.get("character")?.int()? as u32,
+                    ))
+                };
+                let hints = a.inlay_hints(m, corner("start")?, corner("end")?);
+                Some(Json::Arr(
+                    hints
+                        .into_iter()
+                        .map(|h| {
+                            let (l, c) = map.position(h.at as usize);
+                            let mut f = vec![
+                                (
+                                    "position",
+                                    obj(vec![("line", num(l)), ("character", num(c))]),
+                                ),
+                                ("label", text(h.label)),
+                                ("kind", num(if h.is_type { 1.0 } else { 2.0 })),
+                            ];
+                            if h.is_type {
+                                f.push(("paddingLeft", Json::Bool(false)));
+                            } else {
+                                f.push(("paddingRight", Json::Bool(true)));
+                            }
+                            obj(f)
+                        })
+                        .collect(),
+                ))
+            }
+            "textDocument/rangeFormatting" => {
+                // The formatter works on whole files. It runs on the document and the part that
+                // changes is offered when it touches the range; a file with errors is left alone.
+                let config = uri_to_path(&uri)
+                    .and_then(|p| crate::config::Config::find(&p).ok())
+                    .map(|c| c.fmt)
+                    .unwrap_or_default();
+                let formatted = match crate::fmt::format_with(&src, &config) {
+                    Ok(f) if f != src => f,
+                    _ => return Some(Json::Arr(Vec::new())),
+                };
+                let r = params.get("range")?;
+                let line_of = |k: &str| r.get(k)?.get("line")?.int();
+                let (first, last) = (line_of("start")? as usize, line_of("end")? as usize);
+                let old: Vec<&str> = src.split_inclusive('\n').collect();
+                let new: Vec<&str> = formatted.split_inclusive('\n').collect();
+                let mut p = 0;
+                while p < old.len() && p < new.len() && old[p] == new[p] {
+                    p += 1;
+                }
+                let mut sfx = 0;
+                while sfx < old.len() - p
+                    && sfx < new.len() - p
+                    && old[old.len() - 1 - sfx] == new[new.len() - 1 - sfx]
+                {
+                    sfx += 1;
+                }
+                // The changed lines are old[p..old.len() - sfx]; they must meet the range.
+                let end = (old.len() - sfx).max(p + 1);
+                if end <= first || p > last {
+                    return Some(Json::Arr(Vec::new()));
+                }
+                let start_off: usize = old[..p].iter().map(|l| l.len()).sum();
+                let end_off: usize = old[..old.len() - sfx].iter().map(|l| l.len()).sum();
+                let replacement: String = new[p..new.len() - sfx].concat();
+                Some(Json::Arr(vec![obj(vec![
+                    ("range", range_json(&map, start_off, end_off)),
+                    ("newText", text(replacement)),
+                ])]))
             }
             "textDocument/formatting" => {
                 // One edit that replaces the whole document; none when it is already formatted
