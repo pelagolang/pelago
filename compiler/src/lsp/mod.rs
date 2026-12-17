@@ -179,6 +179,10 @@ impl Server {
                     out.extend(self.diagnostics_for(uri));
                 }
             }
+            ("workspace/symbol", Some(id)) => {
+                let query = params.get("query").and_then(Json::str).unwrap_or("");
+                out.push(reply(id, self.workspace_symbols(query)));
+            }
             (m, Some(id)) if m.starts_with("textDocument/") => {
                 let started = std::time::Instant::now();
                 // A bug in one query must not end the server: the editor would show its
@@ -216,6 +220,42 @@ impl Server {
             _ => {}
         }
         out
+    }
+
+    /// The answer to `workspace/symbol`: the package of any open document is searched.
+    fn workspace_symbols(&mut self, query: &str) -> Json {
+        let mut uris: Vec<String> = self.docs.values().map(|(u, _)| u.clone()).collect();
+        uris.sort();
+        let Some(a) = uris.iter().find_map(|u| self.analysis_for(u)) else {
+            return Json::Arr(Vec::new());
+        };
+        let mut out = Vec::new();
+        for f in a.workspace_symbols(query, 200) {
+            let Some((u, _)) = a.modules.iter().find(|(_, x)| *x == f.module) else {
+                continue;
+            };
+            let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
+            let map = LineMap::new(&a.program.module(f.module).src);
+            let mut fields = vec![
+                ("name", text(f.name)),
+                ("kind", num(f.kind)),
+                (
+                    "location",
+                    obj(vec![
+                        ("uri", text_json(&shown)),
+                        (
+                            "range",
+                            range_json(&map, f.span.start as usize, f.span.end as usize),
+                        ),
+                    ]),
+                ),
+            ];
+            if let Some(c) = f.container {
+                fields.push(("containerName", text(c)));
+            }
+            out.push(obj(fields));
+        }
+        Json::Arr(out)
     }
 
     /// Drops the checked packages and the files read from disk: the documents changed.
@@ -303,6 +343,10 @@ impl Server {
                         obj(vec![("triggerCharacters", strs(&["(", ","]))]),
                     ),
                     ("documentSymbolProvider", Json::Bool(true)),
+                    ("documentHighlightProvider", Json::Bool(true)),
+                    ("workspaceSymbolProvider", Json::Bool(true)),
+                    ("foldingRangeProvider", Json::Bool(true)),
+                    ("selectionRangeProvider", Json::Bool(true)),
                     (
                         "completionProvider",
                         obj(vec![("triggerCharacters", strs(&["."]))]),
@@ -692,6 +736,53 @@ impl Server {
                     ("activeSignature", num(0.0)),
                     ("activeParameter", num(active as f64)),
                 ]))
+            }
+            "textDocument/documentHighlight" => {
+                let hs = a.highlights(m, off()?);
+                Some(Json::Arr(
+                    hs.into_iter()
+                        .map(|(s, decl)| {
+                            obj(vec![
+                                ("range", range_json(&map, s.start as usize, s.end as usize)),
+                                // 2 is a read, 3 a write: the declaration is where it is set.
+                                ("kind", num(if decl { 3.0 } else { 2.0 })),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "textDocument/foldingRange" => Some(Json::Arr(
+                a.folding_ranges(m)
+                    .into_iter()
+                    .map(|(a, b, comment)| {
+                        let mut f = vec![("startLine", num(a)), ("endLine", num(b))];
+                        if comment {
+                            f.push(("kind", text("comment")));
+                        }
+                        obj(f)
+                    })
+                    .collect(),
+            )),
+            "textDocument/selectionRange" => {
+                let positions = params.get("positions").and_then(Json::arr)?;
+                let mut out = Vec::new();
+                for p in positions {
+                    let line = p.get("line").and_then(Json::int)? as u32;
+                    let ch = p.get("character").and_then(Json::int)? as u32;
+                    let chain = a.selection_chain(m, map.offset(line, ch));
+                    // A linked list: each range names its parent, outermost last.
+                    let mut node = Json::Null;
+                    for s in chain.iter().rev() {
+                        let mut f =
+                            vec![("range", range_json(&map, s.start as usize, s.end as usize))];
+                        if node != Json::Null {
+                            f.push(("parent", node));
+                        }
+                        node = obj(f);
+                    }
+                    out.push(node);
+                }
+                Some(Json::Arr(out))
             }
             "textDocument/documentSymbol" => {
                 fn conv(map: &LineMap, s: &analysis::Symbol) -> Json {

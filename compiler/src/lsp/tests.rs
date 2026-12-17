@@ -869,3 +869,77 @@ fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
     assert!(s.disk.borrow().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn highlights_workspace_symbols_folding_and_selection() {
+    let mut s = Server::new();
+    open(&mut s, URI, SRC);
+    // `add` is declared on line 0 and called on line 2.
+    let r = result(s.handle(&request(
+        1,
+        "textDocument/documentHighlight",
+        at(URI, 2, 14),
+    )));
+    let lines: Vec<i64> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("range")?.get("start")?.get("line")?.int())
+        .collect();
+    assert_eq!(lines, vec![0, 2], "{r:?}");
+    // The declaration is marked as a write.
+    assert_eq!(r.arr().unwrap()[0].get("kind").and_then(Json::int), Some(3));
+
+    let r = result(s.handle(&request(
+        2,
+        "workspace/symbol",
+        obj(vec![("query", text("ad"))]),
+    )));
+    let names: Vec<&str> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.get("name").and_then(Json::str))
+        .collect();
+    assert!(names.contains(&"add"), "{names:?}");
+    assert!(!names.contains(&"main"), "{names:?}");
+
+    // `fn main() {` .. `}` spans lines 1 to 4: it folds lines 1 to 3.
+    let r = result(s.handle(&request(
+        3,
+        "textDocument/foldingRange",
+        obj(vec![("textDocument", doc(URI))]),
+    )));
+    let folds: Vec<(i64, i64)> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|f| Some((f.get("startLine")?.int()?, f.get("endLine")?.int()?)))
+        .collect();
+    assert_eq!(folds, vec![(1, 3)], "{r:?}");
+
+    // The selection around `x` in `add(1, 2)` widens: word, inside the call, the call, the body.
+    let r = result(s.handle(&request(
+        4,
+        "textDocument/selectionRange",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            ("positions", Json::Arr(vec![pos(2, 20)])),
+        ]),
+    )));
+    let mut depth = 0;
+    let mut node = r.arr().unwrap()[0].clone();
+    let mut last_start = i64::MAX;
+    while node != Json::Null {
+        let start = node.get("range").unwrap().get("start").unwrap();
+        let (l, c) = (
+            start.get("line").and_then(Json::int).unwrap(),
+            start.get("character").and_then(Json::int).unwrap(),
+        );
+        assert!(l * 1000 + c <= last_start, "ranges must widen");
+        last_start = l * 1000 + c;
+        depth += 1;
+        node = node.get("parent").cloned().unwrap_or(Json::Null);
+    }
+    assert!(depth >= 4, "depth {depth}");
+}

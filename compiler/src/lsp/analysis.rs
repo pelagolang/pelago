@@ -978,6 +978,241 @@ impl Analysis {
     }
 }
 
+// ---- Navigation and structure ----------------------------------------------------------------------
+
+/// A symbol found by name anywhere in the package.
+pub struct FoundSymbol {
+    pub module: ModuleId,
+    pub name: String,
+    pub kind: u32,
+    pub span: Span,
+    /// The enclosing declaration, when there is one.
+    pub container: Option<String>,
+}
+
+/// The LSP `SymbolKind` number of a definition.
+fn symbol_kind(kind: DefKind, has_parent: bool) -> u32 {
+    match kind {
+        DefKind::Module => 2,
+        DefKind::Fn if has_parent => 6,
+        DefKind::Fn => 12,
+        DefKind::Const => 14,
+        DefKind::Var => 13,
+        DefKind::Struct => 23,
+        DefKind::Obj => 5,
+        DefKind::Enum => 10,
+        DefKind::Interface => 11,
+        DefKind::Variant => 22,
+        DefKind::Field => 8,
+        _ => 26,
+    }
+}
+
+/// Does `query` occur in `name` as a subsequence, ignoring case? An empty query matches all.
+fn fuzzy(name: &str, query: &str) -> bool {
+    let mut q = query.chars().flat_map(char::to_lowercase);
+    let mut next = q.next();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if Some(c) == next {
+            next = q.next();
+        }
+    }
+    next.is_none()
+}
+
+impl Analysis {
+    /// Every occurrence of the name at `off` inside module `m`; `true` marks the declaration.
+    pub fn highlights(&self, m: ModuleId, off: usize) -> Vec<(Span, bool)> {
+        let Some(id) = self.ident_at(m, off) else {
+            return Vec::new();
+        };
+        let Some(def) = self.def_of_name(m, id.start) else {
+            return Vec::new();
+        };
+        let decl = self.resolved.def(def);
+        let mut out: Vec<(Span, bool)> = self
+            .references(m, off, false)
+            .into_iter()
+            .filter(|(f, _)| *f == m)
+            .map(|(_, s)| (s, false))
+            .collect();
+        if decl.file == Some(m) {
+            out.push((decl.span, true));
+        }
+        out.sort_by_key(|(s, _)| s.start);
+        out.dedup();
+        out
+    }
+
+    /// The declarations of the package whose name matches `query` (a case-insensitive
+    /// subsequence), at most `limit`, exact and prefix matches first. Library modules are left out.
+    pub fn workspace_symbols(&self, query: &str, limit: usize) -> Vec<FoundSymbol> {
+        let mut out: Vec<(u8, FoundSymbol)> = Vec::new();
+        for d in self.resolved.defs.iter() {
+            let Some(file) = d.file else { continue };
+            if !self.modules.iter().any(|(_, x)| *x == file)
+                || (d.span.start == 0 && d.span.end == 0)
+            {
+                continue;
+            }
+            // Locals have no parent; the outline keeps declarations of the file and their members.
+            let top = matches!(
+                d.kind,
+                DefKind::Fn
+                    | DefKind::Const
+                    | DefKind::Var
+                    | DefKind::Struct
+                    | DefKind::Obj
+                    | DefKind::Enum
+                    | DefKind::Interface
+                    | DefKind::TypeAlias
+                    | DefKind::Variant
+                    | DefKind::Field
+            );
+            if !top || !fuzzy(&d.name, query) {
+                continue;
+            }
+            let (l, q) = (d.name.to_lowercase(), query.to_lowercase());
+            let rank = if l == q {
+                0
+            } else if l.starts_with(&q) {
+                1
+            } else {
+                2
+            };
+            out.push((
+                rank,
+                FoundSymbol {
+                    module: file,
+                    name: d.name.clone(),
+                    kind: symbol_kind(d.kind, d.parent.is_some()),
+                    span: d.span,
+                    container: d.parent.map(|p| self.resolved.def(p).name.clone()),
+                },
+            ));
+        }
+        out.sort_by(|a, b| (a.0, &a.1.name, a.1.span.start).cmp(&(b.0, &b.1.name, b.1.span.start)));
+        out.into_iter().take(limit).map(|(_, s)| s).collect()
+    }
+
+    /// The matching bracket pairs of a module as (open, close) token spans, outermost first.
+    fn bracket_pairs(&self, m: ModuleId) -> Vec<(Span, Span)> {
+        let lex = tokenize(self.text(m));
+        let mut stack: Vec<(Punct, Span)> = Vec::new();
+        let mut out = Vec::new();
+        for t in &lex.tokens {
+            match t.kind {
+                TokenKind::Punct(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) => {
+                    stack.push((p, t.span))
+                }
+                TokenKind::Punct(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
+                    let want = match p {
+                        Punct::RParen => Punct::LParen,
+                        Punct::RBracket => Punct::LBracket,
+                        _ => Punct::LBrace,
+                    };
+                    if let Some(i) = stack.iter().rposition(|(o, _)| *o == want) {
+                        let (_, open) = stack[i];
+                        stack.truncate(i);
+                        out.push((open, t.span));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort_by_key(|(o, c)| (o.start, std::cmp::Reverse(c.end)));
+        out
+    }
+
+    /// The ranges an editor can fold, as (first line, last line, is a comment): a bracket pair
+    /// that spans lines folds from the line of the opener to the line before the closer, and a run
+    /// of comment lines (or a block comment) folds as a whole.
+    pub fn folding_ranges(&self, m: ModuleId) -> Vec<(u32, u32, bool)> {
+        let src = self.text(m);
+        let map = LineMap::new(src);
+        let mut out: Vec<(u32, u32, bool)> = Vec::new();
+        for (open, close) in self.bracket_pairs(m) {
+            let (l1, _) = map.position(open.start as usize);
+            let (l2, _) = map.position(close.start as usize);
+            if l2 > l1 + 1 {
+                out.push((l1, l2 - 1, false));
+            }
+        }
+        // Comments: consecutive line comments of one kind form a run.
+        let lex = tokenize(src);
+        let mut run: Option<(u32, u32, TokenKind)> = None;
+        let flush = |run: &mut Option<(u32, u32, TokenKind)>, out: &mut Vec<(u32, u32, bool)>| {
+            if let Some((a, b, _)) = run.take() {
+                if b > a {
+                    out.push((a, b, true));
+                }
+            }
+        };
+        for t in &lex.tokens {
+            let (l1, _) = map.position(t.span.start as usize);
+            let (l2, _) = map.position(t.span.end.saturating_sub(1).max(t.span.start) as usize);
+            match t.kind {
+                TokenKind::LineComment | TokenKind::DocLineComment => match &mut run {
+                    Some((_, b, k)) if *k == t.kind && l1 == *b + 1 => *b = l1,
+                    _ => {
+                        flush(&mut run, &mut out);
+                        run = Some((l1, l1, t.kind));
+                    }
+                },
+                TokenKind::BlockComment | TokenKind::DocBlockComment => {
+                    flush(&mut run, &mut out);
+                    if l2 > l1 {
+                        out.push((l1, l2, true));
+                    }
+                }
+                k if k.is_trivia() => {}
+                _ => flush(&mut run, &mut out),
+            }
+        }
+        flush(&mut run, &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The nested ranges around `off`, innermost first: the word, the inside of each bracket pair
+    /// that holds it, the pair with its brackets, and at last the whole file.
+    pub fn selection_chain(&self, m: ModuleId, off: usize) -> Vec<Span> {
+        let src = self.text(m);
+        let mut chain: Vec<Span> = Vec::new();
+        let lex = tokenize(src);
+        if let Some(t) = lex.tokens.iter().find(|t| {
+            !t.kind.is_trivia() && (t.span.start as usize) <= off && off < t.span.end as usize
+        }) {
+            chain.push(t.span);
+        }
+        let mut pairs: Vec<(Span, Span)> = self
+            .bracket_pairs(m)
+            .into_iter()
+            .filter(|(o, c)| (o.start as usize) <= off && off <= c.end as usize)
+            .collect();
+        // Innermost first: the latest opener.
+        pairs.sort_by_key(|(o, _)| std::cmp::Reverse(o.start));
+        for (o, c) in pairs {
+            chain.push(Span::new(o.end, c.start));
+            chain.push(Span::new(o.start, c.end));
+        }
+        chain.push(Span::new(0, src.len() as u32));
+        // Each range must contain the one before it, and be larger.
+        let mut out: Vec<Span> = Vec::new();
+        for s in chain {
+            match out.last() {
+                Some(l)
+                    if !(s.start <= l.start
+                        && l.end <= s.end
+                        && (s.start, s.end) != (l.start, l.end)) => {}
+                _ => out.push(s),
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod uri_tests {
     use super::*;
