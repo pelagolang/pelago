@@ -28,7 +28,10 @@ pub struct Server {
     root: Option<PathBuf>,
     /// Open documents by normalised uri: the uri the client used and the text.
     docs: HashMap<String, (String, String)>,
-    cache: HashMap<String, Rc<Analysis>>,
+    /// The latest checks, newest last: a check is found again by its package and a fingerprint
+    /// of every file's text, so opening, closing and undoing back to a text already checked
+    /// costs nothing, and a file changed on disk is never served stale.
+    cache: Vec<(String, u64, Rc<Analysis>)>,
     /// The uris that currently have diagnostics shown.
     published: HashSet<String>,
     shutting_down: bool,
@@ -44,6 +47,21 @@ impl Default for Server {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How many checks the server keeps (the last few states of a package, or of a few packages).
+const CACHE_SIZE: usize = 4;
+
+/// A hash of the module paths and texts of a package.
+fn fingerprint(files: &[SourceFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in files {
+        f.uri.hash(&mut h);
+        f.module.hash(&mut h);
+        f.text.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn norm(uri: &str) -> String {
@@ -86,7 +104,7 @@ impl Server {
         Server {
             root: None,
             docs: HashMap::new(),
-            cache: HashMap::new(),
+            cache: Vec::new(),
             published: HashSet::new(),
             shutting_down: false,
             exited: false,
@@ -129,7 +147,6 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
-                    self.cache.clear();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
@@ -148,7 +165,6 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
-                    self.cache.clear();
                     if self.debounce {
                         // Syntax errors of this file are cheap: show them now. The whole
                         // package is checked in `flush`, when the edits stop.
@@ -168,7 +184,6 @@ impl Server {
                     .and_then(Json::str)
                 {
                     self.docs.remove(&norm(uri));
-                    self.cache.clear();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
@@ -314,11 +329,23 @@ impl Server {
     /// The checked package that holds `uri`.
     fn analysis_for(&mut self, uri: &str) -> Option<Rc<Analysis>> {
         let (key, name, files) = self.package_of(uri)?;
-        if let Some(a) = self.cache.get(&key) {
-            return Some(a.clone());
+        let fp = fingerprint(&files);
+        if let Some(i) = self
+            .cache
+            .iter()
+            .position(|(k, f, _)| *k == key && *f == fp)
+        {
+            // Most recently used last.
+            let hit = self.cache.remove(i);
+            let a = hit.2.clone();
+            self.cache.push(hit);
+            return Some(a);
         }
         let a = Rc::new(analyze(&name, &files));
-        self.cache.insert(key, a.clone());
+        self.cache.push((key, fp, a.clone()));
+        if self.cache.len() > CACHE_SIZE {
+            self.cache.remove(0);
+        }
         Some(a)
     }
 
