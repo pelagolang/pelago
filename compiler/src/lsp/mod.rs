@@ -1047,7 +1047,9 @@ impl Server {
                             ("newText", text(f.new_text.clone())),
                         ]));
                     }
-                    if edits.is_empty() || !wanted(kind) {
+                    // Offered only when asked for (a lightbulb at every cursor would be noise).
+                    let asked = params.get("context").and_then(|c| c.get("only")).is_some();
+                    if edits.is_empty() || !asked || !wanted(kind) {
                         return None;
                     }
                     Some(obj(vec![
