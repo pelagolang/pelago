@@ -133,3 +133,6 @@ pub fn isqrt(n: int) -> int {
     while (r + 1) <= 3037000499 && (r + 1) * (r + 1) <= n { r += 1 }
     return r
 }
+
+//~ `x ** e` on floats. Named for the lowering, which calls it by name (a method called `pow` would be ambiguous).
+pub fn rtPowFloat(x: float, e: float) -> float = x.pow(e)

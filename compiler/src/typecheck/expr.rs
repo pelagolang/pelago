@@ -378,7 +378,13 @@ impl<'p> Checker<'p> {
             ExprKind::For(f) => self.for_expr(f),
             ExprKind::Guard { cond, else_ } => {
                 self.check_coerce(cond, self.tt.bool_);
-                self.check_block(else_, Exp::Discard);
+                let t = self.check_block(else_, Exp::Discard);
+                if !matches!(self.kind_of(t), TyKind::Never) {
+                    self.err(
+                        else_.span,
+                        "the `else` block of a `guard` must leave: end it with `return`, `break`, `continue` or a call that does not return",
+                    );
+                }
                 self.tt.void
             }
             ExprKind::Return(v) => self.return_expr(e, v),
