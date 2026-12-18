@@ -1,0 +1,29 @@
+/// `env.set` and `env.remove` change the program's own environment: `get` and `vars` see it, names are checked.
+import std.env
+
+fn main() -> void ! io_error {
+    print(env.get("PELAGO_ENV_TEST_A"))
+    env.set("PELAGO_ENV_TEST_A", "one")?
+    print(env.get("PELAGO_ENV_TEST_A"))
+    env.set("PELAGO_ENV_TEST_A", "two")?
+    print(env.get("PELAGO_ENV_TEST_A"))
+    print(env.has("PELAGO_ENV_TEST_A"))
+    var seen = 0
+    for p of env.vars() {
+        if p.0 == "PELAGO_ENV_TEST_A" && p.1 == "two" { seen += 1 }
+    }
+    print(seen)
+    env.remove("PELAGO_ENV_TEST_A")?
+    print(env.get("PELAGO_ENV_TEST_A"))
+    env.set("PELAGO_ENV_TEST_A", "")?
+    print(env.get("PELAGO_ENV_TEST_A"))
+    env.remove("PELAGO_ENV_TEST_NEVER_SET")?
+    print(env.set("", "x") is err(_))
+    print(env.set("A=B", "x") is err(_))
+    print(env.remove("") is err(_))
+    /// A variable the system gave is changed and removed too.
+    env.set("PATH", "/nowhere")?
+    print(env.get("PATH"))
+    env.remove("PATH")?
+    print(env.has("PATH"))
+}
