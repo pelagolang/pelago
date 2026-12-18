@@ -186,7 +186,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 22],
+    pub os: [Label; 24],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -519,7 +519,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 22].map(|_| a.new_label()),
+        os: [(); 24].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1973,6 +1973,22 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
+    // discard(addr, size): `MADV_DONTNEED` on Linux (the pages read as zero afterwards); not built on the others yet.
+    start(a, rt.os[22]);
+    aligned(a, X0, bad);
+    size_ok(a, X1, bad);
+    if win || mac {
+        a.mov_ri(X0, -3);
+        finish(a);
+    } else {
+        a.mov_ri(X2, 4); // MADV_DONTNEED
+        sys(a, os, Sys::Madvise);
+        a.b(os_error);
+    }
+    // state(): the runtime's state words are not readable by the library on this target yet.
+    start(a, rt.os[23]);
+    a.mov_ri(X0, 0);
+    finish(a);
     // ---- the process calls: write(fd, ptr, len), read(fd, ptr, len), exit(status), argv(), open(path, mode),
     // close(fd). Results: a count or descriptor, or a negative error. ---------------------------------------
     // write flushes standard output first, so output keeps its order.

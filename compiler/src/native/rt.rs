@@ -147,12 +147,15 @@ pub(super) const REGION_MIN: i32 = 1 << 24;
 /// Linux: the region starts with the class table (`CLASSES` entries of 32 bytes: free list, bump
 /// pointer, bump limit, block size) and then the span table at this offset (one byte per 64 KiB span).
 pub(super) const SPAN_TABLE: i32 = 2048;
+/// Linux: a word of the region's header (after the class table, before the span table): 1 + the lowest span index that
+/// may be free again after a trim, 0 when none is. Read and written by `core/trim.pel` as well as by the refill.
+pub(super) const SPAN_HINT: i32 = 2040;
 
 /// Emits the Linux small-block allocator for `rtAlloc` (payload size in `rdi`, `rbx` and `r12` saved
 /// by the caller): classes 16 to 256 bytes in steps of 16, then four per doubling up to
 /// [`REGION_MAX`]; blocks come from 64 KiB spans bump-carved out of one reserved region, with no header.
 /// A reused block is cleared; a carved one is zero already. Ends with `ret`; larger sizes jump to `large`.
-fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
+fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     let (big, classed, have_region, retry, bump, zero, done, refill) = (
         a.new_label(),
         a.new_label(),
@@ -268,6 +271,39 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.shift_imm(Shift::Shl, RCX, 4, 8);
     a.bind(have_bs);
     a.store(mem(RSI, 24), RCX, 8);
+    let have_span = a.new_label();
+    if trim {
+        // A span that `std.os.trimMemory` gave back (table byte 255) is taken before a fresh one. The word at
+        // `SPAN_HINT` is 1 + the lowest index that may hold one, 0 when none does; its pages read as zero.
+        let (fresh, scan, miss, found) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.load(R8, mem(R9, SPAN_HINT), 8);
+        a.test_rr(R8, R8, 8);
+        a.jcc(Cc::E, fresh);
+        state(a, R10, 0);
+        a.load(RDX, mem(R10, 16), 8);
+        a.alu_rr(Alu::Sub, RDX, R9, 8);
+        a.shift_imm(Shift::Shr, RDX, 16, 8); // the spans handed out so far
+        a.lea(RAX, mem(R8, -1));
+        a.bind(scan);
+        a.alu_rr(Alu::Cmp, RAX, RDX, 8);
+        a.jcc(Cc::Ae, miss);
+        a.load_ext(R10, mem_idx(R9, RAX, 1, SPAN_TABLE), 1, false, true);
+        a.alu_ri(Alu::Cmp, R10, 255, 8);
+        a.jcc(Cc::E, found);
+        a.alu_ri(Alu::Add, RAX, 1, 8);
+        a.jmp(scan);
+        a.bind(miss);
+        a.store_imm(mem(R9, SPAN_HINT), 0, 8);
+        a.jmp(fresh);
+        a.bind(found);
+        a.lea(R8, mem(RAX, 2));
+        a.store(mem(R9, SPAN_HINT), R8, 8);
+        a.shift_imm(Shift::Shl, RAX, 16, 8);
+        a.alu_rr(Alu::Add, RAX, R9, 8);
+        a.jmp(have_span);
+        a.bind(fresh);
+    }
     state(a, R10, 0);
     a.load(RAX, mem(R10, 16), 8); // the next unused span
     a.load(R8, mem(R10, 8), 8);
@@ -276,6 +312,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.alu_rr(Alu::Cmp, RDX, R8, 8);
     a.jcc(Cc::A, oom);
     a.store(mem(R10, 16), RDX, 8);
+    a.bind(have_span);
     a.mov_rr(R8, RAX, 8);
     a.alu_rr(Alu::Sub, R8, R9, 8);
     a.shift_imm(Shift::Shr, R8, 16, 8);
@@ -366,7 +403,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 22],
+    pub os: [Label; 24],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -422,7 +459,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 22].map(|_| a.new_label()),
+        os: [(); 24].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1026,7 +1063,7 @@ pub fn emit_for(
             a.new_label(),
         );
         if !win {
-            emit_region_alloc(a, large, oom);
+            emit_region_alloc(a, large, oom, uses.state);
         }
         if win {
             a.alu_ri(Alu::Cmp, RBX, SMALL_MAX, 8);
@@ -1630,6 +1667,27 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
         a.syscall();
         a.jmp(os_error);
     }
+    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    a.bind(rt.os[22]);
+    page_aligned(a, RDI, bad);
+    page_size(a, RSI, bad);
+    if win {
+        a.mov_ri(RAX, -3);
+        a.ret();
+    } else {
+        a.mov_ri(RDX, 4); // MADV_DONTNEED
+        a.mov_ri(RAX, 28);
+        a.syscall();
+        a.jmp(os_error);
+    }
+    // state(): the address of the runtime's state words. Windows keeps its free lists there: nothing to read.
+    a.bind(rt.os[23]);
+    if win {
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    } else {
+        state(a, RAX, 0);
+    }
+    a.ret();
     // The exits.
     a.bind(bad);
     a.mov_ri(RAX, -2);

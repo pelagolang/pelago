@@ -1,0 +1,63 @@
+/// Trimming gives memory back and nothing else changes: blocks that are reused afterwards, from the same sizes or from
+/// others, still start zero, and what stays allocated keeps its contents. What is handed back differs by target, so the
+/// program prints only what is the same everywhere.
+import std.os
+
+fn fill(n: int, size: int, word: int) -> [ptr] {
+    var blocks: [ptr] = []
+    var i = 0
+    while i < n {
+        const p = rtAlloc(size)
+        var w = 0
+        while w < size {
+            rtStoreInt(rtOffset(p, w), word + i)
+            w += 8
+        }
+        blocks.push!(p)
+        i += 1
+    }
+    blocks
+}
+
+fn sumZero(n: int, size: int) -> int {
+    var dirty = 0
+    var blocks: [ptr] = []
+    var i = 0
+    while i < n {
+        const p = rtAlloc(size)
+        var w = 0
+        while w < size {
+            if rtLoadInt(rtOffset(p, w)) != 0 { dirty += 1 }
+            w += 8
+        }
+        blocks.push!(p)
+        i += 1
+    }
+    for p of blocks { rtFree(p) }
+    dirty
+}
+
+fn main() {
+    const keep = fill(10, 48, 1000)
+    const gone = fill(6000, 48, 7)
+    const other = fill(3000, 200, 9)
+    for p of gone { rtFree(p) }
+    for p of other { rtFree(p) }
+    const given = os.trimMemory()
+    print(given >= 0)
+    /// The blocks that were not freed are intact.
+    var ok = true
+    var i = 0
+    while i < 10 {
+        if rtLoadInt(rtOffset(keep[i], 0)) != 1000 + i { ok = false }
+        if rtLoadInt(rtOffset(keep[i], 40)) != 1000 + i { ok = false }
+        i += 1
+    }
+    print(ok)
+    /// Memory taken again, from the same classes and others, starts zero.
+    print(sumZero(6000, 48), sumZero(3000, 200), sumZero(500, 1000))
+    /// A second trim with nothing new to give is harmless, and so is trimming the stack.
+    print(os.trimMemory() >= 0, os.trimStack() >= 0)
+    for p of keep { rtFree(p) }
+    print(os.trimMemory() >= 0)
+}
