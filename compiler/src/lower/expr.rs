@@ -1009,6 +1009,32 @@ impl<'a> Lowerer<'a> {
             let r = match ty {
                 IrTy::F64 => self.call_core("rtPowFloat", vec![a, b]),
                 IrTy::Int(64) if signed => self.call_core("powInt", vec![a, b]),
+                IrTy::Int(64) => self.call_core("rtPowU64", vec![a, b]),
+                // A narrower integer: work in 64 bits, then stop if the result does not fit the type.
+                IrTy::Int(bits) => {
+                    let (a64, b64) = (
+                        self.resize(a, IrTy::I64, signed, span),
+                        self.resize(b, IrTy::I64, signed, span),
+                    );
+                    let Some(r) = self.call_core("powInt", vec![a64, b64]) else {
+                        return Res::Never;
+                    };
+                    let (lo, hi) = if signed {
+                        (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+                    } else {
+                        (0, (1i64 << bits) - 1)
+                    };
+                    let (lo, hi) = (self.i64c(lo), self.i64c(hi));
+                    if let Some(bad) = self.emit(Op::Cmp(CmpOp::Lt, r, lo), Some(IrTy::Bool), span)
+                    {
+                        self.stop_if(bad, "arithmetic overflow");
+                    }
+                    if let Some(bad) = self.emit(Op::Cmp(CmpOp::Gt, r, hi), Some(IrTy::Bool), span)
+                    {
+                        self.stop_if(bad, "arithmetic overflow");
+                    }
+                    Some(self.resize(r, ty, signed, span))
+                }
                 _ => return self.unsupported(span, "`**` on this type"),
             };
             return match r {

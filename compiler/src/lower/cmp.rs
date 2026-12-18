@@ -732,7 +732,7 @@ impl<'a> Lowerer<'a> {
             // `a..b`, `a..=b`, `..b`, `a..`: an end that is not there is left out.
             TyKind::Range(_) => {
                 let fs = self.struct_fields(ty);
-                if fs.len() != 5 {
+                if fs.len() != 6 {
                     self.unsupported(sp, "printing this type");
                     return;
                 }

@@ -1,0 +1,32 @@
+fn main() {
+    /// The step of a range is kept: `iter()` and a range in a variable both use it.
+    for x of (0..10 step 3).iter() { print(x) }
+    for x of (10..0 step -4).iter() { print(x) }
+    for x of (0..=6 step 3).iter() { print(x) }
+    print((1..4).iter().toList())
+    const r = 0..10 step 4
+    for i of r { print(i) }
+    const d = 9..0 step -4
+    for i of d { print(i) }
+    print(r == (0..10 step 4), r == (0..10))
+
+    /// A range of wide integers kept in a variable is a `for` source.
+    const w: range<int128> = 1..4
+    for i of w { print(i) }
+    const q: range<uint256> = 5..=7
+    for i of q { print(i) }
+
+    /// `**` works on every machine integer; the result must fit the type.
+    const a: int8 = 2
+    const b: int8 = 6
+    print(a ** b)
+    const c: uint8 = 2
+    const seven: uint8 = 7
+    print(c ** seven)
+    const e: uint64 = 3
+    const forty: uint64 = 40
+    print(e ** forty)
+    const f: int32 = -2
+    const t31: int32 = 31
+    print(f ** t31)
+}
