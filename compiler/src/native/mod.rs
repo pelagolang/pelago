@@ -82,6 +82,8 @@ pub struct Uses {
     pub os: bool,
     /// `OsKind::ThreadStart`: the heap and the output buffer need their lock (AArch64 only; x86-64 always has it).
     pub threads: bool,
+    /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
+    pub state: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -109,6 +111,7 @@ impl Uses {
         ctx: true,
         os: true,
         threads: true,
+        state: true,
     };
 
     /// The routines the module's instructions can call (a little too many is fine, too few is not).
@@ -135,6 +138,9 @@ impl Uses {
                         u.os = true;
                         if *k == crate::ir::OsKind::ThreadStart {
                             u.threads = true;
+                        }
+                        if *k == crate::ir::OsKind::State {
+                            u.state = true;
                         }
                         // Opening a file builds a block for the path on Windows.
                         if *k == crate::ir::OsKind::Open {

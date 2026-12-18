@@ -116,10 +116,10 @@ impl<'a> Lowerer<'a> {
                 Res::Unit
             }
             "rtOsReserve" | "rtOsCommit" | "rtOsRelease" | "rtOsRemap" | "rtOsAdviseNohuge"
-            | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose"
-            | "rtOsClock" | "rtOsSleep" | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap"
-            | "rtThreadStart" | "rtFutexWait" | "rtFutexWake" | "rtOsFs" | "rtOsDents"
-            | "rtOsRandom" => self.intr_os(&name, args, sp),
+            | "rtOsDiscard" | "rtOsState" | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv"
+            | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep" | "rtAtomicCas"
+            | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait" | "rtFutexWake"
+            | "rtOsFs" | "rtOsDents" | "rtOsRandom" => self.intr_os(&name, args, sp),
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.
@@ -705,6 +705,8 @@ impl<'a> Lowerer<'a> {
             "rtOsCommit" => crate::ir::OsKind::Commit,
             "rtOsRelease" => crate::ir::OsKind::Release,
             "rtOsRemap" => crate::ir::OsKind::Remap,
+            "rtOsDiscard" => crate::ir::OsKind::Discard,
+            "rtOsState" => crate::ir::OsKind::State,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };
         let mut vs = Vec::new();
