@@ -13,6 +13,7 @@ on:
     paths:
       - "assets/brand/**"
       - ".github/workflows/brand.yml"
+  workflow_dispatch:
 
 concurrency:
   group: brand-${{ github.event.pull_request.number || github.ref }}
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest","macos-latest"]' || contains(github.event.pull_request.labels.*.name, 'macos-ci') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest","macos-latest"]' || contains(github.event.pull_request.labels.*.name, 'macos-ci') && '["ubuntu-latest","windows-latest","macos-latest"]' || github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '["ubuntu-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
