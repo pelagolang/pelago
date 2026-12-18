@@ -182,7 +182,7 @@ impl Parser<'_> {
     }
 
     /// `name: for ...`, `name: while ...`, `name: loop ...`, `name: do ...`, `name: { ... }`
-    fn at_label(&self) -> bool {
+    pub(super) fn at_label(&self) -> bool {
         self.peek_raw().kind == TokenKind::Punct(Punct::Colon)
             && matches!(
                 self.peek_sig(2).kind,
@@ -192,6 +192,16 @@ impl Parser<'_> {
     }
 
     fn parse_labeled(&mut self) -> Stmt {
+        let e = self.parse_labeled_expr();
+        let span = e.span;
+        Stmt {
+            kind: StmtKind::Expr(e),
+            span,
+        }
+    }
+
+    /// `name: { ... }` or `name: loop { ... }`, as a statement or where a value is wanted.
+    pub(super) fn parse_labeled_expr(&mut self) -> Expr {
         let label = self.ident("a label");
         self.bump(); // `:`
         self.skip_newlines();
@@ -209,14 +219,11 @@ impl Parser<'_> {
         let body = self.parse_expr();
         self.labels.pop();
         let span = label.span.to(body.span);
-        Stmt {
-            kind: StmtKind::Expr(Expr {
-                kind: ExprKind::Labeled {
-                    label,
-                    body: Box::new(body),
-                },
-                span,
-            }),
+        Expr {
+            kind: ExprKind::Labeled {
+                label,
+                body: Box::new(body),
+            },
             span,
         }
     }

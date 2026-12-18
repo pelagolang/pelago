@@ -1,0 +1,22 @@
+fn pick(n: int) -> int {
+    const v: int = blk: {
+        if n > 0 { break blk 10 }
+        20
+    }
+    return v
+}
+
+fn main() {
+    /// A labelled block can give a value: `break name value` leaves it early, or its last line is the value.
+    print(pick(1), pick(0))
+
+    /// A labelled loop gives a value too.
+    const found = search: loop { break search 42 }
+    print(found)
+
+    /// A name before `: {` in a ternary is still the then-value.
+    const flag = true
+    const done = 3
+    const t = flag ? done : { 4 }
+    print(t)
+}

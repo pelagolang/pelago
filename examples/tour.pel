@@ -437,6 +437,8 @@ fn use_defer() {
     if a { 1 } else if b { 2 } else { 3 }
     unless done { work() } else { rest() }
     const r = loop { break 5 }
+    const picked = blk: { if a { break blk 1 }
+        2 }
 }
 
 switch shape {
