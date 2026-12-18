@@ -30,6 +30,15 @@ fn main() {
     const lem: float256 = math.lemniscate
     print(lem, math.plastic, math.silver)
     print(math.champernowne, math.copelandErdos, math.liouville)
+    const kh: float256 = math.khinchin
+    const gl: float256 = math.glaisher
+    const fd: float256 = math.feigenbaumDelta
+    const fa: float128 = math.feigenbaumAlpha
+    print(kh)
+    print(gl)
+    print(fd)
+    print(fa)
+    print(math.mertens, math.twinPrime)
     /// A program's own untyped constant behaves the same; widening the 16-digit float keeps only 16 digits.
     const w: float = math.pi
     print(math.pi == 3.141592653589793, (w to float128) == d)
