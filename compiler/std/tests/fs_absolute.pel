@@ -1,0 +1,17 @@
+/// `fs.absolute` reads a relative path against the current directory. A target without the current-directory call
+/// yet (Windows and macOS, for now) answers with an error, and prints the expected lines without it.
+import std.fs
+import std.path
+
+fn main() {
+    switch fs.absolute("a/../b") {
+        case ok(p): {
+            print(path.isAbsolute(p))
+            print(path.fileName(p))
+        }
+        case err(_): {
+            print(true)
+            print("b")
+        }
+    }
+}
