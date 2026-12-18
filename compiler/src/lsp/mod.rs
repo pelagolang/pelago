@@ -24,11 +24,17 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+/// The files read from disk: module path and text.
+type DiskFiles = Rc<Vec<(String, String)>>;
+
 pub struct Server {
     root: Option<PathBuf>,
     /// Open documents by normalised uri: the uri the client used and the text.
     docs: HashMap<String, (String, String)>,
     cache: HashMap<String, Rc<Analysis>>,
+    /// The `.pel` files under the workspace root as read from disk (module, text). Read once per
+    /// edit, not once per request; dropped whenever the documents change.
+    disk: std::cell::RefCell<Option<DiskFiles>>,
     /// The uris that currently have diagnostics shown.
     published: HashSet<String>,
     shutting_down: bool,
@@ -87,6 +93,7 @@ impl Server {
             root: None,
             docs: HashMap::new(),
             cache: HashMap::new(),
+            disk: std::cell::RefCell::new(None),
             published: HashSet::new(),
             shutting_down: false,
             exited: false,
@@ -129,7 +136,7 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
-                    self.cache.clear();
+                    self.invalidate();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
@@ -148,7 +155,7 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
-                    self.cache.clear();
+                    self.invalidate();
                     if self.debounce {
                         // Syntax errors of this file are cheap: show them now. The whole
                         // package is checked in `flush`, when the edits stop.
@@ -168,12 +175,30 @@ impl Server {
                     .and_then(Json::str)
                 {
                     self.docs.remove(&norm(uri));
-                    self.cache.clear();
+                    self.invalidate();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
             (m, Some(id)) if m.starts_with("textDocument/") => {
-                let r = self.request(m, &params);
+                let started = std::time::Instant::now();
+                // A bug in one query must not end the server: the editor would show its
+                // "loading" tooltip until it restarted us. The request fails, the server lives.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.request(m, &params)
+                }));
+                let took = started.elapsed();
+                if took > std::time::Duration::from_secs(1) {
+                    eprintln!("pelago lsp: {m} took {:.1} s", took.as_secs_f64());
+                }
+                let Ok(r) = r else {
+                    self.invalidate();
+                    out.push(failure(
+                        id,
+                        -32603,
+                        "the language server failed on this request",
+                    ));
+                    return out;
+                };
                 out.push(match r {
                     // The client shows the message of the error to the user.
                     Some(v) if v.get("renameRefused").is_some() => failure(
@@ -191,6 +216,12 @@ impl Server {
             _ => {}
         }
         out
+    }
+
+    /// Drops the checked packages and the files read from disk: the documents changed.
+    fn invalidate(&mut self) {
+        self.cache.clear();
+        *self.disk.borrow_mut() = None;
     }
 
     /// Is a package check waiting for the edits to stop?
@@ -313,6 +344,16 @@ impl Server {
 
     /// The checked package that holds `uri`.
     fn analysis_for(&mut self, uri: &str) -> Option<Rc<Analysis>> {
+        // The cache is asked before the files are gathered: a request that follows an earlier one
+        // (hover after semantic colours, say) must not read the whole workspace again.
+        let path = uri_to_path(uri)?;
+        let early = match &self.root {
+            Some(root) if path.starts_with(root) => root.to_string_lossy().into_owned(),
+            _ => norm(uri),
+        };
+        if let Some(a) = self.cache.get(&early) {
+            return Some(a.clone());
+        }
         let (key, name, files) = self.package_of(uri)?;
         if let Some(a) = self.cache.get(&key) {
             return Some(a.clone());
@@ -328,10 +369,18 @@ impl Server {
         let path = uri_to_path(uri)?;
         let (key, name, files) = match &self.root {
             Some(root) if path.starts_with(root) => {
-                let mut found: Vec<(String, String)> = Vec::new();
-                let _ = crate::package::collect_files(root, root, &mut found);
+                let found = {
+                    let mut slot = self.disk.borrow_mut();
+                    slot.get_or_insert_with(|| {
+                        let mut found: Vec<(String, String)> = Vec::new();
+                        let _ = crate::package::collect_files(root, root, &mut found);
+                        Rc::new(found)
+                    })
+                    .clone()
+                };
                 let mut files: Vec<SourceFile> = found
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(|(module, text)| SourceFile {
                         uri: path_to_uri(&root.join(format!("{}.pel", module.replace('.', "/")))),
                         module,

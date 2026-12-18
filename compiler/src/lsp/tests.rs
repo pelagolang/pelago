@@ -830,3 +830,42 @@ fn hover_shows_field_types_and_signature_help_handles_bang_calls() {
         .and_then(Json::str);
     assert!(label.is_some_and(|l| l.contains("push")), "{label:?}");
 }
+
+#[test]
+fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
+    let dir = std::env::temp_dir().join(format!("pelago-lsp-walk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["node_modules/dep", ".git/hooks"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::write(dir.join(sub).join("broken.pel"), "fn (((\n").unwrap();
+    }
+    let main_src = "fn main() {\n    print(1)\n}\n";
+    std::fs::write(dir.join("main.pel"), main_src).unwrap();
+    let root = path_to_uri(&dir);
+    let mut s = Server::new();
+    s.handle(&request(
+        1,
+        "initialize",
+        obj(vec![("rootUri", text(root.clone()))]),
+    ));
+    let main_uri = format!("{root}/main.pel");
+    let d = diagnostics(&open(&mut s, &main_uri, main_src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    // The first query read the disk; a file added now is not seen until the next edit, which is
+    // what keeps a hover from walking the whole workspace again.
+    s.handle(&request(2, "textDocument/hover", at(&main_uri, 0, 4)));
+    assert!(s.disk.borrow().is_some());
+    s.handle(&note(
+        "textDocument/didChange",
+        obj(vec![
+            ("textDocument", doc(&main_uri)),
+            (
+                "contentChanges",
+                Json::Arr(vec![obj(vec![("text", text(main_src))])]),
+            ),
+        ]),
+    ));
+    s.handle(&request(3, "textDocument/hover", at(&main_uri, 0, 4)));
+    assert!(s.disk.borrow().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
