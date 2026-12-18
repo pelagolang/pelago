@@ -966,6 +966,59 @@ impl<'a> Lowerer<'a> {
         Res::Unit
     }
 
+    /// `for i of r` where `r` is a range kept in a variable (or any range value): read its ends and flags.
+    fn for_range_var(
+        &mut self,
+        label: Option<String>,
+        pat: &'a Pattern,
+        iter: &'a Expr,
+        elem: Ty,
+        ty: IrTy,
+        body: &mut LoopBody<'a, '_>,
+    ) -> Res {
+        let var = match &pat.kind {
+            PatternKind::Binding { name, mode: None } => {
+                self.res.decls.get(&(self.f.file, name.span.start)).copied()
+            }
+            PatternKind::Wildcard => None,
+            _ => return self.unsupported(pat.span, "this `for` pattern"),
+        };
+        let Some(rt) = self.ty_of(iter) else {
+            return self.unsupported(iter.span, "looping over a value of unknown type");
+        };
+        let fs = self.struct_fields(rt);
+        if fs.len() != 5 {
+            return self.unsupported(iter.span, "a range of this type");
+        }
+        self.push_scope();
+        let Res::Val(h) = self.expr(iter) else {
+            self.f.scopes.pop();
+            return Res::Never;
+        };
+        let a = self.load_at(h, fs[0].off, ty);
+        let b = self.load_at(h, fs[1].off, ty);
+        let inclusive = self.load_at(h, fs[2].off, IrTy::Bool);
+        let signed = self.is_signed(elem);
+        let r = self.for_range_vals(
+            label,
+            var,
+            ty,
+            signed,
+            a,
+            b,
+            super::expr::Incl::Dynamic(inclusive),
+            None,
+            body,
+            iter.span,
+        );
+        if !matches!(r, Res::Never) {
+            self.pop_scope();
+        } else {
+            self.f.scopes.pop();
+        }
+        r
+    }
+
     fn fields_len(&mut self, t: Ty) -> usize {
         self.struct_fields(t).len()
     }
@@ -992,6 +1045,11 @@ impl<'a> Lowerer<'a> {
         let Some(it) = self.ty_of(iter) else {
             return self.unsupported(iter.span, "looping over a value of unknown type");
         };
+        if let (TyKind::Range(x), [pat], false) = (self.kind(it), pats, keys_only) {
+            if let Some(ty) = self.scalar_of(x) {
+                return self.for_range_var(label, pat, iter, x, ty, body);
+            }
+        }
         let mut val_ty = None;
         let mut array_len = None;
         let mut soa_elem = None;

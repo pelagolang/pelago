@@ -576,6 +576,17 @@ impl<'a> Lowerer<'a> {
 
     // ---- Printing ------------------------------------------------------------------------------------------------------------
 
+    /// One end of a range, printed only when the range has it.
+    fn show_range_end(&mut self, v: Value, f: &super::ty::Field, present: Value, out: Value) {
+        let (yes, join) = (self.new_block(&[]), self.new_block(&[]));
+        self.branch(present, yes, join);
+        self.start(yes);
+        let p = self.addr(v, f.off);
+        self.show_at(p, f.ty, out, true);
+        self.jump(join, vec![]);
+        self.start(join);
+    }
+
     pub(crate) fn show_body(&mut self, v: Value, out: Value, ty: Ty) {
         let sp = Span::new(0, 0);
         if let Some((m, map)) = self.own_method(ty, "show") {
@@ -717,6 +728,26 @@ impl<'a> Lowerer<'a> {
                     self.show_at(p, f.ty, out, true);
                 }
                 self.push_static(out, b")");
+            }
+            // `a..b`, `a..=b`, `..b`, `a..`: an end that is not there is left out.
+            TyKind::Range(_) => {
+                let fs = self.struct_fields(ty);
+                if fs.len() != 5 {
+                    self.unsupported(sp, "printing this type");
+                    return;
+                }
+                let has_start = self.load_at(v, fs[3].off, IrTy::Bool);
+                self.show_range_end(v, &fs[0], has_start, out);
+                self.push_static(out, b"..");
+                let inclusive = self.load_at(v, fs[2].off, IrTy::Bool);
+                let (eq, join) = (self.new_block(&[]), self.new_block(&[]));
+                self.branch(inclusive, eq, join);
+                self.start(eq);
+                self.push_static(out, b"=");
+                self.jump(join, vec![]);
+                self.start(join);
+                let has_end = self.load_at(v, fs[4].off, IrTy::Bool);
+                self.show_range_end(v, &fs[1], has_end, out);
             }
             TyKind::Box(inner) => {
                 let p = self.load_at(v, 0, IrTy::Ptr);
