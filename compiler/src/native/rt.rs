@@ -2421,6 +2421,11 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
             a.push(R14);
             a.push(R15);
             a.mov_rr(R12, RDI, 8);
+            // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so
+            // before the "path" argument, which for them is no path, is converted.
+            let unsupported = a.new_label();
+            a.alu_ri(Alu::Cmp, R12, 5, 8);
+            a.jcc(Cc::A, unsupported);
             a.mov_rr(R13, RDX, 8);
             a.alu_rr(Alu::Xor, R14, R14, 4);
             a.mov_rr(RDI, RSI, 8);
@@ -2532,6 +2537,14 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
             a.bind(bad_op);
             a.mov_ri(R12, -2);
             a.jmp(freeing);
+            a.bind(unsupported);
+            a.mov_ri(RAX, -2);
+            a.pop(R15);
+            a.pop(R14);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
         }
         // dents(fd = rdi, buffer = rsi, count = rdx): the directory handle's next batch from
         // `GetFileInformationByHandleEx` (`FileIdBothDirectoryInfo`, 2 KiB at a time), written to the buffer in the
