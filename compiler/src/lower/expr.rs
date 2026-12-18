@@ -28,11 +28,11 @@ impl<'a> Lowerer<'a> {
 
     /// The (concrete) type of an expression.
     pub(crate) fn ty_of(&mut self, e: &Expr) -> Option<Ty> {
-        let t = self
-            .typed
-            .tys
-            .get(&(self.f.file, e.span.start, e.span.end))
-            .copied()?;
+        let key = (self.f.file, e.span.start, e.span.end);
+        let t = match self.lit_override {
+            Some((f, a, b, t)) if (f, a, b) == key => t,
+            _ => self.typed.tys.get(&key).copied()?,
+        };
         let t = self.conc(t);
         match self.kind(t) {
             TyKind::Unknown | TyKind::Var(_) | TyKind::Param(_) => None,
