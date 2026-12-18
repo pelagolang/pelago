@@ -346,7 +346,13 @@ impl<'p> Checker<'p> {
                 let _ = t;
                 self.tt.void
             }
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.check_block(b, exp),
+            ExprKind::Block(b) => self.check_block(b, exp),
+            ExprKind::Unsafe(b) => {
+                self.unsafe_depth += 1;
+                let t = self.check_block(b, exp);
+                self.unsafe_depth -= 1;
+                t
+            }
             ExprKind::Loop(b) => self.loop_expr(None, b, exp),
             ExprKind::While { cond, body } => {
                 self.check_coerce(cond, self.tt.bool_);

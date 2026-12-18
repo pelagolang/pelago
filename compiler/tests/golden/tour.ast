@@ -378,7 +378,10 @@
     =
     (+ (call (. t second) 0) (call (. t second) (neg 1))))
   (fn ext puts ((s : ptr)) -> int)
-  (fn ext abs ((x : int)) -> int)
+  (fn (@ link (str "m")) ext cos ((x : float64)) -> float64)
+  (fn (@ symbol (str "strlen")) ext cStrLen ((s : ptr)) -> int)
+  (fn ext printf ((fmt : ptr) (... ...)) -> int32)
+  (fn unsafe raw_poke ((p : ptr)) (block))
   (test (str "addition works") (block (tail (call assert (== (call add 1 2) 3)))))
   (meta-if
     (== (. target os) linux)
