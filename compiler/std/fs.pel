@@ -170,7 +170,15 @@ pub fn exists(path: str) -> bool {
 }
 
 //~ Deletes a file (or a link). A directory is removed with `removeDir`.
-pub fn removeFile(path: str) -> void ! io_error = onPath(1, "removing", path)
+pub fn removeFile(path: str) -> void ! io_error {
+    if hasZero(path) { return err(zeroError("removing", path)) }
+    const p = cstr(path)
+    var rc = rtOsFs(1, p, 0)
+    /// Windows deletes a link to a folder like a folder, not like a file.
+    if rc == -5 && readLink(path) is ok(_) { rc = rtOsFs(2, p, 0) }
+    rtFree(p)
+    if rc < 0 { return err(io.failure(rc, "removing", path)) }
+}
 
 //~ Deletes a directory that has nothing in it.
 pub fn removeDir(path: str) -> void ! io_error = onPath(2, "removing", path)
