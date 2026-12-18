@@ -1628,3 +1628,33 @@ fn unsafe_is_enforced() {
         "is a foreign function",
     );
 }
+
+#[test]
+fn inheritance_rules_are_enforced() {
+    clean(
+        "open obj a { open fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+    );
+    clean("abstract obj s { abstract fn area(self) -> int }\nobj q : s { override fn area(self) -> int = 4 }");
+    flagged("obj a { x: int }\nobj b : a { }", "mark it `open`");
+    flagged("final obj a { x: int }\nobj b : a { }", "it is `final`");
+    flagged(
+        "open obj a { fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+        "is not `open` in the base",
+    );
+    flagged(
+        "open obj a { final fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+        "is `final` in the base",
+    );
+    flagged(
+        "open obj a { }\nobj b : a { override fn f(self) -> int = 2 }",
+        "no method to replace",
+    );
+    flagged(
+        "abstract obj s { abstract fn area(self) -> int }\nobj q : s { }",
+        "must give a body to: area",
+    );
+    flagged(
+        "abstract obj s { x: int }\nfn t() { const v = s { x: 1 } }",
+        "is `abstract`",
+    );
+}

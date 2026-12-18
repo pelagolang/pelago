@@ -235,10 +235,33 @@ impl<'p> Checker<'p> {
                 Some(def) => self.value_of_def(def, e.span, exp),
                 None => self.tt.unknown,
             },
-            ExprKind::SelfValue => match self.res.use_at(self.file, e.span.start) {
-                Some(d) => self.local_tys.get(&d).copied().unwrap_or(self.tt.unknown),
-                None => self.tt.unknown,
-            },
+            ExprKind::SelfValue => {
+                let own = match self.res.use_at(self.file, e.span.start) {
+                    Some(d) => self.local_tys.get(&d).copied().unwrap_or(self.tt.unknown),
+                    None => self.tt.unknown,
+                };
+                let src = &self.program.module(self.file).src;
+                if &src[e.span.start as usize..e.span.end as usize] != "super" {
+                    own
+                } else {
+                    match self.tt.kind(own).clone() {
+                        TyKind::Adt(d, _) => match self.adt_base_ty(d) {
+                            Some(b) => b,
+                            None => {
+                                self.err(
+                                    e.span,
+                                    "`super` needs an `obj` that extends another `obj`",
+                                );
+                                self.tt.unknown
+                            }
+                        },
+                        _ => {
+                            self.err(e.span, "`super` is only available in a method of an `obj`");
+                            self.tt.unknown
+                        }
+                    }
+                }
+            }
             ExprKind::SelfType => self.tt.unknown,
             ExprKind::Underscore => self.tt.unknown,
             ExprKind::DotName(name) => self.dot_name(e, name, exp),
