@@ -310,9 +310,23 @@ fn rtReleaseAll() {
     rtCur = 0
 }
 
+//~ What `std.env` changed in the environment (`env.set`, `env.remove`): names, values and whether each was removed. They live
+//~ here so that the end of `main` can free them (a table in the program's own heap would count as a leak).
+pub var rtEnvNames: [string] = []
+pub var rtEnvValues: [string] = []
+pub var rtEnvGone: [bool] = []
+
+//~ Called by `env.set` and `env.remove`: tells the compiler that the end of `main` has the table above to free.
+pub fn rtEnvChanged() {}
+
 //~ The end of `main`. Tasks that were not started in a scope and are not done are abandoned (owner decision, 2026-11-07):
 //~ they never run again; a task that never started drops its closure, one that did start leaks what its stack holds, since nothing unwinds. Scopes have joined their own.
 pub fn rtRunPending() {
+    if rtEnvNames.len() > 0 {
+        rtEnvNames = []
+        rtEnvValues = []
+        rtEnvGone = []
+    }
     if rtTasks.len() == 0 { return }
     var i = 0
     while i < rtTasks.len() {
