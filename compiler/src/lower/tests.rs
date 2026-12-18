@@ -399,6 +399,83 @@ fn generics_are_specialised() {
     assert_eq!(eval(src, "f", &[]), Ok(7));
 }
 
+// ---- A program run in a child process, reported as data -------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native::outcome::Outcome {
+    use crate::native::{gen, gen_a64, load, outcome, Arch, Os};
+    let l = lowered(src);
+    let base = load::reserve().unwrap();
+    let opts = gen::Options {
+        leak_check: false,
+        target: Os::Linux,
+        symbols: false,
+        base: Some(base),
+    };
+    let image = match Arch::host() {
+        Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
+        _ => gen::compile(&l.module, "main", &opts),
+    }
+    .unwrap();
+    outcome::run_captured(&image, base, limits).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_run_reports_output_and_status() {
+    use crate::native::outcome::{Limits, Status};
+    let o = captured("fn main() { print(\"hi\") }", &Limits::default());
+    assert_eq!(o.stdout, b"hi\n");
+    assert_eq!(o.status, Status::Exited(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_stop_is_data_not_a_dead_host() {
+    use crate::native::outcome::{Limits, Status};
+    let src = "fn f(n: int) -> int { return f(n + 1) + 1 }\nfn main() { print(f(0)) }";
+    let o = captured(src, &Limits::default());
+    assert_eq!(o.status, Status::Exited(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("stack overflow"));
+    let o = captured(
+        "fn main() { const a: [int] = [1]\n print(a[3]) }",
+        &Limits::default(),
+    );
+    assert_eq!(
+        o.status,
+        Status::Exited(1),
+        "{:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_loop_is_killed_at_the_wall_limit() {
+    use crate::native::outcome::{Limits, Status};
+    let limits = Limits {
+        wall_ms: Some(300),
+        ..Limits::default()
+    };
+    let o = captured(
+        "fn main() { var i = 0\n while true { i = i + 1 } }",
+        &limits,
+    );
+    assert_eq!(o.status, Status::TimedOut);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn captured_output_is_capped() {
+    use crate::native::outcome::{Limits, Status};
+    let limits = Limits {
+        max_output: 1000,
+        ..Limits::default()
+    };
+    let src = "fn main() { while true { print(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\") } }";
+    assert_eq!(captured(src, &limits).status, Status::OutputLimit);
+}
+
 // ---- Text, lists, printing, ownership --------------------------------------------------------------------
 
 use crate::ir::{run_full, Outcome};

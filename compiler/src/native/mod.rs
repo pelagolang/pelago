@@ -170,6 +170,8 @@ pub mod gen_a64;
 pub mod load;
 pub mod macho;
 pub mod mir;
+#[cfg(target_os = "linux")]
+pub mod outcome;
 pub mod pe;
 pub mod ralloc;
 pub mod regs;

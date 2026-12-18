@@ -306,6 +306,41 @@ fn native_build(
     #[cfg(target_os = "linux")]
     // A program that uses the operating system layer wants the kernel's start block (arguments, standard
     // input), so it runs as a process of its own.
+    if in_process && flags.contains(&"--outcome") {
+        // The program runs in a child process; what happened is printed as one JSON object.
+        use crate::native::outcome::{run_captured, Limits};
+        let num = |name: &str| -> Option<u64> {
+            flags
+                .iter()
+                .find_map(|f| f.strip_prefix(name))
+                .and_then(|v| v.parse().ok())
+        };
+        let d = Limits::default();
+        let limits = Limits {
+            wall_ms: num("--timeout-ms=").or(d.wall_ms),
+            cpu_secs: num("--cpu-secs="),
+            address_space: num("--memory-mb=").map(|m| m << 20),
+            max_output: num("--max-output=").map_or(d.max_output, |n| n as usize),
+        };
+        timer.report();
+        let Some(base) = opts.base else {
+            eprintln!("--outcome needs address space the system would not give");
+            std::process::exit(2);
+        };
+        match run_captured(&image, base, &limits) {
+            Ok(o) => {
+                println!("{}", o.to_json());
+                std::process::exit(match o.status {
+                    crate::native::outcome::Status::Exited(c) => c,
+                    _ => 1,
+                });
+            }
+            Err(e) => {
+                eprintln!("cannot run the program: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if in_process {
         // `run` only returns on failure; report the phases first, the program ends the process.
         timer.report();
