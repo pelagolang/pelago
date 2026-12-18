@@ -127,6 +127,8 @@ try {
     $git = 'C:\Program Files\Git\usr\bin\openssl.exe'
     if (Test-Path $git) { $ssl = $git }
   }
+  # Only an OpenSSL 3 can verify Ed25519 with -rawin.
+  if ($ssl -and -not ((& $ssl pkeyutl -help 2>&1) -match 'rawin')) { $ssl = $null }
   if ($sigOk -and $PubKey -and $ssl) {
     Set-Content -Path (Join-Path $tmp 'key.pub') -Value $PubKey
     & $ssl pkeyutl -verify -rawin -pubin -inkey (Join-Path $tmp 'key.pub') -in (Join-Path $tmp $sums) -sigfile (Join-Path $tmp "$sums.sig") *> $null
@@ -137,7 +139,7 @@ try {
   } elseif (-not $sigOk) {
     Fail 'this release has no signature; pass -AllowUnsigned to go on with the checksum only'
   } else {
-    Fail 'cannot check the signature here (no release key in this script, or no OpenSSL); pass -AllowUnsigned to go on with the checksum only'
+    Fail 'cannot check the signature here: it needs OpenSSL 3 (Git for Windows has one; or winget install ShiningLight.OpenSSL.Light). Or pass -AllowUnsigned to go on with the checksum only'
   }
 
   Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $tmp -Force
