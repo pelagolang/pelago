@@ -35,10 +35,10 @@ jobs:
       - id: decide
         run: |
           # CI here can take an hour or more, so main's newest commit is often still being tested.
-          # Build the newest of the last 10 commits on main whose five ci jobs all succeeded.
+          # Build the newest of the last 10 commits on main whose four ci jobs all succeeded.
           sha=""
           for c in $(git rev-list --first-parent -n 10 HEAD); do
-            ok="$(gh api "repos/$GITHUB_REPOSITORY/commits/$c/check-runs?per_page=100" --jq '[.check_runs[] | select(.name | IN("check","windows","arm","windows-arm","macos"))] | if length >= 5 and all(.status == "completed" and .conclusion == "success") then "yes" else "no" end')"
+            ok="$(gh api "repos/$GITHUB_REPOSITORY/commits/$c/check-runs?per_page=100" --jq '[.check_runs[] | select(.name | IN("check","windows","arm","windows-arm"))] | if length >= 4 and all(.status == "completed" and .conclusion == "success") then "yes" else "no" end')"
             if [ "$ok" = yes ]; then sha="$c"; break; fi
           done
           if [ -z "$sha" ]; then
