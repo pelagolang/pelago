@@ -11,6 +11,7 @@
 //! Linux only (the loader is); other hosts get an error and keep using `pelago run`.
 
 use std::ffi::c_void;
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -18,7 +19,6 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
     fn close(fd: i32) -> i32;
-    fn open(path: *const u8, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -45,7 +45,6 @@ const POLLIN: i16 = 1;
 const SIGKILL: i32 = 9;
 const RLIMIT_CPU: i32 = 0;
 const RLIMIT_AS: i32 = 9;
-const O_RDONLY: i32 = 0;
 const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
 
@@ -154,6 +153,9 @@ fn fork_and_wait(entry: usize, limits: &Limits) -> Result<Outcome, String> {
             close(out_p[1]);
             return Err("cannot make a pipe".into());
         }
+        // Opened here: the child may not allocate. The child's copy is closed there, ours below.
+        let devnull = std::fs::File::open("/dev/null");
+        let null = devnull.as_ref().map_or(-1, |f| f.as_raw_fd());
         let started = Instant::now();
         let pid = fork();
         if pid < 0 {
@@ -164,7 +166,6 @@ fn fork_and_wait(entry: usize, limits: &Limits) -> Result<Outcome, String> {
         }
         if pid == 0 {
             // The child: standard input is empty, output and error are the pipes.
-            let null = open(c"/dev/null".as_ptr() as *const u8, O_RDONLY);
             if null >= 0 {
                 dup2(null, 0);
                 close(null);

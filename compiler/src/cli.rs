@@ -306,6 +306,7 @@ fn native_build(
     #[cfg(target_os = "linux")]
     // A program that uses the operating system layer wants the kernel's start block (arguments, standard
     // input), so it runs as a process of its own.
+    #[cfg(target_os = "linux")]
     if in_process && flags.contains(&"--outcome") {
         // The program runs in a child process; what happened is printed as one JSON object.
         use crate::native::outcome::{run_captured, Limits};
@@ -341,6 +342,7 @@ fn native_build(
             }
         }
     }
+    #[cfg(target_os = "linux")]
     if in_process {
         // `run` only returns on failure; report the phases first, the program ends the process.
         timer.report();
