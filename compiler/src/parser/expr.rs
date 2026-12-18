@@ -52,7 +52,14 @@ impl Parser<'_> {
             let t = self.tok().span;
             return self.error_expr(t);
         }
-        let e = self.parse_assign();
+        // `name: { ... }` where a value is wanted is a labelled block (or loop) that `break name value` can leave.
+        // Only here, at the start of a whole expression: the branches of `c ? a : b` are parsed one level down,
+        // so `c ? name : { ... }` still reads as a ternary.
+        let e = if self.kind() == TokenKind::Ident && !self.no_label_expr && self.at_label() {
+            self.parse_labeled_expr()
+        } else {
+            self.parse_assign()
+        };
         self.leave();
         e
     }
@@ -1171,7 +1178,9 @@ impl Parser<'_> {
                 if self.eat(Punct::DotDotDot) {
                     items.push(MapItem::Spread(self.parse_expr()));
                 } else {
+                    let saved = std::mem::replace(&mut self.no_label_expr, true);
                     let key = self.parse_expr();
+                    self.no_label_expr = saved;
                     self.expect(Punct::Colon);
                     let value = self.parse_expr();
                     items.push(MapItem::Pair(key, value));

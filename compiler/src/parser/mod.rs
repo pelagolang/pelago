@@ -185,6 +185,8 @@ pub(crate) struct Parser<'a> {
     docs: Vec<Token>,
     /// Names of the labeled loops around the current position.
     labels: Vec<crate::ast::Ident>,
+    /// True where `name: {` is not a label: the key of a map literal (`{k: {..}}`).
+    no_label_expr: bool,
     depth: u32,
     errors: Vec<ParseError>,
 }
@@ -234,6 +236,7 @@ impl<'a> Parser<'a> {
             frames: Vec::new(),
             docs,
             labels: Vec::new(),
+            no_label_expr: false,
             depth: 0,
             errors: Vec::new(),
         };

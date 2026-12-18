@@ -84,7 +84,7 @@ mod run {
         );
         a.bind(main);
         body(&mut a, &mut ro, &rt);
-        elf::write(&a, &ro, &data, 0, Some(&[])).unwrap()
+        elf::write(&a, elf::BASE, &ro, &data, 0, Some(&[])).unwrap()
     }
 
     pub use super::super::exec::Ran;
@@ -380,8 +380,10 @@ mod native_run {
             super::super::elf::Blob::default(),
         );
         a.ret();
-        let with = super::super::elf::write(&a, &ro, &data, 0, Some(&[])).unwrap();
-        let without = super::super::elf::write(&a, &ro, &data, 0, None).unwrap();
+        let with = super::super::elf::write(&a, super::super::elf::BASE, &ro, &data, 0, Some(&[]))
+            .unwrap();
+        let without =
+            super::super::elf::write(&a, super::super::elf::BASE, &ro, &data, 0, None).unwrap();
         // e_shnum is at offset 60.
         assert_eq!(u16::from_le_bytes([with[60], with[61]]), 8);
         assert_eq!(u16::from_le_bytes([without[60], without[61]]), 0);
@@ -512,6 +514,7 @@ fn slots_read_as_zero_unless_overwritten() {
             leak_check: false,
             target: super::Os::Linux,
             symbols: false,
+            base: None,
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
@@ -649,7 +652,7 @@ mod a64_run {
         a.ldp_post(FP, LR, SP, 16);
         a.ret();
         match os() {
-            Os::Linux => elf::write_a64(&a, &ro, &data, 0, Some(&[])).unwrap(),
+            Os::Linux => elf::write_a64(&a, elf::BASE, &ro, &data, 0, Some(&[])).unwrap(),
             Os::Windows => pe::write_a64(&a, &ro, &data, 0).unwrap(),
             Os::MacOs => macho::write_a64(&a, &ro, &data, 0).unwrap(),
         }
