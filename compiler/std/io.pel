@@ -20,7 +20,7 @@
 
 const chunk: int = 4096
 
-fn writeAll(fd: int, text: str) -> int {
+fn writeFd(fd: int, text: str) -> int {
     const h = rtAddrOf(text)
     var p = rtLoadPtr(h)
     var n = rtHdrLen(h)
@@ -35,13 +35,13 @@ fn writeAll(fd: int, text: str) -> int {
 
 //~ Writes the text to standard error.
 pub fn eprint(text: str) {
-    writeAll(2, text)
+    writeFd(2, text)
 }
 
 //~ Writes the text and a newline to standard error.
 pub fn eprintln(text: str) {
-    writeAll(2, text)
-    writeAll(2, "\n")
+    writeFd(2, text)
+    writeFd(2, "\n")
 }
 
 /// The code `failure` reads as "the bytes are not UTF-8" (no operating system error is this large).
@@ -325,8 +325,8 @@ impl file {
     }
 
     //~ Writes all of the text (no buffering: build the text first, then write it once).
-    fn write(inout self, text: str) -> void ! io_error {
-        const k = writeAll(self.fd, text)
+    fn writeText(inout self, text: str) -> void ! io_error {
+        const k = writeFd(self.fd, text)
         if k < 0 { return err(failureOs(k, "writing", self.name)) }
     }
 }
@@ -343,7 +343,7 @@ impl file {
     //~ Moves the position to `to` and gives the new position, counted from the start. The bytes read ahead
     //~ into the buffer are given up, so the next read starts at the new position. A terminal or a pipe has no
     //~ position: the error is `other` or `invalid`.
-    pub fn seek(inout self, to: seek_from) -> int ! io_error {
+    fn seekTo(inout self, to: seek_from) -> int ! io_error {
         var op = 0
         var offset = 0
         switch to {
@@ -366,13 +366,13 @@ impl file {
     }
 
     //~ The position, counted from the start of the file.
-    pub fn position(inout self) -> int ! io_error = self.seek!(seek_from.current(0))
+    pub fn position(inout self) -> int ! io_error = self.seekTo!(seek_from.current(0))
 
     //~ The size of the file in bytes (the position stays where it is).
     pub fn len(inout self) -> int ! io_error {
         const here = self.position!()?
-        const end = self.seek!(seek_from.end(0))?
-        self.seek!(seek_from.start(here))?
+        const end = self.seekTo!(seek_from.end(0))?
+        self.seekTo!(seek_from.start(here))?
         ok(end)
     }
 
@@ -392,6 +392,150 @@ impl file {
     //~ Whether the file is a terminal (a console), where output is shown to a person as it is written.
     pub fn isTerminal(self) -> bool = rtOsIo(3, self.fd, 0) == 1
 }
+
+//~ A source of bytes. `read` fills the front of `buf` with what is available, gives how many bytes that
+//~ is, and gives 0 at the end of the input (the end is not an error). It may give fewer bytes than `buf`
+//~ holds: use `readExact` to fill it.
+pub interface reader {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error
+}
+
+//~ A sink of bytes. `write` takes as many of `data` as it can and gives how many that is (a sink that
+//~ takes none gives 0: `writeAll` turns that into an error); `flush` pushes bytes that a writer has
+//~ kept on to where they are going.
+pub interface writer {
+    fn write(inout self, data: [byte..]) -> int ! io_error
+    fn flush(inout self) -> void ! io_error
+}
+
+//~ Something with a position that moves: a file, a cursor.
+pub interface seeker {
+    fn seek(inout self, to: seek_from) -> int ! io_error
+}
+
+impl reader for file {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const want = buf.len()
+        if want == 0 { return ok(0) }
+        const dst = rtHdrData(rtAddrOf(buf))
+        const held = rtHdrLen(rtAddrOf(self.buf)) - self.pos
+        if held > 0 {
+            const n = if held < want { held } else { want }
+            rtCopy(dst, rtOffset(rtHdrData(rtAddrOf(self.buf)), self.pos), n)
+            self.pos += n
+            if self.pos == rtHdrLen(rtAddrOf(self.buf)) { self.release!() }
+            return ok(n)
+        }
+        const k = rtOsRead(self.fd, dst, want)
+        if k < 0 { return err(failureOs(k, "reading", self.name)) }
+        ok(k)
+    }
+}
+
+impl writer for file {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        if n == 0 { return ok(0) }
+        const k = rtOsWrite(self.fd, rtHdrData(rtAddrOf(data)), n)
+        if k < 0 { return err(failureOs(k, "writing", self.name)) }
+        ok(k)
+    }
+    fn flush(inout self) -> void ! io_error {}
+}
+
+impl seeker for file {
+    fn seek(inout self, to: seek_from) -> int ! io_error = self.seekTo!(to)
+}
+
+/// The error for a reader that ended before it had given everything that was asked.
+fn endedEarly() -> io_error = build(io_kind.unexpectedEof, 0, "reading", "the input")
+
+//~ Fills all of `buf` from `r`, reading again as often as it takes. A reader that ends first gives an
+//~ `unexpectedEof` error.
+pub fn readExact<R: reader>(inout r: R, buf!: [byte..]) -> void ! io_error {
+    const n = buf.len()
+    var done = 0
+    while done < n {
+        const k = r.read!(buf[done..]!)?
+        if k == 0 { return err(endedEarly()) }
+        done += k
+    }
+}
+
+//~ Everything `r` has left, as bytes.
+pub fn readToEnd<R: reader>(inout r: R) -> [byte] ! io_error {
+    var out: [byte] = []
+    var tmp: [byte] = [0; 4096].toList()
+    while true {
+        const k = r.read!(tmp[..]!)?
+        if k == 0 { break }
+        for i of 0..k { out.push!(tmp[i]) }
+    }
+    ok(out)
+}
+
+//~ Everything `r` has left, as text. The bytes are checked to be UTF-8 (`invalidUtf8`).
+pub fn readText<R: reader>(inout r: R) -> string ! io_error {
+    const bytes = readToEnd(r!)?
+    var text = ""
+    for b of bytes { text.pushByte!(b) }
+    if !textOk(text) { return err(build(io_kind.invalidUtf8, 0, "reading", "the input")) }
+    ok(text)
+}
+
+//~ Writes all of `data` to `w`, writing again as often as it takes. A writer that takes no bytes gives a
+//~ `writeZero` error.
+pub fn writeAll<W: writer>(inout w: W, data: [byte..]) -> void ! io_error {
+    const n = data.len()
+    var done = 0
+    while done < n {
+        const k = w.write!(data[done..])?
+        if k == 0 { return err(build(io_kind.writeZero, 0, "writing", "the output")) }
+        done += k
+    }
+}
+
+//~ Writes all of `text` to `w`.
+pub fn writeText<W: writer>(inout w: W, text: str) -> void ! io_error = writeAll(w!, text.bytes().toList())
+
+//~ Moves everything `r` has left into `w` and gives how many bytes that was.
+pub fn copyAll<R: reader, W: writer>(inout r: R, inout w: W) -> int ! io_error {
+    var tmp: [byte] = [0; 65536].toList()
+    var total = 0
+    while true {
+        const k = r.read!(tmp[..]!)?
+        if k == 0 { break }
+        writeAll(w!, tmp[..k])?
+        total += k
+    }
+    ok(total)
+}
+
+//~ A reader with nothing in it.
+pub struct empty_reader { unused: int }
+impl reader for empty_reader {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = ok(0)
+}
+pub fn empty() -> empty_reader = empty_reader { unused: 0 }
+
+//~ A writer that takes everything and keeps nothing.
+pub struct sink_writer { unused: int }
+impl writer for sink_writer {
+    fn write(inout self, data: [byte..]) -> int ! io_error = ok(data.len())
+    fn flush(inout self) -> void ! io_error {}
+}
+pub fn discard() -> sink_writer = sink_writer { unused: 0 }
+
+//~ A reader that gives `value` for ever.
+pub struct repeat_reader { value: byte }
+impl reader for repeat_reader {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const n = buf.len()
+        for i of 0..n { buf[i] = self.value }
+        ok(n)
+    }
+}
+pub fn repeat(value: byte) -> repeat_reader = repeat_reader { value: value }
 
 var stdin: file = file(0, sink "standard input")
 

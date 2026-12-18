@@ -71,13 +71,13 @@ pub fn readBytes(path: str) -> [byte] ! io_error {
 //~ Writes the text as the whole content of the file, creating or emptying it first.
 pub fn writeText(path: str, text: str) -> void ! io_error {
     var f = create(path)?
-    f.write!(text)
+    f.writeText!(text)
 }
 
 //~ Adds the text at the end of the file, creating it if needed.
 pub fn appendText(path: str, text: str) -> void ! io_error {
     var f = append(path)?
-    f.write!(text)
+    f.writeText!(text)
 }
 
 fn zeroError(verb: str, path: str) -> io_error {
