@@ -35,6 +35,10 @@ pub struct Env<'a> {
     /// Where the table of function addresses sits in `.data`, when calls go through it (the tiered
     /// runtime: a function is replaced by changing its entry), else calls go straight to the function.
     pub slots: Option<u32>,
+    /// The slot of each function of the module (empty: the function's own number).
+    pub slot_map: &'a [u32],
+    /// A counter (in `.data`) that the function adds one to each time it is entered.
+    pub counter: Option<u32>,
 }
 
 fn gpr(p: PReg) -> x86::Reg {
@@ -212,8 +216,16 @@ impl Em<'_, '_> {
         }
     }
 
+    /// The table entry of function `f` of the module.
+    fn slot_of(&self, f: u32) -> u32 {
+        self.env.slot_map.get(f as usize).copied().unwrap_or(f)
+    }
+
     fn prologue(&mut self) {
         let a = &mut *self.env.a;
+        if let Some(c) = self.env.counter {
+            a.add_sect_imm(Sect::Data, c, 1);
+        }
         for r in &self.fr.saves {
             a.push(gpr(*r));
         }
@@ -629,7 +641,7 @@ impl Em<'_, '_> {
                     Some(base) => self
                         .env
                         .a
-                        .call_mem_sect(Sect::Data, base + 8 * (n - SYM_FUNC)),
+                        .call_mem_sect(Sect::Data, base + 8 * self.slot_of(n - SYM_FUNC)),
                     None => {
                         let l = self.env.funcs[(n - SYM_FUNC) as usize];
                         self.env.a.call(l);
@@ -700,11 +712,12 @@ impl Em<'_, '_> {
                 };
                 match self.env.slots {
                     // The code the entry holds now; older code stays valid, so the pointer does too.
-                    Some(base) => self.env.a.load_sect(
-                        gpr(phys(&ops[0])),
-                        Sect::Data,
-                        base + 8 * (n - SYM_FUNC),
-                    ),
+                    Some(base) => {
+                        let slot = self.slot_of(n - SYM_FUNC);
+                        self.env
+                            .a
+                            .load_sect(gpr(phys(&ops[0])), Sect::Data, base + 8 * slot)
+                    }
                     None => {
                         let l = self.env.funcs[(n - SYM_FUNC) as usize];
                         self.env.a.lea_label(gpr(phys(&ops[0])), l);

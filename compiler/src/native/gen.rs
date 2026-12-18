@@ -158,6 +158,9 @@ pub(super) struct Gen<'m> {
     pub(super) slots: Option<u32>,
     /// Registers the allocator may use (`None`: all, unless `PELAGO_REG_LIMIT` says otherwise).
     pub(super) limit: Option<usize>,
+    /// The table entry of each function of `m` (empty: its own number), and the counter the code adds to.
+    pub(super) slot_map: Vec<u32>,
+    pub(super) counter: Option<u32>,
     stop_div0: Label,
     stop_shift: Label,
     stop_overflow: Label,
@@ -171,6 +174,11 @@ impl<'m> Gen<'m> {
     pub(super) fn new(m: &'m Module) -> Gen<'m> {
         let mut a = Asm::new();
         a.pad_jumps = true;
+        Gen::new_in(m, a)
+    }
+
+    /// A generator that emits into `a` (which may already hold labels, see `Asm::chunk_after`).
+    pub(super) fn new_in(m: &'m Module, mut a: Asm) -> Gen<'m> {
         let funcs = m.funcs.iter().map(|_| a.new_label()).collect();
         let (d, s, o, u) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
         let stop_at = [(); 4].map(|_| a.new_label());
@@ -184,6 +192,8 @@ impl<'m> Gen<'m> {
             rt: None,
             slots: None,
             limit: None,
+            slot_map: Vec::new(),
+            counter: None,
             stop_div0: d,
             stop_shift: s,
             stop_overflow: o,
@@ -305,6 +315,8 @@ impl<'m> Gen<'m> {
             rt: self.rt.as_ref().expect("the runtime is emitted first"),
             traps: &mut self.traps,
             slots: self.slots,
+            slot_map: &self.slot_map,
+            counter: self.counter,
         };
         super::x86_emit::emit(&mut env, &mf, label);
     }

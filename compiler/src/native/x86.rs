@@ -547,6 +547,11 @@ impl Asm {
         self.op(None, true, &[0x8D], dst.0, Rm::RipSect(s, off), false, 0);
     }
 
+    /// `add dword [rip + section + offset], v`.
+    pub fn add_sect_imm(&mut self, s: Sect, off: u32, v: i8) {
+        self.alu_ixm(Alu::Add, Rm::RipSect(s, off), i32::from(v), 4, &[]);
+    }
+
     /// `mov dst, [rip + section + offset]` (64 bits).
     pub fn load_sect(&mut self, dst: Reg, s: Sect, off: u32) {
         self.op(None, true, &[0x8B], dst.0, Rm::RipSect(s, off), false, 0);

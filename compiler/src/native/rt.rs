@@ -381,6 +381,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
 }
 
 /// The entry points of the runtime.
+#[derive(Clone)]
 pub struct Runtime {
     /// `rtWrite(fd = rdi, ptr = rsi, len = rdx)`: writes everything or gives up on an error.
     pub write_fd: Label,

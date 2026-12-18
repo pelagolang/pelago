@@ -525,12 +525,22 @@ const REG_SETS: [usize; 4] = [usize::MAX, 1, 2, 4];
 /// value in a frame slot) prints the same and ends the same way as the native build.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
-    use crate::native::{jit::Jit, load, outcome};
+    use crate::native::{
+        jit::{Jit, JitOptions},
+        load, outcome,
+    };
     if crate::native::uses_process(m) {
         return;
     }
     let base = load::reserve().unwrap();
-    let jit = match Jit::start(m, base, 0) {
+    let jit = match Jit::start(
+        m,
+        base,
+        JitOptions {
+            limit: 0,
+            tiered: false,
+        },
+    ) {
         Ok(j) => j,
         Err(e) => panic!("the tier 1 build failed: {e}\n{src}"),
     };

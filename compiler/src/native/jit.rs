@@ -1,12 +1,12 @@
 //! The tiered runtime's engine (x86-64 Linux first): a program compiled function by function into
-//! executable memory it owns, calling its functions through a table so a function can later be
-//! replaced by better code without touching the code that calls it.
+//! executable memory it owns, calling its functions through a table so a function can be replaced by
+//! better code without touching the code that calls it.
 //!
 //! The memory is a window of address space ([`super::load::reserve`]):
 //!
 //! ```text
 //!   ro      constants: strings, stop messages (grows while functions are compiled; the host writes it)
-//!   data    the runtime's state, the program's static data, the function table, then zeroed space
+//!   data    the runtime's state, the program's static data, the function table, the counters, zeroed space
 //!   code    the runtime, then one chunk per compiled function (append only, never modified)
 //! ```
 //!
@@ -15,15 +15,28 @@
 //! runtime are absolute (`Asm::chunk_after`), and its calls to other functions go through the table
 //! (`call [rip + slot]`). A function is replaced by storing the address of its new code in its slot.
 //!
-//! The semantics are the IR's, so they do not depend on the tier: a tier only changes how the same
-//! operations are compiled (`limit`: registers the allocator may use; the IR given to it).
+//! **Tiers.** Tier 1 is the unoptimised IR with every value in a frame slot and a counter that the
+//! function adds one to on entry. A thread of the host reads the counters; a function that has been
+//! called often enough is compiled again from the optimised module (the same pipeline `build` uses) and
+//! its slot is switched to the new code, so the next call, from anywhere, runs it. Nothing speculates,
+//! so no code is ever thrown away or has to hand its frame back to an older tier.
+//!
+//! **Semantics.** They are the IR's, so they do not depend on the tier: a tier only changes how the
+//! same operations are compiled. The optimised module must have the same static data as the first one
+//! (the optimiser never changes it); if it does not, tier 2 is not used.
+//!
+//! A running activation is never replaced (a long loop inside one call stays in the tier it started
+//! in): moving a frame into optimised code needs a map between two different IRs, which the optimiser
+//! does not keep.
 
 use super::elf::Blob;
 use super::gen::{used_files, Gen};
 use super::load::{protect, WINDOW_SIZE};
+use super::rt::Runtime;
 use super::x86::{Asm, Sect, SectAddrs};
 use super::Os;
 use crate::ir::Module;
+use std::collections::HashMap;
 
 const PAGE: u64 = 0x1000;
 const PROT_R: i32 = 1;
@@ -33,12 +46,14 @@ const PROT_X: i32 = 4;
 const RO_CAPACITY: u64 = 8 << 20;
 /// Functions the table has room for beyond the module's own (code the optimiser makes later).
 const SPARE_SLOTS: usize = 256;
+/// Calls after which a function is compiled again (`PELAGO_TIER2_AFTER` overrides it).
+const HOT_CALLS: u32 = 1000;
 
 fn up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
 }
 
-/// The functions `main` (function `root`) can call or take the address of, in module order.
+/// The functions `root` can call or take the address of, in module order.
 fn reachable(m: &Module, root: usize) -> Vec<usize> {
     use crate::ir::Op;
     let mut seen = vec![false; m.funcs.len()];
@@ -58,99 +73,26 @@ fn reachable(m: &Module, root: usize) -> Vec<usize> {
     (0..m.funcs.len()).filter(|i| seen[*i]).collect()
 }
 
-/// A program in memory.
-pub struct Jit<'m> {
-    g: Gen<'m>,
+/// What every chunk is compiled against.
+struct Shared {
+    rt: Runtime,
     rt_asm: Asm,
+    ro: Blob,
+    /// Bytes of `ro` already in memory.
+    ro_written: usize,
+    data_off: Vec<u32>,
     ro_at: u64,
     data_at: u64,
     code_at: u64,
     /// Where the next chunk goes (page aligned).
     cursor: u64,
     end: u64,
+    /// Offsets in `.data` of the function table and of the entry counters.
     slots: u32,
-    /// Bytes of `ro` already in memory.
-    ro_written: usize,
-    /// The program's entry: the runtime's start.
-    pub entry: usize,
+    counters: u32,
 }
 
-impl<'m> Jit<'m> {
-    /// Maps the runtime, the data and a first compile of every function of `m` (`limit` registers each:
-    /// 0 keeps every value in a frame slot). Nothing runs. `base` comes from [`super::load::reserve`].
-    pub fn start(m: &'m Module, base: u64, limit: usize) -> Result<Jit<'m>, String> {
-        if super::uses_process(m) {
-            return Err(super::PROCESS_REFUSED.to_string());
-        }
-        let main_fn = m
-            .funcs
-            .iter()
-            .position(|f| f.name == "main")
-            .ok_or("no function `main`")?;
-        let mut g = Gen::new(m);
-        g.limit = Some(limit);
-        let main_label = g.funcs[main_fn];
-        let rt = super::rt::emit_for(
-            &mut g.a,
-            &mut g.ro,
-            &mut g.data,
-            main_label,
-            false,
-            Os::Linux,
-            super::Uses::ALL,
-            &used_files(m),
-        );
-        g.rt = Some(rt);
-        let slots = g.data.add_zero(8 * (m.funcs.len() + SPARE_SLOTS), 8);
-        g.slots = Some(slots);
-        let bss = g.place_data(true);
-        // `_start` calls `main` straight; here that call lands on a jump through the table.
-        g.a.align(16, 15);
-        g.a.bind(main_label);
-        g.a.jmp_mem_sect(Sect::Data, slots + 8 * main_fn as u32);
-
-        let ro_at = base;
-        let data_at = base + RO_CAPACITY;
-        let data_len = g.data.bytes.len() as u64 + bss as u64;
-        let code_at = up(data_at + data_len, 0x1_0000);
-        if code_at + (1 << 20) > base + WINDOW_SIZE {
-            return Err("the program's data does not fit its window".into());
-        }
-        protect(base, code_at - base, PROT_R | PROT_W)?;
-        // SAFETY: the data pages were just made writable inside our window; the blob fits (checked above).
-        unsafe {
-            let dst = data_at as *mut u8;
-            std::ptr::copy_nonoverlapping(g.data.bytes.as_ptr(), dst, g.data.bytes.len());
-        }
-        let addrs = SectAddrs {
-            text: code_at,
-            rodata: ro_at,
-            data: data_at,
-            idata: 0,
-        };
-        let rt_code = g.a.finish(addrs)?;
-        let rt_asm = std::mem::take(&mut g.a);
-        let mut jit = Jit {
-            g,
-            rt_asm,
-            ro_at,
-            data_at,
-            code_at,
-            cursor: code_at,
-            end: base + WINDOW_SIZE,
-            slots,
-            ro_written: 0,
-            entry: code_at as usize,
-        };
-        jit.install(&rt_code)?;
-        // Only what `main` can reach: the rest of the library is never called.
-        for fi in reachable(m, main_fn) {
-            jit.compile(fi)?;
-        }
-        jit.sync_ro()?;
-        Ok(jit)
-    }
-
+impl Shared {
     /// Writes `bytes` at the cursor, makes them executable and moves the cursor to the next page.
     fn install(&mut self, bytes: &[u8]) -> Result<u64, String> {
         let at = self.cursor;
@@ -168,15 +110,14 @@ impl<'m> Jit<'m> {
 
     /// Copies the constants added since the last time into memory.
     fn sync_ro(&mut self) -> Result<(), String> {
-        let ro: &Blob = &self.g.ro;
-        if ro.bytes.len() as u64 > RO_CAPACITY {
+        let n = self.ro.bytes.len();
+        if n as u64 > RO_CAPACITY {
             return Err("out of room for constants".into());
         }
-        let n = ro.bytes.len();
         // SAFETY: the constants area is inside the window and writable.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                ro.bytes[self.ro_written..].as_ptr(),
+                self.ro.bytes[self.ro_written..].as_ptr(),
                 (self.ro_at + self.ro_written as u64) as *mut u8,
                 n - self.ro_written,
             );
@@ -185,18 +126,47 @@ impl<'m> Jit<'m> {
         Ok(())
     }
 
-    /// Compiles function `fi` of the module into a chunk of its own and puts it in its table entry.
-    fn compile(&mut self, fi: usize) -> Result<u64, String> {
-        let m = self.g.m;
+    fn slot_addr(&self, slot: u32) -> *mut u64 {
+        (self.data_at + u64::from(self.slots) + 8 * u64::from(slot)) as *mut u64
+    }
+
+    fn counter_addr(&self, slot: u32) -> *const u32 {
+        (self.data_at + u64::from(self.counters) + 4 * u64::from(slot)) as *const u32
+    }
+
+    /// Compiles function `fi` of `m` into a chunk of its own and puts it in table entry `slot`.
+    /// `slot_map` gives the entry of each function of `m` (empty: its own number); `limit` is the
+    /// registers the allocator may use; `count` adds the entry counter.
+    fn compile(
+        &mut self,
+        m: &Module,
+        fi: usize,
+        slot: u32,
+        slot_map: &[u32],
+        limit: Option<usize>,
+        count: bool,
+    ) -> Result<u64, String> {
+        let mut g = Gen::new_in(m, Asm::chunk_after(&self.rt_asm, self.code_at));
+        g.a.pad_jumps = true;
+        g.rt = Some(self.rt.clone());
+        g.data_off = self.data_off.clone();
+        g.slots = Some(self.slots);
+        g.limit = limit;
+        g.slot_map = slot_map.to_vec();
+        g.counter = count.then(|| self.counters + 4 * slot);
+        g.ro = std::mem::take(&mut self.ro);
         let none = vec![None; m.funcs.len()];
-        let (mf, _) = self.g.prepare(&m.funcs[fi], &none)?;
-        self.g.a = Asm::chunk_after(&self.rt_asm, self.code_at);
-        self.g.traps = Default::default();
-        self.g.function(fi, mf);
-        self.g.stop_stubs();
-        let chunk = std::mem::take(&mut self.g.a);
+        let prepared = g.prepare(&m.funcs[fi], &none);
+        let Ok((mf, _)) = prepared else {
+            self.ro = std::mem::take(&mut g.ro);
+            return Err(prepared.err().unwrap_or_default());
+        };
+        g.function(fi, mf);
+        g.stop_stubs();
+        self.ro = std::mem::take(&mut g.ro);
+        let chunk = std::mem::take(&mut g.a);
         let start = chunk
-            .label_offset(self.g.funcs[fi])
+            .label_offset(g.funcs[fi])
             .ok_or("the function was not emitted")? as u64;
         let addrs = SectAddrs {
             text: self.cursor,
@@ -208,12 +178,273 @@ impl<'m> Jit<'m> {
         // The constants first: the code may name what this function just added.
         self.sync_ro()?;
         let at = self.install(&code)?;
+        if let Some(dir) = std::env::var_os("PELAGO_JIT_DUMP") {
+            // For disassembly: `objdump -D -b binary -m i386:x86-64 --adjust-vma=<address> <file>`.
+            let name = format!(
+                "{}/{:x}-{}.bin",
+                dir.to_string_lossy(),
+                at,
+                m.funcs[fi].name
+            );
+            let _ = std::fs::write(name, &code);
+        }
         let entry = at + start;
         // SAFETY: the slot is in the data area, 8-byte aligned; a store is atomic on x86-64.
-        unsafe {
-            let slot = (self.data_at + u64::from(self.slots) + 8 * fi as u64) as *mut u64;
-            std::ptr::write_volatile(slot, entry);
-        }
+        unsafe { std::ptr::write_volatile(self.slot_addr(slot), entry) };
         Ok(entry)
+    }
+}
+
+/// How the engine compiles.
+#[derive(Clone, Copy, Debug)]
+pub struct JitOptions {
+    /// Registers per class for tier 1 (0 keeps every value in a frame slot).
+    pub limit: usize,
+    /// Count calls and replace hot functions with optimised code.
+    pub tiered: bool,
+}
+
+/// A program in memory.
+pub struct Jit {
+    m1: Module,
+    sh: Shared,
+    /// Tier of each table entry: 0 not compiled, 1 baseline, 2 optimised.
+    tier: Vec<u8>,
+    /// The functions of `m1` the program can reach (the entries that count).
+    live: Vec<usize>,
+    /// The optimised module and the entry of each of its functions, built when the first function is hot.
+    m2: Option<(Module, Vec<u32>)>,
+    /// Entries given out so far (functions of `m1` first, then the ones only the optimised module has).
+    next_slot: u32,
+    gave_up: bool,
+    opts: JitOptions,
+    verbose: bool,
+    /// The program's entry: the runtime's start.
+    pub entry: usize,
+}
+
+impl Jit {
+    /// Maps the runtime, the data and a first compile of every function `main` can reach. Nothing runs.
+    /// `base` comes from [`super::load::reserve`].
+    pub fn start(m: &Module, base: u64, opts: JitOptions) -> Result<Jit, String> {
+        if super::uses_process(m) {
+            return Err(super::PROCESS_REFUSED.to_string());
+        }
+        let main_fn = m
+            .funcs
+            .iter()
+            .position(|f| f.name == "main")
+            .ok_or("no function `main`")?;
+        let mut g = Gen::new(m);
+        let main_label = g.funcs[main_fn];
+        let rt = super::rt::emit_for(
+            &mut g.a,
+            &mut g.ro,
+            &mut g.data,
+            main_label,
+            false,
+            Os::Linux,
+            super::Uses::ALL,
+            &used_files(m),
+        );
+        g.rt = Some(rt.clone());
+        let nslots = m.funcs.len() + SPARE_SLOTS;
+        let slots = g.data.add_zero(8 * nslots, 8);
+        let counters = g.data.add_zero(4 * nslots, 8);
+        let bss = g.place_data(true);
+        // `_start` calls `main` straight; here that call lands on a jump through the table.
+        g.a.align(16, 15);
+        g.a.bind(main_label);
+        g.a.jmp_mem_sect(Sect::Data, slots + 8 * main_fn as u32);
+
+        let ro_at = base;
+        let data_at = base + RO_CAPACITY;
+        let data_len = g.data.bytes.len() as u64 + bss as u64;
+        let code_at = up(data_at + data_len, 0x1_0000);
+        if code_at + (1 << 20) > base + WINDOW_SIZE {
+            return Err("the program's data does not fit its window".into());
+        }
+        protect(base, code_at - base, PROT_R | PROT_W)?;
+        // SAFETY: the data pages were just made writable inside our window; the blob fits (checked above).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                g.data.bytes.as_ptr(),
+                data_at as *mut u8,
+                g.data.bytes.len(),
+            );
+        }
+        let addrs = SectAddrs {
+            text: code_at,
+            rodata: ro_at,
+            data: data_at,
+            idata: 0,
+        };
+        let rt_code = g.a.finish(addrs)?;
+        let mut sh = Shared {
+            rt,
+            rt_asm: std::mem::take(&mut g.a),
+            ro: std::mem::take(&mut g.ro),
+            ro_written: 0,
+            data_off: std::mem::take(&mut g.data_off),
+            ro_at,
+            data_at,
+            code_at,
+            cursor: code_at,
+            end: base + WINDOW_SIZE,
+            slots,
+            counters,
+        };
+        sh.install(&rt_code)?;
+        let live = reachable(m, main_fn);
+        let mut tier = vec![0u8; nslots];
+        for &fi in &live {
+            sh.compile(m, fi, fi as u32, &[], Some(opts.limit), opts.tiered)?;
+            tier[fi] = 1;
+        }
+        sh.sync_ro()?;
+        Ok(Jit {
+            m1: m.clone(),
+            entry: code_at as usize,
+            sh,
+            tier,
+            live,
+            m2: None,
+            next_slot: m.funcs.len() as u32,
+            gave_up: false,
+            opts,
+            verbose: std::env::var_os("PELAGO_TIER_VERBOSE").is_some(),
+        })
+    }
+
+    /// Hands the engine to a thread of its own that watches the counters and compiles what is hot. The
+    /// program runs meanwhile; the thread ends with the process.
+    pub fn watch(self) {
+        if !self.opts.tiered {
+            return;
+        }
+        let hot = std::env::var("PELAGO_TIER2_AFTER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(HOT_CALLS);
+        let mut jit = self;
+        let _ = std::thread::Builder::new()
+            .name("pelago-tier2".into())
+            .stack_size(256 << 20)
+            .spawn(move || {
+                while !jit.gave_up {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    jit.poll(hot);
+                }
+            });
+    }
+
+    /// Looks at the counters once and compiles the functions that passed `hot` calls.
+    fn poll(&mut self, hot: u32) {
+        let live = self.live.clone();
+        for fi in live {
+            if self.tier[fi] != 1 {
+                continue;
+            }
+            // SAFETY: the counter is a 4-byte word in the data area; the program only adds to it.
+            let calls = unsafe { std::ptr::read_volatile(self.sh.counter_addr(fi as u32)) };
+            if calls >= hot && self.allowed(&self.m1.funcs[fi].name) {
+                if let Err(e) = self.promote(fi) {
+                    if self.verbose {
+                        eprintln!("[tier] {}: stays at tier 1: {e}", self.m1.funcs[fi].name);
+                    }
+                    self.tier[fi] = 3; // given up
+                }
+            }
+        }
+    }
+
+    /// `PELAGO_TIER2_ONLY=a,b` limits tier 2 to those functions (for finding a bad one).
+    fn allowed(&self, name: &str) -> bool {
+        match std::env::var("PELAGO_TIER2_ONLY") {
+            Ok(list) => list.split(',').any(|n| n == name),
+            Err(_) => true,
+        }
+    }
+
+    /// The optimised module, and the table entry of each of its functions.
+    fn optimised(&mut self) -> Result<(), String> {
+        if self.m2.is_some() {
+            return Ok(());
+        }
+        let mut m2 = self.m1.clone();
+        crate::ir::opt::optimize(&mut m2, crate::ir::opt::Options::default());
+        crate::ir::opt::prune(&mut m2, &["main"]);
+        // The code of both tiers shares the static data: it must be the same data.
+        if m2.data != self.m1.data {
+            self.gave_up = true;
+            return Err("the optimiser changed the static data".into());
+        }
+        let mut by_name: HashMap<&str, u32> = HashMap::new();
+        for (i, f) in self.m1.funcs.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_insert(i as u32);
+        }
+        let mut map = Vec::with_capacity(m2.funcs.len());
+        let mut seen = std::collections::HashSet::new();
+        for f in &m2.funcs {
+            if !seen.insert(f.name.as_str()) {
+                self.gave_up = true;
+                return Err("two functions have the same name".into());
+            }
+            let slot = match by_name.get(f.name.as_str()) {
+                Some(s) => *s,
+                None => {
+                    let s = self.next_slot;
+                    if s as usize >= self.tier.len() {
+                        self.gave_up = true;
+                        return Err("no room in the function table".into());
+                    }
+                    self.next_slot += 1;
+                    s
+                }
+            };
+            map.push(slot);
+        }
+        self.m2 = Some((m2, map));
+        Ok(())
+    }
+
+    /// Compiles function `fi` of the first module again from the optimised one.
+    fn promote(&mut self, fi: usize) -> Result<(), String> {
+        self.optimised()?;
+        let (m2, map) = self.m2.take().ok_or("no optimised module")?;
+        let result = self.promote_in(&m2, &map, fi);
+        self.m2 = Some((m2, map));
+        result
+    }
+
+    fn promote_in(&mut self, m2: &Module, map: &[u32], fi: usize) -> Result<(), String> {
+        let name = &self.m1.funcs[fi].name;
+        // Inlined everywhere: no call reaches it any more, so nothing is left to replace.
+        let Some(j) = m2.funcs.iter().position(|f| &f.name == name) else {
+            self.tier[fi] = 2;
+            return Ok(());
+        };
+        let t = std::time::Instant::now();
+        // The functions only the optimised module has get code before anything can call them.
+        for (k, f) in m2.funcs.iter().enumerate() {
+            let s = map[k] as usize;
+            if s >= self.m1.funcs.len() && self.tier[s] == 0 {
+                self.sh.compile(m2, k, s as u32, map, None, false)?;
+                self.tier[s] = 2;
+                if self.verbose {
+                    eprintln!("[tier] new function {} -> tier 2", f.name);
+                }
+            }
+        }
+        self.sh.compile(m2, j, fi as u32, map, None, false)?;
+        self.tier[fi] = 2;
+        if self.verbose {
+            eprintln!(
+                "[tier] {} -> tier 2 ({} us)",
+                self.m1.funcs[fi].name,
+                t.elapsed().as_micros()
+            );
+        }
+        Ok(())
     }
 }
