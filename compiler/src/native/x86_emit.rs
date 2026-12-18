@@ -32,6 +32,9 @@ pub struct Env<'a> {
     /// The shared stop routines, by `SYM_*` number.
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
+    /// Where the table of function addresses sits in `.data`, when calls go through it (the tiered
+    /// runtime: a function is replaced by changing its entry), else calls go straight to the function.
+    pub slots: Option<u32>,
 }
 
 fn gpr(p: PReg) -> x86::Reg {
@@ -622,8 +625,16 @@ impl Em<'_, '_> {
                 let Operand::Sym(n) = ops[0] else {
                     panic!("a call without a function")
                 };
-                let l = self.env.funcs[(n - SYM_FUNC) as usize];
-                self.env.a.call(l);
+                match self.env.slots {
+                    Some(base) => self
+                        .env
+                        .a
+                        .call_mem_sect(Sect::Data, base + 8 * (n - SYM_FUNC)),
+                    None => {
+                        let l = self.env.funcs[(n - SYM_FUNC) as usize];
+                        self.env.a.call(l);
+                    }
+                }
             }
             op::CALLR => self.env.a.call_reg(gpr(phys(&ops[0]))),
             op::CALLRT => {
@@ -687,8 +698,18 @@ impl Em<'_, '_> {
                 let Operand::Sym(n) = ops[1] else {
                     panic!("funcaddr without a function")
                 };
-                let l = self.env.funcs[(n - SYM_FUNC) as usize];
-                self.env.a.lea_label(gpr(phys(&ops[0])), l);
+                match self.env.slots {
+                    // The code the entry holds now; older code stays valid, so the pointer does too.
+                    Some(base) => self.env.a.load_sect(
+                        gpr(phys(&ops[0])),
+                        Sect::Data,
+                        base + 8 * (n - SYM_FUNC),
+                    ),
+                    None => {
+                        let l = self.env.funcs[(n - SYM_FUNC) as usize];
+                        self.env.a.lea_label(gpr(phys(&ops[0])), l);
+                    }
+                }
             }
             op::CMPSTOP => {
                 self.cmp(&ops[1], &ops[2]);

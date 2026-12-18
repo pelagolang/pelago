@@ -83,6 +83,9 @@ pub fn segments(image: &[u8]) -> Result<(u64, Vec<Segment>), String> {
     Ok((entry, out))
 }
 
+/// The size of the address space a program is given (see [`reserve`]).
+pub const WINDOW_SIZE: u64 = WINDOW as u64;
+
 /// Address space asked from the kernel for a program: its code, constants and data must fit.
 const WINDOW: usize = 256 << 20;
 
@@ -106,6 +109,15 @@ pub fn reserve() -> Result<u64, String> {
         }
         Ok((p as u64).div_ceil(0x1_0000) * 0x1_0000)
     }
+}
+
+/// Changes the protection of pages inside a window ([`reserve`]); `prot` is `PROT_*` (1 read, 2 write, 4 execute).
+pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), String> {
+    // SAFETY: the caller names pages of a window it owns.
+    if unsafe { mprotect(addr as *mut c_void, len as usize, prot) } != 0 {
+        return Err("cannot change the protection of the program's memory".into());
+    }
+    Ok(())
 }
 
 /// Gives back what [`reserve`] took, when the program cannot run after all.

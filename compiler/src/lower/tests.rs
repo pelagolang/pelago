@@ -512,12 +512,42 @@ fn output_of(src: &str) -> String {
     assert_eq!(p.leaked, 0, "the optimiser caused a leak in {src}");
     native_must_agree(&l.module, "plain", src, &o.output);
     native_must_agree(&m, "optimised", src, &o.output);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    tier1_must_agree(&l.module, src, &o.output);
     o.output
 }
 
 /// The native configurations every program runs in: with all the registers, and with only the first
 /// one, two or four of each kind.
 const REG_SETS: [usize; 4] = [usize::MAX, 1, 2, 4];
+
+/// The tiered runtime's baseline tier (functions compiled one by one into memory the process owns, every
+/// value in a frame slot) prints the same and ends the same way as the native build.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
+    use crate::native::{jit::Jit, load, outcome};
+    if crate::native::uses_process(m) {
+        return;
+    }
+    let base = load::reserve().unwrap();
+    let jit = match Jit::start(m, base, 0) {
+        Ok(j) => j,
+        Err(e) => panic!("the tier 1 build failed: {e}\n{src}"),
+    };
+    let limits = outcome::Limits {
+        wall_ms: Some(60_000),
+        ..outcome::Limits::default()
+    };
+    let o = outcome::run_entry(jit.entry, &limits).unwrap();
+    load::release(base);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        want,
+        "tier 1 printed something else for {src}\nstderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status, outcome::Status::Exited(0), "{src}");
+}
 
 /// The third column of the differential test: the native build prints the same, leaks nothing and
 /// exits with status 0. It runs on Linux x86-64 for Linux, and for Windows through Wine (or directly
