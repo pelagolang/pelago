@@ -772,6 +772,7 @@ impl<'p> Checker<'p> {
         match d.kind {
             DefKind::Fn => {
                 self.check_meta_call(e, def);
+                self.check_unsafe_call(e.span, def);
                 let Some(sig) = self.fn_sig(def) else {
                     for a in args {
                         self.check_expr(&a.value, Exp::Any);
@@ -1152,6 +1153,7 @@ impl<'p> Checker<'p> {
             self.err(name.span, msg);
             return self.tt.unknown;
         };
+        self.check_unsafe_call(e.span, m.def);
         self.note_member(name.span, m.def);
         if !m.sig.has_self {
             let s = self.show(recv);
