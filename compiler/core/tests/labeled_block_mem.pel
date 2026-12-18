@@ -1,0 +1,27 @@
+fn describe(n: int) -> string {
+    const s: string = pick: {
+        if n > 100 {
+            break pick "big"
+        }
+        if n > 10 {
+            break pick "medium"
+        }
+        "small"
+    }
+    return s
+}
+
+obj point { x: int, y: int }
+
+fn main() {
+    print(describe(500))
+    print(describe(50))
+    print(describe(5))
+    const p: point = found: {
+        if describe(1) == "small" {
+            break found point { x: 1, y: 2 }
+        }
+        point { x: 0, y: 0 }
+    }
+    print(p.x, p.y)
+}
