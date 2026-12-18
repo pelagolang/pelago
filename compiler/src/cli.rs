@@ -288,7 +288,8 @@ fn native_build(
         && !build
         && out_name.is_none()
         && !flags.contains(&"--spawn")
-        && !crate::native::uses_process(module);
+        && !crate::native::uses_process(module)
+        && !crate::native::uses_foreign(module);
     #[cfg(target_os = "linux")]
     if in_process {
         opts.base = crate::native::load::reserve().ok();

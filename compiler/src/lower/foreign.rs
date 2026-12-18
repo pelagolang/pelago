@@ -25,6 +25,35 @@ impl<'a> Lowerer<'a> {
         Some(t.trim_matches('"').to_string())
     }
 
+    /// The type a value has while C holds it.
+    fn wire(t: IrTy) -> IrTy {
+        match t {
+            IrTy::Bool => IrTy::I32,
+            IrTy::Int(b) if b < 32 => IrTy::I32,
+            t => t,
+        }
+    }
+
+    /// Widens a narrow integer or a `bool` to 32 bits, keeping its sign when it has one.
+    fn widen(&mut self, v: Value, signed: bool, span: Span) -> Option<Value> {
+        match self.vty(v) {
+            IrTy::Bool => {
+                let one = self.emit(Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32), span)?;
+                let zero = self.emit(Op::Const(IrTy::I32, Const::Int(0)), Some(IrTy::I32), span)?;
+                self.emit(Op::Select(v, one, zero), Some(IrTy::I32), span)
+            }
+            IrTy::Int(b) if b < 32 => {
+                let k = if signed {
+                    CastKind::SExt
+                } else {
+                    CastKind::ZExt
+                };
+                self.emit(Op::Cast(k, v, IrTy::I32), Some(IrTy::I32), span)
+            }
+            _ => Some(v),
+        }
+    }
+
     pub(crate) fn foreign_call(&mut self, e: &'a Expr, def: DefId, args: &'a [Arg]) -> Res {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");
@@ -43,19 +72,22 @@ impl<'a> Lowerer<'a> {
         let mut params = Vec::new();
         for p in &info.params[..fixed] {
             match self.scalar_of(p.ty) {
-                Some(t) => params.push(t),
+                Some(t) => params.push(Self::wire(t)),
                 None => {
                     return self.unsupported(e.span, "a foreign parameter that is not a scalar")
                 }
             }
         }
-        let ret = match self.kind(info.ret) {
+        let own_ret = match self.kind(info.ret) {
             TyKind::Void | TyKind::Never => IrTy::Void,
             _ => match self.scalar_of(info.ret) {
                 Some(t) => t,
                 None => return self.unsupported(e.span, "a foreign result that is not a scalar"),
             },
         };
+        // Numbers narrower than 32 bits cross the boundary as 32-bit values (C promotes them), so the
+        // backends only meet 32- and 64-bit integers, floats and addresses.
+        let ret = Self::wire(own_ret);
         let mut vals = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if i >= fixed {
@@ -72,6 +104,23 @@ impl<'a> Lowerer<'a> {
                 }
             }
             let Some(v) = self.scalar(&a.value) else {
+                return Res::Never;
+            };
+            let signed = self.ty_of(&a.value).is_some_and(|t| self.is_signed(t));
+            let promoted = if i < fixed {
+                self.widen(v, signed, e.span)
+            } else {
+                // A C variadic's extra arguments get the default promotions: `float` becomes `double`.
+                match self.vty(v) {
+                    IrTy::F32 => self.emit(
+                        Op::Cast(CastKind::FloatResize, v, IrTy::F64),
+                        Some(IrTy::F64),
+                        e.span,
+                    ),
+                    _ => self.widen(v, signed, e.span),
+                }
+            };
+            let Some(v) = promoted else {
                 return Res::Never;
             };
             vals.push(v);
@@ -95,6 +144,29 @@ impl<'a> Lowerer<'a> {
             self.terminate(Term::Unreachable);
             return Res::Never;
         }
+        // A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
+        let result = match (result, own_ret) {
+            (Some(v), IrTy::Bool) => {
+                let low = self.emit(
+                    Op::Cast(CastKind::Trunc, v, IrTy::I8),
+                    Some(IrTy::I8),
+                    e.span,
+                );
+                let zero = self.emit(Op::Const(IrTy::I8, Const::Int(0)), Some(IrTy::I8), e.span);
+                match (low, zero) {
+                    (Some(l), Some(z)) => {
+                        self.emit(Op::Cmp(CmpOp::Ne, l, z), Some(IrTy::Bool), e.span)
+                    }
+                    _ => None,
+                }
+            }
+            (Some(v), IrTy::Int(b)) if b < 32 => self.emit(
+                Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
+                Some(IrTy::Int(b)),
+                e.span,
+            ),
+            (r, _) => r,
+        };
         match result {
             Some(v) => Res::Val(v),
             None if ret == IrTy::Void => Res::Unit,

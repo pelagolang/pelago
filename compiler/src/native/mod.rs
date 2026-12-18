@@ -84,6 +84,9 @@ pub struct Uses {
     pub threads: bool,
     /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
     pub state: bool,
+    /// The program loaded the C library: the number of the loader-table word that holds its `exit`, which the
+    /// program's exit goes through so that the library flushes what it buffered (`printf`) and runs its `atexit`s.
+    pub c_exit: Option<u32>,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -100,6 +103,46 @@ pub fn uses_foreign(m: &crate::ir::Module) -> bool {
         .iter()
         .flat_map(|f| &f.insts)
         .any(|i| matches!(&i.op, Op::CallForeign(..)))
+}
+
+/// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
+/// library): a bare name gets the system's usual spelling, a name with a `.` or `/` is used as written.
+pub fn library_file(lib: Option<&str>, os: Os) -> String {
+    let named = |n: &str| n.contains('.') || n.contains('/');
+    match (os, lib) {
+        (_, Some(n)) if named(n) => n.to_string(),
+        (Os::Linux, None | Some("c")) => "libc.so.6".to_string(),
+        (Os::Linux, Some("m")) => "libm.so.6".to_string(),
+        (Os::Linux, Some("dl")) => "libdl.so.2".to_string(),
+        (Os::Linux, Some("pthread")) => "libpthread.so.0".to_string(),
+        (Os::Linux, Some(n)) => format!("lib{n}.so"),
+        (Os::MacOs, None | Some("c" | "m" | "dl" | "pthread" | "System")) => {
+            "/usr/lib/libSystem.B.dylib".to_string()
+        }
+        (Os::MacOs, Some(n)) => format!("/usr/lib/lib{n}.dylib"),
+        (Os::Windows, None | Some("c" | "m")) => "ucrt.dll".to_string(),
+        (Os::Windows, Some(n)) => format!("{n}.dll"),
+    }
+}
+
+/// The loader's side of a program's foreign functions: the libraries (each once, in order of first use) and
+/// one symbol per entry of the module's foreign table.
+pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
+    let mut libs: Vec<String> = Vec::new();
+    for g in &m.foreign {
+        let f = library_file(g.lib.as_deref(), os);
+        if !libs.contains(&f) {
+            libs.push(f);
+        }
+    }
+    let mut syms: Vec<String> = m.foreign.iter().map(|g| g.symbol.clone()).collect();
+    // One more word after the program's own: the C library's `exit` (see `Uses::c_exit`).
+    let c = library_file(None, os);
+    if !libs.contains(&c) {
+        libs.push(c);
+    }
+    syms.push("exit".to_string());
+    elf::Dynamic { libs, syms }
 }
 
 /// Whether the module uses `OsKind::Write`, `Read`, `Exit` or `Argv`.
@@ -125,12 +168,16 @@ impl Uses {
         os: true,
         threads: true,
         state: true,
+        c_exit: None,
     };
 
     /// The routines the module's instructions can call (a little too many is fine, too few is not).
     pub fn of(m: &crate::ir::Module) -> Uses {
         use crate::ir::{BinOp, Op};
         let mut u = Uses::default();
+        if uses_foreign(m) {
+            u.c_exit = Some(m.foreign.len() as u32);
+        }
         for f in &m.funcs {
             // Only the instructions a block still holds: the optimiser leaves the ones it removed in
             // `insts`, and counting them linked a `free` routine into a program that never frees.

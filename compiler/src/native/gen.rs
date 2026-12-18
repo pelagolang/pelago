@@ -86,7 +86,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, super::Os::Linux | super::Os::Windows) && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }
-    if super::uses_foreign(m) {
+    if opts.target != Os::Linux && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
     let main_fn = m
@@ -136,6 +136,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
     match opts.target {
+        Os::Linux if super::uses_foreign(m) => elf::write_dyn(
+            &g.a,
+            opts.base.unwrap_or(elf::BASE),
+            &g.ro,
+            &g.data,
+            bss,
+            opts.symbols.then_some(&syms[..]),
+            &super::dynamic_imports(m, Os::Linux),
+        ),
         Os::Linux => elf::write(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -254,7 +263,7 @@ impl<'m> Gen<'m> {
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
     ) -> Result<(super::mir::MFunc, super::mir::RegSet), String> {
-        let Some(mut mf) = super::x86_select::select(f) else {
+        let Some(mut mf) = super::x86_select::select(f, &self.m.foreign) else {
             return Err(format!(
                 "`{}` uses a value the x86-64 selector does not handle",
                 f.name

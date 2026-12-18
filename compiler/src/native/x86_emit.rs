@@ -626,6 +626,10 @@ impl Em<'_, '_> {
                 self.env.a.call(l);
             }
             op::CALLR => self.env.a.call_reg(gpr(phys(&ops[0]))),
+            op::CALLGOT => {
+                let slot = 8 * imm(&ops[0]) as u32;
+                self.env.a.call_mem_sect(Sect::Idata, slot);
+            }
             op::CALLRT => {
                 let rt = self.env.rt;
                 let l = match imm(&ops[0]) {

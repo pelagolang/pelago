@@ -126,6 +126,8 @@ struct Sel<'m> {
     cur_loc: u32,
     out_area: Option<FrameId>,
     out_size: u32,
+    /// The module's foreign functions (a call needs to know whether one is a C variadic).
+    foreign: &'m [crate::ir::ForeignFn],
     /// Comparisons whose only readers are selects in their own block: each select compares again.
     deferred: HashMap<Value, (CmpOp, Value, Value)>,
     fills: Vec<crate::ir::opt::FillLoop>,
@@ -159,13 +161,12 @@ fn supported(f: &Func) -> bool {
             Op::CallPtr(tys, ret, _, args) => {
                 !vec(*ret) && !tys.iter().any(|t| vec(*t)) && !args.iter().any(|a| vec(f.ty(*a)))
             }
-            Op::CallForeign(..) => false,
             _ => true,
         })
 }
 
 /// Makes the MIR of function `fi`, or `None` when this selector cannot (yet).
-pub fn select(f: &Func) -> Option<MFunc> {
+pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn]) -> Option<MFunc> {
     if !supported(f) {
         return None;
     }
@@ -191,6 +192,7 @@ pub fn select(f: &Func) -> Option<MFunc> {
         cur_loc: 0,
         out_area: None,
         out_size: 0,
+        foreign,
         deferred: HashMap::new(),
         fills,
         filled,
@@ -959,6 +961,9 @@ impl<'m> Sel<'m> {
             Op::CallPtr(_, _, fp, args) => {
                 self.call(args, Some(*fp), None, res);
             }
+            Op::CallForeign(id, args) => {
+                self.call_foreign(*id, args, res);
+            }
             Op::Slot(sz, _) => {
                 let fid = self.slot_frame[&id];
                 if *sz > 0
@@ -1067,7 +1072,6 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::RDI, a), (RSI, b)], res);
             }
-            Op::CallForeign(..) => unreachable!("`supported` refuses foreign calls"),
             Op::Os(k, a, b, c) => {
                 let ops = [self.src(*a), self.src(*b), self.src(*c)];
                 let regs = [x::RDI, RSI, RDX];
@@ -1254,6 +1258,91 @@ impl<'m> Sel<'m> {
         if let Some(r) = res {
             let d = self.reg_of(r);
             self.emit(MInst::copy(d, Operand::use_(Reg::Phys(RAX))));
+        }
+    }
+
+    /// A call of a foreign function through its slot in the loader's table (the C convention is the one
+    /// the compiler's own calls use on this target, so the arguments go exactly as for any call).
+    fn call_foreign(&mut self, id: u32, args: &[Value], res: Option<Value>) {
+        let variadic = self.foreign[id as usize].variadic;
+        let fixed = self.foreign[id as usize].params.len();
+        let tys: Vec<IrTy> = args.iter().map(|a| self.f.ty(*a)).collect();
+        let mut regs = Vec::new();
+        let mut copies = Vec::new();
+        let mut stack = 0u32;
+        for (n, (a, loc)) in args.iter().zip(classify(&tys)).enumerate() {
+            match loc {
+                ArgLoc::Int(i) => {
+                    let p = INT_ARGS[i];
+                    regs.push(p);
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(p), s));
+                }
+                ArgLoc::Float(i) => {
+                    let p = x::xmm(i as u8);
+                    regs.push(p);
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(p), s));
+                }
+                ArgLoc::Stack(k) => {
+                    let out = match self.out_area {
+                        Some(o) => o,
+                        None => {
+                            let o = self.mf.new_frame(0, 8, FrameKind::Outgoing);
+                            self.out_area = Some(o);
+                            o
+                        }
+                    };
+                    let m = Operand::Mem {
+                        base: MemBase::Frame(out),
+                        index: None,
+                        disp: 8 * k as i32,
+                    };
+                    if tys[n].is_float() {
+                        let r = self.vr(*a);
+                        self.emit(MInst::new(
+                            op::FST,
+                            vec![
+                                m,
+                                Operand::use_(r),
+                                Operand::Imm(i64::from(tys[n] == IrTy::F64)),
+                            ],
+                        ));
+                    } else {
+                        let s = match self.imm32(*a, false) {
+                            Some(n) => Operand::Imm(n as i64),
+                            None => Operand::use_(self.vr(*a)),
+                        };
+                        self.emit(MInst::new(op::STORE, vec![m, s, Operand::Imm(8)]));
+                    }
+                    stack = stack.max(k as u32 + 1);
+                }
+            }
+        }
+        self.out_size = self.out_size.max(8 * stack);
+        if variadic {
+            // `al` is an upper bound of the vector registers the arguments use.
+            let floats = regs.iter().filter(|p| p.0 >= 16).count();
+            copies.push((Reg::Phys(RAX), Operand::Imm(floats as i64)));
+            regs.push(RAX);
+        }
+        let _ = fixed;
+        self.copies(copies);
+        let mut ops = vec![Operand::Imm(i64::from(id))];
+        ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
+        self.emit(MInst::new(op::CALLGOT, ops).call(call_clobbers()));
+        if let Some(r) = res {
+            let d = self.reg_of(r);
+            let from = if self.f.ty(r).is_float() {
+                x::xmm(0)
+            } else {
+                RAX
+            };
+            self.emit(MInst::copy(d, Operand::use_(Reg::Phys(from))));
+            // C leaves the upper bits of a narrow result undefined: keep the 32-bit value zero-extended.
+            if self.f.ty(r) == IrTy::I32 {
+                self.mask(d, 32);
+            }
         }
     }
 

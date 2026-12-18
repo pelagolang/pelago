@@ -186,7 +186,9 @@ pub mod op {
     pub const FUN: u16 = B + 62;
     /// The raw bits of a float in an integer register: `[d Def, s Use, Imm double]`.
     pub const FBITS: u16 = B + 63;
-    pub const COUNT: u16 = B + 64;
+    /// A call through the loader's table: `[Imm foreign function, ...]`, the argument registers as uses (`rax` too for a variadic).
+    pub const CALLGOT: u16 = B + 64;
+    pub const COUNT: u16 = B + 65;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

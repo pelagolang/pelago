@@ -723,6 +723,11 @@ pub fn emit_for(
         a.call(flush);
         a.pop(RDI);
     }
+    if let (Some(slot), false) = (uses.c_exit, win) {
+        // The C library's `exit` flushes its streams; it needs an aligned stack.
+        a.alu_ri(Alu::And, RSP, -16, 8);
+        a.call_mem_sect(Sect::Idata, 8 * slot);
+    }
     if win {
         a.mov_rr(RCX, RDI, 4);
         win_call(a, IMP_EXIT_PROCESS, |_| {});
