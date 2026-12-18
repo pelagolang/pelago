@@ -144,12 +144,12 @@ jobs:
           Write-Host $out
           if (-not $out.StartsWith("pelago ${{ inputs.version }}")) { throw "wrong version" }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -notcontains $dir) { throw "the install folder is not on the user PATH" }
+          if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir })) { throw "the install folder is not on the user PATH" }
           $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec uninstall failed: $($p.ExitCode)" }
           if (Test-Path (Join-Path $dir 'pelago.exe')) { throw "pelago.exe is still installed" }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -contains $dir) { throw "the install folder is still on the user PATH" }
+          if (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir }) { throw "the install folder is still on the user PATH" }
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
