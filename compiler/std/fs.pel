@@ -102,7 +102,7 @@ fn tempBeside(target: str) -> string {
 
 fn writeTemp(temp: str, text: str) -> void ! io_error {
     var f = create(temp)?
-    f.write!(text)
+    f.writeText!(text)
 }
 
 //~ Writes the text as the whole content of the file so that no reader ever sees half of it: the text goes to a
