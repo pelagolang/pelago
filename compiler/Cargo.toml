@@ -2,6 +2,7 @@
 name = "pelago"
 description = "Pelago: stage 0 compiler (written in Rust) and tool."
 version = "0.0.1"
+default-run = "pelago"
 edition.workspace = true
 license.workspace = true
 
