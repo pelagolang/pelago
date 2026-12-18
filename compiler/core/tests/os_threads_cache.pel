@@ -62,6 +62,9 @@ fn main() {
         rtFree(p)
         i += 1
     }
+    rtFree(table)
+    rtFree(s1)
+    rtFree(s2)
     print(rtAtomicAdd(rtDataWord(0), 0))
     print(dirty)
 }
