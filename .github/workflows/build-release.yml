@@ -74,7 +74,7 @@ jobs:
           case "${{ matrix.target }}" in *windows) cc="$cc.exe" ;; esac
           out="$("$cc" --version)"
           echo "$out"
-          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong pelagoc version"; exit 1 ;; esac
+          case "$out" in "pelagoc ${{ inputs.version }}"*) ;; *) echo "wrong pelagoc version"; exit 1 ;; esac
       - name: Package
         shell: bash
         run: |
