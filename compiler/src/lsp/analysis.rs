@@ -978,6 +978,928 @@ impl Analysis {
     }
 }
 
+// ---- Navigation and structure ----------------------------------------------------------------------
+
+/// A symbol found by name anywhere in the package.
+pub struct FoundSymbol {
+    pub module: ModuleId,
+    pub name: String,
+    pub kind: u32,
+    pub span: Span,
+    /// The enclosing declaration, when there is one.
+    pub container: Option<String>,
+}
+
+/// The LSP `SymbolKind` number of a definition.
+fn symbol_kind(kind: DefKind, has_parent: bool) -> u32 {
+    match kind {
+        DefKind::Module => 2,
+        DefKind::Fn if has_parent => 6,
+        DefKind::Fn => 12,
+        DefKind::Const => 14,
+        DefKind::Var => 13,
+        DefKind::Struct => 23,
+        DefKind::Obj => 5,
+        DefKind::Enum => 10,
+        DefKind::Interface => 11,
+        DefKind::Variant => 22,
+        DefKind::Field => 8,
+        _ => 26,
+    }
+}
+
+/// Does `query` occur in `name` as a subsequence, ignoring case? An empty query matches all.
+fn fuzzy(name: &str, query: &str) -> bool {
+    let mut q = query.chars().flat_map(char::to_lowercase);
+    let mut next = q.next();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if Some(c) == next {
+            next = q.next();
+        }
+    }
+    next.is_none()
+}
+
+impl Analysis {
+    /// Every occurrence of the name at `off` inside module `m`; `true` marks the declaration.
+    pub fn highlights(&self, m: ModuleId, off: usize) -> Vec<(Span, bool)> {
+        let Some(id) = self.ident_at(m, off) else {
+            return Vec::new();
+        };
+        let Some(def) = self.def_of_name(m, id.start) else {
+            return Vec::new();
+        };
+        let decl = self.resolved.def(def);
+        let mut out: Vec<(Span, bool)> = self
+            .references(m, off, false)
+            .into_iter()
+            .filter(|(f, _)| *f == m)
+            .map(|(_, s)| (s, false))
+            .collect();
+        if decl.file == Some(m) {
+            out.push((decl.span, true));
+        }
+        out.sort_by_key(|(s, _)| s.start);
+        out.dedup();
+        out
+    }
+
+    /// The declarations of the package whose name matches `query` (a case-insensitive
+    /// subsequence), at most `limit`, exact and prefix matches first. Library modules are left out.
+    pub fn workspace_symbols(&self, query: &str, limit: usize) -> Vec<FoundSymbol> {
+        let mut out: Vec<(u8, FoundSymbol)> = Vec::new();
+        for d in self.resolved.defs.iter() {
+            let Some(file) = d.file else { continue };
+            if !self.modules.iter().any(|(_, x)| *x == file)
+                || (d.span.start == 0 && d.span.end == 0)
+            {
+                continue;
+            }
+            // Locals have no parent; the outline keeps declarations of the file and their members.
+            let top = matches!(
+                d.kind,
+                DefKind::Fn
+                    | DefKind::Const
+                    | DefKind::Var
+                    | DefKind::Struct
+                    | DefKind::Obj
+                    | DefKind::Enum
+                    | DefKind::Interface
+                    | DefKind::TypeAlias
+                    | DefKind::Variant
+                    | DefKind::Field
+            );
+            if !top || !fuzzy(&d.name, query) {
+                continue;
+            }
+            let (l, q) = (d.name.to_lowercase(), query.to_lowercase());
+            let rank = if l == q {
+                0
+            } else if l.starts_with(&q) {
+                1
+            } else {
+                2
+            };
+            out.push((
+                rank,
+                FoundSymbol {
+                    module: file,
+                    name: d.name.clone(),
+                    kind: symbol_kind(d.kind, d.parent.is_some()),
+                    span: d.span,
+                    container: d.parent.map(|p| self.resolved.def(p).name.clone()),
+                },
+            ));
+        }
+        out.sort_by(|a, b| (a.0, &a.1.name, a.1.span.start).cmp(&(b.0, &b.1.name, b.1.span.start)));
+        out.into_iter().take(limit).map(|(_, s)| s).collect()
+    }
+
+    /// The matching bracket pairs of a module as (open, close) token spans, outermost first.
+    fn bracket_pairs(&self, m: ModuleId) -> Vec<(Span, Span)> {
+        let lex = tokenize(self.text(m));
+        let mut stack: Vec<(Punct, Span)> = Vec::new();
+        let mut out = Vec::new();
+        for t in &lex.tokens {
+            match t.kind {
+                TokenKind::Punct(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) => {
+                    stack.push((p, t.span))
+                }
+                TokenKind::Punct(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
+                    let want = match p {
+                        Punct::RParen => Punct::LParen,
+                        Punct::RBracket => Punct::LBracket,
+                        _ => Punct::LBrace,
+                    };
+                    if let Some(i) = stack.iter().rposition(|(o, _)| *o == want) {
+                        let (_, open) = stack[i];
+                        stack.truncate(i);
+                        out.push((open, t.span));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.sort_by_key(|(o, c)| (o.start, std::cmp::Reverse(c.end)));
+        out
+    }
+
+    /// The ranges an editor can fold, as (first line, last line, is a comment): a bracket pair
+    /// that spans lines folds from the line of the opener to the line before the closer, and a run
+    /// of comment lines (or a block comment) folds as a whole.
+    pub fn folding_ranges(&self, m: ModuleId) -> Vec<(u32, u32, bool)> {
+        let src = self.text(m);
+        let map = LineMap::new(src);
+        let mut out: Vec<(u32, u32, bool)> = Vec::new();
+        for (open, close) in self.bracket_pairs(m) {
+            let (l1, _) = map.position(open.start as usize);
+            let (l2, _) = map.position(close.start as usize);
+            if l2 > l1 + 1 {
+                out.push((l1, l2 - 1, false));
+            }
+        }
+        // Comments: consecutive line comments of one kind form a run.
+        let lex = tokenize(src);
+        let mut run: Option<(u32, u32, TokenKind)> = None;
+        let flush = |run: &mut Option<(u32, u32, TokenKind)>, out: &mut Vec<(u32, u32, bool)>| {
+            if let Some((a, b, _)) = run.take() {
+                if b > a {
+                    out.push((a, b, true));
+                }
+            }
+        };
+        for t in &lex.tokens {
+            let (l1, _) = map.position(t.span.start as usize);
+            let (l2, _) = map.position(t.span.end.saturating_sub(1).max(t.span.start) as usize);
+            match t.kind {
+                TokenKind::LineComment | TokenKind::DocLineComment => match &mut run {
+                    Some((_, b, k)) if *k == t.kind && l1 == *b + 1 => *b = l1,
+                    _ => {
+                        flush(&mut run, &mut out);
+                        run = Some((l1, l1, t.kind));
+                    }
+                },
+                TokenKind::BlockComment | TokenKind::DocBlockComment => {
+                    flush(&mut run, &mut out);
+                    if l2 > l1 {
+                        out.push((l1, l2, true));
+                    }
+                }
+                k if k.is_trivia() => {}
+                _ => flush(&mut run, &mut out),
+            }
+        }
+        flush(&mut run, &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The nested ranges around `off`, innermost first: the word, the inside of each bracket pair
+    /// that holds it, the pair with its brackets, and at last the whole file.
+    pub fn selection_chain(&self, m: ModuleId, off: usize) -> Vec<Span> {
+        let src = self.text(m);
+        let mut chain: Vec<Span> = Vec::new();
+        let lex = tokenize(src);
+        if let Some(t) = lex.tokens.iter().find(|t| {
+            !t.kind.is_trivia() && (t.span.start as usize) <= off && off < t.span.end as usize
+        }) {
+            chain.push(t.span);
+        }
+        let mut pairs: Vec<(Span, Span)> = self
+            .bracket_pairs(m)
+            .into_iter()
+            .filter(|(o, c)| (o.start as usize) <= off && off <= c.end as usize)
+            .collect();
+        // Innermost first: the latest opener.
+        pairs.sort_by_key(|(o, _)| std::cmp::Reverse(o.start));
+        for (o, c) in pairs {
+            chain.push(Span::new(o.end, c.start));
+            chain.push(Span::new(o.start, c.end));
+        }
+        chain.push(Span::new(0, src.len() as u32));
+        // Each range must contain the one before it, and be larger.
+        let mut out: Vec<Span> = Vec::new();
+        for s in chain {
+            match out.last() {
+                Some(l)
+                    if !(s.start <= l.start
+                        && l.end <= s.end
+                        && (s.start, s.end) != (l.start, l.end)) => {}
+                _ => out.push(s),
+            }
+        }
+        out
+    }
+}
+
+// ---- Types, implementations and hints ---------------------------------------------------------------
+
+/// A hint shown inside the text: where, what, and whether it is a type (else a parameter name).
+pub struct InlayHint {
+    pub at: u32,
+    pub label: String,
+    pub is_type: bool,
+}
+
+impl Analysis {
+    /// The declaration of the struct, obj or enum behind the type of the name or expression at
+    /// `off`, looking through `option`, `list`, `box` and the like.
+    pub fn type_definition(&self, m: ModuleId, off: usize) -> Option<(ModuleId, Span)> {
+        let ty = self.type_at(m, off)?;
+        let def = self.adt_of(ty, 0)?;
+        let d = self.resolved.def(def);
+        Some((d.file?, d.span))
+    }
+
+    fn type_at(&self, m: ModuleId, off: usize) -> Option<crate::types::Ty> {
+        if let Some(id) = self.ident_at(m, off) {
+            if let Some(def) = self.def_of_name(m, id.start) {
+                if let Some(t) = self.typed.local_tys.get(&def) {
+                    return Some(*t);
+                }
+                // A type name itself: its own declaration.
+                if matches!(
+                    self.resolved.def(def).kind,
+                    DefKind::Struct | DefKind::Obj | DefKind::Enum | DefKind::Interface
+                ) {
+                    return None;
+                }
+            }
+        }
+        let mut best: Option<(u32, u32, crate::types::Ty)> = None;
+        for ((f, s, e), t) in &self.typed.tys {
+            if *f == m
+                && (*s as usize) <= off
+                && off <= *e as usize
+                && best.is_none_or(|(bs, be, _)| e - s < be - bs)
+            {
+                best = Some((*s, *e, *t));
+            }
+        }
+        best.map(|(_, _, t)| t)
+    }
+
+    fn adt_of(&self, ty: crate::types::Ty, depth: u8) -> Option<DefId> {
+        if depth > 8 {
+            return None;
+        }
+        let types = &self.typed.types;
+        match types.kind(types.shallow(ty)) {
+            TyKind::Adt(d, _) => Some(*d),
+            TyKind::List(t)
+            | TyKind::Slice(t)
+            | TyKind::Option(t)
+            | TyKind::Box(t)
+            | TyKind::Iter(t)
+            | TyKind::Range(t)
+            | TyKind::Set(t)
+            | TyKind::Array(t, _) => self.adt_of(*t, depth + 1),
+            TyKind::Result(t, _) => self.adt_of(*t, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// The implementations of the interface or interface method under `off`: the `impl` blocks
+    /// (or their methods) for it, as the places where the implementing type or method is declared.
+    pub fn implementations(&self, m: ModuleId, off: usize) -> Vec<(ModuleId, Span)> {
+        let Some(id) = self.ident_at(m, off) else {
+            return Vec::new();
+        };
+        let Some(def) = self.def_of_name(m, id.start) else {
+            return Vec::new();
+        };
+        let d = self.resolved.def(def);
+        let (iface, method) = match d.kind {
+            DefKind::Interface => (def, None),
+            DefKind::Fn => match d.parent {
+                Some(p) if self.resolved.def(p).kind == DefKind::Interface => {
+                    (p, Some(d.name.clone()))
+                }
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for imp in &self.typed.impls {
+            if imp.iface != Some(iface) {
+                continue;
+            }
+            let target = match &method {
+                Some(name) => imp.methods.get(name).copied(),
+                None => self.adt_of(imp.self_ty, 0),
+            };
+            if let Some(t) = target {
+                let td = self.resolved.def(t);
+                if let Some(f) = td.file {
+                    out.push((f, td.span));
+                }
+            }
+        }
+        out.sort_by_key(|(f, s)| (*f, s.start));
+        out.dedup();
+        out
+    }
+
+    /// The hints for the bytes `from..to` of a module: the type of each constant, variable and
+    /// pattern name declared without one, and the parameter name before each argument of a call
+    /// that is not already a plain name of the same spelling.
+    pub fn inlay_hints(&self, m: ModuleId, from: usize, to: usize) -> Vec<InlayHint> {
+        let src = self.text(m);
+        let lex = tokenize(src);
+        let toks: Vec<_> = lex.tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+        let mut out = Vec::new();
+        for (i, t) in toks.iter().enumerate() {
+            if t.kind != TokenKind::Ident
+                || (t.span.end as usize) < from
+                || (t.span.start as usize) > to
+            {
+                continue;
+            }
+            let next = toks.get(i + 1).map(|n| n.kind);
+            // A declaration of a local without a written type.
+            if let Some(def) = self.resolved.decls.get(&(m, t.span.start)) {
+                let d = self.resolved.def(*def);
+                if matches!(d.kind, DefKind::Const | DefKind::Var | DefKind::Local)
+                    && next != Some(TokenKind::Punct(Punct::Colon))
+                {
+                    if let Some(ty) = self.typed.local_tys.get(def) {
+                        if !self.typed.types.has_vars(*ty) {
+                            let label = self.typed.show(*ty);
+                            if label != "error" && label != "void" {
+                                out.push(InlayHint {
+                                    at: t.span.end,
+                                    label: format!(": {label}"),
+                                    is_type: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // A call `name(` of a function with named parameters.
+            if next != Some(TokenKind::Punct(Punct::LParen)) {
+                continue;
+            }
+            let Some(def) = self.def_of_name(m, t.span.start) else {
+                continue;
+            };
+            if !matches!(self.resolved.def(def).kind, DefKind::Fn) {
+                continue;
+            }
+            let Some(info) = self.typed.fn_infos.get(&def) else {
+                continue;
+            };
+            let on_value = i > 0 && toks[i - 1].kind == TokenKind::Punct(Punct::Dot);
+            let params: Vec<&crate::typecheck::ParamInfo> = info.params.iter().collect();
+            let params = if info.has_self && on_value && !params.is_empty() {
+                // `self` is not an argument of a call on a value.
+                if params.first().is_some_and(|p| p.name == "self") {
+                    params[1..].to_vec()
+                } else {
+                    params
+                }
+            } else {
+                params
+            };
+            // One parameter says little: `print(text: x)` is noise.
+            if params.len() <= 1 {
+                continue;
+            }
+            // The arguments: the first token of each piece at the top level of the parentheses.
+            let mut depth = 0i32;
+            let mut arg = 0usize;
+            let mut at_start = true;
+            for a in toks.iter().skip(i + 2) {
+                match a.kind {
+                    TokenKind::Punct(Punct::RParen) if depth == 0 => break,
+                    TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => {
+                        if at_start && depth == 0 {
+                            self.param_hint(&params, arg, a.span, from, to, src, &mut out);
+                            at_start = false;
+                        }
+                        depth += 1;
+                        continue;
+                    }
+                    TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
+                        depth -= 1;
+                        continue;
+                    }
+                    TokenKind::Punct(Punct::Comma) if depth == 0 => {
+                        arg += 1;
+                        at_start = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if at_start && depth == 0 {
+                    self.param_hint(&params, arg, a.span, from, to, src, &mut out);
+                    at_start = false;
+                }
+            }
+        }
+        out.sort_by_key(|h| h.at);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn param_hint(
+        &self,
+        params: &[&crate::typecheck::ParamInfo],
+        arg: usize,
+        first: Span,
+        from: usize,
+        to: usize,
+        src: &str,
+        out: &mut Vec<InlayHint>,
+    ) {
+        let Some(p) = params.get(arg) else { return };
+        if p.variadic
+            || p.name.is_empty()
+            || p.name == "_"
+            || (first.start as usize) < from
+            || (first.start as usize) > to
+        {
+            return;
+        }
+        // An argument that is the same word as the parameter says it already.
+        if src[first.start as usize..first.end as usize] == p.name {
+            return;
+        }
+        out.push(InlayHint {
+            at: first.start,
+            label: format!("{}:", p.name),
+            is_type: false,
+        });
+    }
+}
+
+// ---- Call hierarchy and code lens -------------------------------------------------------------------
+
+/// A function in the call hierarchy.
+pub struct CallItem {
+    pub module: ModuleId,
+    pub name: String,
+    pub kind: u32,
+    /// The whole function, from its name to the end of its body.
+    pub range: Span,
+    pub name_span: Span,
+}
+
+impl Analysis {
+    /// From the name of a function to the end of its body: the matching `}` of its block, or for
+    /// `fn f() = expr` the end of the line the expression ends on.
+    fn fn_extent(&self, m: ModuleId, name: Span) -> Span {
+        let lex = tokenize(self.text(m));
+        let toks: Vec<_> = lex
+            .tokens
+            .iter()
+            .filter(|t| !t.kind.is_trivia() && t.span.start >= name.end)
+            .collect();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < toks.len() {
+            match toks[i].kind {
+                TokenKind::Punct(Punct::LParen | Punct::LBracket) => depth += 1,
+                TokenKind::Punct(Punct::RParen | Punct::RBracket) => depth -= 1,
+                TokenKind::Punct(Punct::LBrace) if depth <= 0 => {
+                    let mut d = 0i32;
+                    for t in &toks[i..] {
+                        match t.kind {
+                            TokenKind::Punct(Punct::LBrace) => d += 1,
+                            TokenKind::Punct(Punct::RBrace) => {
+                                d -= 1;
+                                if d == 0 {
+                                    return Span::new(name.start, t.span.end);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Span::new(name.start, self.text(m).len() as u32);
+                }
+                TokenKind::Punct(Punct::Eq) if depth <= 0 => {
+                    // An expression body: up to the last token before a line that starts at
+                    // the left edge of a new item.
+                    let src = self.text(m);
+                    let mut end = toks[i].span.end;
+                    for t in &toks[i + 1..] {
+                        let gap = &src[end as usize..t.span.start as usize];
+                        if gap.contains('\n') && depth <= 0 {
+                            break;
+                        }
+                        match t.kind {
+                            TokenKind::Punct(Punct::LParen | Punct::LBracket | Punct::LBrace) => {
+                                depth += 1
+                            }
+                            TokenKind::Punct(Punct::RParen | Punct::RBracket | Punct::RBrace) => {
+                                depth -= 1
+                            }
+                            _ => {}
+                        }
+                        end = t.span.end;
+                    }
+                    return Span::new(name.start, end);
+                }
+                // A declaration without a body (an interface method).
+                TokenKind::Ident if depth <= 0 && i > 0 => {}
+                _ => {}
+            }
+            i += 1;
+        }
+        Span::new(name.start, name.end)
+    }
+
+    fn call_item(&self, def: DefId) -> Option<CallItem> {
+        let d = self.resolved.def(def);
+        if d.kind != DefKind::Fn {
+            return None;
+        }
+        let module = d.file?;
+        Some(CallItem {
+            module,
+            name: d.name.clone(),
+            kind: symbol_kind(d.kind, d.parent.is_some()),
+            range: self.fn_extent(module, d.span),
+            name_span: d.span,
+        })
+    }
+
+    /// The function whose name is at `off`, or the function that holds `off`.
+    pub fn call_hierarchy_item(&self, m: ModuleId, off: usize) -> Option<CallItem> {
+        if let Some(id) = self.ident_at(m, off) {
+            if let Some(def) = self.def_of_name(m, id.start) {
+                if let Some(item) = self.call_item(def) {
+                    return Some(item);
+                }
+            }
+        }
+        self.enclosing_fn(m, off as u32)
+            .and_then(|d| self.call_item(d))
+    }
+
+    /// The innermost function of module `m` whose body holds `pos`.
+    fn enclosing_fn(&self, m: ModuleId, pos: u32) -> Option<DefId> {
+        let mut best: Option<(u32, DefId)> = None;
+        for (i, d) in self.resolved.defs.iter().enumerate() {
+            if d.kind != DefKind::Fn || d.file != Some(m) || (d.span.start == 0 && d.span.end == 0)
+            {
+                continue;
+            }
+            let ext = self.fn_extent(m, d.span);
+            if ext.start <= pos && pos <= ext.end {
+                let len = ext.end - ext.start;
+                if best.is_none_or(|(l, _)| len < l) {
+                    best = Some((len, DefId(i as u32)));
+                }
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+
+    /// The functions that call the one named at `off`, each with the places of its calls.
+    pub fn incoming_calls(&self, m: ModuleId, off: usize) -> Vec<(CallItem, Vec<Span>)> {
+        let mut groups: Vec<(DefId, Vec<Span>)> = Vec::new();
+        for (f, s) in self.references(m, off, false) {
+            let Some(caller) = self.enclosing_fn(f, s.start) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(d, _)| *d == caller) {
+                Some((_, v)) => v.push(s),
+                None => groups.push((caller, vec![s])),
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(d, v)| Some((self.call_item(d)?, v)))
+            .collect()
+    }
+
+    /// The functions called inside the one named at `off`, each with the places it is called from.
+    pub fn outgoing_calls(&self, m: ModuleId, off: usize) -> Vec<(CallItem, Vec<Span>)> {
+        let Some(item) = self.call_hierarchy_item(m, off) else {
+            return Vec::new();
+        };
+        let mut groups: Vec<(DefId, Vec<Span>)> = Vec::new();
+        let mut uses: Vec<(&(ModuleId, u32), &DefId)> = self
+            .resolved
+            .uses
+            .iter()
+            .chain(self.typed.member_uses.iter())
+            .filter(|((f, s), _)| {
+                *f == item.module && item.range.start <= *s && *s < item.range.end
+            })
+            .collect();
+        uses.sort_by_key(|((_, s), d)| (*s, d.0));
+        for ((_, s), d) in uses {
+            if self.resolved.def(*d).kind != DefKind::Fn
+                || *d == self.def_at(item.module, item.name_span.start)
+            {
+                continue;
+            }
+            let len = self.resolved.def(*d).name.len() as u32;
+            let span = Span::new(*s, *s + len);
+            match groups.iter_mut().find(|(g, _)| g == d) {
+                Some((_, v)) => v.push(span),
+                None => groups.push((*d, vec![span])),
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(d, v)| Some((self.call_item(d)?, v)))
+            .collect()
+    }
+
+    fn def_at(&self, m: ModuleId, start: u32) -> DefId {
+        self.def_of_name(m, start).unwrap_or(DefId(u32::MAX))
+    }
+
+    /// Every use of a definition (not its declaration).
+    fn uses_of(&self, def: DefId) -> Vec<(ModuleId, Span)> {
+        let len = self.resolved.def(def).name.len() as u32;
+        let mut out: Vec<(ModuleId, Span)> = self
+            .resolved
+            .uses
+            .iter()
+            .chain(self.typed.member_uses.iter())
+            .filter(|(_, d)| **d == def)
+            .map(|((f, s), _)| (*f, Span::new(*s, *s + len)))
+            .collect();
+        out.sort_by_key(|(f, s)| (*f, s.start));
+        out.dedup();
+        out
+    }
+
+    /// For each declaration of module `m` that can be used elsewhere: its name and the places
+    /// that use it; `is_main` marks the program's entry point.
+    pub fn lenses(&self, m: ModuleId) -> Vec<Lens> {
+        let mut out: Vec<Lens> = self
+            .resolved
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.file == Some(m)
+                    && !(d.span.start == 0 && d.span.end == 0)
+                    && matches!(
+                        d.kind,
+                        DefKind::Fn
+                            | DefKind::Struct
+                            | DefKind::Obj
+                            | DefKind::Enum
+                            | DefKind::Interface
+                            | DefKind::TypeAlias
+                    )
+            })
+            .map(|(i, d)| Lens {
+                span: d.span,
+                uses: self.uses_of(DefId(i as u32)),
+                is_main: d.kind == DefKind::Fn && d.name == "main" && d.parent.is_none(),
+            })
+            .collect();
+        out.sort_by_key(|l| l.span.start);
+        out
+    }
+}
+
+/// A code lens: a declaration, where it is used, and whether it is `main`.
+pub struct Lens {
+    pub span: Span,
+    pub uses: Vec<(ModuleId, Span)>,
+    pub is_main: bool,
+}
+
+/// A refactoring: a title, its kind and the edits (a span and its new text) it makes.
+pub struct Refactor {
+    pub title: String,
+    pub kind: &'static str,
+    pub edits: Vec<(Span, String)>,
+}
+
+impl Analysis {
+    /// The refactorings that fit the selection `from..to` of a module: extract an expression to
+    /// a constant or a function, and inline a constant.
+    pub fn refactors(&self, m: ModuleId, from: usize, to: usize) -> Vec<Refactor> {
+        let src = self.text(m);
+        let mut out = Vec::new();
+        if from < to {
+            // Trim the selection to the expression it covers.
+            let sel = &src[from..to];
+            let lead = sel.len() - sel.trim_start().len();
+            let (from, to) = (from + lead, from + lead + sel.trim().len());
+            out.extend(self.extract_refactors(m, from as u32, to as u32));
+        } else {
+            out.extend(self.inline_refactor(m, from));
+        }
+        out
+    }
+
+    fn line_start(src: &str, at: usize) -> usize {
+        src[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn fresh_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.resolved.defs.iter().any(|d| d.name == n);
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base}{i}"))
+            .find(|n| !taken(n))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    fn extract_refactors(&self, m: ModuleId, from: u32, to: u32) -> Vec<Refactor> {
+        let src = self.text(m);
+        let Some(ty) = self.typed.tys.get(&(m, from, to)).copied() else {
+            return Vec::new();
+        };
+        if self.typed.types.has_vars(ty) || self.enclosing_fn(m, from).is_none() {
+            return Vec::new();
+        }
+        let expr = &src[from as usize..to as usize];
+        let shown = self.typed.show(ty);
+        let ls = Self::line_start(src, from as usize);
+        let indent: String = src[ls..]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let mut out = Vec::new();
+        // To a constant, on the line before: only for a value, on one line.
+        if !expr.contains('\n') && shown != "void" && shown != "never" {
+            let name = self.fresh_name("value");
+            out.push(Refactor {
+                title: "Extract to constant".to_string(),
+                kind: "refactor.extract",
+                edits: vec![
+                    (
+                        Span::new(ls as u32, ls as u32),
+                        format!("{indent}const {name} = {expr}\n"),
+                    ),
+                    (Span::new(from, to), name),
+                ],
+            });
+        }
+        // To a function: what the expression reads from the function around it becomes a
+        // parameter. It goes before the top-level function that holds it.
+        let Some(holder) = self.enclosing_fn(m, from) else {
+            return out;
+        };
+        let hd = self.resolved.def(holder);
+        let hs = Self::line_start(src, hd.span.start as usize);
+        if hd.parent.is_some() || src[hs..].starts_with([' ', '\t']) {
+            return out;
+        }
+        let mut params: Vec<(String, String)> = Vec::new();
+        let mut uses: Vec<(&(ModuleId, u32), &DefId)> = self
+            .resolved
+            .uses
+            .iter()
+            .filter(|((f, s), _)| *f == m && from <= *s && *s < to)
+            .collect();
+        uses.sort_by_key(|((_, s), _)| *s);
+        for (_, d) in uses {
+            let def = self.resolved.def(*d);
+            let outside = def.span.start < from || def.span.start >= to;
+            let local = matches!(def.kind, DefKind::Param | DefKind::Local)
+                || (matches!(def.kind, DefKind::Const | DefKind::Var)
+                    && self.enclosing_fn(m, def.span.start).is_some());
+            if !outside || !local || params.iter().any(|(n, _)| *n == def.name) {
+                continue;
+            }
+            let Some(t) = self.typed.local_tys.get(d) else {
+                return out;
+            };
+            if self.typed.types.has_vars(*t) {
+                return out;
+            }
+            params.push((def.name.clone(), self.typed.show(*t)));
+        }
+        let name = self.fresh_name("extracted");
+        let list = params
+            .iter()
+            .map(|(n, t)| format!("{n}: {t}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let args = params
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret = if shown == "void" {
+            String::new()
+        } else {
+            format!(" -> {shown}")
+        };
+        // Above the attributes and doc comments of the holder.
+        let mut at = hs;
+        while at > 0 {
+            let prev = Self::line_start(src, at - 1);
+            let line = src[prev..at].trim_start();
+            if line.starts_with('@') || line.starts_with("//~") {
+                at = prev;
+            } else {
+                break;
+            }
+        }
+        out.push(Refactor {
+            title: "Extract to function".to_string(),
+            kind: "refactor.extract",
+            edits: vec![
+                (
+                    Span::new(at as u32, at as u32),
+                    format!("fn {name}({list}){ret} {{\n    {expr}\n}}\n\n"),
+                ),
+                (Span::new(from, to), format!("{name}({args})")),
+            ],
+        });
+        out
+    }
+
+    /// Inline a `const` that sits on the cursor: its uses become its value and its line goes.
+    fn inline_refactor(&self, m: ModuleId, off: usize) -> Option<Refactor> {
+        let src = self.text(m);
+        let id = self.ident_at(m, off)?;
+        let def_id = *self.resolved.decls.get(&(m, id.start))?;
+        let def = self.resolved.def(def_id);
+        if !matches!(def.kind, DefKind::Const | DefKind::Local)
+            || self.enclosing_fn(m, id.start).is_none()
+        {
+            return None;
+        }
+        let ls = Self::line_start(src, id.start as usize);
+        let le = src[ls..].find('\n').map_or(src.len(), |i| ls + i + 1);
+        let line = src[ls..le].trim();
+        let rest = line.strip_prefix("const ")?.trim_start();
+        let rest = rest.strip_prefix(def.name.as_str())?;
+        // Skip a written type; the value follows the first `=` that is not `==`.
+        let eq = rest.find('=')?;
+        if rest[eq + 1..].starts_with('=') {
+            return None;
+        }
+        let value = rest[eq + 1..].trim();
+        if value.is_empty() || value.contains("//") {
+            return None;
+        }
+        let uses = self.uses_of(def_id);
+        if uses.is_empty() || uses.iter().any(|(f, _)| *f != m) {
+            return None;
+        }
+        let calls = value.contains('(');
+        if uses.len() > 1 && calls {
+            // Inlining would run the call more than once.
+            return None;
+        }
+        let toks: Vec<_> = tokenize(value)
+            .tokens
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Eof && !t.kind.is_trivia())
+            .collect();
+        let simple = toks.len() == 1
+            || (toks.first().is_some_and(|t| t.kind == TokenKind::Ident)
+                && toks
+                    .get(1)
+                    .is_some_and(|t| t.kind == TokenKind::Punct(Punct::LParen))
+                && toks
+                    .last()
+                    .is_some_and(|t| t.kind == TokenKind::Punct(Punct::RParen)));
+        let text = if simple {
+            value.to_string()
+        } else {
+            format!("({value})")
+        };
+        let mut edits = vec![(Span::new(ls as u32, le as u32), String::new())];
+        edits.extend(uses.into_iter().map(|(_, s)| (s, text.clone())));
+        edits.sort_by_key(|(s, _)| s.start);
+        Some(Refactor {
+            title: format!("Inline constant `{}`", def.name),
+            kind: "refactor.inline",
+            edits,
+        })
+    }
+}
+
 #[cfg(test)]
 mod uri_tests {
     use super::*;
