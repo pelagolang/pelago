@@ -156,6 +156,16 @@ try {
     Move-Item -Force $dest "$dest.old"
   }
   Copy-Item $bin $dest
+  $cc = Join-Path (Split-Path $bin) 'pelagoc.exe'
+  if (Test-Path $cc) {
+    $ccDest = Join-Path $Dir 'pelagoc.exe'
+    if (Test-Path $ccDest) {
+      Remove-Item "$ccDest.old" -ErrorAction SilentlyContinue
+      Move-Item -Force $ccDest "$ccDest.old"
+    }
+    Copy-Item $cc $ccDest
+    Write-Host "installed $ccDest"
+  }
   Set-Content -Path (Join-Path $Dir 'pelago.channel') -Value $Channel
   Write-Host "installed $dest"
 } finally {

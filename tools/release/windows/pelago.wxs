@@ -3,7 +3,7 @@
   Per-user installer for pelago.exe: no administrator prompt.
   Installs to %LOCALAPPDATA%\Programs\Pelago and adds that folder to the user's PATH.
   Built by .github/workflows/build-release.yml with WiX v5:
-    wix build -arch x64|arm64 -d Version=X.Y.Z -d UpgradeCode={guid} -d ComponentGuid={guid} -d PelagoExe=path\pelago.exe pelago.wxs
+    wix build -arch x64|arm64 -d Version=X.Y.Z -d UpgradeCode={guid} -d ComponentGuid={guid} -d PelagoExe=path\pelago.exe -d PelagocExe=path\pelagoc.exe pelago.wxs
   A component with a registry key path cannot use Guid="*", so each architecture also has a fixed ComponentGuid.
   Each architecture has its own UpgradeCode, so an x64 and an ARM64 install never replace each other.
 -->
@@ -29,6 +29,7 @@
     <ComponentGroup Id="PelagoFiles" Directory="INSTALLFOLDER">
       <Component Id="PelagoExe" Guid="$(ComponentGuid)">
         <File Id="PelagoExeFile" Source="$(PelagoExe)" Name="pelago.exe" KeyPath="no" />
+        <File Id="PelagocExeFile" Source="$(PelagocExe)" Name="pelagoc.exe" KeyPath="no" />
         <!-- A per-user component needs a registry value as its key path. -->
         <RegistryValue Root="HKCU" Key="Software\Pelago" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
         <Environment Id="PelagoPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />

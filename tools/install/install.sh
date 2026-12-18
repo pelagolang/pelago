@@ -139,8 +139,13 @@ bin="$tmp/pelago-$name_version-$target/pelago"
 
 mkdir -p "$dir"
 cp "$bin" "$dir/.pelago.new" && chmod 755 "$dir/.pelago.new" && mv -f "$dir/.pelago.new" "$dir/pelago"
+cc="$tmp/pelago-$name_version-$target/pelagoc"
+if [ -x "$cc" ]; then
+  cp "$cc" "$dir/.pelagoc.new" && chmod 755 "$dir/.pelagoc.new" && mv -f "$dir/.pelagoc.new" "$dir/pelagoc"
+fi
 echo "$channel" > "$dir/pelago.channel"
 echo "installed $dir/pelago"
+[ -x "$dir/pelagoc" ] && echo "installed $dir/pelagoc"
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "add it to your PATH:  export PATH=\"$dir:\$PATH\"" ;;
