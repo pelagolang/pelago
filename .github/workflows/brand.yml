@@ -4,6 +4,7 @@ name: brand
 # identical (they are generated); the PNG, ICO and ICNS files must exist and be valid.
 on:
   push:
+    branches: [main]
     paths:
       - "assets/brand/**"
       - ".github/workflows/brand.yml"
@@ -11,6 +12,10 @@ on:
     paths:
       - "assets/brand/**"
       - ".github/workflows/brand.yml"
+
+concurrency:
+  group: brand-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
