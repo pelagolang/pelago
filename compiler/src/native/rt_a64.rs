@@ -2637,6 +2637,11 @@ fn emit_os(
         // Redo the entry: `start` made it before the jump, which skipped over the helper only.
         // x19 the path, x20 the second path (`rename`), x21 `aux`, x22 the operation, x23 the `stat` record.
         a.mov_rr(X22, X0);
+        // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so before
+        // the "path" argument, which for them is no path, is converted.
+        let unsupported = a.new_label();
+        a.cmp_ri(X22, 5);
+        a.b_cond(Cond::Hi, unsupported);
         a.mov_rr(X21, X2);
         a.mov_rr(X0, X1);
         a.bl(wide);
@@ -2743,6 +2748,11 @@ fn emit_os(
         a.bind(bad_op);
         a.mov_ri(X23, -2);
         a.b(freeing);
+        a.bind(unsupported);
+        a.mov_ri(X0, -2);
+        a.ldr(X23, SP, 0, 8);
+        a.add_ri(SP, SP, 16);
+        finish(a);
     } else {
         let (acc, unl, rmd, mkd, ren, sta, go) = (
             a.new_label(),
