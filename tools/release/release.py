@@ -222,7 +222,7 @@ def sha256(path):
 
 
 def write_sums(directory):
-    names = sorted(n for n in os.listdir(directory) if n.endswith((".tar.gz", ".zip", ".deb", ".rpm")))
+    names = sorted(n for n in os.listdir(directory) if n.endswith((".tar.gz", ".zip", ".deb", ".rpm", ".pkg", ".msi")))
     if not names:
         sys.exit(f"{directory}: no archives")
     with open(os.path.join(directory, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
