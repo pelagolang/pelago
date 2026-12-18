@@ -382,7 +382,8 @@ impl file {
         if rc < 0 { return err(failureOs(rc, "resizing", self.name)) }
     }
 
-    //~ Waits until the data written to the file has reached the device (`fsync`).
+    //~ Waits until the data written to the file has reached the device (`fsync`). On Windows the file must have
+//~ been opened for writing.
     pub fn sync(self) -> void ! io_error {
         const rc = rtOsIo(4, self.fd, 0)
         if rc < 0 { return err(failureOs(rc, "syncing", self.name)) }

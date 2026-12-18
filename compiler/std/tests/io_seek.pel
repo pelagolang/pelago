@@ -18,7 +18,6 @@ fn reading(path: str) -> void ! io_error {
     print(f.seek!(io.seek_from.start(0))? == 0)
     print(f.seek!(io.seek_from.start(-1)) is err(_))
     print(f.isTerminal())
-    f.sync()?
 }
 
 fn resizing(path: str) -> void ! io_error {
