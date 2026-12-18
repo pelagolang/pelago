@@ -142,3 +142,57 @@ pub fn normalise(p: str) -> string {
     if body.isEmpty() { return "." }
     body
 }
+
+//~ Whether `p` is `base` or inside it, comparing the cleaned texts component by component: `isUnder("a/b", "a/b/c")`
+//~ is true, `isUnder("a/b", "a/bc")` is false. Both must be absolute or both relative. Links are not looked at.
+pub fn isUnder(base: str, p: str) -> bool {
+    if isAbsolute(base) != isAbsolute(p) { return false }
+    const a = normalise(base)
+    const b = normalise(p)
+    if a == "." { return !b.startsWith("..") }
+    if a == b { return true }
+    const stem = if a.endsWith("/") { a } else { "#a/" }
+    b.startsWith(stem)
+}
+
+//~ The way from directory `from` to `to`, as a relative path: `relative("a/b", "a/c/d")` is `"../c/d"`, and the
+//~ same place is `"."`. `none` when there is no way by text alone: one path is absolute and the other not, or `from`
+//~ has `..` parts left that would need the disk to cancel. A drive or root that differs gives `none` too.
+pub fn relative(from: str, to: str) -> string? {
+    if isAbsolute(from) != isAbsolute(to) { return none }
+    const a = normalise(from)
+    const b = normalise(to)
+    var ac: [str] = []
+    var bc: [str] = []
+    for c of components(a) { ac.push!(c) }
+    for c of components(b) { bc.push!(c) }
+    if isAbsolute(a) && a.byteAt(0) != b.byteAt(0) { return none }
+    if isAbsolute(a) && a.len() > 1 && a.byteAt(1) == 58 && a[0..2] != b[0..2] { return none }
+    var i = 0
+    while i < ac.len() && i < bc.len() && ac[i] == bc[i] { i += 1 }
+    var k = i
+    while k < ac.len() {
+        if ac[k] == ".." { return none }
+        k += 1
+    }
+    var parts: [string] = []
+    k = i
+    while k < ac.len() {
+        if ac[k] != "." { parts.push!("..") }
+        k += 1
+    }
+    k = i
+    while k < bc.len() {
+        parts.push!("#(bc[k])")
+        k += 1
+    }
+    if parts.isEmpty() { return "." }
+    var out = ""
+    k = 0
+    while k < parts.len() {
+        if k > 0 { out.pushChar!('/') }
+        out.pushStr!(parts[k])
+        k += 1
+    }
+    out
+}

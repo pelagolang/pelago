@@ -966,6 +966,124 @@ impl<'a> Lowerer<'a> {
         Res::Unit
     }
 
+    /// `for i of r` where `r` is a range kept in a variable (or any range value): read its ends and flags.
+    fn for_range_var(
+        &mut self,
+        label: Option<String>,
+        pat: &'a Pattern,
+        iter: &'a Expr,
+        elem: Ty,
+        ty: IrTy,
+        body: &mut LoopBody<'a, '_>,
+    ) -> Res {
+        let var = match &pat.kind {
+            PatternKind::Binding { name, mode: None } => {
+                self.res.decls.get(&(self.f.file, name.span.start)).copied()
+            }
+            PatternKind::Wildcard => None,
+            _ => return self.unsupported(pat.span, "this `for` pattern"),
+        };
+        let Some(rt) = self.ty_of(iter) else {
+            return self.unsupported(iter.span, "looping over a value of unknown type");
+        };
+        let fs = self.struct_fields(rt);
+        if fs.len() != 6 {
+            return self.unsupported(iter.span, "a range of this type");
+        }
+        self.push_scope();
+        let Res::Val(h) = self.expr(iter) else {
+            self.f.scopes.pop();
+            return Res::Never;
+        };
+        let a = self.load_at(h, fs[0].off, ty);
+        let b = self.load_at(h, fs[1].off, ty);
+        let inclusive = self.load_at(h, fs[2].off, IrTy::Bool);
+        let signed = self.is_signed(elem);
+        // The step of a range written with `step`; a step of zero would never end.
+        let step = if ty.is_int() {
+            let s = self.load_at(h, fs[5].off, IrTy::I64);
+            let zero = self.i64c(0);
+            if let Some(z) = self.emit(Op::Cmp(CmpOp::Eq, s, zero), Some(IrTy::Bool), iter.span) {
+                self.stop_if(z, "range step is zero");
+            }
+            Some(self.resize(s, ty, true, iter.span))
+        } else {
+            None
+        };
+        let r = self.for_range_vals(
+            label,
+            var,
+            ty,
+            signed,
+            a,
+            b,
+            super::expr::Incl::Dynamic(inclusive),
+            step,
+            body,
+            iter.span,
+        );
+        if !matches!(r, Res::Never) {
+            self.pop_scope();
+        } else {
+            self.f.scopes.pop();
+        }
+        r
+    }
+
+    /// `for i of r` where `r` is a range of wide integers or soft floats kept in a variable.
+    fn for_range_var_mem(
+        &mut self,
+        label: Option<String>,
+        pat: &'a Pattern,
+        iter: &'a Expr,
+        elem: Ty,
+        m: super::memnum::MemNum,
+        body: &mut LoopBody<'a, '_>,
+    ) -> Res {
+        let var = match &pat.kind {
+            PatternKind::Binding { name, mode: None } => {
+                self.res.decls.get(&(self.f.file, name.span.start)).copied()
+            }
+            PatternKind::Wildcard => None,
+            _ => return self.unsupported(pat.span, "this `for` pattern"),
+        };
+        let Some(rt) = self.ty_of(iter) else {
+            return self.unsupported(iter.span, "looping over a value of unknown type");
+        };
+        let fs = self.struct_fields(rt);
+        if fs.len() != 6 {
+            return self.unsupported(iter.span, "a range of this type");
+        }
+        self.push_scope();
+        let Res::Val(h) = self.expr(iter) else {
+            self.f.scopes.pop();
+            return Res::Never;
+        };
+        let start = self.addr(h, fs[0].off);
+        let end = self.addr(h, fs[1].off);
+        let inclusive = self.load_at(h, fs[2].off, IrTy::Bool);
+        let cur = self.mem_slot(m);
+        self.copy_bytes(cur, start, self.mem_bytes(m));
+        let r = self.for_range_mem_vals(
+            label,
+            var,
+            elem,
+            m,
+            cur,
+            end,
+            super::expr::Incl::Dynamic(inclusive),
+            None,
+            body,
+            iter.span,
+        );
+        if !matches!(r, Res::Never) {
+            self.pop_scope();
+        } else {
+            self.f.scopes.pop();
+        }
+        r
+    }
+
     fn fields_len(&mut self, t: Ty) -> usize {
         self.struct_fields(t).len()
     }
@@ -992,6 +1110,14 @@ impl<'a> Lowerer<'a> {
         let Some(it) = self.ty_of(iter) else {
             return self.unsupported(iter.span, "looping over a value of unknown type");
         };
+        if let (TyKind::Range(x), [pat], false) = (self.kind(it), pats, keys_only) {
+            if let Some(ty) = self.scalar_of(x) {
+                return self.for_range_var(label, pat, iter, x, ty, body);
+            }
+            if let Some(m) = self.mem_num(x) {
+                return self.for_range_var_mem(label, pat, iter, x, m, body);
+            }
+        }
         let mut val_ty = None;
         let mut array_len = None;
         let mut soa_elem = None;

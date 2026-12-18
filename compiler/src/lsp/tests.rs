@@ -832,6 +832,44 @@ fn hover_shows_field_types_and_signature_help_handles_bang_calls() {
 }
 
 #[test]
+fn a_text_checked_before_is_not_checked_again() {
+    let mut s = started();
+    open(&mut s, URI, SRC);
+    let first = s.analysis_for(URI).unwrap();
+    // Same text, asked again: the same check.
+    assert!(Rc::ptr_eq(&first, &s.analysis_for(URI).unwrap()));
+    // An edit that breaks the file is a new check with the new error ...
+    let broken = SRC.replace("a + b", "a + c");
+    s.handle(&note(
+        "textDocument/didChange",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            (
+                "contentChanges",
+                Json::Arr(vec![obj(vec![("text", text(&broken))])]),
+            ),
+        ]),
+    ));
+    let second = s.analysis_for(URI).unwrap();
+    assert!(!Rc::ptr_eq(&first, &second));
+    assert!(!second.diags.is_empty());
+    // ... and undoing it finds the first check again, with no errors.
+    s.handle(&note(
+        "textDocument/didChange",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            (
+                "contentChanges",
+                Json::Arr(vec![obj(vec![("text", text(SRC))])]),
+            ),
+        ]),
+    ));
+    let third = s.analysis_for(URI).unwrap();
+    assert!(Rc::ptr_eq(&first, &third));
+    assert!(third.diags.is_empty());
+}
+
+#[test]
 fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
     let dir = std::env::temp_dir().join(format!("pelago-lsp-walk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

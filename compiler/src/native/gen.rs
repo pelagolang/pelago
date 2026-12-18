@@ -43,6 +43,9 @@ pub struct Options {
     pub target: Os,
     /// Keep the section headers and the symbol table (for gdb, objdump, callgrind and `perf`).
     pub symbols: bool,
+    /// Where the Linux image is loaded (`None`: the usual `elf::BASE`). `pelago run` picks an address
+    /// the kernel gave it, so the image never collides with the compiler's own mappings.
+    pub base: Option<u64>,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -130,7 +133,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
     match opts.target {
-        Os::Linux => elf::write(&g.a, &g.ro, &g.data, bss, opts.symbols.then_some(&syms[..])),
+        Os::Linux => elf::write(
+            &g.a,
+            opts.base.unwrap_or(elf::BASE),
+            &g.ro,
+            &g.data,
+            bss,
+            opts.symbols.then_some(&syms[..]),
+        ),
         Os::Windows => pe::write(&g.a, &g.ro, &g.data, 0),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
     }

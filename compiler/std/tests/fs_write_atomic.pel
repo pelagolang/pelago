@@ -1,0 +1,18 @@
+/// `fs.writeAtomic` replaces a file whole and leaves no temporary file: the folder can be removed once the target
+/// is, which only works when it is empty.
+import std.fs
+import std.path
+
+fn main() -> void ! io_error {
+    const dir = "pelago_atomic_test"
+    fs.createDirs(dir)?
+    const target = path.join(dir, "data.txt")
+    fs.writeAtomic(target, "first\n")?
+    print(fs.readText(target)?)
+    fs.writeAtomic(target, "second\n")?
+    print(fs.readText(target)?)
+    print(fs.writeAtomic(path.join(dir, "missing/x.txt"), "x") is err(_))
+    fs.removeFile(target)?
+    fs.removeDir(dir)?
+    print(fs.exists(dir))
+}

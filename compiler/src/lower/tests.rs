@@ -461,6 +461,7 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
                 leak_check: true,
                 target: os,
                 symbols: false,
+                base: None,
             };
             let image = match gen::compile(m, "main", &opts) {
                 Ok(i) => i,
@@ -1678,6 +1679,7 @@ fn native_clock_on_macos() {
         leak_check: false,
         target: Os::MacOs,
         symbols: false,
+        base: None,
     };
     let image = crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap();
     let r = exec::run_image_arch(Arch::Aarch64, Os::MacOs, &image).unwrap();
@@ -1705,6 +1707,7 @@ fn native_sleep_waits() {
             leak_check: false,
             target: os,
             symbols: false,
+            base: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1748,6 +1751,7 @@ fn native_stop_names_its_place() {
             leak_check: false,
             target: os,
             symbols: false,
+            base: None,
         };
         let image = gen::compile(&l.module, "main", &opts).unwrap();
         let r = exec::run_image(os, &image).unwrap();
@@ -1839,6 +1843,7 @@ fn native_args_and_environment() {
             leak_check: true,
             target: os,
             symbols: false,
+            base: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1895,6 +1900,7 @@ fn native_file_system_calls() {
             leak_check: false,
             target: os,
             symbols: false,
+            base: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1941,6 +1947,7 @@ fn agree(src: &str) {
             leak_check: false,
             target: os,
             symbols: false,
+            base: None,
         };
         gen::REG_LIMIT.with(|l| l.set(limit));
         let image = gen::compile(m, "main", &opts).unwrap();
@@ -2961,6 +2968,7 @@ fn native_runaway_recursion_stops_cleanly() {
                 leak_check: false,
                 target: os,
                 symbols: false,
+                base: None,
             };
             let image = gen::compile(&l.module, "main", &opts).unwrap();
             let r = exec::run_image(os, &image).unwrap();
@@ -4180,6 +4188,7 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
                 leak_check: false,
                 target: Os::Linux,
                 symbols: false,
+                base: None,
             };
             let x86 = gen::compile(m, "main", &opts);
             let a64 = gen_a64::compile(m, "main", &opts);

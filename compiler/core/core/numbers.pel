@@ -25,10 +25,21 @@ impl range<int> {
         var out: list<int> = []
         var i = rtLoadInt(h)
         var end = rtLoadInt(rtOffset(h, 8))
-        if rtLoadBool(rtOffset(h, 16)) { end += 1 }
-        while i < end {
-            out.push!(i)
-            i += 1
+        const step = rtLoadInt(rtOffset(h, 24))
+        if step == 0 { panic("range step is zero") }
+        const inclusive = rtLoadBool(rtOffset(h, 16))
+        if step > 0 {
+            while i < end || (inclusive && i == end) {
+                out.push!(i)
+                if i > 9223372036854775807 - step { break }
+                i += step
+            }
+        } else {
+            while i > end || (inclusive && i == end) {
+                out.push!(i)
+                if i < -9223372036854775808 - step { break }
+                i += step
+            }
         }
         rtCast<list<int>, iter<int>>(sink out)
     }

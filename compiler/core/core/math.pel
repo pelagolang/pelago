@@ -127,6 +127,20 @@ pub fn isqrt(n: int) -> int {
     return r
 }
 
+//~ `x ** e` on floats. Named for the lowering, which calls it by name (a method called `pow` would be ambiguous).
+pub fn rtPowFloat(x: float, e: float) -> float = x.pow(e)
+
+//~ `x ** n` on `uint64`, which does not fit the signed `powInt`. Overflow stops the program.
+pub fn rtPowU64(x: uint64, n: uint64) -> uint64 {
+    var result: uint64 = 1
+    var i: uint64 = 0
+    while i < n {
+        result *= x
+        i += 1
+    }
+    return result
+}
+
 /// The constants below have no type of their own: each use takes the type its context asks for and is rounded
 /// once, correctly, from 1024 digits (`float` by default; `float32`, `float128` and `float256` get their own
 /// rounding): `const p: float256 = math.pi`.

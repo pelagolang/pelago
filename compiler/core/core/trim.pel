@@ -1,0 +1,179 @@
+/// Giving freed pages back to the system, for `std.os.trimMemory` and `std.os.trimStack`.
+///
+/// The allocator the compiler builds into a program (Linux, x86-64) cuts one reserved region into 64 KiB spans, one class of
+/// block to a span, and keeps a free list per class. It never gave a span back. `trim_memory` finds the spans whose every
+/// block is on a free list, takes those blocks off the lists, tells the system the pages are dead (`rtOsDiscard`: they read as
+/// zero again, so the span is as good as a fresh one) and marks the span free in the region's span table (the byte 255); the
+/// allocator takes such a span before it carves a fresh one. Where the target keeps no such region (`rtOsState` gives 0:
+/// Windows, AArch64, the interpreter, the `--heap=pelago` heap) both functions give 0 and change nothing.
+///
+/// The words of the runtime state used here (offsets from `rtOsState`, see `native/rt.rs`): 0 the region base, 8 its size,
+/// 16 the next unused span, 120 the one freed large block kept for reuse, 144 the base of the start stack, 176 and 184 the
+/// allocator lock. In the region: the class table (`TRIM_CLASSES` entries of 32 bytes: free list, bump position, bump limit,
+/// block size), then at 2040 the hint word, then at 2048 the span table, one byte per 64 KiB.
+
+/// The classes of the region allocator (the count is fixed by `emit_region_alloc` in `native/rt.rs`).
+const TRIM_CLASSES: int = 36
+const TRIM_TABLE: int = 2048
+const TRIM_HINT: int = 2040
+const TRIM_STACK: int = 1073741824
+
+fn trim_ld(a: int) -> int = rtLoadInt(rtIntAddr(a))
+
+fn trim_st(a: int, v: int) {
+    rtStoreInt(rtIntAddr(a), v)
+}
+
+//~ Takes the allocator's lock (the same word `alloc` and `free` take once a thread has started).
+fn trim_lock(s: int) {
+    while rtAtomicCas(rtIntAddr(s +% 184), 0, 1) != 0 {}
+}
+
+fn trim_unlock(s: int) {
+    rtAtomicSwap(rtIntAddr(s +% 184), 0)
+}
+
+//~ The index of the first span: the tables come first, and the spans start on the next 64 KiB.
+fn trim_first(size: int) -> int {
+    ((((size >> 16) +% TRIM_TABLE +% 65535) & -65536) >> 16)
+}
+
+//~ The pages of the span range `[from, to)` given back; a system that says no gets the range cleared by hand, so a span
+//~ marked free always reads as zero.
+fn trim_give(base: int, from: int, to: int) {
+    const at = base +% (from << 16)
+    const len = (to -% from) << 16
+    if rtOsDiscard(rtIntAddr(at), len) != 0 {
+        var i = 0
+        while i < len {
+            trim_st(at +% i, 0)
+            i = i +% 8
+        }
+    }
+}
+
+//~ Gives back the spans of the region whose blocks are all free, and the cached large block. Returns the bytes handed back.
+pub fn trim_memory() -> int {
+    const s = rtOsState()
+    if s == 0 { return 0 }
+    const base = trim_ld(s)
+    if base == 0 { return 0 }
+    trim_lock(s)
+    const total = trim_spans(s, base) +% trim_large(s)
+    trim_unlock(s)
+    total
+}
+
+//~ The one freed large block the allocator keeps: its mapping is released.
+fn trim_large(s: int) -> int {
+    const h = trim_ld(s +% 120)
+    if h == 0 { return 0 }
+    const len = trim_ld(h +% 8)
+    if rtOsRelease(rtIntAddr(h), len) != 0 { return 0 }
+    trim_st(s +% 120, 0)
+    len
+}
+
+fn trim_spans(s: int, base: int) -> int {
+    const first = trim_first(trim_ld(s +% 8))
+    const used = (trim_ld(s +% 16) -% base) >> 16
+    if used <= first { return 0 }
+    /// One word per span: -1 a span a class is still carving, -2 a span to give back, else the free blocks counted in it.
+    const sz = ((used * 8) +% 4095) & -4096
+    const scratch = rtOsReserve(sz)
+    if scratch <= 0 { return 0 }
+    if rtOsCommit(rtIntAddr(scratch), sz) != 0 {
+        rtOsRelease(rtIntAddr(scratch), sz)
+        return 0
+    }
+    var c = 0
+    while c < TRIM_CLASSES {
+        const e = base +% c * 32
+        const limit = trim_ld(e +% 16)
+        if limit != 0 { trim_st(scratch +% (((limit -% 1 -% base) >> 16) * 8), -1) }
+        c = c +% 1
+    }
+    c = 0
+    while c < TRIM_CLASSES {
+        var p = trim_ld(base +% c * 32)
+        while p != 0 {
+            const w = scratch +% (((p -% base) >> 16) * 8)
+            const n = trim_ld(w)
+            if n >= 0 { trim_st(w, n +% 1) }
+            p = trim_ld(p)
+        }
+        c = c +% 1
+    }
+    var any = false
+    var i = first
+    while i < used {
+        const class = rtLoadByte(rtIntAddr(base +% TRIM_TABLE +% i)) to int
+        const w = scratch +% i * 8
+        if class != 255 && trim_ld(w) >= 0 {
+            const bs = trim_ld(base +% class * 32 +% 24)
+            if bs > 0 && trim_ld(w) == 65536 / bs {
+                trim_st(w, -2)
+                any = true
+            }
+        }
+        i = i +% 1
+    }
+    var total = 0
+    if any {
+        c = 0
+        while c < TRIM_CLASSES {
+            const e = base +% c * 32
+            var prev = 0
+            var p = trim_ld(e)
+            while p != 0 {
+                const next = trim_ld(p)
+                if trim_ld(scratch +% (((p -% base) >> 16) * 8)) == -2 {
+                    if prev == 0 { trim_st(e, next) } else { trim_st(prev, next) }
+                } else {
+                    prev = p
+                }
+                p = next
+            }
+            c = c +% 1
+        }
+        var lowest = trim_ld(base +% TRIM_HINT) -% 1
+        i = first
+        while i < used {
+            if trim_ld(scratch +% i * 8) == -2 {
+                var j = i
+                while j < used && trim_ld(scratch +% j * 8) == -2 { j = j +% 1 }
+                trim_give(base, i, j)
+                var k = i
+                while k < j {
+                    rtStoreByte(rtIntAddr(base +% TRIM_TABLE +% k), 255 to uint8)
+                    k = k +% 1
+                }
+                if lowest < 0 || i < lowest { lowest = i }
+                total = total +% ((j -% i) << 16)
+                i = j
+            } else {
+                i = i +% 1
+            }
+        }
+        trim_st(base +% TRIM_HINT, lowest +% 1)
+    }
+    rtOsRelease(rtIntAddr(scratch), sz)
+    total
+}
+
+//~ Gives back the pages of this stack that lie below the running function (a deep call that has returned leaves them behind).
+//~ Returns the bytes of address space it advised: most of them were never touched. 0 on a stack that is not the start stack.
+pub fn trim_stack() -> int {
+    const s = rtOsState()
+    if s == 0 { return 0 }
+    const base = trim_ld(s +% 144)
+    if base == 0 { return 0 }
+    var here = 0
+    const sp = rtAddrInt(rtAddrOf(here))
+    if sp < base || sp -% base > TRIM_STACK { return 0 }
+    /// Eight KiB of margin: this function's own frame, the call below it and anything a signal pushes.
+    const top = (sp -% 8192) & -4096
+    if top <= base { return 0 }
+    if rtOsDiscard(rtIntAddr(base), top -% base) != 0 { return 0 }
+    top -% base
+}

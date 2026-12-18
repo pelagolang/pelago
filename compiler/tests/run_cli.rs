@@ -396,6 +396,76 @@ fn the_language_heap_agrees_with_the_built_in_one() {
     }
 }
 
+/// `std.os.trimMemory` gives the pages of freed blocks back: the resident size of the process falls by most of what the
+/// freed list held (Linux on x86-64, where the allocator is the built-in one). Elsewhere it gives 0 and nothing breaks.
+#[cfg(target_os = "linux")] // reads /proc/self/status
+#[test]
+fn trimming_gives_resident_memory_back() {
+    let src = r#"import std.os
+import std.fs
+
+fn rss() -> int ! io_error {
+    const text = fs.readText("/proc/self/status")?
+    var out = 0
+    for line in text.lines() {
+        if line.startsWith("VmRSS:") {
+            var d = 0
+            for ch in line.chars() {
+                if ch >= '0' && ch <= '9' { d = d * 10 + ((ch to int) - 48) }
+            }
+            out = d
+        }
+    }
+    ok(out)
+}
+
+fn main() -> void ! io_error {
+    var keep: [[int]] = []
+    var i = 0
+    while i < 100000 {
+        var v: [int] = []
+        v.push!(i)
+        keep.push!(v!!)
+        i += 1
+    }
+    const peak = rss()?
+    keep = []
+    const n = os.trimMemory()
+    const after = rss()?
+    var again = 0
+    var j = 0
+    while j < 100000 {
+        var v: [int] = []
+        v.push!(j)
+        again += v[0]
+        j += 1
+    }
+    print(again)
+    print(n >= 0)
+    print(if n > 0 && after * 4 < peak { "gave back" } else { "kept" })
+}
+"#;
+    let linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let modes: Vec<&[&str]> = if linux_x86 {
+        vec![&[][..], &["--interp"], &["--heap=pelago"]]
+    } else {
+        vec![&["--interp"][..]]
+    };
+    for flags in modes {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(code, 0, "{flags:?} {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(&lines[..2], ["4999950000", "true"], "{flags:?}");
+        let want = if linux_x86 && flags.is_empty() {
+            "gave back"
+        } else {
+            // The interpreter and the language heap have no such region: nothing is given back, nothing breaks.
+            "kept"
+        };
+        assert_eq!(lines[2], want, "{flags:?}");
+    }
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {

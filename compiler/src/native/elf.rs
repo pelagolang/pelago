@@ -67,7 +67,7 @@ fn align_up(v: u64, a: u64) -> u64 {
 
 /// The addresses of the sections for the given sizes.
 pub fn layout(text_len: usize, rodata_len: usize, data_len: usize) -> Layout {
-    layout_for(Arch::X86_64, text_len, rodata_len, data_len)
+    layout_for(Arch::X86_64, BASE, text_len, rodata_len, data_len)
 }
 
 fn page(arch: Arch) -> u64 {
@@ -77,13 +77,19 @@ fn page(arch: Arch) -> u64 {
     }
 }
 
-pub fn layout_for(arch: Arch, text_len: usize, rodata_len: usize, data_len: usize) -> Layout {
-    let text = BASE + TEXT_OFF;
+pub fn layout_for(
+    arch: Arch,
+    base: u64,
+    text_len: usize,
+    rodata_len: usize,
+    data_len: usize,
+) -> Layout {
+    let text = base + TEXT_OFF;
     let rodata = align_up(text + text_len as u64, 16);
     let seg1_end = rodata + rodata_len as u64;
     // The data starts right after the read-only part in the file, and a page further on in
     // memory: the same offset modulo the page size, so the loader maps it without padding.
-    let data = BASE + align_up(seg1_end - BASE, 16) + page(arch);
+    let data = base + align_up(seg1_end - base, 16) + page(arch);
     Layout {
         text,
         rodata,
@@ -116,13 +122,14 @@ impl W {
 /// headers, symbols or string tables at all; the loader does not read them, and they are 0.6 to 0.8 KB).
 pub fn write(
     asm: &Asm,
+    base: u64,
     rodata: &Blob,
     data: &Blob,
     bss: usize,
     syms: Option<&[Symbol]>,
 ) -> Result<Vec<u8>, String> {
     write_with(
-        Arch::X86_64,
+        (Arch::X86_64, base),
         asm.code.len(),
         |a| asm.finish(a),
         rodata,
@@ -135,13 +142,14 @@ pub fn write(
 /// The same for AArch64 code.
 pub fn write_a64(
     asm: &super::a64::Asm,
+    base: u64,
     rodata: &Blob,
     data: &Blob,
     bss: usize,
     syms: Option<&[Symbol]>,
 ) -> Result<Vec<u8>, String> {
     write_with(
-        Arch::Aarch64,
+        (Arch::Aarch64, base),
         asm.code.len(),
         |a| asm.finish(a),
         rodata,
@@ -153,7 +161,7 @@ pub fn write_a64(
 
 /// `finish` turns the code into its final bytes once the addresses of the sections are known.
 fn write_with(
-    arch: Arch,
+    (arch, base): (Arch, u64),
     code_len: usize,
     finish: impl FnOnce(SectAddrs) -> Result<Vec<u8>, String>,
     rodata: &Blob,
@@ -162,14 +170,14 @@ fn write_with(
     syms: Option<&[Symbol]>,
 ) -> Result<Vec<u8>, String> {
     let align = page(arch);
-    let lay = layout_for(arch, code_len, rodata.bytes.len(), data.bytes.len());
+    let lay = layout_for(arch, base, code_len, rodata.bytes.len(), data.bytes.len());
     let text = finish(SectAddrs {
         text: lay.text,
         rodata: lay.rodata,
         data: lay.data,
         idata: 0,
     })?;
-    let ro_off = lay.rodata - BASE;
+    let ro_off = lay.rodata - base;
     let seg1_size = ro_off + rodata.bytes.len() as u64;
     let data_off = align_up(seg1_size, 16);
 
@@ -207,7 +215,7 @@ fn write_with(
             w.u64(memsz);
             w.u64(align);
         };
-    phdr(&mut w, 5, 0, BASE, seg1_size, seg1_size, align);
+    phdr(&mut w, 5, 0, base, seg1_size, seg1_size, align);
     phdr(
         &mut w,
         6,

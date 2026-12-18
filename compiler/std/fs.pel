@@ -16,6 +16,7 @@
 /// Paths are UTF-8 text and are passed to the operating system unchanged. Every function gives an `io_error` as
 /// a value; none stops the program.
 
+import std.env
 import std.io
 import std.path
 
@@ -78,6 +79,56 @@ pub fn writeText(path: str, text: str) -> void ! io_error {
 pub fn appendText(path: str, text: str) -> void ! io_error {
     var f = append(path)?
     f.write!(text)
+}
+
+/// A temporary name beside `target` that nothing uses yet: `.name.tmp<random>-<n>` in the same folder (a rename
+/// stays on one file system only when both names are in one folder).
+fn tempBeside(target: str) -> string {
+    const name = path.fileName(target)
+    const dir = path.parent(target) ?? ""
+    /// Random from the system, so two processes writing the same target pick different names (0 if there is none).
+    const words = [0]
+    var salt = 0
+    if rtOsRandom(rtHdrData(rtAddrOf(words)), 8) >= 0 { salt = words[0] }
+    var n = 0
+    while true {
+        const leaf = ".#name.tmp#salt-#n"
+        const candidate = if dir.isEmpty() { "#leaf" } else { path.join(dir, leaf) }
+        if !exists(candidate) || n > 1000 { return candidate }
+        n += 1
+    }
+    ""
+}
+
+fn writeTemp(temp: str, text: str) -> void ! io_error {
+    var f = create(temp)?
+    f.write!(text)
+}
+
+//~ Writes the text as the whole content of the file so that no reader ever sees half of it: the text goes to a
+//~ temporary file in the same folder, which then replaces the target in one `rename`. If anything fails, the
+//~ target is untouched and the temporary file is removed. The target's permissions are not kept (the new file gets
+//~ the default ones). This protects against a program stopping or another process reading in the middle; it does
+//~ not flush to the disk, so a power cut can still lose the new content.
+pub fn writeAtomic(path: str, text: str) -> void ! io_error {
+    if hasZero(path) { return err(zeroError("writing", path)) }
+    const temp = tempBeside(path)
+    if writeTemp(temp, text) is err(e) {
+        removeFile(temp) is ok(_)
+        return err(e)
+    }
+    if rename(temp, path) is err(e) {
+        removeFile(temp) is ok(_)
+        return err(e)
+    }
+}
+
+//~ The path made absolute and clean: a relative path is read against the current directory, then `.` and `..`
+//~ are resolved by `path.normalise` (the text only; links are not followed). An absolute path is only cleaned.
+pub fn absolute(p: str) -> string ! io_error {
+    if path.isAbsolute(p) { return ok(path.normalise(p)) }
+    const cwd = env.currentDir()?
+    ok(path.normalise(path.join(cwd, p)))
 }
 
 fn zeroError(verb: str, path: str) -> io_error {
