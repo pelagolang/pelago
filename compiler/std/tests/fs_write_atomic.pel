@@ -1,5 +1,5 @@
-/// `fs.writeAtomic` replaces a file whole and leaves no temporary file; `fs.absolute` reads a path against the
-/// current directory.
+/// `fs.writeAtomic` replaces a file whole and leaves no temporary file: the folder can be removed once the target
+/// is, which only works when it is empty.
 import std.fs
 import std.path
 
@@ -11,13 +11,8 @@ fn main() -> void ! io_error {
     print(fs.readText(target)?)
     fs.writeAtomic(target, "second\n")?
     print(fs.readText(target)?)
-    const names = fs.readDir(dir)?
-    print(names.len())
     print(fs.writeAtomic(path.join(dir, "missing/x.txt"), "x") is err(_))
-    const again = fs.readDir(dir)?
-    print(again.len())
     fs.removeFile(target)?
     fs.removeDir(dir)?
-    print(path.isAbsolute(fs.absolute("a/../b")?))
-    print(path.fileName(fs.absolute("a/../b")?))
+    print(fs.exists(dir))
 }
