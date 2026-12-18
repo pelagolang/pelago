@@ -213,20 +213,7 @@ impl<'p> Checker<'p> {
     fn check_expr_inner(&mut self, e: &'p Expr, exp: Exp) -> Ty {
         match &e.kind {
             ExprKind::Int => self.int_literal(e, exp, false),
-            ExprKind::Float => {
-                let target = exp.ty().map(|t| self.peel_option(t));
-                if let Some(t) = target {
-                    if matches!(self.tt.kind_of(t), TyKind::Float(_))
-                        || self
-                            .tt
-                            .var_info(t)
-                            .is_some_and(|(k, _)| k == VarKind::Float)
-                    {
-                        return t;
-                    }
-                }
-                self.tt.fresh(VarKind::Float, e.span)
-            }
+            ExprKind::Float => self.float_literal_ty_at(exp, e.span),
             ExprKind::Char => self.tt.char_,
             ExprKind::Bool(_) => self.tt.bool_,
             ExprKind::None => match exp.ty().map(|t| self.tt.shallow(t)) {
@@ -454,6 +441,38 @@ impl<'p> Checker<'p> {
         ty
     }
 
+    /// The type of a float literal (or a literal constant) where `exp` is expected: that type when it is
+    /// a float type or a float literal variable, else a fresh float literal variable (`float` by default).
+    fn float_literal_ty_at(&mut self, exp: Exp, span: Span) -> Ty {
+        let target = exp.ty().map(|t| self.peel_option(t));
+        if let Some(t) = target {
+            if matches!(self.tt.kind_of(t), TyKind::Float(_))
+                || self
+                    .tt
+                    .var_info(t)
+                    .is_some_and(|(k, _)| k == VarKind::Float)
+            {
+                return t;
+            }
+        }
+        self.tt.fresh(VarKind::Float, span)
+    }
+
+    fn float_literal_ty(&mut self, exp: Exp) -> Ty {
+        self.float_literal_ty_at(exp, Span::new(0, 0))
+    }
+
+    /// Is this a module-level `const` with no type annotation whose value is a bare float literal?
+    pub(crate) fn is_literal_const(&self, def: DefId) -> bool {
+        matches!(
+            self.nodes.get(&def),
+            Some(Node::Global { decl, .. })
+                if decl.kind == DeclKind::Const
+                    && decl.ty.is_none()
+                    && matches!(decl.init.as_ref().map(|i| &i.kind), Some(ExprKind::Float))
+        )
+    }
+
     // ---- Names ----------------------------------------------------------------------------------
 
     pub(crate) fn value_of_def(&mut self, def: DefId, span: Span, exp: Exp) -> Ty {
@@ -471,7 +490,14 @@ impl<'p> Checker<'p> {
                             format!("`{name}` is a `var`; compile-time code cannot read it"),
                         );
                     }
-                    self.global_ty(def)
+                    let declared = self.global_ty(def);
+                    // A module-level `const` with no type and a float literal as its value is a
+                    // literal constant: each use takes the type its context asks for, like the
+                    // literal written there (`const p: float256 = math.pi`).
+                    if self.is_literal_const(def) {
+                        return self.float_literal_ty(exp);
+                    }
+                    declared
                 }
                 _ => self.local_tys.get(&def).copied().unwrap_or(self.tt.unknown),
             },

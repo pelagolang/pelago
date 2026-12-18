@@ -1,0 +1,27 @@
+/// The math constants take the type their context asks for and are rounded once from 100 digits.
+const mine = 1.2345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+fn main() {
+    const a: float = math.pi
+    const b: float32 = math.pi
+    const c: float16 = math.pi
+    const d: float128 = math.pi
+    const f: float256 = math.pi
+    print(a, b, c)
+    print(d)
+    print(f)
+    print(math.tau * 1.0, math.e)
+    const s2: float128 = math.sqrt2
+    const s3: float256 = math.sqrt3
+    print(s2, s3)
+    print(math.phi, math.ln2, math.ln10)
+    const l: float256 = math.ln2
+    print(l)
+    var acc: float128 = 0.0
+    acc = acc + math.halfPi + math.invPi
+    print(acc)
+    const m: float128 = mine
+    print(m, mine)
+    /// A program's own untyped constant behaves the same; widening the 16-digit float keeps only 16 digits.
+    const w: float = math.pi
+    print(math.pi == 3.141592653589793, (w to float128) == d)
+}
