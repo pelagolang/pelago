@@ -22,7 +22,7 @@ fn reading(path: str) -> void ! io_error {
 
 fn resizing(path: str) -> void ! io_error {
     var g = fs.create(path)?
-    g.write!("alpha\nbeta\n")?
+    g.writeText!("alpha\nbeta\n")?
     g.sync()?
     g.setLen!(5)?
     print(g.len!()?)

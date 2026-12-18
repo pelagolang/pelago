@@ -1,0 +1,33 @@
+/// The `reader`, `writer` and `seeker` interfaces on files, and the generic functions over them.
+import std.fs
+import std.io
+
+fn writing(path: str) -> void ! io_error {
+    var w = fs.create(path)?
+    io.writeText(w!, "hello, ")?
+    io.writeAll(w!, "world\n".bytes().toList())?
+    w.flush!()?
+}
+
+fn main() -> void ! io_error {
+    const path = "pelago_io_traits_test.txt"
+    writing(path)?
+    var r = fs.open(path)?
+    var head: [byte] = [0; 5].toList()
+    io.readExact(r!, head[..]!)?
+    print(head)
+    print(r.seek!(io.seek_from.start(7))?)
+    print(io.readText(r!)?)
+    print(io.readExact(r!, head[..]!) is err(_))
+    var nothing = io.empty()
+    const rest = io.readToEnd(nothing!)?
+    print(rest.len())
+    var sevens = io.repeat(7 to byte)
+    var fill: [byte] = [0; 4].toList()
+    io.readExact(sevens!, fill[..]!)?
+    print(fill)
+    var gone = io.discard()
+    var small = fs.open(path)?
+    print(io.copyAll(small!, gone!)?)
+    fs.removeFile(path)?
+}
