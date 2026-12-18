@@ -19,6 +19,8 @@ pub struct Env<'a> {
     pub ro: &'a mut Blob,
     pub funcs: &'a [Label],
     pub data_off: &'a [u32],
+    /// Where each foreign function's address is, in the loader's table (`Sect::Idata`).
+    pub foreign_slots: &'a [u32],
     /// The exits of this function that stop the program, by `SYM_*` number (emitted at its end when used).
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
@@ -770,7 +772,7 @@ impl Em<'_, '_> {
             }
             op::CALLR => self.a().blr(r(&ops[0])),
             op::CALLGOT => {
-                let slot = 8 * imm(&ops[0]) as u32;
+                let slot = self.env.foreign_slots[imm(&ops[0]) as usize];
                 self.a().lea_sect(hw::X16, Sect::Idata, slot);
                 self.a().ldr(hw::X16, hw::X16, 0, 8);
                 self.a().blr(hw::X16);

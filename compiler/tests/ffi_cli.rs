@@ -196,6 +196,37 @@ mod linux_aarch64 {
     }
 }
 
+/// Windows programs (x64 and ARM64 alike): the same numbers through the loader's import table, and a variadic
+/// call, whose floats the Windows rules put in integer registers too. `ucrtbase.dll` exports `_snprintf`;
+/// `printf` is only a header function there, so this program leaves it out.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    #[test]
+    fn calls_run_through_the_import_table() {
+        for flags in [&["run"][..], &["run", "--native"][..]] {
+            let (out, err, code, _) = pelago(flags, NUMBERS);
+            assert_eq!(out, NUMBERS_OUT, "{flags:?}: {err}");
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
+    fn a_variadic_call_passes_its_floats() {
+        let src = VARIADIC
+            .replace(
+                "ext \"C\" fn snprintf(",
+                "@symbol(\"_snprintf\")\next \"C\" fn snprintf(",
+            )
+            .replace("    unsafe { printf(cstr(\"from C\\n\")) }\n", "")
+            .replace("ext \"C\" fn printf(fmt: ptr, ...) -> int32\n", "");
+        let (out, err, code, _) = pelago(&["run"], &src);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "12\n118\n50\n107\n", "{err}");
+    }
+}
+
 #[test]
 fn the_interpreter_says_why_it_cannot_call_foreign_code() {
     let (out, err, code, _) = pelago(&["run", "--interp"], NUMBERS);

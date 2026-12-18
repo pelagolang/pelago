@@ -29,6 +29,8 @@ pub struct Env<'a> {
     pub ro: &'a mut Blob,
     pub funcs: &'a [Label],
     pub data_off: &'a [u32],
+    /// Where each foreign function's address is, in the loader's table (`Sect::Idata`).
+    pub foreign_slots: &'a [u32],
     /// The shared stop routines, by `SYM_*` number.
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
@@ -627,7 +629,7 @@ impl Em<'_, '_> {
             }
             op::CALLR => self.env.a.call_reg(gpr(phys(&ops[0]))),
             op::CALLGOT => {
-                let slot = 8 * imm(&ops[0]) as u32;
+                let slot = self.env.foreign_slots[imm(&ops[0]) as usize];
                 self.env.a.call_mem_sect(Sect::Idata, slot);
             }
             op::CALLRT => {

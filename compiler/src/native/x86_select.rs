@@ -128,6 +128,8 @@ struct Sel<'m> {
     out_size: u32,
     /// The module's foreign functions (a call needs to know whether one is a C variadic).
     foreign: &'m [crate::ir::ForeignFn],
+    /// Foreign calls follow the Windows x64 convention.
+    win: bool,
     /// Comparisons whose only readers are selects in their own block: each select compares again.
     deferred: HashMap<Value, (CmpOp, Value, Value)>,
     fills: Vec<crate::ir::opt::FillLoop>,
@@ -166,7 +168,7 @@ fn supported(f: &Func) -> bool {
 }
 
 /// Makes the MIR of function `fi`, or `None` when this selector cannot (yet).
-pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn]) -> Option<MFunc> {
+pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn], win: bool) -> Option<MFunc> {
     if !supported(f) {
         return None;
     }
@@ -193,6 +195,7 @@ pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn]) -> Option<MFunc> {
         out_area: None,
         out_size: 0,
         foreign,
+        win,
         deferred: HashMap::new(),
         fills,
         filled,
@@ -1270,10 +1273,29 @@ impl<'m> Sel<'m> {
         let mut regs = Vec::new();
         let mut copies = Vec::new();
         let mut stack = 0u32;
-        for (n, (a, loc)) in args.iter().zip(classify(&tys)).enumerate() {
+        let win = self.win;
+        // Windows x64 gives each argument the register of its position, and reserves 32 bytes of shadow
+        // space under the stack arguments.
+        const WIN_INT: [super::mir::PReg; 4] = [x::RCX, x::RDX, x::R8, x::R9];
+        let locs: Vec<ArgLoc> = if win {
+            (0..args.len())
+                .map(|n| {
+                    if n >= 4 {
+                        ArgLoc::Stack(n)
+                    } else if tys[n].is_float() {
+                        ArgLoc::Float(n)
+                    } else {
+                        ArgLoc::Int(n)
+                    }
+                })
+                .collect()
+        } else {
+            classify(&tys)
+        };
+        for (n, (a, loc)) in args.iter().zip(locs).enumerate() {
             match loc {
                 ArgLoc::Int(i) => {
-                    let p = INT_ARGS[i];
+                    let p = if win { WIN_INT[i] } else { INT_ARGS[i] };
                     regs.push(p);
                     let s = self.src(*a);
                     copies.push((Reg::Phys(p), s));
@@ -1283,6 +1305,18 @@ impl<'m> Sel<'m> {
                     regs.push(p);
                     let s = self.src(*a);
                     copies.push((Reg::Phys(p), s));
+                    if win && variadic && n >= fixed {
+                        // A variadic float also travels in the integer register of its position.
+                        let sv = self.vr(*a);
+                        let t = self.new_vreg();
+                        let dbl = i64::from(tys[n] == IrTy::F64);
+                        self.emit(MInst::new(
+                            op::FBITS,
+                            vec![Operand::def(t), Operand::use_(sv), Operand::Imm(dbl)],
+                        ));
+                        regs.push(WIN_INT[i]);
+                        copies.push((Reg::Phys(WIN_INT[i]), Operand::use_(t)));
+                    }
                 }
                 ArgLoc::Stack(k) => {
                     let out = match self.out_area {
@@ -1320,7 +1354,10 @@ impl<'m> Sel<'m> {
             }
         }
         self.out_size = self.out_size.max(8 * stack);
-        if variadic {
+        if win {
+            self.out_size = self.out_size.max(32);
+        }
+        if variadic && !win {
             // `al` is an upper bound of the vector registers the arguments use.
             let floats = regs.iter().filter(|p| p.0 >= 16).count();
             copies.push((Reg::Phys(RAX), Operand::Imm(floats as i64)));

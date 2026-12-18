@@ -772,9 +772,9 @@ pub fn emit_for(
         a.bl(flush);
     }
     a.mov_rr(X0, X19);
-    if let (Some(slot), false) = (uses.c_exit, win) {
+    if let Some(slot) = uses.c_exit {
         // The C library's `exit` flushes its streams (the stack is already 16-byte aligned here).
-        a.lea_sect(X16, Sect::Idata, 8 * slot);
+        a.lea_sect(X16, Sect::Idata, slot);
         a.ldr(X16, X16, 0, 8);
         a.blr(X16);
     }

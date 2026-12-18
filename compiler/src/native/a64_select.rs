@@ -102,6 +102,8 @@ struct Sel<'m> {
     cur_loc: u32,
     out_area: Option<FrameId>,
     out_size: u32,
+    foreign: &'m [crate::ir::ForeignFn],
+    os: super::Os,
     /// Comparisons whose only readers are selects in their own block: each select compares again.
     deferred: HashMap<Value, (CmpOp, Value, Value)>,
     filled: crate::ir::opt::fx::HashSet<usize>,
@@ -138,7 +140,7 @@ fn supported(f: &Func) -> bool {
 }
 
 /// Makes the MIR of a function, or `None` when this selector cannot (yet).
-pub fn select(f: &Func) -> Option<MFunc> {
+pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn], os: super::Os) -> Option<MFunc> {
     if !supported(f) {
         return None;
     }
@@ -161,6 +163,8 @@ pub fn select(f: &Func) -> Option<MFunc> {
         cur_loc: 0,
         out_area: None,
         out_size: 0,
+        foreign,
+        os,
         deferred: HashMap::new(),
         filled,
     };
@@ -1261,7 +1265,68 @@ impl<'m> Sel<'m> {
         let mut copies = Vec::new();
         let mut stack = 0u32;
         let tys: Vec<IrTy> = args.iter().map(|a| self.f.ty(*a)).collect();
-        for (n, (a, loc)) in args.iter().zip(classify(&tys)).enumerate() {
+        let fg = &self.foreign[id as usize];
+        let (variadic, fixed) = (fg.variadic, fg.params.len());
+        // Windows passes the floats of a variadic call in integer registers; Apple passes every variadic
+        // argument on the stack. Both are decided here, the rest is the usual convention.
+        let win_var = variadic && self.os == super::Os::Windows;
+        let apple_var = variadic && self.os == super::Os::MacOs;
+        let mut locs: Vec<ArgLoc> = if win_var {
+            let ints: Vec<IrTy> = tys
+                .iter()
+                .map(|t| if t.is_float() { IrTy::I64 } else { *t })
+                .collect();
+            classify(&ints)
+        } else if apple_var {
+            let mut l = classify(&tys[..fixed.min(tys.len())]);
+            let used = l.iter().filter(|x| matches!(x, ArgLoc::Stack(_))).count();
+            for k in 0..tys.len().saturating_sub(fixed) {
+                l.push(ArgLoc::Stack(used + k));
+            }
+            l
+        } else {
+            classify(&tys)
+        };
+        // A float that must travel as an integer is stored to the outgoing area past the stack arguments
+        // and loaded back (there is no direct move here).
+        let scratch_k = locs.len() + 1;
+        for (n, (a, loc)) in args.iter().zip(locs.drain(..)).enumerate() {
+            if win_var && tys[n].is_float() {
+                if let ArgLoc::Int(i) = loc {
+                    let out = match self.out_area {
+                        Some(o) => o,
+                        None => {
+                            let o = self.mf.new_frame(0, 8, FrameKind::Outgoing);
+                            self.out_area = Some(o);
+                            o
+                        }
+                    };
+                    let m = Operand::Mem {
+                        base: MemBase::Frame(out),
+                        index: None,
+                        disp: 8 * scratch_k as i32,
+                    };
+                    let r = self.vr(*a);
+                    self.emit(MInst::new(
+                        op::FST,
+                        vec![
+                            m.clone(),
+                            Operand::use_(r),
+                            Operand::Imm(i64::from(tys[n] == IrTy::F64)),
+                        ],
+                    ));
+                    stack = stack.max(scratch_k as u32 + 1);
+                    let t = self.new_vreg();
+                    self.emit(MInst::new(
+                        op::LOAD,
+                        vec![Operand::def(t), m, Operand::Imm(8)],
+                    ));
+                    let p = INT_ARGS[i];
+                    regs.push(p);
+                    copies.push((Reg::Phys(p), Operand::use_(t)));
+                    continue;
+                }
+            }
             match loc {
                 ArgLoc::Int(i) => {
                     let p = INT_ARGS[i];

@@ -84,7 +84,7 @@ pub struct Uses {
     pub threads: bool,
     /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
     pub state: bool,
-    /// The program loaded the C library: the number of the loader-table word that holds its `exit`, which the
+    /// The program loaded the C library: the offset of the loader-table word that holds its `exit`, which the
     /// program's exit goes through so that the library flushes what it buffered (`printf`) and runs its `atexit`s.
     pub c_exit: Option<u32>,
 }
@@ -120,29 +120,56 @@ pub fn library_file(lib: Option<&str>, os: Os) -> String {
             "/usr/lib/libSystem.B.dylib".to_string()
         }
         (Os::MacOs, Some(n)) => format!("/usr/lib/lib{n}.dylib"),
-        (Os::Windows, None | Some("c" | "m")) => "ucrt.dll".to_string(),
+        (Os::Windows, None | Some("c" | "m")) => "ucrtbase.dll".to_string(),
         (Os::Windows, Some(n)) => format!("{n}.dll"),
     }
 }
 
-/// The loader's side of a program's foreign functions: the libraries (each once, in order of first use) and
-/// one symbol per entry of the module's foreign table.
+/// What the loader is asked for, one entry per foreign function of the module and one more at the end: the
+/// C library's `exit` (see `Uses::c_exit`). Each is the library file and the symbol.
+pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = m
+        .foreign
+        .iter()
+        .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
+        .collect();
+    v.push((library_file(None, os), "exit".to_string()));
+    v
+}
+
+/// The imports of a Windows program, or none when it calls no foreign function.
+pub fn windows_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
+    if uses_foreign(m) {
+        import_list(m, Os::Windows)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The offset of each import's word in the table the loader fills (`Sect::Idata`), in the order of
+/// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
+pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
+    let list = import_list(m, os);
+    match os {
+        Os::Windows => pe::foreign_slots(&list),
+        _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
+    }
+}
+
+/// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
+/// use) and one symbol per import.
 pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
+    let list = import_list(m, os);
     let mut libs: Vec<String> = Vec::new();
-    for g in &m.foreign {
-        let f = library_file(g.lib.as_deref(), os);
-        if !libs.contains(&f) {
-            libs.push(f);
+    for (f, _) in &list {
+        if !libs.contains(f) {
+            libs.push(f.clone());
         }
     }
-    let mut syms: Vec<String> = m.foreign.iter().map(|g| g.symbol.clone()).collect();
-    // One more word after the program's own: the C library's `exit` (see `Uses::c_exit`).
-    let c = library_file(None, os);
-    if !libs.contains(&c) {
-        libs.push(c);
+    elf::Dynamic {
+        libs,
+        syms: list.into_iter().map(|(_, s)| s).collect(),
     }
-    syms.push("exit".to_string());
-    elf::Dynamic { libs, syms }
 }
 
 /// Whether the module uses `OsKind::Write`, `Read`, `Exit` or `Argv`.
@@ -171,13 +198,19 @@ impl Uses {
         c_exit: None,
     };
 
+    /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
+    pub fn of_for(m: &crate::ir::Module, os: Os) -> Uses {
+        let mut u = Uses::of(m);
+        if uses_foreign(m) {
+            u.c_exit = foreign_slots(m, os).last().copied();
+        }
+        u
+    }
+
     /// The routines the module's instructions can call (a little too many is fine, too few is not).
     pub fn of(m: &crate::ir::Module) -> Uses {
         use crate::ir::{BinOp, Op};
         let mut u = Uses::default();
-        if uses_foreign(m) {
-            u.c_exit = Some(m.foreign.len() as u32);
-        }
         for f in &m.funcs {
             // Only the instructions a block still holds: the optimiser leaves the ones it removed in
             // `insts`, and counting them linked a `free` routine into a program that never frees.

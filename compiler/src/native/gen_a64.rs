@@ -14,7 +14,7 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
-    if opts.target != Os::Linux && super::uses_foreign(m) {
+    if opts.target == Os::MacOs && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
     let main_fn = m
@@ -23,6 +23,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         .position(|f| f.name == entry)
         .ok_or_else(|| format!("no function `{entry}`"))?;
     let mut g = Gen::new(m);
+    g.foreign_slots = super::foreign_slots(m, opts.target);
+    g.os = opts.target;
     let main_label = g.funcs[main_fn];
     let rt = rt_a64::emit_for(
         &mut g.a,
@@ -31,7 +33,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of(m),
+        super::Uses::of_for(m, opts.target),
         &super::gen::used_files(m),
     );
     g.rt = Some(rt);
@@ -75,7 +77,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             bss,
             opts.symbols.then_some(&syms[..]),
         ),
-        Os::Windows => super::pe::write_a64(&g.a, &g.ro, &g.data, 0),
+        Os::Windows => super::pe::write_a64(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
         Os::MacOs => super::macho::write_a64(&g.a, &g.ro, &g.data, 0),
     }
 }
@@ -117,6 +119,8 @@ struct Gen<'m> {
     data: Blob,
     funcs: Vec<Label>,
     data_off: Vec<u32>,
+    foreign_slots: Vec<u32>,
+    os: Os,
     rt: Option<Runtime>,
 }
 
@@ -131,6 +135,8 @@ impl<'m> Gen<'m> {
             data: Blob::default(),
             funcs,
             data_off: Vec::new(),
+            foreign_slots: Vec::new(),
+            os: Os::Linux,
             rt: None,
         }
     }
@@ -141,7 +147,7 @@ impl<'m> Gen<'m> {
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
     ) -> Result<(super::mir::MFunc, super::mir::RegSet), String> {
-        let Some(mut mf) = super::a64_select::select(f) else {
+        let Some(mut mf) = super::a64_select::select(f, &self.m.foreign, self.os) else {
             return Err(format!(
                 "`{}` uses a value the AArch64 selector does not handle",
                 f.name
@@ -188,6 +194,7 @@ impl<'m> Gen<'m> {
             ro: &mut self.ro,
             funcs: &self.funcs,
             data_off: &self.data_off,
+            foreign_slots: &self.foreign_slots,
             stops,
             rt: self.rt.as_ref().expect("the runtime is emitted first"),
         };
