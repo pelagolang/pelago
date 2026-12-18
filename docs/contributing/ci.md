@@ -20,3 +20,8 @@ A new push to a PR cancels the older run of that PR. Runs on `main`, nightly and
 
 Jobs skipped by the label rule count as passing, so a PR never waits on them. If a slow job fails on `main`
 after a merge, fix it or revert the same day.
+
+## macOS
+
+The hosted macOS runners have long queues, so the `macos` job does not run on PRs or on `main`. Start it by hand
+(Actions, ci, Run workflow) or give a PR the **`macos-ci`** label. The nightly release build still builds the macOS binaries.

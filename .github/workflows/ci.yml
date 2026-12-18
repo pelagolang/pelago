@@ -2,7 +2,8 @@ name: ci
 
 # Pull requests run only the fast Linux x86-64 job (`check`). The slow jobs (Windows, Linux ARM,
 # Windows ARM, macOS) run on pushes to main, on manual dispatch, and on pull requests that carry the
-# `full-ci` label. A job skipped by `if` counts as passing for required checks, so PRs never wait on it.
+# `full-ci` label.
+# macOS is off by default (the hosted macOS queue is slow): run it by hand (workflow_dispatch) or label a PR `macos-ci`. A job skipped by `if` counts as passing for required checks, so PRs never wait on it.
 on:
   push:
     branches: [main]
@@ -61,7 +62,7 @@ jobs:
       - run: cargo test --all
 
   macos:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
