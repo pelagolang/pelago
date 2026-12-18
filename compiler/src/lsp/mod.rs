@@ -31,7 +31,12 @@ pub struct Server {
     root: Option<PathBuf>,
     /// Open documents by normalised uri: the uri the client used and the text.
     docs: HashMap<String, (String, String)>,
+    /// The check of each package for the documents as they are now (dropped on every edit).
     cache: HashMap<String, Rc<Analysis>>,
+    /// The latest checks, newest last: a check is found again by its package and a fingerprint
+    /// of every file's text, so opening, closing and undoing back to a text already checked
+    /// costs nothing.
+    history: Vec<(String, u64, Rc<Analysis>)>,
     /// The `.pel` files under the workspace root as read from disk (module, text). Read once per
     /// edit, not once per request; dropped whenever the documents change.
     disk: std::cell::RefCell<Option<DiskFiles>>,
@@ -50,6 +55,21 @@ impl Default for Server {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How many checks the server keeps (the last few states of a package, or of a few packages).
+const CACHE_SIZE: usize = 4;
+
+/// A hash of the module paths and texts of a package.
+fn fingerprint(files: &[SourceFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in files {
+        f.uri.hash(&mut h);
+        f.module.hash(&mut h);
+        f.text.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn norm(uri: &str) -> String {
@@ -113,6 +133,7 @@ impl Server {
             root: None,
             docs: HashMap::new(),
             cache: HashMap::new(),
+            history: Vec::new(),
             disk: std::cell::RefCell::new(None),
             published: HashSet::new(),
             shutting_down: false,
@@ -437,10 +458,24 @@ impl Server {
             return Some(a.clone());
         }
         let (key, name, files) = self.package_of(uri)?;
-        if let Some(a) = self.cache.get(&key) {
-            return Some(a.clone());
+        let fp = fingerprint(&files);
+        if let Some(i) = self
+            .history
+            .iter()
+            .position(|(k, f, _)| *k == key && *f == fp)
+        {
+            // Most recently used last.
+            let hit = self.history.remove(i);
+            let a = hit.2.clone();
+            self.history.push(hit);
+            self.cache.insert(key, a.clone());
+            return Some(a);
         }
         let a = Rc::new(analyze(&name, &files));
+        self.history.push((key.clone(), fp, a.clone()));
+        if self.history.len() > CACHE_SIZE {
+            self.history.remove(0);
+        }
         self.cache.insert(key, a.clone());
         Some(a)
     }
