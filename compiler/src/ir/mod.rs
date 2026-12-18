@@ -393,10 +393,17 @@ pub enum OsKind {
     FutexWait,
     /// `(address, count)`: wake at most `count` threads waiting on the address; gives how many woke.
     FutexWake,
+    /// `(op, fd, arg)`: one call on an open descriptor. `op` 0, 1 and 2 seek to `arg` bytes from the start, the
+    /// current position and the end, and give the new position; 3 asks whether the descriptor is a terminal
+    /// (1 or 0); 4 flushes the file's data to the device (`fsync`); 5 sets the file's length to `arg` (the
+    /// position is not moved). 0 or more, or a negative `OS_*` error (`OS_FAIL` where the target has no such
+    /// call yet, and for any other failure; the operations on a terminal or a pipe that cannot seek give
+    /// the system's error number, negated).
+    Io,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 22] = [
+    pub const ALL: [OsKind; 23] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -419,6 +426,7 @@ impl OsKind {
         OsKind::ThreadStart,
         OsKind::FutexWait,
         OsKind::FutexWake,
+        OsKind::Io,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -436,6 +444,7 @@ impl OsKind {
                 | OsKind::Dents
                 | OsKind::Random
                 | OsKind::Sleep
+                | OsKind::Io
         )
     }
 
@@ -463,6 +472,7 @@ impl OsKind {
             OsKind::ThreadStart => "os_thread_start",
             OsKind::FutexWait => "os_futex_wait",
             OsKind::FutexWake => "os_futex_wake",
+            OsKind::Io => "os_io",
         }
     }
 
@@ -488,7 +498,8 @@ impl OsKind {
             | OsKind::Dents
             | OsKind::AtomicCas
             | OsKind::ThreadStart
-            | OsKind::FutexWait => 3,
+            | OsKind::FutexWait
+            | OsKind::Io => 3,
         }
     }
 }

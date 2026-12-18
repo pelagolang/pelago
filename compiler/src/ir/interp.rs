@@ -774,7 +774,8 @@ impl Machine<'_> {
             | OsKind::AtomicSwap
             | OsKind::ThreadStart
             | OsKind::FutexWait
-            | OsKind::FutexWake => return self.os_layer(k, a, b, c),
+            | OsKind::FutexWake
+            | OsKind::Io => return self.os_layer(k, a, b, c),
             OsKind::Reserve => {
                 if !sized(a) {
                     OS_BAD
@@ -1008,6 +1009,46 @@ impl Machine<'_> {
             // One task at a time here: no threads, a wait returns at once (the caller looks again), nobody to wake.
             OsKind::ThreadStart => OS_FAIL,
             OsKind::FutexWait | OsKind::FutexWake => 0,
+            // (op, fd, arg): the calls on an open descriptor. The standard streams are pipes here: no seek, no
+            // terminal, nothing to sync or cut.
+            OsKind::Io => {
+                use std::io::{Seek, SeekFrom};
+                let file = (a >= 0 && b >= 3)
+                    .then(|| self.os.files.get(b as usize - 3))
+                    .flatten()
+                    .and_then(|f| f.as_ref());
+                match (a, file) {
+                    (3, _) => 0,
+                    (0..=2, None) if (0..=2).contains(&b) => -29, // ESPIPE
+                    (4, None) if (0..=2).contains(&b) => 0,
+                    (5, None) if (0..=2).contains(&b) => -22,
+                    (0..=2, Some(mut f)) => {
+                        let from = match a {
+                            0 if c < 0 => return Ok(-22),
+                            0 => SeekFrom::Start(c as u64),
+                            1 => SeekFrom::Current(c),
+                            _ => SeekFrom::End(c),
+                        };
+                        match f.seek(from) {
+                            Ok(p) => p as i64,
+                            Err(e) => -os_errno(&e),
+                        }
+                    }
+                    (4, Some(f)) => match f.sync_all() {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    (5, Some(f)) => match if c < 0 {
+                        Err(std::io::Error::from_raw_os_error(22))
+                    } else {
+                        f.set_len(c as u64)
+                    } {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    _ => OS_BAD,
+                }
+            }
             OsKind::Sleep => {
                 if a < 0 || !(0..1_000_000_000).contains(&b) {
                     return Ok(OS_BAD);

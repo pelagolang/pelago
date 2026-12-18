@@ -119,7 +119,7 @@ impl<'a> Lowerer<'a> {
             | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose"
             | "rtOsClock" | "rtOsSleep" | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap"
             | "rtThreadStart" | "rtFutexWait" | "rtFutexWake" | "rtOsFs" | "rtOsDents"
-            | "rtOsRandom" => self.intr_os(&name, args, sp),
+            | "rtOsIo" | "rtOsRandom" => self.intr_os(&name, args, sp),
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.
@@ -700,6 +700,7 @@ impl<'a> Lowerer<'a> {
             "rtFutexWake" => crate::ir::OsKind::FutexWake,
             "rtOsFs" => crate::ir::OsKind::Fs,
             "rtOsDents" => crate::ir::OsKind::Dents,
+            "rtOsIo" => crate::ir::OsKind::Io,
             "rtOsRandom" => crate::ir::OsKind::Random,
             "rtOsReserve" => crate::ir::OsKind::Reserve,
             "rtOsCommit" => crate::ir::OsKind::Commit,
@@ -733,6 +734,7 @@ impl<'a> Lowerer<'a> {
                         | crate::ir::OsKind::Exit
                         | crate::ir::OsKind::Close
                         | crate::ir::OsKind::Sleep
+                        | crate::ir::OsKind::Io
                 ) {
                 let Some(n) = self.emit(
                     Op::Cast(CastKind::PtrToInt, v, IrTy::I64),

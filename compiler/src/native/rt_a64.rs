@@ -23,11 +23,11 @@ use super::elf::Blob;
 use super::rt::{
     IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE,
     IMP_DELETE_FILE, IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES,
-    IMP_FILE_INFO_BY_HANDLE, IMP_GET_CONSOLE_MODE, IMP_GET_LAST_ERROR, IMP_GET_STD_HANDLE,
-    IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE,
-    IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SLEEP, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE,
-    IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX,
-    REGION_MIN, SPAN_TABLE,
+    IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_LAST_ERROR,
+    IMP_GET_STD_HANDLE, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY,
+    IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_FILE_INFO,
+    IMP_SET_FILE_POINTER, IMP_SLEEP, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT,
+    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_TABLE,
 };
 use super::{Os, Uses};
 
@@ -93,6 +93,9 @@ enum Sys {
     Chdir,
     Getpid,
     Uname,
+    Lseek,
+    Fsync,
+    Ftruncate,
 }
 
 /// The call numbers: the generic Linux ones, and the BSD ones of macOS (`mremap` and `madvise`
@@ -138,6 +141,9 @@ fn number(os: Os, call: Sys) -> i64 {
         Sys::Chdir => (49, 0),
         Sys::Getpid => (172, 0),
         Sys::Uname => (160, 0),
+        Sys::Lseek => (62, 199),
+        Sys::Fsync => (82, 95),
+        Sys::Ftruncate => (46, 201),
     };
     if os == Os::MacOs {
         mac
@@ -186,7 +192,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 22],
+    pub os: [Label; 23],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -519,7 +525,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 22].map(|_| a.new_label()),
+        os: [(); 23].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1246,7 +1252,15 @@ pub fn emit_for(
     }
 
     if uses.os {
-        emit_os(a, &rt, os, flush, uses.print, alloc_used && free_used);
+        emit_os(
+            a,
+            &rt,
+            os,
+            flush,
+            uses.print,
+            alloc_used && free_used,
+            uses.io,
+        );
         if threads {
             emit_locked_entries(
                 a,
@@ -1831,7 +1845,7 @@ fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label); 4]) {
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
-fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: bool) {
+fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: bool, io: bool) {
     let win = os == Os::Windows;
     // ---- the OS memory calls ----------------------------------------------
     // Sizes and addresses must be whole pages (else -2). A system error becomes -1 (no memory), -2
@@ -2972,6 +2986,126 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         for i in [19, 20, 21] {
             a.bind(rt.os[i]);
             a.mov_ri(X0, -3);
+            a.ret();
+        }
+    }
+    if io {
+        // io(op, fd, arg): the calls of `OsKind::Io`. 0 to 2 are `lseek` (the op is the `whence`; `SetFilePointerEx` on
+        // Windows), 3 asks whether `fd` is a terminal (`ioctl`; `GetConsoleMode`), 4 `fsync` (`FlushFileBuffers`), 5
+        // `ftruncate` (`SetFileInformationByHandle`, end-of-file class); anything else -2. 0 or more, or the
+        // negative errno (-3 on Windows).
+        let (io_seek, io_tty, io_sync, io_cut) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        start(a, rt.os[22]);
+        if win {
+            let (raw, have, fail, out) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.sub_ri(SP, SP, 16);
+            a.mov_rr(X19, X0);
+            a.mov_rr(X20, X2);
+            a.mov_rr(X0, X1);
+            a.cmp_ri(X0, 3);
+            a.b_cond(Cond::Ge, raw);
+            a.mov_ri(X9, -10);
+            a.sub_rr(X0, X9, X0);
+            win_call(a, IMP_GET_STD_HANDLE);
+            a.bind(raw);
+            a.bind(have);
+            a.mov_rr(X21, X0);
+            a.cmp_ri(X19, 3);
+            a.b_cond(Cond::Lo, io_seek);
+            a.b_cond(Cond::Eq, io_tty);
+            a.cmp_ri(X19, 4);
+            a.b_cond(Cond::Eq, io_sync);
+            a.cmp_ri(X19, 5);
+            a.b_cond(Cond::Eq, io_cut);
+            a.mov_ri(X0, -2);
+            a.b(out);
+            a.bind(io_seek);
+            a.mov_rr(X0, X21);
+            a.mov_rr(X1, X20);
+            a.mov_from_sp(X2);
+            a.mov_rr(X3, X19);
+            win_call(a, IMP_SET_FILE_POINTER);
+            a.uxt(X0, X0, 32); // a BOOL
+            a.cbz(X0, fail);
+            a.ldr(X0, SP, 0, 8);
+            a.b(out);
+            a.bind(io_tty);
+            let no = a.new_label();
+            a.mov_rr(X0, X21);
+            a.mov_from_sp(X1);
+            win_call(a, IMP_GET_CONSOLE_MODE);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, no);
+            a.mov_ri(X0, 1);
+            a.b(out);
+            a.bind(no);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(io_sync);
+            a.mov_rr(X0, X21);
+            win_call(a, IMP_FLUSH_FILE_BUFFERS);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, fail);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(io_cut);
+            a.str(X20, SP, 0, 8);
+            a.mov_rr(X0, X21);
+            a.mov_ri(X1, 6); // FileEndOfFileInfo
+            a.mov_from_sp(X2);
+            a.mov_ri(X3, 8);
+            win_call(a, IMP_SET_FILE_INFO);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, fail);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(fail);
+            a.mov_ri(X0, -3);
+            a.bind(out);
+            a.add_ri(SP, SP, 16);
+            leave(a);
+            a.ret();
+        } else {
+            a.cmp_ri(X0, 3);
+            a.b_cond(Cond::Lo, io_seek);
+            a.b_cond(Cond::Eq, io_tty);
+            a.cmp_ri(X0, 4);
+            a.b_cond(Cond::Eq, io_sync);
+            a.cmp_ri(X0, 5);
+            a.b_cond(Cond::Eq, io_cut);
+            a.mov_ri(X0, -2);
+            a.ret();
+            a.bind(io_seek);
+            a.mov_rr(X9, X0);
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X2);
+            a.mov_rr(X2, X9);
+            sys(a, os, Sys::Lseek);
+            a.ret();
+            a.bind(io_tty);
+            a.sub_ri(SP, SP, 80);
+            a.mov_rr(X0, X1);
+            a.mov_ri(X1, if mac { 0x4048_7413 } else { 0x5401 }); // TIOCGETA, TCGETS
+            a.mov_from_sp(X2);
+            sys(a, os, Sys::Ioctl);
+            a.add_ri(SP, SP, 80);
+            let no = a.new_label();
+            a.cbnz(X0, no);
+            a.mov_ri(X0, 1);
+            a.ret();
+            a.bind(no);
+            a.mov_ri(X0, 0);
+            a.ret();
+            a.bind(io_sync);
+            a.mov_rr(X0, X1);
+            sys(a, os, Sys::Fsync);
+            a.ret();
+            a.bind(io_cut);
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X2);
+            sys(a, os, Sys::Ftruncate);
             a.ret();
         }
     }

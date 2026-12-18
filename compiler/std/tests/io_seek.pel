@@ -1,0 +1,34 @@
+/// `file.seek`, `position`, `len`, `setLen`, `sync` and `isTerminal`.
+import std.fs
+import std.io
+
+fn main() -> void ! io_error {
+    const path = "pelago_io_seek_test.txt"
+    fs.writeText(path, "alpha\nbeta\ngamma\n")?
+    var f = fs.open(path)?
+    print(f.len!()?)
+    print(f.position!()?)
+    print(f.readLine!()?)
+    print(f.position!()?)
+    print(f.seek!(io.seek_from.start(6))?)
+    print(f.readLine!()?)
+    print(f.seek!(io.seek_from.current(-5))?)
+    print(f.readLine!()?)
+    print(f.seek!(io.seek_from.end(-6))?)
+    print(f.readLine!()?)
+    print(f.readLine!()?)
+    print(f.seek!(io.seek_from.start(0))? == 0)
+    print(f.seek!(io.seek_from.start(-1)) is err(_))
+    print(f.isTerminal())
+    f.sync()?
+    print(io.stdinIsTerminal())
+    var g = fs.append(path)?
+    g.setLen!(5)?
+    g.sync()?
+    print(g.len!()?)
+    g.setLen!(8)?
+    print(g.len!()?)
+    const info = fs.metadata(path)?
+    print(info.size)
+    fs.removeFile(path)?
+}

@@ -331,7 +331,71 @@ impl file {
     }
 }
 
+//~ Where `seek` counts from: the start of the file, its end, or the current position (a negative offset
+//~ goes back).
+pub enum seek_from {
+    start(offset: int)
+    end(offset: int)
+    current(offset: int)
+}
+
+impl file {
+    //~ Moves the position to `to` and gives the new position, counted from the start. The bytes read ahead
+    //~ into the buffer are given up, so the next read starts at the new position. A terminal or a pipe has no
+    //~ position: the error is `other` or `invalid`.
+    pub fn seek(inout self, to: seek_from) -> int ! io_error {
+        var op = 0
+        var offset = 0
+        switch to {
+            case .start(n):
+                op = 0
+                offset = n
+            case .current(n):
+                op = 1
+                offset = n
+            case .end(n):
+                op = 2
+                offset = n
+        }
+        /// The system's position is ahead of ours by what the buffer still holds.
+        if op == 1 { offset -= rtHdrLen(rtAddrOf(self.buf)) - self.pos }
+        const at = rtOsIo(op, self.fd, offset)
+        if at < 0 { return err(failureOs(at, "seeking", self.name)) }
+        self.release!()
+        ok(at)
+    }
+
+    //~ The position, counted from the start of the file.
+    pub fn position(inout self) -> int ! io_error = self.seek!(seek_from.current(0))
+
+    //~ The size of the file in bytes (the position stays where it is).
+    pub fn len(inout self) -> int ! io_error {
+        const here = self.position!()?
+        const end = self.seek!(seek_from.end(0))?
+        self.seek!(seek_from.start(here))?
+        ok(end)
+    }
+
+    //~ Makes the file exactly `n` bytes long: cut, or extended with zero bytes. The position stays.
+    pub fn setLen(inout self, n: int) -> void ! io_error {
+        const rc = rtOsIo(5, self.fd, n)
+        if rc < 0 { return err(failureOs(rc, "resizing", self.name)) }
+    }
+
+    //~ Waits until the data written to the file has reached the device (`fsync`).
+    pub fn sync(self) -> void ! io_error {
+        const rc = rtOsIo(4, self.fd, 0)
+        if rc < 0 { return err(failureOs(rc, "syncing", self.name)) }
+    }
+
+    //~ Whether the file is a terminal (a console), where output is shown to a person as it is written.
+    pub fn isTerminal(self) -> bool = rtOsIo(3, self.fd, 0) == 1
+}
+
 var stdin: file = file(0, sink "standard input")
+
+//~ Whether standard input is a terminal.
+pub fn stdinIsTerminal() -> bool = stdin.isTerminal()
 
 //~ The next line of standard input without its line ending, `none` at the end of the input, or the error
 //~ that stopped the read.

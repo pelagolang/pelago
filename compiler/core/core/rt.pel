@@ -90,6 +90,7 @@ pub ext fn rtFutexWait(p: ptr, expected: int, nanos: int) -> int
 pub ext fn rtFutexWake(p: ptr, n: int) -> int
 pub ext fn rtOsFs(op: int, path: ptr, aux: int) -> int
 pub ext fn rtOsDents(fd: int, buf: ptr, n: int) -> int
+pub ext fn rtOsIo(op: int, fd: int, arg: int) -> int
 //~ `rtOsRandom(p, n)` fills `n` bytes (1 to 256) at `p` from the system's random generator: 0, or a negative error
 //~ (-3 where the target has no such call yet: Windows).
 pub ext fn rtOsRandom(p: ptr, n: int) -> int
