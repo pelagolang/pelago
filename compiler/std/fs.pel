@@ -100,16 +100,22 @@ fn tempBeside(target: str) -> string {
     ""
 }
 
+/// Writes the text to the new file and has the system put it on the storage device before the file is closed. A
+/// target that has no such call yet (`code` 0) just goes without.
 fn writeTemp(temp: str, text: str) -> void ! io_error {
     var f = create(temp)?
-    f.write!(text)
+    f.write!(text)?
+    if f.sync() is err(e) {
+        if e.code != 0 { return err(e) }
+    }
 }
 
 //~ Writes the text as the whole content of the file so that no reader ever sees half of it: the text goes to a
 //~ temporary file in the same folder, which then replaces the target in one `rename`. If anything fails, the
 //~ target is untouched and the temporary file is removed. The target's permissions are not kept (the new file gets
-//~ the default ones). This protects against a program stopping or another process reading in the middle; it does
-//~ not flush to the disk, so a power cut can still lose the new content.
+//~ the default ones). This protects against a program stopping or another process reading in the middle, and the
+//~ new file is flushed to the storage device (`fsync`) before the swap, so a power cut leaves the old or the new
+//~ content (on the targets that have the call: Linux, and macOS on Apple silicon; elsewhere the flush is skipped).
 pub fn writeAtomic(path: str, text: str) -> void ! io_error {
     if hasZero(path) { return err(zeroError("writing", path)) }
     const temp = tempBeside(path)
@@ -202,6 +208,114 @@ fn makeAll(dir: str) -> void ! io_error {
 fn isDirectory(dir: str) -> bool {
     if metadata(dir) is ok(info) { return info.kind == file_kind.dir }
     false
+}
+
+/// The `io_error` for a link call that failed with `rc`: the targets without the call answer -2 or -3.
+fn linkFailed(rc: int, verb: str, name: str) -> io_error {
+    if rc == -2 || rc == -3 {
+        return io_error { kind: io_kind.other, code: 0, message: "#verb #name: not supported on this target yet" }
+    }
+    io.failure(rc, verb, name)
+}
+
+//~ Makes `link` a symbolic link whose text is `target`. The target is stored as written (a relative target is read
+//~ from the folder of the link, not from where the program runs) and need not exist. A link that is already there
+//~ is an `alreadyExists` error. Linux and macOS on Apple silicon; elsewhere an error of kind `other` with code 0.
+pub fn symlink(target: str, link: str) -> void ! io_error {
+    if hasZero(target) { return err(zeroError("linking", target)) }
+    if hasZero(link) { return err(zeroError("linking", link)) }
+    const t = cstr(target)
+    const l = cstr(link)
+    const rc = rtOsFs(10, t, rtAddrInt(l))
+    rtFree(t)
+    rtFree(l)
+    if rc < 0 { return err(linkFailed(rc, "linking", link)) }
+}
+
+//~ The text of the symbolic link `path`, as it was made (not resolved). A path that is not a link is an `invalid`
+//~ error. Same targets as `symlink`.
+pub fn readLink(path: str) -> string ! io_error {
+    if hasZero(path) { return err(zeroError("reading", path)) }
+    const p = cstr(path)
+    var size = 256
+    while size <= 1048576 {
+        const buf = rtAlloc(size)
+        const rec = [rtAddrInt(buf), size]
+        const n = rtOsFs(11, p, rtAddrInt(rtHdrData(rtAddrOf(rec))))
+        if n >= 0 && n < size {
+            var out = ""
+            rtStrPush(rtAddrOf(out), buf, n)
+            rtFree(buf)
+            rtFree(p)
+            return ok(out)
+        }
+        rtFree(buf)
+        if n < 0 {
+            rtFree(p)
+            return err(linkFailed(n, "reading the link", path))
+        }
+        /// The text filled the buffer, so it may be longer: try again with a bigger one.
+        size *= 4
+    }
+    rtFree(p)
+    err(io_error { kind: io_kind.invalid, code: 36, message: "reading the link #path: the text is too long" })
+}
+
+//~ The real path of `p`: made absolute, with every `.` and `..` resolved and every symbolic link replaced by what it
+//~ points to. The path must exist. More than 40 links on the way (a loop) is an `other` error with code 40. Where
+//~ `readLink` and the current directory exist (Linux, macOS on Apple silicon); elsewhere an error.
+pub fn canonicalize(p: str) -> string ! io_error {
+    /// What is left to walk, as a stack: the next component is the last.
+    var todo: [string] = []
+    var start = absolute(p)?
+    var parts = path.components(start)
+    for c of parts { todo.insert!(0, "#c") }
+    var done: [string] = []
+    var links = 0
+    while todo.len() > 0 {
+        const c = "#(todo[todo.len() - 1])"
+        todo.pop!()
+        if c == "." { continue }
+        if c == ".." {
+            if done.len() > 0 { done.pop!() }
+            continue
+        }
+        var here = "/"
+        var k = 0
+        while k < done.len() {
+            here = path.join(here, done[k])
+            k += 1
+        }
+        here = path.join(here, c)
+        switch readLink(here) {
+            case ok(t): {
+                links += 1
+                if links > 40 {
+                    return err(io_error { kind: io_kind.other, code: 40, message: "resolving #p: too many links" })
+                }
+                if path.isAbsolute(t) { done = [] }
+                var rest: [string] = []
+                for x of path.components(t) { rest.push!("#x") }
+                var r = rest.len()
+                while r > 0 {
+                    r -= 1
+                    todo.push!("#(rest[r])")
+                }
+            }
+            case err(e): {
+                if e.code != 22 { return err(e) }
+                if !exists(here) { return err(io.failure(-4, "resolving", p)) }
+                done.push!("#c")
+            }
+        }
+    }
+    var out = "/"
+    var k = 0
+    while k < done.len() {
+        out = path.join(out, done[k])
+        k += 1
+    }
+    ok(out)
 }
 
 //~ Moves or renames `from` to `to`, replacing `to` when it is a file.

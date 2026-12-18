@@ -1947,7 +1947,11 @@ fn emit_os(
         a.mov_rr(RDI, RSI, 8);
         a.mov_rr(RSI, RDX, 8);
         let (cwd, chd, pid, utsn) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (sym, rdl, fsy) = (a.new_label(), a.new_label(), a.new_label());
         for (k, l) in [
+            (10, sym),
+            (11, rdl),
+            (12, fsy),
             (0, acc),
             (1, unl),
             (2, rmd),
@@ -1974,6 +1978,19 @@ fn emit_os(
         a.ret();
         a.bind(chd);
         a.mov_ri(RAX, 80); // chdir
+        a.jmp(go);
+        // symlink(target = path, link = aux), readlink(path, aux = { buffer, size }) (the length, not cut at a zero)
+        // and fsync(descriptor = the path operand).
+        a.bind(sym);
+        a.mov_ri(RAX, 88);
+        a.jmp(go);
+        a.bind(rdl);
+        a.load(RSI, mem(R8, 0), 8);
+        a.load(RDX, mem(R8, 8), 8);
+        a.mov_ri(RAX, 89);
+        a.jmp(go);
+        a.bind(fsy);
+        a.mov_ri(RAX, 74);
         a.jmp(go);
         a.bind(pid);
         a.mov_ri(RAX, 39); // getpid

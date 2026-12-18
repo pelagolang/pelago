@@ -93,6 +93,9 @@ enum Sys {
     Chdir,
     Getpid,
     Uname,
+    Symlinkat,
+    Readlinkat,
+    Fsync,
 }
 
 /// The call numbers: the generic Linux ones, and the BSD ones of macOS (`mremap` and `madvise`
@@ -138,6 +141,10 @@ fn number(os: Os, call: Sys) -> i64 {
         Sys::Chdir => (49, 0),
         Sys::Getpid => (172, 0),
         Sys::Uname => (160, 0),
+        // `symlinkat`, `readlinkat` and `fsync` on Linux; the plain `symlink`, `readlink` and `fsync` on macOS.
+        Sys::Symlinkat => (36, 57),
+        Sys::Readlinkat => (78, 58),
+        Sys::Fsync => (82, 95),
     };
     if os == Os::MacOs {
         mac
@@ -2766,6 +2773,7 @@ fn emit_os(
         a.mov_rr(X9, X0); // the operation
         a.mov_rr(X10, X2); // aux
         let (cwd, chd, pid, utsn) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (sym, rdl, fsy) = (a.new_label(), a.new_label(), a.new_label());
         for (k, l) in [
             (0, acc),
             (1, unl),
@@ -2777,6 +2785,9 @@ fn emit_os(
             (7, chd),
             (8, pid),
             (9, utsn),
+            (10, sym),
+            (11, rdl),
+            (12, fsy),
         ] {
             a.cmp_ri(X9, k);
             a.b_cond(Cond::Eq, l);
@@ -2826,6 +2837,37 @@ fn emit_os(
             sys(a, os, Sys::Uname);
             a.b(res);
         }
+        // symlink(target = path, link = aux), readlink(path, aux = { buffer, size }): the length, and fsync(descriptor =
+        // the path operand).
+        a.bind(sym);
+        if mac {
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X10);
+        } else {
+            a.mov_rr(X0, X1);
+            a.mov_ri(X1, -100);
+            a.mov_rr(X2, X10);
+        }
+        sys(a, os, Sys::Symlinkat);
+        a.b(res);
+        a.bind(rdl);
+        if mac {
+            a.mov_rr(X0, X1);
+            a.ldr(X1, X10, 0, 8);
+            a.ldr(X2, X10, 8, 8);
+        } else {
+            a.mov_rr(X9, X1);
+            a.mov_ri(X0, -100);
+            a.mov_rr(X1, X9);
+            a.ldr(X2, X10, 0, 8);
+            a.ldr(X3, X10, 8, 8);
+        }
+        sys(a, os, Sys::Readlinkat);
+        a.b(res);
+        a.bind(fsy);
+        a.mov_rr(X0, X1);
+        sys(a, os, Sys::Fsync);
+        a.b(res);
         // Linux: every call starts with `dirfd = AT_FDCWD` and the path in `x1`. macOS: the plain calls, the path
         // moved to `x0` (the system call overwrites `x1`, so the operation's other argument is set after).
         a.bind(acc);

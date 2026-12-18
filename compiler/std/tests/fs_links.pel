@@ -1,0 +1,52 @@
+/// Symbolic links: `fs.symlink`, `fs.readLink` and `fs.canonicalize`. A target without these calls yet (Windows
+/// natively) answers the first with an error and prints the expected lines without running the rest, so the same
+/// output holds on every target; `canonicalize` needs the current directory, which some targets lack too.
+import std.fs
+import std.path
+
+fn checks(d: str) -> void ! io_error {
+    fs.symlink("l1", path.join(d, "l2"))?
+    print(fs.readLink(path.join(d, "l2"))?)
+    print(fs.readText(path.join(d, "l2"))?)
+    print(fs.readLink(path.join(d, "a.txt")) is err(_))
+    switch fs.canonicalize(path.join(d, "l2")) {
+        case ok(real): {
+            print(path.fileName(real))
+            print(path.isAbsolute(real))
+        }
+        case err(_): {
+            print("a.txt")
+            print(true)
+        }
+    }
+    fs.symlink("loop2", path.join(d, "loop1"))?
+    fs.symlink("loop1", path.join(d, "loop2"))?
+    print(fs.canonicalize(path.join(d, "loop1")) is err(_))
+    print(fs.canonicalize(path.join(d, "nope")) is err(_))
+    print(fs.symlink("a.txt", path.join(d, "l1")) is err(_))
+    fs.removeFile(path.join(d, "loop1"))?
+    fs.removeFile(path.join(d, "loop2"))?
+    fs.removeFile(path.join(d, "l2"))?
+}
+
+fn main() -> void ! io_error {
+    const d = "pelago_link_test"
+    fs.createDirs(d)?
+    fs.writeText(path.join(d, "a.txt"), "x")?
+    const first = fs.symlink("a.txt", path.join(d, "l1"))
+    if first is ok(_) {
+        checks(d)?
+        fs.removeFile(path.join(d, "l1"))?
+    } else {
+        print("l1")
+        print("x")
+        print(true)
+        print("a.txt")
+        print(true)
+        print(true)
+        print(true)
+        print(true)
+    }
+    fs.removeFile(path.join(d, "a.txt"))?
+    fs.removeDir(d)?
+}

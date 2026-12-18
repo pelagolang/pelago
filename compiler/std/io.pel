@@ -186,6 +186,17 @@ pub struct file {
 }
 
 impl file {
+    //~ Waits until the system has written what this file holds to the storage device (`fsync`). Writes go to the
+    //~ system straight away, but it may keep them in memory for a while; after `sync` returns, a power cut cannot
+    //~ take them. A target that cannot do it yet gives an `io_error` of kind `other` with code 0.
+    fn sync(self) -> void ! io_error {
+        const rc = rtOsFs(12, rtIntAddr(self.fd), 0)
+        if rc == -2 || rc == -3 {
+            return err(io_error { kind: io_kind.other, code: 0, message: "syncing #(self.name): not supported on this target yet" })
+        }
+        if rc < 0 { return err(failureOs(rc, "syncing", self.name)) }
+    }
+
     /// Reads another chunk into the buffer: the count read, 0 at the end, or a negative error.
     fn fill(inout self) -> int {
         const h = rtAddrOf(self.buf)
