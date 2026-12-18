@@ -398,6 +398,7 @@ fn the_language_heap_agrees_with_the_built_in_one() {
 
 /// `std.os.trimMemory` gives the pages of freed blocks back: the resident size of the process falls by most of what the
 /// freed list held (Linux on x86-64, where the allocator is the built-in one). Elsewhere it gives 0 and nothing breaks.
+#[cfg(target_os = "linux")] // reads /proc/self/status
 #[test]
 fn trimming_gives_resident_memory_back() {
     let src = r#"import std.os
