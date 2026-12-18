@@ -133,7 +133,6 @@ fn supported(f: &Func) -> bool {
             Op::CallPtr(tys, ret, _, args) => {
                 !vec(*ret) && !tys.iter().any(|t| vec(*t)) && !args.iter().any(|a| vec(f.ty(*a)))
             }
-            Op::CallForeign(..) => false,
             _ => true,
         })
 }
@@ -1011,7 +1010,9 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
-            Op::CallForeign(..) => unreachable!("`supported` refuses foreign calls"),
+            Op::CallForeign(id, args) => {
+                self.call_foreign(*id, args, res);
+            }
             Op::Os(k, a, b, c) => {
                 let ops = [self.src(*a), self.src(*b), self.src(*c)];
                 let args = (0..k.arity())
@@ -1250,6 +1251,82 @@ impl<'m> Sel<'m> {
                 x::x(0)
             };
             self.emit(MInst::copy(d, Operand::use_(Reg::Phys(from))));
+        }
+    }
+
+    /// A call of a foreign function through its slot in the loader's table (the C convention is the one the
+    /// compiler's own calls use on this target).
+    fn call_foreign(&mut self, id: u32, args: &[Value], res: Option<Value>) {
+        let mut regs = Vec::new();
+        let mut copies = Vec::new();
+        let mut stack = 0u32;
+        let tys: Vec<IrTy> = args.iter().map(|a| self.f.ty(*a)).collect();
+        for (n, (a, loc)) in args.iter().zip(classify(&tys)).enumerate() {
+            match loc {
+                ArgLoc::Int(i) => {
+                    let p = INT_ARGS[i];
+                    regs.push(p);
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(p), s));
+                }
+                ArgLoc::Float(i) => {
+                    let p = x::v(i as u8);
+                    regs.push(p);
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(p), s));
+                }
+                ArgLoc::Stack(k) => {
+                    let out = match self.out_area {
+                        Some(o) => o,
+                        None => {
+                            let o = self.mf.new_frame(0, 8, FrameKind::Outgoing);
+                            self.out_area = Some(o);
+                            o
+                        }
+                    };
+                    let m = Operand::Mem {
+                        base: MemBase::Frame(out),
+                        index: None,
+                        disp: 8 * k as i32,
+                    };
+                    if tys[n].is_float() {
+                        let r = self.vr(*a);
+                        self.emit(MInst::new(
+                            op::FST,
+                            vec![
+                                m,
+                                Operand::use_(r),
+                                Operand::Imm(i64::from(tys[n] == IrTy::F64)),
+                            ],
+                        ));
+                    } else {
+                        let s = match self.konst(*a, false) {
+                            Some(0) => Operand::Imm(0),
+                            _ => Operand::use_(self.vr(*a)),
+                        };
+                        self.emit(MInst::new(op::STORE, vec![m, s, Operand::Imm(8)]));
+                    }
+                    stack = stack.max(k as u32 + 1);
+                }
+            }
+        }
+        self.out_size = self.out_size.max(8 * stack);
+        self.copies(copies);
+        let mut ops = vec![Operand::Imm(i64::from(id))];
+        ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
+        self.emit(MInst::new(op::CALLGOT, ops).call(call_clobbers()));
+        if let Some(r) = res {
+            let d = self.reg_of(r);
+            let from = if self.f.ty(r).is_float() {
+                x::v(0)
+            } else {
+                x::x(0)
+            };
+            self.emit(MInst::copy(d, Operand::use_(Reg::Phys(from))));
+            // C leaves the upper bits of a narrow result undefined: keep the 32-bit value zero-extended.
+            if self.f.ty(r) == IrTy::I32 {
+                self.mask(d, 32);
+            }
         }
     }
 

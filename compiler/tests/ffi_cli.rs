@@ -138,6 +138,64 @@ mod linux_x86_64 {
     }
 }
 
+/// Linux AArch64 programs: directly on an ARM Linux machine, else under `qemu-aarch64` with the cross C
+/// library (`apt install qemu-user libc6-arm64-cross`); skipped where neither is there.
+#[cfg(target_os = "linux")]
+mod linux_aarch64 {
+    use super::*;
+
+    fn runner() -> Option<Vec<&'static str>> {
+        if cfg!(target_arch = "aarch64") {
+            return Some(vec![]);
+        }
+        let qemu = Command::new("qemu-aarch64")
+            .arg("--version")
+            .output()
+            .ok()?;
+        (qemu.status.success() && std::path::Path::new("/usr/aarch64-linux-gnu").exists())
+            .then(|| vec!["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"])
+    }
+
+    fn run_built(src: &str) -> Option<(String, String, i32)> {
+        let runner = runner()?;
+        let (_, err, code, dir) = pelago(&["build", "--arch=aarch64", "-o", "prog"], src);
+        assert_eq!(code, 0, "{err}");
+        let exe = dir.join("prog");
+        let mut cmd = match runner.split_first() {
+            Some((first, rest)) => {
+                let mut c = Command::new(first);
+                c.args(rest).arg(&exe);
+                c
+            }
+            None => Command::new(&exe),
+        };
+        let out = cmd.output().unwrap();
+        Some((
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        ))
+    }
+
+    #[test]
+    fn calls_run_through_the_loader() {
+        let Some((out, err, code)) = run_built(NUMBERS) else {
+            return;
+        };
+        assert_eq!(out, NUMBERS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_variadic_call_and_the_c_library_exit() {
+        let Some((out, err, code)) = run_built(VARIADIC) else {
+            return;
+        };
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
+    }
+}
+
 #[test]
 fn the_interpreter_says_why_it_cannot_call_foreign_code() {
     let (out, err, code, _) = pelago(&["run", "--interp"], NUMBERS);

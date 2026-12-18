@@ -14,7 +14,7 @@ jobs:
           components: rustfmt, clippy
       # The AArch64 backend its programs run under qemu here, and its encoder is checked
       # against the real assembler.
-      - run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-aarch64-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-aarch64-linux-gnu libc6-arm64-cross
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all

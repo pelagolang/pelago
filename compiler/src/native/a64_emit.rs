@@ -769,6 +769,12 @@ impl Em<'_, '_> {
                 self.a().bl(l);
             }
             op::CALLR => self.a().blr(r(&ops[0])),
+            op::CALLGOT => {
+                let slot = 8 * imm(&ops[0]) as u32;
+                self.a().lea_sect(hw::X16, Sect::Idata, slot);
+                self.a().ldr(hw::X16, hw::X16, 0, 8);
+                self.a().blr(hw::X16);
+            }
             op::CALLRT => {
                 let rt = self.env.rt;
                 let l = match imm(&ops[0]) {
