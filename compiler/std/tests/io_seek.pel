@@ -2,9 +2,7 @@
 import std.fs
 import std.io
 
-fn main() -> void ! io_error {
-    const path = "pelago_io_seek_test.txt"
-    fs.writeText(path, "alpha\nbeta\ngamma\n")?
+fn reading(path: str) -> void ! io_error {
     var f = fs.open(path)?
     print(f.len!()?)
     print(f.position!()?)
@@ -21,13 +19,24 @@ fn main() -> void ! io_error {
     print(f.seek!(io.seek_from.start(-1)) is err(_))
     print(f.isTerminal())
     f.sync()?
-    print(io.stdinIsTerminal())
-    var g = fs.append(path)?
-    g.setLen!(5)?
+}
+
+fn resizing(path: str) -> void ! io_error {
+    var g = fs.create(path)?
+    g.write!("alpha\nbeta\n")?
     g.sync()?
+    g.setLen!(5)?
     print(g.len!()?)
     g.setLen!(8)?
     print(g.len!()?)
+}
+
+fn main() -> void ! io_error {
+    const path = "pelago_io_seek_test.txt"
+    fs.writeText(path, "alpha\nbeta\ngamma\n")?
+    reading(path)?
+    print(io.stdinIsTerminal())
+    resizing(path)?
     const info = fs.metadata(path)?
     print(info.size)
     fs.removeFile(path)?
