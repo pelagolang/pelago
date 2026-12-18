@@ -1,0 +1,16 @@
+/// `path.relative` and `path.isUnder` work on the text only.
+import std.path
+
+fn main() {
+    print(path.relative("a/b", "a/c/d"))
+    print(path.relative("a/b", "a/b"))
+    print(path.relative("a", "a/b/c"))
+    print(path.relative("/x/y", "/x"))
+    print(path.relative("/x", "a"))
+    print(path.relative("../a", "b"))
+    print(path.relative("C:/x", "D:/x"))
+    print(path.isUnder("a/b", "a/b/c"))
+    print(path.isUnder("a/b", "a/bc"))
+    print(path.isUnder("/a", "/a/../b"))
+    print(path.isUnder(".", "x/y"))
+}

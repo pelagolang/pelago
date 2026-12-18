@@ -27,6 +27,13 @@ use super::x86::*;
 use super::{Os, Uses};
 
 pub const STATE_SIZE: usize = 192;
+/// Linux, with threads: a thread's block (the word at `fs:0` points to it), kept at the top of its stack and for the
+/// main thread in `.data`: the block's own address, the thread's change of the live-block count, then per class
+/// 32 bytes (head of the cache's list, how many it holds, the block size) from offset 32.
+const TB_SIZE: usize = 32 + 64 * 32;
+/// A thread's cache keeps this many freed blocks per class; at the limit half of them go back to the shared lists.
+const CACHE_LIMIT: i32 = 64;
+const CACHE_FLUSH: i32 = 32;
 /// Size of the buffer that `print` fills; it is written out when full, at exit and at a stop.
 const PRINT_BUF: i64 = 64 * 1024;
 const CHUNK: i64 = 1 << 20;
@@ -153,33 +160,15 @@ pub(super) const REGION_MIN: i32 = 1 << 24;
 /// Linux: the region starts with the class table (`CLASSES` entries of 32 bytes: free list, bump
 /// pointer, bump limit, block size) and then the span table at this offset (one byte per 64 KiB span).
 pub(super) const SPAN_TABLE: i32 = 2048;
+/// Linux: a word of the region's header (after the class table, before the span table): 1 + the lowest span index that
+/// may be free again after a trim, 0 when none is. Read and written by `core/trim.pel` as well as by the refill.
+pub(super) const SPAN_HINT: i32 = 2040;
 
-/// Emits the Linux small-block allocator for `rtAlloc` (payload size in `rdi`, `rbx` and `r12` saved
-/// by the caller): classes 16 to 256 bytes in steps of 16, then four per doubling up to
-/// [`REGION_MAX`]; blocks come from 64 KiB spans bump-carved out of one reserved region, with no header.
-/// A reused block is cleared; a carved one is zero already. Ends with `ret`; larger sizes jump to `large`.
-fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
-    let (big, classed, have_region, retry, bump, zero, done, refill) = (
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-    );
-    let (grow, grown, small_bs, have_bs, reginit, try_map, mapped) = (
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-        a.new_label(),
-    );
-    a.alu_ri(Alu::Cmp, RDI, REGION_MAX, 8);
-    a.jcc(Cc::A, large);
+/// Emits the class of the payload size in `rdi` (at most [`REGION_MAX`]) into `dst`: classes 16 to 256 bytes in
+/// steps of 16, then four per doubling. Clobbers `rax`, `rcx`, `rdx`; keeps `rdi`. Ends at `done` (the label is
+/// bound by the caller right after).
+fn emit_class(a: &mut Asm, dst: Reg, big: Label, done: Label) {
+    let (grow, grown) = (a.new_label(), a.new_label());
     a.alu_ri(Alu::Cmp, RDI, 256, 8);
     a.jcc(Cc::A, big);
     // Up to 256 bytes: class (n + 15) / 16 - 1, at least 0.
@@ -188,8 +177,8 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.mov_ri(RCX, 1);
     a.alu_rr(Alu::Cmp, RAX, RCX, 8);
     a.cmov(Cc::B, RAX, RCX, 8);
-    a.lea(R12, mem(RAX, -1));
-    a.jmp(classed);
+    a.lea(dst, mem(RAX, -1));
+    a.jmp(done);
     // Above: with m = n - 1 and e = the position of its top bit, class 4 * e - 16 + the next two bits.
     a.bind(big);
     a.lea(RDX, mem(RDI, -1));
@@ -202,13 +191,40 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.alu_rr(Alu::Add, RAX, RAX, 8);
     a.jmp(grow);
     a.bind(grown);
-    a.mov_rr(R12, RCX, 8);
-    a.shift_imm(Shift::Shl, R12, 2, 8);
-    a.alu_ri(Alu::Sub, R12, 16, 8);
+    a.mov_rr(dst, RCX, 8);
+    a.shift_imm(Shift::Shl, dst, 2, 8);
+    a.alu_ri(Alu::Sub, dst, 16, 8);
     a.alu_ri(Alu::Sub, RCX, 2, 8);
     a.shift_cl(Shift::Shr, RDX, 8);
     a.alu_ri(Alu::And, RDX, 3, 8);
-    a.alu_rr(Alu::Add, R12, RDX, 8);
+    a.alu_rr(Alu::Add, dst, RDX, 8);
+}
+
+/// Emits the Linux small-block allocator for `rtAlloc` (payload size in `rdi`, `rbx` and `r12` saved
+/// by the caller): classes 16 to 256 bytes in steps of 16, then four per doubling up to
+/// [`REGION_MAX`]; blocks come from 64 KiB spans bump-carved out of one reserved region, with no header.
+/// A reused block is cleared; a carved one is zero already. Ends with `ret`; larger sizes jump to `large`.
+fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
+    let (big, classed, have_region, retry, bump, zero, done, refill) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    let (small_bs, have_bs, reginit, try_map, mapped) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    a.alu_ri(Alu::Cmp, RDI, REGION_MAX, 8);
+    a.jcc(Cc::A, large);
+    emit_class(a, R12, big, classed);
 
     a.bind(classed);
     state(a, R10, 0);
@@ -274,6 +290,39 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.shift_imm(Shift::Shl, RCX, 4, 8);
     a.bind(have_bs);
     a.store(mem(RSI, 24), RCX, 8);
+    let have_span = a.new_label();
+    if trim {
+        // A span that `std.os.trimMemory` gave back (table byte 255) is taken before a fresh one. The word at
+        // `SPAN_HINT` is 1 + the lowest index that may hold one, 0 when none does; its pages read as zero.
+        let (fresh, scan, miss, found) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.load(R8, mem(R9, SPAN_HINT), 8);
+        a.test_rr(R8, R8, 8);
+        a.jcc(Cc::E, fresh);
+        state(a, R10, 0);
+        a.load(RDX, mem(R10, 16), 8);
+        a.alu_rr(Alu::Sub, RDX, R9, 8);
+        a.shift_imm(Shift::Shr, RDX, 16, 8); // the spans handed out so far
+        a.lea(RAX, mem(R8, -1));
+        a.bind(scan);
+        a.alu_rr(Alu::Cmp, RAX, RDX, 8);
+        a.jcc(Cc::Ae, miss);
+        a.load_ext(R10, mem_idx(R9, RAX, 1, SPAN_TABLE), 1, false, true);
+        a.alu_ri(Alu::Cmp, R10, 255, 8);
+        a.jcc(Cc::E, found);
+        a.alu_ri(Alu::Add, RAX, 1, 8);
+        a.jmp(scan);
+        a.bind(miss);
+        a.store_imm(mem(R9, SPAN_HINT), 0, 8);
+        a.jmp(fresh);
+        a.bind(found);
+        a.lea(R8, mem(RAX, 2));
+        a.store(mem(R9, SPAN_HINT), R8, 8);
+        a.shift_imm(Shift::Shl, RAX, 16, 8);
+        a.alu_rr(Alu::Add, RAX, R9, 8);
+        a.jmp(have_span);
+        a.bind(fresh);
+    }
     state(a, R10, 0);
     a.load(RAX, mem(R10, 16), 8); // the next unused span
     a.load(R8, mem(R10, 8), 8);
@@ -282,6 +331,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.alu_rr(Alu::Cmp, RDX, R8, 8);
     a.jcc(Cc::A, oom);
     a.store(mem(R10, 16), RDX, 8);
+    a.bind(have_span);
     a.mov_rr(R8, RAX, 8);
     a.alu_rr(Alu::Sub, R8, R9, 8);
     a.shift_imm(Shift::Shr, R8, 16, 8);
@@ -372,7 +422,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 23],
+    pub os: [Label; 25],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -428,10 +478,13 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 23].map(|_| a.new_label()),
+        os: [(); 25].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
+    let mt = uses.threads && !win;
+    let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
+    let main_tb = if mt { data.add_zero(TB_SIZE, 16) } else { 0 };
     let msg_stopped = ro.add(b"stopped: ", 1);
     // The names of the files that a stop can name, one length byte and the name each, in file-number order (an
     // empty name for a file no stop names).
@@ -638,6 +691,14 @@ pub fn emit_for(
     a.call(main);
     let clean = a.new_label();
     if leak_check {
+        if mt {
+            let none = a.new_label();
+            state(a, RSI, 176);
+            a.alu_mi(Alu::Cmp, mem(RSI, 0), 0, 8);
+            a.jcc(Cc::E, none);
+            a.call(flush_all);
+            a.bind(none);
+        }
         state(a, RSI, 112);
         a.load(RAX, mem(RSI, 0), 8);
         a.test_rr(RAX, RAX, 8);
@@ -978,36 +1039,200 @@ pub fn emit_for(
     // would remove the contention; that is an optimisation for when a benchmark shows it. The routines keep
     // `rbx`, `rbp` and `r12` to `r15`, and the wrappers touch only `rax`, `r10` and `r11`, so every argument
     // register reaches the routine as it was.
-    for (used, outer, inner) in [
-        (uses.print, rt.print_x, rt.print),
-        (alloc_used, rt.alloc_x, rt.alloc),
-        (free_used, rt.free_x, rt.free),
-        (uses.realloc, rt.realloc_x, rt.realloc),
+    let (alloc_mt, free_mt) = (a.new_label(), a.new_label());
+    for (used, outer, inner, fast) in [
+        (uses.print, rt.print_x, rt.print, None),
+        (alloc_used, rt.alloc_x, rt.alloc, mt.then_some(alloc_mt)),
+        (free_used, rt.free_x, rt.free, mt.then_some(free_mt)),
+        (uses.realloc, rt.realloc_x, rt.realloc, None),
     ] {
         if !used {
             continue;
         }
-        let (locked, spin) = (a.new_label(), a.new_label());
+        let locked = a.new_label();
         a.bind(outer);
         state(a, R11, 176);
         a.alu_mi(Alu::Cmp, mem(R11, 0), 0, 8);
-        a.jcc(Cc::Ne, locked);
+        a.jcc(Cc::Ne, fast.unwrap_or(locked));
         a.jmp(inner);
         a.bind(locked);
-        a.mov_ri(R10, 1);
-        a.bind(spin);
-        a.alu_rr(Alu::Xor, RAX, RAX, 4);
-        a.lock_cmpxchg(mem(R11, 8), R10);
-        let got = a.new_label();
-        a.jcc(Cc::E, got);
-        a.byte(0xF3); // pause
-        a.byte(0x90);
-        a.jmp(spin);
-        a.bind(got);
+        a.call(lock_l);
         a.call(inner);
         state(a, R11, 176);
         a.store_imm(mem(R11, 8), 0, 8);
         a.ret();
+    }
+    // The lock: test and test-and-set, waiting with plain reads of the word (the cache line stays shared) and
+    // trying the `lock cmpxchg` only when it reads free, so waiting threads do not bounce the line between cores.
+    // Touches only `rax`, `r10` and `r11`.
+    {
+        let (spin, try_lock) = (a.new_label(), a.new_label());
+        a.bind(lock_l);
+        state(a, R11, 176);
+        a.mov_ri(R10, 1);
+        a.bind(spin);
+        a.alu_mi(Alu::Cmp, mem(R11, 8), 0, 8);
+        a.jcc(Cc::E, try_lock);
+        a.byte(0xF3); // pause
+        a.byte(0x90);
+        a.jmp(spin);
+        a.bind(try_lock);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.lock_cmpxchg(mem(R11, 8), R10);
+        a.jcc(Cc::Ne, spin);
+        a.ret();
+    }
+    if mt {
+        // `mov r10, fs:[0]`: this thread's block.
+        let thread_block = |a: &mut Asm| a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]);
+        let unlock = |a: &mut Asm| {
+            state(a, R11, 176);
+            a.store_imm(mem(R11, 8), 0, 8);
+        };
+        // ---- rtAlloc with several threads: a block of the thread's own cache, else the shared heap ---------
+        if alloc_used {
+            let (slow, big, classed, zero) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.bind(alloc_mt);
+            a.alu_ri(Alu::Cmp, RDI, REGION_MAX, 8);
+            a.jcc(Cc::A, slow);
+            emit_class(a, R9, big, classed);
+            a.bind(classed);
+            thread_block(a);
+            a.mov_rr(RAX, R9, 8);
+            a.shift_imm(Shift::Shl, RAX, 5, 8);
+            a.lea(R8, mem_idx(R10, RAX, 1, 32));
+            a.load(RDX, mem(R8, 0), 8);
+            a.test_rr(RDX, RDX, 8);
+            a.jcc(Cc::E, slow);
+            a.load(RCX, mem(RDX, 0), 8);
+            a.store(mem(R8, 0), RCX, 8);
+            a.alu_mi(Alu::Sub, mem(R8, 8), 1, 8);
+            a.alu_mi(Alu::Add, mem(R10, 8), 1, 8);
+            a.load(RCX, mem(R8, 16), 8);
+            a.mov_rr(RAX, RDX, 8);
+            a.bind(zero);
+            a.store_imm(mem(RDX, 0), 0, 8);
+            a.store_imm(mem(RDX, 8), 0, 8);
+            a.alu_ri(Alu::Add, RDX, 16, 8);
+            a.alu_ri(Alu::Sub, RCX, 16, 8);
+            a.jcc(Cc::Ne, zero);
+            a.ret();
+            a.bind(slow);
+            a.call(lock_l);
+            a.call(rt.alloc);
+            unlock(a);
+            a.ret();
+        }
+        // ---- rtFree with several threads: onto the thread's own cache ---------------------------------------
+        if free_used {
+            let (slow, done) = (a.new_label(), a.new_label());
+            a.bind(free_mt);
+            a.test_rr(RDI, RDI, 8);
+            a.jcc(Cc::E, done);
+            state(a, R11, 0);
+            a.load(RDX, mem(R11, 0), 8); // the region's base
+            a.mov_rr(RAX, RDI, 8);
+            a.alu_rr(Alu::Sub, RAX, RDX, 8);
+            a.alu_rm(Alu::Cmp, RAX, mem(R11, 8), 8);
+            a.jcc(Cc::Ae, slow);
+            a.shift_imm(Shift::Shr, RAX, 16, 8);
+            a.alu_rr(Alu::Add, RAX, RDX, 8);
+            a.load_ext(RAX, mem(RAX, SPAN_TABLE), 1, false, true); // the class
+            a.shift_imm(Shift::Shl, RAX, 5, 8);
+            thread_block(a);
+            a.lea(R8, mem_idx(R10, RAX, 1, 32));
+            a.load(RCX, mem(R8, 8), 8);
+            a.load(R9, mem(R8, 0), 8);
+            a.store(mem(RDI, 0), R9, 8);
+            a.store(mem(R8, 0), RDI, 8);
+            a.alu_ri(Alu::Add, RCX, 1, 8);
+            a.store(mem(R8, 8), RCX, 8);
+            a.load(R9, mem_idx(RDX, RAX, 1, 24), 8); // the class's block size
+            a.store(mem(R8, 16), R9, 8);
+            a.alu_mi(Alu::Sub, mem(R10, 8), 1, 8);
+            a.alu_ri(Alu::Cmp, RCX, CACHE_LIMIT, 8);
+            a.jcc(Cc::B, done);
+            a.mov_rr(R9, RAX, 8);
+            a.call(flush_some);
+            a.bind(done);
+            a.ret();
+            a.bind(slow);
+            a.call(lock_l);
+            a.call(rt.free);
+            unlock(a);
+            a.ret();
+        }
+        // flush_some(r8 = the thread's entry for a class, r9 = that class's offset in the shared table): moves
+        // `CACHE_FLUSH` cached blocks to the shared list.
+        {
+            let lp = a.new_label();
+            a.bind(flush_some);
+            a.push(R8);
+            a.push(R9);
+            a.call(lock_l);
+            a.pop(R9);
+            a.pop(R8);
+            state(a, R11, 0);
+            a.load(RDX, mem(R11, 0), 8);
+            a.alu_rr(Alu::Add, RDX, R9, 8);
+            a.mov_ri(RCX, i64::from(CACHE_FLUSH));
+            a.bind(lp);
+            a.load(RAX, mem(R8, 0), 8);
+            a.load(RSI, mem(RAX, 0), 8);
+            a.store(mem(R8, 0), RSI, 8);
+            a.load(RDI, mem(RDX, 0), 8);
+            a.store(mem(RAX, 0), RDI, 8);
+            a.store(mem(RDX, 0), RAX, 8);
+            a.alu_ri(Alu::Sub, RCX, 1, 8);
+            a.jcc(Cc::Ne, lp);
+            a.alu_mi(Alu::Sub, mem(R8, 8), CACHE_FLUSH, 8);
+            unlock(a);
+            a.ret();
+        }
+        // flush_all: the thread's whole cache goes back to the shared lists and its count of live blocks is added
+        // to the shared one (a thread's end, and the leak check for the main thread).
+        {
+            let (cls, next, pop, done) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.bind(flush_all);
+            a.call(lock_l);
+            thread_block(a);
+            a.load(RAX, mem(R10, 8), 8);
+            a.store_imm(mem(R10, 8), 0, 8);
+            state(a, R9, 112);
+            a.load(RDI, mem(R9, 0), 8);
+            a.alu_rr(Alu::Add, RDI, RAX, 8);
+            a.store(mem(R9, 0), RDI, 8);
+            state(a, R11, 0);
+            a.load(R9, mem(R11, 0), 8);
+            a.test_rr(R9, R9, 8);
+            a.jcc(Cc::E, done);
+            a.lea(R8, mem(R10, 32));
+            a.mov_ri(RCX, 64);
+            a.bind(cls);
+            a.load(RAX, mem(R8, 0), 8);
+            a.test_rr(RAX, RAX, 8);
+            a.jcc(Cc::E, next);
+            a.bind(pop);
+            a.load(RSI, mem(RAX, 0), 8);
+            a.load(RDI, mem(R9, 0), 8);
+            a.store(mem(RAX, 0), RDI, 8);
+            a.store(mem(R9, 0), RAX, 8);
+            a.mov_rr(RAX, RSI, 8);
+            a.test_rr(RAX, RAX, 8);
+            a.jcc(Cc::Ne, pop);
+            a.store_imm(mem(R8, 0), 0, 8);
+            a.store_imm(mem(R8, 8), 0, 8);
+            a.bind(next);
+            a.alu_ri(Alu::Add, R8, 32, 8);
+            a.alu_ri(Alu::Add, R9, 32, 8);
+            a.alu_ri(Alu::Sub, RCX, 1, 8);
+            a.jcc(Cc::Ne, cls);
+            a.bind(done);
+            unlock(a);
+            a.ret();
+        }
     }
     let oom = a.new_label();
     if alloc_used {
@@ -1032,7 +1257,7 @@ pub fn emit_for(
             a.new_label(),
         );
         if !win {
-            emit_region_alloc(a, large, oom);
+            emit_region_alloc(a, large, oom, uses.state);
         }
         if win {
             a.alu_ri(Alu::Cmp, RBX, SMALL_MAX, 8);
@@ -1185,6 +1410,7 @@ pub fn emit_for(
             flush,
             uses.print,
             alloc_used && free_used,
+            mt.then_some((main_tb as usize, flush_all)),
             uses.io,
         );
     }
@@ -1498,7 +1724,21 @@ fn map_failed(a: &mut Asm, r: Reg, oom: Label, win: bool) {
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
-fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap: bool, io: bool) {
+/// `threads`: with several threads allowed (Linux), the main thread's block in `.data` and the routine that
+/// returns a thread's cache to the shared heap.
+#[allow(clippy::too_many_arguments)]
+fn emit_os(
+    a: &mut Asm,
+    rt: &Runtime,
+    win: bool,
+    flush: Label,
+    print: bool,
+    heap: bool,
+    threads: Option<(usize, Label)>,
+    io: bool,
+) {
+    let mt = threads.is_some();
+    let (main_tb, flush_all) = threads.unwrap_or((0, flush));
     // ---- the OS memory calls ----------------------------------------------
     // Sizes and addresses must be whole pages (else -2). A system error becomes -1 (no memory), -2
     // (invalid argument) or -3. Callers treat every register but the callee-saved ones as lost.
@@ -1644,6 +1884,27 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
         a.syscall();
         a.jmp(os_error);
     }
+    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    a.bind(rt.os[22]);
+    page_aligned(a, RDI, bad);
+    page_size(a, RSI, bad);
+    if win {
+        a.mov_ri(RAX, -3);
+        a.ret();
+    } else {
+        a.mov_ri(RDX, 4); // MADV_DONTNEED
+        a.mov_ri(RAX, 28);
+        a.syscall();
+        a.jmp(os_error);
+    }
+    // state(): the address of the runtime's state words. Windows keeps its free lists there: nothing to read.
+    a.bind(rt.os[23]);
+    if win {
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    } else {
+        state(a, RAX, 0);
+    }
+    a.ret();
     // The exits.
     a.bind(bad);
     a.mov_ri(RAX, -2);
@@ -1920,26 +2181,61 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
         // calls `code(arg)`, then ends only its own thread (`exit`, not `exit_group`).
         let (parent, failed) = (a.new_label(), a.new_label());
         a.bind(rt.os[19]);
-        state(a, R11, 176);
-        a.store_imm(mem(R11, 0), 1, 8); // from now on the heap and the output buffer are locked
-        a.alu_ri(Alu::And, RDX, -16, 8);
-        a.store(mem(RDX, -24), RDI, 8);
-        a.store(mem(RDX, -32), RSI, 8);
-        a.lea(RSI, mem(RDX, -32));
-        a.lea(R10, mem(RDX, -8));
-        a.mov_rr(RDX, R10, 8);
-        a.mov_ri(RDI, 0x350F00); // VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, PARENT_SETTID, CHILD_CLEARTID
-        a.alu_rr(Alu::Xor, R8, R8, 4);
-        a.mov_ri(RAX, 56);
-        a.syscall();
-        a.test_rr(RAX, RAX, 8);
-        a.jcc(Cc::Ne, parent);
-        a.pop(RDI);
-        a.pop(RAX);
-        a.call_reg(RAX);
-        a.alu_rr(Alu::Xor, RDI, RDI, 4);
-        a.mov_ri(RAX, 60);
-        a.syscall();
+        if !mt {
+            a.jmp(failed);
+        }
+        if mt {
+            // The first thread: the main thread gets a block of its own too (its `fs` base, which is 0 until now).
+            let started = a.new_label();
+            state(a, R11, 176);
+            a.alu_mi(Alu::Cmp, mem(R11, 0), 0, 8);
+            a.jcc(Cc::Ne, started);
+            a.push(RDI);
+            a.push(RSI);
+            a.push(RDX);
+            a.lea_sect(RSI, Sect::Data, main_tb as u32);
+            a.store(mem(RSI, 0), RSI, 8);
+            a.mov_ri(RDI, 0x1002); // ARCH_SET_FS
+            a.mov_ri(RAX, 158); // arch_prctl
+            a.syscall();
+            a.pop(RDX);
+            a.pop(RSI);
+            a.pop(RDI);
+            a.bind(started);
+            state(a, R11, 176);
+            // From now on the heap and the output buffer are locked.
+            a.store_imm(mem(R11, 0), 1, 8);
+            // The thread's block sits at the top of its stack, below the word the kernel clears; the code and the
+            // argument go below the block.
+            a.alu_ri(Alu::And, RDX, -16, 8);
+            a.lea(R8, mem(RDX, -(16 + TB_SIZE as i32)));
+            a.mov_rr(RAX, R8, 8);
+            a.mov_ri(RCX, (TB_SIZE / 8) as i64);
+            let zl = a.new_label();
+            a.bind(zl);
+            a.store_imm(mem(RAX, 0), 0, 8);
+            a.alu_ri(Alu::Add, RAX, 8, 8);
+            a.alu_ri(Alu::Sub, RCX, 1, 8);
+            a.jcc(Cc::Ne, zl);
+            a.store(mem(R8, 0), R8, 8);
+            a.store(mem(R8, -8), RDI, 8);
+            a.store(mem(R8, -16), RSI, 8);
+            a.lea(RSI, mem(R8, -16));
+            a.lea(R10, mem(RDX, -8));
+            a.mov_rr(RDX, R10, 8);
+            a.mov_ri(RDI, 0x3D0F00); // VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS, PARENT_SETTID, CHILD_CLEARTID
+            a.mov_ri(RAX, 56);
+            a.syscall();
+            a.test_rr(RAX, RAX, 8);
+            a.jcc(Cc::Ne, parent);
+            a.pop(RDI);
+            a.pop(RAX);
+            a.call_reg(RAX);
+            a.call(flush_all);
+            a.alu_rr(Alu::Xor, RDI, RDI, 4);
+            a.mov_ri(RAX, 60);
+            a.syscall();
+        }
         a.bind(parent);
         a.alu_ri(Alu::Cmp, RAX, 0, 8);
         a.jcc(Cc::L, failed);
@@ -1999,7 +2295,7 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
             a.new_label(),
             a.new_label(),
         );
-        a.bind(rt.os[22]);
+        a.bind(rt.os[24]);
         a.alu_ri(Alu::Cmp, RDI, 3, 8);
         a.jcc(Cc::B, seek);
         a.jcc(Cc::E, tty);
@@ -2130,7 +2426,7 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
                 a.new_label(),
                 a.new_label(),
             );
-            a.bind(rt.os[22]);
+            a.bind(rt.os[24]);
             a.push(RBX);
             a.push(R12);
             a.push(R13);
@@ -2574,6 +2870,11 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
             a.push(R14);
             a.push(R15);
             a.mov_rr(R12, RDI, 8);
+            // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so
+            // before the "path" argument, which for them is no path, is converted.
+            let unsupported = a.new_label();
+            a.alu_ri(Alu::Cmp, R12, 5, 8);
+            a.jcc(Cc::A, unsupported);
             a.mov_rr(R13, RDX, 8);
             a.alu_rr(Alu::Xor, R14, R14, 4);
             a.mov_rr(RDI, RSI, 8);
@@ -2685,6 +2986,14 @@ fn emit_os(a: &mut Asm, rt: &Runtime, win: bool, flush: Label, print: bool, heap
             a.bind(bad_op);
             a.mov_ri(R12, -2);
             a.jmp(freeing);
+            a.bind(unsupported);
+            a.mov_ri(RAX, -2);
+            a.pop(R15);
+            a.pop(R14);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
         }
         // dents(fd = rdi, buffer = rsi, count = rdx): the directory handle's next batch from
         // `GetFileInformationByHandleEx` (`FileIdBothDirectoryInfo`, 2 KiB at a time), written to the buffer in the

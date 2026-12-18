@@ -13,6 +13,15 @@ use super::*;
 use crate::typecheck::literal_value;
 
 /// What a `for` runs on each turn.
+/// Whether the end of a range is part of it.
+#[derive(Clone, Copy)]
+pub(crate) enum Incl {
+    /// Known where the loop is written.
+    Static(bool),
+    /// A flag read from a range kept in a variable.
+    Dynamic(Value),
+}
+
 pub(crate) enum LoopBody<'a, 'b> {
     Block(&'a Block),
     Code(&'b mut dyn FnMut(&mut Lowerer<'a>) -> Res),
@@ -28,11 +37,11 @@ impl<'a> Lowerer<'a> {
 
     /// The (concrete) type of an expression.
     pub(crate) fn ty_of(&mut self, e: &Expr) -> Option<Ty> {
-        let t = self
-            .typed
-            .tys
-            .get(&(self.f.file, e.span.start, e.span.end))
-            .copied()?;
+        let key = (self.f.file, e.span.start, e.span.end);
+        let t = match self.lit_override {
+            Some((f, a, b, t)) if (f, a, b) == key => t,
+            _ => self.typed.tys.get(&key).copied()?,
+        };
         let t = self.conc(t);
         match self.kind(t) {
             TyKind::Unknown | TyKind::Var(_) | TyKind::Param(_) => None,
@@ -120,9 +129,13 @@ impl<'a> Lowerer<'a> {
             ExprKind::Assign { op, lhs, rhs } => self.assign(e, *op, lhs, rhs),
             ExprKind::IncDec { op, operand } => self.incdec(e, *op, operand),
             ExprKind::While { cond, body } => self.while_loop(cond, body),
+            ExprKind::DoWhile { body, cond } => self.do_while_loop(cond, body),
             ExprKind::For(f) => self.for_loop(e, f),
             ExprKind::Labeled { label, body } => {
                 let name = self.src_text(label.span).to_string();
+                if let ExprKind::Block(b) = &body.kind {
+                    return self.labeled_block(e, name, b);
+                }
                 self.f.pending_label = Some(name);
                 let r = self.expr(body);
                 self.f.pending_label = None;
@@ -991,6 +1004,18 @@ impl<'a> Lowerer<'a> {
         a: Value,
         b: Value,
     ) -> Res {
+        if op == Punct::StarStar {
+            // `a ** b` is the library's power function: `pow` on floats, `powInt` on `int`.
+            let r = match ty {
+                IrTy::F64 => self.call_core("rtPowFloat", vec![a, b]),
+                IrTy::Int(64) if signed => self.call_core("powInt", vec![a, b]),
+                _ => return self.unsupported(span, "`**` on this type"),
+            };
+            return match r {
+                Some(v) => Res::Val(v),
+                None => Res::Never,
+            };
+        }
         if ty.is_float() {
             let o = match op {
                 Punct::Plus => BinOp::Add,
@@ -1656,6 +1681,17 @@ impl<'a> Lowerer<'a> {
                 let Some(&def) = self.res.decls.get(&(self.f.file, name.span.start)) else {
                     return;
                 };
+                // A local `const` can be named in compile-time code (`meta f(k)`): that code is a function of its
+                // own, so it evaluates the initializer again where the name is used.
+                if d.kind == DeclKind::Const && !self.globals.contains_key(&def) {
+                    self.globals.insert(
+                        def,
+                        GlobalEntry {
+                            file: self.f.file,
+                            init,
+                        },
+                    );
+                }
                 self.bind_decl(def, init, vt, d.kind == DeclKind::Var);
             }
             _ => self.destructure_decl(d, init, it),
@@ -1895,9 +1931,98 @@ impl<'a> Lowerer<'a> {
         Res::Unit
     }
 
+    /// `do { body } while cond`: the body runs once before the first test; `continue` goes to the test.
+    fn do_while_loop(&mut self, cond: &'a Expr, body: &'a Block) -> Res {
+        let label = self.f.pending_label.take();
+        let body_b = self.new_block(&[]);
+        let test_b = self.new_block(&[]);
+        let yes_b = self.new_block(&[]);
+        let no_b = self.new_block(&[]);
+        let exit = self.new_block(&[]);
+        self.jump(body_b, vec![]);
+        self.start(body_b);
+        let depth = self.f.scopes.len();
+        self.f.loops.push(LoopCtx {
+            label,
+            cont: test_b,
+            exit,
+            break_ty: None,
+            break_dst: None,
+            scope_depth: depth,
+        });
+        let void = self.types.void;
+        let r = self.block(body, None, void);
+        self.f.loops.pop();
+        if !matches!(r, Res::Never) {
+            self.jump(test_b, vec![]);
+        }
+        self.start(test_b);
+        self.push_scope();
+        self.cond_branch(cond, yes_b, no_b);
+        // Either way, what the condition made is dropped before going on.
+        let saved = self.f.cur;
+        self.start(yes_b);
+        self.exit_scopes(depth);
+        self.jump(body_b, vec![]);
+        self.start(no_b);
+        self.exit_scopes(depth);
+        self.jump(exit, vec![]);
+        self.f.cur = saved;
+        self.f.scopes.pop();
+        self.start(exit);
+        Res::Unit
+    }
+
     /// Runs the drops of the innermost scope and removes it (when control is still live).
     fn pop_scope_at_end(&mut self) {
         self.pop_scope();
+    }
+
+    /// `name: { ... }`: a block that `break name` (or `break name value`) leaves early.
+    fn labeled_block(&mut self, e: &'a Expr, name: String, b: &'a Block) -> Res {
+        let rt = self.ty_of(e).unwrap_or(self.types.void);
+        let want = rt;
+        let params: Vec<IrTy> = match self.repr(rt) {
+            Repr::Scalar(s) => vec![s],
+            Repr::Mem(_) => {
+                return self.unsupported(e.span, "a labelled block with a value of this type")
+            }
+            _ => vec![],
+        };
+        let exit = self.new_block(&params);
+        let depth = self.f.scopes.len();
+        self.f.loops.push(LoopCtx {
+            label: Some(name),
+            cont: exit,
+            exit,
+            break_ty: params.first().copied(),
+            break_dst: None,
+            scope_depth: depth,
+        });
+        let r = self.block(b, None, want);
+        self.f.loops.pop();
+        match r {
+            Res::Never => {}
+            Res::Val(v) if !params.is_empty() => self.jump(exit, vec![v]),
+            _ if params.is_empty() => self.jump(exit, vec![]),
+            _ => {
+                return self.unsupported(e.span, "a labelled block without a value");
+            }
+        }
+        let reached = self.f.func.blocks.iter().any(|bl| match &bl.term {
+            Some(Term::Jump(t)) => t.block == exit,
+            Some(Term::Branch(_, a, c)) => a.block == exit || c.block == exit,
+            _ => false,
+        });
+        if !reached {
+            self.f.cur = None;
+            return Res::Never;
+        }
+        self.start(exit);
+        match params.first() {
+            Some(_) => Res::Val(self.f.func.block_params(exit)[0]),
+            None => Res::Unit,
+        }
     }
 
     fn loop_expr(&mut self, e: &'a Expr, body: &'a Block, dst: Option<Value>, want: Ty) -> Res {
@@ -2125,6 +2250,37 @@ impl<'a> Lowerer<'a> {
             },
             None => None,
         };
+        self.for_range_vals(
+            label,
+            var,
+            ty,
+            signed,
+            a,
+            b,
+            Incl::Static(inclusive),
+            step_v,
+            body,
+            span,
+        )
+    }
+
+    /// The loop of `for i of a..b`, once the ends (and the step) are values. `incl` says whether `b` is part of
+    /// the range: known when the loop is written, or a flag read from a range stored in a variable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_range_vals(
+        &mut self,
+        label: Option<String>,
+        var: Option<DefId>,
+        ty: IrTy,
+        signed: bool,
+        a: Value,
+        b: Value,
+        incl: Incl,
+        step_v: Option<Value>,
+        body: &mut LoopBody<'a, '_>,
+        span: Span,
+    ) -> Res {
+        let inclusive = matches!(incl, Incl::Static(true));
         let head = self.new_block(&[ty]);
         let body_b = self.new_block(&[]);
         let step = self.new_block(&[]);
@@ -2138,7 +2294,25 @@ impl<'a> Lowerer<'a> {
             (true, true) => CmpOp::Le,
             (true, false) => CmpOp::ULe,
         };
-        let up = self.emit(Op::Cmp(cmp, i, b), Some(IrTy::Bool), span);
+        let up = match incl {
+            Incl::Static(_) => self.emit(Op::Cmp(cmp, i, b), Some(IrTy::Bool), span),
+            Incl::Dynamic(flag) => {
+                let (lt, le) = if signed {
+                    (CmpOp::Lt, CmpOp::Le)
+                } else {
+                    (CmpOp::ULt, CmpOp::ULe)
+                };
+                let x = self.emit(Op::Cmp(lt, i, b), Some(IrTy::Bool), span);
+                let y = self.emit(Op::Cmp(le, i, b), Some(IrTy::Bool), span);
+                match (x, y) {
+                    (Some(x), Some(y)) => match self.select(flag, y, x, IrTy::Bool, span) {
+                        Res::Val(v) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        };
         let cond = match (step_v, up) {
             (Some(sv), Some(up)) if signed || ty.is_float() => {
                 // A step below zero walks down: the loop runs while the value is above the end.
@@ -2148,8 +2322,23 @@ impl<'a> Lowerer<'a> {
                     self.konst(ty, Const::Int(0), span)
                 };
                 let pos = self.emit(Op::Cmp(CmpOp::Gt, sv, zero), Some(IrTy::Bool), span);
-                let down_op = if inclusive { CmpOp::Ge } else { CmpOp::Gt };
-                let down = self.emit(Op::Cmp(down_op, i, b), Some(IrTy::Bool), span);
+                let down = match incl {
+                    Incl::Static(inc) => {
+                        let down_op = if inc { CmpOp::Ge } else { CmpOp::Gt };
+                        self.emit(Op::Cmp(down_op, i, b), Some(IrTy::Bool), span)
+                    }
+                    Incl::Dynamic(flag) => {
+                        let x = self.emit(Op::Cmp(CmpOp::Gt, i, b), Some(IrTy::Bool), span);
+                        let y = self.emit(Op::Cmp(CmpOp::Ge, i, b), Some(IrTy::Bool), span);
+                        match (x, y) {
+                            (Some(x), Some(y)) => match self.select(flag, y, x, IrTy::Bool, span) {
+                                Res::Val(v) => Some(v),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                };
                 match (pos, down) {
                     (Some(pos), Some(down)) => match self.select(pos, up, down, IrTy::Bool, span) {
                         Res::Val(v) => Some(v),
@@ -2185,9 +2374,19 @@ impl<'a> Lowerer<'a> {
         self.start(step);
         let next = if let Some(sv) = step_v {
             self.emit(Op::Bin(BinOp::Add, i, sv), Some(ty), span)
-        } else if inclusive {
+        } else if !matches!(incl, Incl::Static(false)) {
             // After the last value, stop without adding (the add could overflow).
             let at_end = self.emit(Op::Cmp(CmpOp::Eq, i, b), Some(IrTy::Bool), span);
+            let at_end = match (incl, at_end) {
+                (Incl::Dynamic(flag), Some(eq)) => {
+                    let no = self.konst(IrTy::Bool, Const::Bool(false), span);
+                    match self.select(flag, eq, no, IrTy::Bool, span) {
+                        Res::Val(v) => Some(v),
+                        _ => None,
+                    }
+                }
+                (_, v) => v,
+            };
             let more = self.new_block(&[]);
             if let Some(c) = at_end {
                 self.branch(c, exit, more);

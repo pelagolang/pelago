@@ -30,6 +30,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
     ("core.arena", include_str!("../core/core/arena.pel")),
     ("core.pool", include_str!("../core/core/pool.pel")),
     ("core.heap", include_str!("../core/core/heap.pel")),
+    ("core.trim", include_str!("../core/core/trim.pel")),
     ("core.columns", include_str!("../core/core/columns.pel")),
     ("core.objects", include_str!("../core/core/objects.pel")),
     ("core.braid", include_str!("../core/core/braid.pel")),
@@ -458,7 +459,18 @@ pub(crate) fn collect_files(
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        // A link to a folder (a symlink or a Windows junction) may loop back to a parent, and
+        // the folders of tools (`node_modules`, `.git`) hold no source of this package: neither is walked.
+        let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir()
+            && (is_link || name == "node_modules" || (name.starts_with('.') && name.len() > 1))
+        {
+            continue;
+        }
         if path.is_dir() {
             // `deps/` is where Islet links installed packages; they are not part of this one.
             if path.file_name().is_some_and(|n| n == "deps") && path.join("map.yaml").is_file() {

@@ -118,10 +118,24 @@ def _ar(members):
 
 
 def _tar_gz(entries):
+    """A gzip tar of (name, data, mode) files. dpkg needs an entry for every folder, so they are written first."""
     import io
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as t:
+        folders = []
+        for name, _, _ in entries:
+            parts = name.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                folder = "/".join(parts[:i])
+                if folder not in folders:
+                    folders.append(folder)
+        for folder in folders:
+            info = tarfile.TarInfo(folder + "/")
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            info.mtime = 0
+            t.addfile(info)
         for name, data, mode in entries:
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -208,7 +222,7 @@ def sha256(path):
 
 
 def write_sums(directory):
-    names = sorted(n for n in os.listdir(directory) if n.endswith((".tar.gz", ".zip", ".deb", ".rpm")))
+    names = sorted(n for n in os.listdir(directory) if n.endswith((".tar.gz", ".zip", ".deb", ".rpm", ".pkg", ".msi")))
     if not names:
         sys.exit(f"{directory}: no archives")
     with open(os.path.join(directory, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:

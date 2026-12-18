@@ -192,7 +192,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 23],
+    pub os: [Label; 25],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -293,6 +293,48 @@ fn leave(a: &mut Asm) {
     a.ldp_post(FP, LR, SP, 48);
 }
 
+/// Linux, with threads: a thread's block (`tpidr_el0` points to it), kept at the top of its stack and for the main
+/// thread in `.data`: the block's own address, the thread's change of the live-block count, then per class 32
+/// bytes (head of the cache's list, how many it holds, the block size) from offset 32. As in `rt.rs`.
+const TB_SIZE: usize = 32 + 64 * 32;
+/// A thread's cache keeps this many freed blocks per class; at the limit half of them go back to the shared lists.
+const CACHE_LIMIT: u32 = 64;
+const CACHE_FLUSH: u32 = 32;
+
+/// Emits the class of the payload size in `x0` (at most `REGION_MAX`) into `dst`: 16-byte classes up to 256
+/// bytes, then four per doubling. Clobbers `x10` to `x13`; keeps `x0`. Ends at `done` (bound by the caller).
+fn emit_class(a: &mut Asm, dst: Reg, big: Label, done: Label) {
+    let (grow, grown) = (a.new_label(), a.new_label());
+    a.cmp_ri(X0, 256);
+    a.b_cond(Cond::Hi, big);
+    // Up to 256 bytes: class (n + 15) / 16 - 1, at least 0.
+    a.add_ri(X10, X0, 15);
+    a.lsr_ri(X10, X10, 4);
+    a.mov_ri(X11, 1);
+    a.cmp_rr(X10, X11);
+    a.csel(X10, X11, X10, Cond::Lo);
+    a.sub_ri(dst, X10, 1);
+    a.b(done);
+    // Above: with m = n - 1 and e = the position of its top bit, class 4 * e - 16 + the next two bits.
+    a.bind(big);
+    a.sub_ri(X10, X0, 1);
+    a.mov_ri(X11, 8);
+    a.mov_ri(X12, 512);
+    a.bind(grow);
+    a.cmp_rr(X10, X12);
+    a.b_cond(Cond::Lo, grown);
+    a.add_ri(X11, X11, 1);
+    a.add_rr(X12, X12, X12);
+    a.b(grow);
+    a.bind(grown);
+    a.sub_ri(X13, X11, 2);
+    a.lsrv(X10, X10, X13);
+    a.and_ri(X10, X10, 3);
+    a.lsl_ri(dst, X11, 2);
+    a.sub_ri(dst, dst, 16);
+    a.add_rr(dst, dst, X10);
+}
+
 /// The Linux small-block allocator for `rtAlloc` (payload size in `x0`, `x19` = size + 16, `x19` to
 /// `x22` saved by the caller), the same design as the x86-64 one in `rt.rs`: 16-byte classes up to 256
 /// bytes, then four per doubling up to `REGION_MAX`, 64 KiB spans carved from one reserved region, no
@@ -300,9 +342,7 @@ fn leave(a: &mut Asm) {
 /// region; the span table follows at `SPAN_TABLE`. Ends with the epilogue and `ret`; larger sizes jump to
 /// `large`. `x20` the class, `x21` its entry, `x22` the block, `x9` the region base.
 fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
-    let (big, grow, grown, classed, have_region, retry, bump, zero, done, refill) = (
-        a.new_label(),
-        a.new_label(),
+    let (big, classed, have_region, retry, bump, zero, done, refill) = (
         a.new_label(),
         a.new_label(),
         a.new_label(),
@@ -323,34 +363,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.mov_ri(X9, REGION_MAX as i64);
     a.cmp_rr(X0, X9);
     a.b_cond(Cond::Hi, large);
-    a.cmp_ri(X0, 256);
-    a.b_cond(Cond::Hi, big);
-    // Up to 256 bytes: class (n + 15) / 16 - 1, at least 0.
-    a.add_ri(X10, X0, 15);
-    a.lsr_ri(X10, X10, 4);
-    a.mov_ri(X11, 1);
-    a.cmp_rr(X10, X11);
-    a.csel(X10, X11, X10, Cond::Lo);
-    a.sub_ri(X20, X10, 1);
-    a.b(classed);
-    // Above: with m = n - 1 and e = the position of its top bit, class 4 * e - 16 + the next two bits.
-    a.bind(big);
-    a.sub_ri(X10, X0, 1);
-    a.mov_ri(X11, 8);
-    a.mov_ri(X12, 512);
-    a.bind(grow);
-    a.cmp_rr(X10, X12);
-    a.b_cond(Cond::Lo, grown);
-    a.add_ri(X11, X11, 1);
-    a.add_rr(X12, X12, X12);
-    a.b(grow);
-    a.bind(grown);
-    a.sub_ri(X13, X11, 2);
-    a.lsrv(X10, X10, X13);
-    a.and_ri(X10, X10, 3);
-    a.lsl_ri(X20, X11, 2);
-    a.sub_ri(X20, X20, 16);
-    a.add_rr(X20, X20, X10);
+    emit_class(a, X20, big, classed);
 
     a.bind(classed);
     state(a, X10, 0);
@@ -525,9 +538,15 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 23].map(|_| a.new_label()),
+        os: [(); 25].map(|_| a.new_label()),
     };
     let flush = a.new_label();
+    let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
+    let main_tb = if threads {
+        data.add_zero(TB_SIZE, 16)
+    } else {
+        0
+    };
     let fault = a.new_label();
     let tramp = a.new_label();
     let oom = a.new_label();
@@ -723,6 +742,14 @@ pub fn emit_for(
     a.bl(main);
     let clean = a.new_label();
     if leak_check {
+        if threads {
+            let none = a.new_label();
+            state(a, X9, 176);
+            a.ldr(X10, X9, 0, 8);
+            a.cbz(X10, none);
+            a.bl(flush_all);
+            a.bind(none);
+        }
         state(a, X9, 112);
         a.ldr(X19, X9, 0, 8);
         a.cbz(X19, clean);
@@ -1259,17 +1286,26 @@ pub fn emit_for(
             flush,
             uses.print,
             alloc_used && free_used,
+            threads.then_some((main_tb as usize, flush_all)),
             uses.io,
         );
         if threads {
+            let (alloc_mt, free_mt) = (a.new_label(), a.new_label());
             emit_locked_entries(
                 a,
                 [
-                    (uses.print, rt.print_x, rt.print),
-                    (alloc_used, rt.alloc_x, rt.alloc),
-                    (free_used, rt.free_x, rt.free),
-                    (uses.realloc, rt.realloc_x, rt.realloc),
+                    (uses.print, rt.print_x, rt.print, None),
+                    (alloc_used, rt.alloc_x, rt.alloc, Some(alloc_mt)),
+                    (free_used, rt.free_x, rt.free, Some(free_mt)),
+                    (uses.realloc, rt.realloc_x, rt.realloc, None),
                 ],
+            );
+            emit_thread_caches(
+                a,
+                &rt,
+                (alloc_used, alloc_mt),
+                (free_used, free_mt),
+                (lock_l, flush_all, flush_some),
             );
         }
     }
@@ -1806,8 +1842,8 @@ fn advise_huge(a: &mut Asm, os: Os, addr: Reg, len: Reg) {
 /// jump to the routine, the whole cost. Several: a spin lock (a `ldaxr`/`stlxr` loop on the word at 184)
 /// held for the routine, one lock for the heap and the output buffer, since both are short. The wrappers
 /// touch only `x10` to `x13` and the link register, so every argument reaches the routine as it was.
-fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label); 4]) {
-    for (used, outer, inner) in routines {
+fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label, Option<Label>); 4]) {
+    for (used, outer, inner, fast) in routines {
         if !used {
             continue;
         }
@@ -1816,7 +1852,7 @@ fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label); 4]) {
         a.bind(outer);
         state(a, X10, 176);
         a.ldr(X11, X10, 0, 8);
-        a.cbnz(X11, locked);
+        a.cbnz(X11, fast.unwrap_or(locked));
         a.b(inner);
         a.bind(locked);
         a.stp_pre(LR, XZR, SP, -16);
@@ -1842,11 +1878,212 @@ fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label); 4]) {
     }
 }
 
+/// With several threads: `rtAlloc` and `rtFree` serve from the thread's own cache of blocks (the block at
+/// `tpidr_el0`), and go to the shared heap under the lock only when it cannot; the same design as `rt.rs`.
+/// Touch only `x0` to `x15` and the link register.
+fn emit_thread_caches(
+    a: &mut Asm,
+    rt: &Runtime,
+    (alloc_used, alloc_mt): (bool, Label),
+    (free_used, free_mt): (bool, Label),
+    (lock_l, flush_all, flush_some): (Label, Label, Label),
+) {
+    // `mrs x15, tpidr_el0`: this thread's block.
+    let thread_block = |a: &mut Asm| a.word(0xD53B_D040 | 15);
+    let unlock = |a: &mut Asm| {
+        state(a, X10, 184);
+        a.dmb_ish();
+        a.str(XZR, X10, 0, 8);
+    };
+    // The lock: a `ldaxr`/`stlxr` loop on the word at 184. Touches only `x10` to `x13`; the caller keeps its own
+    // link register.
+    {
+        let (spin, wait) = (a.new_label(), a.new_label());
+        a.bind(lock_l);
+        state(a, X10, 184);
+        a.mov_ri(X11, 1);
+        a.bind(spin);
+        a.ldaxr(X12, X10);
+        a.cbnz(X12, wait);
+        a.stlxr(X13, X11, X10);
+        a.cbnz(X13, spin);
+        a.dmb_ish();
+        a.ret();
+        a.bind(wait);
+        a.word(0xD503_203F); // yield
+        a.b(spin);
+    }
+    if alloc_used {
+        let (slow, big, classed, zero) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.bind(alloc_mt);
+        a.mov_ri(X9, REGION_MAX as i64);
+        a.cmp_rr(X0, X9);
+        a.b_cond(Cond::Hi, slow);
+        emit_class(a, X14, big, classed);
+        a.bind(classed);
+        thread_block(a);
+        a.lsl_ri(X9, X14, 5);
+        a.add_rr(X9, X9, X15);
+        a.add_ri(X9, X9, 32); // this thread's entry for the class
+        a.ldr(X11, X9, 0, 8);
+        a.cbz(X11, slow);
+        a.ldr(X12, X11, 0, 8);
+        a.str(X12, X9, 0, 8);
+        a.ldr(X13, X9, 8, 8);
+        a.sub_ri(X13, X13, 1);
+        a.str(X13, X9, 8, 8);
+        a.ldr(X13, X15, 8, 8);
+        a.add_ri(X13, X13, 1);
+        a.str(X13, X15, 8, 8);
+        a.ldr(X13, X9, 16, 8);
+        a.mov_rr(X10, X11);
+        a.add_rr(X12, X11, X13);
+        a.bind(zero);
+        a.stp(XZR, XZR, X10, 0);
+        a.add_ri(X10, X10, 16);
+        a.cmp_rr(X10, X12);
+        a.b_cond(Cond::Lo, zero);
+        a.mov_rr(X0, X11);
+        a.ret();
+        a.bind(slow);
+        a.stp_pre(LR, XZR, SP, -16);
+        a.bl(lock_l);
+        a.bl(rt.alloc);
+        unlock(a);
+        a.ldp_post(LR, XZR, SP, 16);
+        a.ret();
+    }
+    if free_used {
+        let (slow, done) = (a.new_label(), a.new_label());
+        a.bind(free_mt);
+        a.cbz(X0, done);
+        state(a, X12, 0);
+        a.ldr(X13, X12, 0, 8); // the region's base
+        a.sub_rr(X14, X0, X13);
+        a.ldr(X15, X12, 8, 8);
+        a.cmp_rr(X14, X15);
+        a.b_cond(Cond::Hs, slow);
+        a.lsr_ri(X14, X14, 16);
+        a.add_rr(X14, X14, X13);
+        a.ldr(X14, X14, SPAN_TABLE, 1); // the class
+        a.lsl_ri(X14, X14, 5);
+        thread_block(a);
+        a.add_rr(X9, X15, X14);
+        a.add_ri(X9, X9, 32);
+        a.ldr(X10, X9, 8, 8);
+        a.ldr(X11, X9, 0, 8);
+        a.str(X11, X0, 0, 8);
+        a.str(X0, X9, 0, 8);
+        a.add_ri(X10, X10, 1);
+        a.str(X10, X9, 8, 8);
+        a.add_rr(X11, X13, X14);
+        a.ldr(X11, X11, 24, 8); // the class's block size
+        a.str(X11, X9, 16, 8);
+        a.ldr(X11, X15, 8, 8);
+        a.sub_ri(X11, X11, 1);
+        a.str(X11, X15, 8, 8);
+        a.cmp_ri(X10, CACHE_LIMIT);
+        a.b_cond(Cond::Lo, done);
+        a.stp_pre(LR, XZR, SP, -16);
+        a.bl(flush_some);
+        a.ldp_post(LR, XZR, SP, 16);
+        a.bind(done);
+        a.ret();
+        a.bind(slow);
+        a.stp_pre(LR, XZR, SP, -16);
+        a.bl(lock_l);
+        a.bl(rt.free);
+        unlock(a);
+        a.ldp_post(LR, XZR, SP, 16);
+        a.ret();
+    }
+    // flush_some(x9 = the thread's entry for a class, x14 = that class's offset in the shared table): moves
+    // `CACHE_FLUSH` cached blocks to the shared list. The caller keeps its link register.
+    {
+        let lp = a.new_label();
+        a.bind(flush_some);
+        a.stp_pre(LR, XZR, SP, -16);
+        a.bl(lock_l);
+        state(a, X10, 0);
+        a.ldr(X10, X10, 0, 8);
+        a.add_rr(X10, X10, X14);
+        a.mov_ri(X11, i64::from(CACHE_FLUSH));
+        a.bind(lp);
+        a.ldr(X12, X9, 0, 8);
+        a.ldr(X13, X12, 0, 8);
+        a.str(X13, X9, 0, 8);
+        a.ldr(X15, X10, 0, 8);
+        a.str(X15, X12, 0, 8);
+        a.str(X12, X10, 0, 8);
+        a.sub_ri(X11, X11, 1);
+        a.cbnz(X11, lp);
+        a.ldr(X12, X9, 8, 8);
+        a.sub_ri(X12, X12, CACHE_FLUSH);
+        a.str(X12, X9, 8, 8);
+        unlock(a);
+        a.ldp_post(LR, XZR, SP, 16);
+        a.ret();
+    }
+    // flush_all: the thread's whole cache goes back to the shared lists and its count of live blocks is added to
+    // the shared one (a thread's end, and the leak check for the main thread).
+    {
+        let (cls, next, pop, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.bind(flush_all);
+        a.stp_pre(LR, XZR, SP, -16);
+        a.bl(lock_l);
+        thread_block(a);
+        a.ldr(X12, X15, 8, 8);
+        a.str(XZR, X15, 8, 8);
+        state(a, X10, 112);
+        a.ldr(X13, X10, 0, 8);
+        a.add_rr(X13, X13, X12);
+        a.str(X13, X10, 0, 8);
+        state(a, X10, 0);
+        a.ldr(X10, X10, 0, 8);
+        a.cbz(X10, done);
+        a.add_ri(X9, X15, 32);
+        a.mov_ri(X11, 64);
+        a.bind(cls);
+        a.ldr(X12, X9, 0, 8);
+        a.cbz(X12, next);
+        a.bind(pop);
+        a.ldr(X13, X12, 0, 8);
+        a.ldr(X14, X10, 0, 8);
+        a.str(X14, X12, 0, 8);
+        a.str(X12, X10, 0, 8);
+        a.mov_rr(X12, X13);
+        a.cbnz(X12, pop);
+        a.str(XZR, X9, 0, 8);
+        a.str(XZR, X9, 8, 8);
+        a.bind(next);
+        a.add_ri(X9, X9, 32);
+        a.add_ri(X10, X10, 32);
+        a.sub_ri(X11, X11, 1);
+        a.cbnz(X11, cls);
+        a.bind(done);
+        unlock(a);
+        a.ldp_post(LR, XZR, SP, 16);
+        a.ret();
+    }
+}
+
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
-fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: bool, io: bool) {
+#[allow(clippy::too_many_arguments)]
+fn emit_os(
+    a: &mut Asm,
+    rt: &Runtime,
+    os: Os,
+    flush: Label,
+    print: bool,
+    heap: bool,
+    threads: Option<(usize, Label)>,
+    io: bool,
+) {
     let win = os == Os::Windows;
+    let (main_tb, flush_all) = threads.unwrap_or((0, flush));
     // ---- the OS memory calls ----------------------------------------------
     // Sizes and addresses must be whole pages (else -2). A system error becomes -1 (no memory), -2
     // (invalid argument) or -3. Windows routines keep a frame (the imports lose the link register).
@@ -1987,6 +2224,22 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
+    // discard(addr, size): `MADV_DONTNEED` on Linux (the pages read as zero afterwards); not built on the others yet.
+    start(a, rt.os[22]);
+    aligned(a, X0, bad);
+    size_ok(a, X1, bad);
+    if win || mac {
+        a.mov_ri(X0, -3);
+        finish(a);
+    } else {
+        a.mov_ri(X2, 4); // MADV_DONTNEED
+        sys(a, os, Sys::Madvise);
+        a.b(os_error);
+    }
+    // state(): the runtime's state words are not readable by the library on this target yet.
+    start(a, rt.os[23]);
+    a.mov_ri(X0, 0);
+    finish(a);
     // ---- the process calls: write(fd, ptr, len), read(fd, ptr, len), exit(status), argv(), open(path, mode),
     // close(fd). Results: a count or descriptor, or a negative error. ---------------------------------------
     // write flushes standard output first, so output keeps its order.
@@ -2409,6 +2662,11 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         // Redo the entry: `start` made it before the jump, which skipped over the helper only.
         // x19 the path, x20 the second path (`rename`), x21 `aux`, x22 the operation, x23 the `stat` record.
         a.mov_rr(X22, X0);
+        // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so before
+        // the "path" argument, which for them is no path, is converted.
+        let unsupported = a.new_label();
+        a.cmp_ri(X22, 5);
+        a.b_cond(Cond::Hi, unsupported);
         a.mov_rr(X21, X2);
         a.mov_rr(X0, X1);
         a.bl(wide);
@@ -2515,6 +2773,11 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         a.bind(bad_op);
         a.mov_ri(X23, -2);
         a.b(freeing);
+        a.bind(unsupported);
+        a.mov_ri(X0, -2);
+        a.ldr(X23, SP, 0, 8);
+        a.add_ri(SP, SP, 16);
+        finish(a);
     } else {
         let (acc, unl, rmd, mkd, ren, sta, go) = (
             a.new_label(),
@@ -2927,23 +3190,48 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         // and calls `code(arg)`, then ends only its own thread (`exit`, not `exit_group`).
         let (parent, failed) = (a.new_label(), a.new_label());
         a.bind(rt.os[19]);
-        state(a, X9, 176);
-        a.mov_ri(X10, 1);
-        a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
-        assert!(a.and_ri(X10, X2, !15u64));
-        a.sub_ri(X11, X10, 32);
-        a.stp(X1, X0, X11, 0);
-        a.sub_ri(X2, X10, 8);
-        a.mov_rr(X4, X2);
-        a.mov_ri(X3, 0);
-        a.mov_rr(X1, X11);
-        a.mov_ri(X0, 0x350F00); // VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, PARENT_SETTID, CHILD_CLEARTID
-        sys(a, os, Sys::Clone);
-        a.cbnz(X0, parent);
-        a.ldp(X0, X9, SP, 0);
-        a.blr(X9);
-        a.mov_ri(X0, 0);
-        sys(a, os, Sys::ThreadExit);
+        if threads.is_none() {
+            a.b(failed);
+        } else {
+            // The first thread: the main thread gets a block of its own too (`tpidr_el0` is 0 until now).
+            let started = a.new_label();
+            state(a, X9, 176);
+            a.ldr(X10, X9, 0, 8);
+            a.cbnz(X10, started);
+            a.lea_sect(X11, Sect::Data, main_tb as u32);
+            a.str(X11, X11, 0, 8);
+            a.word(0xD51B_D040 | 11); // msr tpidr_el0, x11
+            a.bind(started);
+            a.mov_ri(X10, 1);
+            a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+                                  // The thread's block sits at the top of its stack, below the word the kernel clears; the code and the
+                                  // argument go below the block.
+            assert!(a.and_ri(X10, X2, !15u64));
+            a.sub_ri(X12, X10, 16 + TB_SIZE as u32); // the block
+            a.mov_rr(X13, X12);
+            a.mov_ri(X14, (TB_SIZE / 16) as i64);
+            let zl = a.new_label();
+            a.bind(zl);
+            a.stp(XZR, XZR, X13, 0);
+            a.add_ri(X13, X13, 16);
+            a.sub_ri(X14, X14, 1);
+            a.cbnz(X14, zl);
+            a.str(X12, X12, 0, 8);
+            a.sub_ri(X11, X12, 16);
+            a.stp(X1, X0, X11, 0);
+            a.sub_ri(X2, X10, 8);
+            a.mov_rr(X4, X2);
+            a.mov_rr(X3, X12);
+            a.mov_rr(X1, X11);
+            a.mov_ri(X0, 0x3D0F00); // VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS, PARENT_SETTID, CHILD_CLEARTID
+            sys(a, os, Sys::Clone);
+            a.cbnz(X0, parent);
+            a.ldp(X0, X9, SP, 0);
+            a.blr(X9);
+            a.bl(flush_all);
+            a.mov_ri(X0, 0);
+            sys(a, os, Sys::ThreadExit);
+        }
         a.bind(parent);
         a.cmp_ri(X0, 0);
         a.b_cond(Cond::Lt, failed);
@@ -2996,7 +3284,7 @@ fn emit_os(a: &mut Asm, rt: &Runtime, os: Os, flush: Label, print: bool, heap: b
         // negative errno (-3 on Windows).
         let (io_seek, io_tty, io_sync, io_cut) =
             (a.new_label(), a.new_label(), a.new_label(), a.new_label());
-        start(a, rt.os[22]);
+        start(a, rt.os[24]);
         if win {
             let (raw, have, fail, out) =
                 (a.new_label(), a.new_label(), a.new_label(), a.new_label());

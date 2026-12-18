@@ -1,6 +1,7 @@
 """Tests for release.py: `python3 tools/release/test_release.py`."""
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -75,6 +76,16 @@ class Packages(unittest.TestCase):
             self.assertIn(b"control.tar.gz", data)
             self.assertIn(b"data.tar.gz", data)
             self.assertTrue(path.endswith("pelago-0.1.0-aarch64-linux.deb"))
+
+    def test_deb_data_has_an_entry_for_every_folder(self):
+        import io
+
+        data = r._tar_gz([("./usr/bin/pelago", b"x", 0o755), ("./usr/share/doc/pelago/copyright", b"y", 0o644)])
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            names = t.getnames()
+        for folder in ("./usr", "./usr/bin", "./usr/share", "./usr/share/doc", "./usr/share/doc/pelago"):
+            self.assertIn(folder, names)
+        self.assertLess(names.index("./usr/share/doc/pelago"), names.index("./usr/share/doc/pelago/copyright"))
 
 
 class Mentions(unittest.TestCase):

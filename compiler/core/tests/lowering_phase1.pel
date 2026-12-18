@@ -1,0 +1,52 @@
+meta fn cube(n: int) -> int = n * n * n
+
+fn firstPositive(x: int) -> int {
+    guard x > 0 else { return -1 }
+    return x
+}
+
+fn main() {
+    /// `**` is the power function.
+    print(2 ** 10)
+    print(2.0 ** 3.0)
+    print(3 ** 0)
+
+    /// `do ... while` runs the body before the first test.
+    var n = 10
+    do { n += 1 } while n < 3
+    print(n)
+    var k = 0
+    do {
+        k += 1
+        if k == 2 { continue }
+        if k > 4 { break }
+    } while k < 10
+    print(k)
+
+    /// A range kept in a variable is a `for` source, and it prints.
+    const r = 1..4
+    for i of r { print(i) }
+    const q = 1..=3
+    for i of q { print(i * 10) }
+    print(r)
+    print(q)
+    print(..4)
+    print(3..)
+
+    /// A labelled block can be left early.
+    var y = 0
+    out: {
+        for i of 0..10 {
+            if i == 3 { break out }
+            y += 1
+        }
+        y = 100
+    }
+    print(y)
+
+    /// Compile-time code can name a local `const`.
+    const base = 4
+    const sq4 = meta cube(base)
+    print(sq4)
+    print(firstPositive(5), firstPositive(-5))
+}

@@ -103,16 +103,28 @@ else die "sha256sum or shasum is required"; fi
 [ "$expected" = "$actual" ] || die "checksum mismatch for $archive"
 echo "checksum ok"
 
+# The signature check needs an OpenSSL that can verify Ed25519 with -rawin (OpenSSL 3). The `openssl` that macOS
+# ships is LibreSSL and cannot, so look for a Homebrew copy too.
+find_openssl() {
+  for o in openssl /opt/homebrew/opt/openssl@3/bin/openssl /opt/homebrew/opt/openssl/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/opt/openssl/bin/openssl; do
+    if command -v "$o" >/dev/null 2>&1 && "$o" pkeyutl -help 2>&1 | grep -q rawin; then
+      echo "$o"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if fetch -o "$tmp/$sums.sig" "$DOWNLOAD/$tag/$sums.sig" 2>/dev/null; then
-  if [ -n "$PUBKEY" ] && command -v openssl >/dev/null 2>&1; then
+  if ssl="$(find_openssl)" && [ -n "$PUBKEY" ]; then
     printf '%s\n' "$PUBKEY" > "$tmp/key.pub"
-    openssl pkeyutl -verify -rawin -pubin -inkey "$tmp/key.pub" -in "$tmp/$sums" -sigfile "$tmp/$sums.sig" >/dev/null 2>&1 \
+    "$ssl" pkeyutl -verify -rawin -pubin -inkey "$tmp/key.pub" -in "$tmp/$sums" -sigfile "$tmp/$sums.sig" >/dev/null 2>&1 \
       || die "the signature on $sums is not valid"
     echo "signature ok"
   elif [ "$allow_unsigned" = 1 ]; then
-    echo "signature not checked (no key in this script, or no openssl): going on because of --allow-unsigned"
+    echo "signature not checked (no OpenSSL 3 found, or no key in this script): going on because of --allow-unsigned"
   else
-    die "cannot check the signature here (no release key in this script, or no openssl); pass --allow-unsigned to go on with the checksum only"
+    die "cannot check the signature here: it needs OpenSSL 3 (on macOS: brew install openssl). Or pass --allow-unsigned to go on with the checksum only"
   fi
 elif [ "$allow_unsigned" = 1 ]; then
   echo "this release has no signature: going on because of --allow-unsigned"

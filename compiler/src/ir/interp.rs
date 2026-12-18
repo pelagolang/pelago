@@ -789,7 +789,9 @@ impl Machine<'_> {
                     self.alloc(a as usize) as i64
                 }
             }
-            OsKind::Commit | OsKind::AdviseNoHuge => {
+            // Nothing is resident in the interpreter's memory to give back, and it keeps no state words.
+            OsKind::State => 0,
+            OsKind::Commit | OsKind::AdviseNoHuge | OsKind::Discard => {
                 if !sized(b) || a % PAGE != 0 || a <= 0 || !inside(self, a, b) {
                     OS_BAD
                 } else {
