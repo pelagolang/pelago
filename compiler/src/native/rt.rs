@@ -21,12 +21,20 @@
 //! | 168 | Linux: the kernel's start block (the stack pointer at `_start`: argument count, arguments, environment) |
 //! | 176 | 1 once an operating system thread has been started: from then on `alloc`, `free`, `realloc` and `print` run under the lock |
 //! | 184 | that lock (0 free, 1 held) |
+//! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
 
 use super::elf::Blob;
 use super::x86::*;
 use super::{Os, Uses};
 
-pub const STATE_SIZE: usize = 192;
+pub const STATE_SIZE: usize = 208;
+/// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
+/// read by `core/trim.pel`. A program that never asks for the state does not keep it.
+pub(super) const CHUNK_TABLE: u32 = 192;
+/// How many chunks the table holds (16 bytes each: the chunk's base and where carving stopped; the table is 64 KiB): about 4 GiB of
+/// small blocks; chunks beyond that are never given back.
+pub(super) const CHUNK_TABLE_ENTRIES: i32 = 4095;
+pub(super) const CHUNK_BYTES: i64 = 1 << 20;
 /// Linux, with threads: a thread's block (the word at `fs:0` points to it), kept at the top of its stack and for the
 /// main thread in `.data`: the block's own address, the thread's change of the live-block count, then per class
 /// 32 bytes (head of the cache's list, how many it holds, the block size) from offset 32.
@@ -36,7 +44,7 @@ const CACHE_LIMIT: i32 = 64;
 const CACHE_FLUSH: i32 = 32;
 /// Size of the buffer that `print` fills; it is written out when full, at exit and at a stop.
 const PRINT_BUF: i64 = 64 * 1024;
-const CHUNK: i64 = 1 << 20;
+const CHUNK: i64 = CHUNK_BYTES;
 const STACK: i64 = 1 << 30;
 /// The top of the stack that is never advised to use huge pages (Linux).
 const STACK_SMALL: i64 = 2 << 20;
@@ -1298,6 +1306,9 @@ pub fn emit_for(
             a.pop(RSI);
             a.pop(RAX);
             map_failed(a, RDX, oom, win);
+            if uses.state {
+                emit_retire_chunk(a, win);
+            }
             a.store(mem(RSI, 0), RDX, 8);
             a.lea(RCX, mem(RDX, 0));
             a.mov_ri(RDI, CHUNK);
@@ -1657,6 +1668,48 @@ pub fn emit_for(
     rt
 }
 
+/// Windows, when the program reads the state: the chunk being left (`rsi` points at its bump position, the word after
+/// is its end) gets an entry in the chunk table: its base and where carving stopped, so that `core/trim.pel` can tell a
+/// chunk whose every block is free. The table is taken from the system the first time. `rax`, `rdx`, `rsi`, `rbx` and
+/// `r12` are kept; `rcx`, `rdi` and `r8` to `r11` are lost.
+fn emit_retire_chunk(a: &mut Asm, win: bool) {
+    let (done, have) = (a.new_label(), a.new_label());
+    a.load(R8, mem(RSI, 8), 8); // the end of the chunk being left, 0 for the first chunk
+    a.test_rr(R8, R8, 8);
+    a.jcc(Cc::E, done);
+    state(a, R9, CHUNK_TABLE);
+    a.load(R10, mem(R9, 0), 8);
+    a.test_rr(R10, R10, 8);
+    a.jcc(Cc::Ne, have);
+    a.push(RAX);
+    a.push(RDX);
+    a.push(RSI);
+    emit_mmap(a, 4096 * 16, win); // 4096 entries of room, 4095 used
+    a.mov_rr(R10, RAX, 8);
+    a.pop(RSI);
+    a.pop(RDX);
+    a.pop(RAX);
+    a.test_rr(R10, R10, 8);
+    a.jcc(Cc::E, done);
+    state(a, R9, CHUNK_TABLE);
+    a.store(mem(R9, 0), R10, 8);
+    a.bind(have);
+    a.load(RCX, mem(R9, 8), 8); // the count
+    a.alu_ri(Alu::Cmp, RCX, CHUNK_TABLE_ENTRIES, 8);
+    a.jcc(Cc::Ae, done);
+    a.mov_rr(RDI, RCX, 8);
+    a.shift_imm(Shift::Shl, RDI, 4, 8);
+    a.alu_rr(Alu::Add, RDI, R10, 8); // this entry
+    a.load(R8, mem(RSI, 8), 8);
+    a.alu_ri(Alu::Sub, R8, CHUNK_BYTES as i32, 8); // the base of the chunk being left
+    a.store(mem(RDI, 0), R8, 8);
+    a.load(R8, mem(RSI, 0), 8); // where carving stopped
+    a.store(mem(RDI, 8), R8, 8);
+    a.alu_ri(Alu::Add, RCX, 1, 8);
+    a.store(mem(R9, 8), RCX, 8);
+    a.bind(done);
+}
+
 /// Takes `len` bytes of fresh zeroed memory (`mmap` on Linux, `VirtualAlloc` on Windows): the address
 /// in `rax`, or an error value that [`map_failed`] recognises.
 fn emit_mmap(a: &mut Asm, len: i64, win: bool) {
@@ -1889,13 +1942,10 @@ fn emit_os(
         a.syscall();
         a.jmp(os_error);
     }
-    // state(): the address of the runtime's state words. Windows keeps its free lists there: nothing to read.
+    // state(): the address of the runtime's state words, with the kind of allocator in the low four bits.
     a.bind(rt.os[23]);
-    if win {
-        a.alu_rr(Alu::Xor, RAX, RAX, 4);
-    } else {
-        state(a, RAX, 0);
-    }
+    state(a, RAX, 0);
+    a.alu_ri(Alu::Or, RAX, if win { 2 } else { 1 }, 8); // the low bits say which allocator: 1 the region's, 2 the chunks'
     a.ret();
     // The exits.
     a.bind(bad);
