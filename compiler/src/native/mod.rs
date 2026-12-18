@@ -166,6 +166,8 @@ pub mod elf;
 pub mod exec;
 pub mod gen;
 pub mod gen_a64;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod jit;
 #[cfg(target_os = "linux")]
 pub mod load;
 pub mod macho;

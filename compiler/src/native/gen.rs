@@ -146,25 +146,29 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
 }
 
-struct Gen<'m> {
-    m: &'m Module,
-    a: Asm,
-    ro: Blob,
-    data: Blob,
-    funcs: Vec<Label>,
-    data_off: Vec<u32>,
-    rt: Option<Runtime>,
+pub(super) struct Gen<'m> {
+    pub(super) m: &'m Module,
+    pub(super) a: Asm,
+    pub(super) ro: Blob,
+    pub(super) data: Blob,
+    pub(super) funcs: Vec<Label>,
+    pub(super) data_off: Vec<u32>,
+    pub(super) rt: Option<Runtime>,
+    /// Table of function addresses in `.data` that calls go through (tiered runtime), if any.
+    pub(super) slots: Option<u32>,
+    /// Registers the allocator may use (`None`: all, unless `PELAGO_REG_LIMIT` says otherwise).
+    pub(super) limit: Option<usize>,
     stop_div0: Label,
     stop_shift: Label,
     stop_overflow: Label,
     stop_unreachable: Label,
     /// The entries of those routines that take the place in `rdx`, by `SYM_*` number.
     stop_at: [Label; 4],
-    traps: super::x86_emit::Traps,
+    pub(super) traps: super::x86_emit::Traps,
 }
 
 impl<'m> Gen<'m> {
-    fn new(m: &'m Module) -> Gen<'m> {
+    pub(super) fn new(m: &'m Module) -> Gen<'m> {
         let mut a = Asm::new();
         a.pad_jumps = true;
         let funcs = m.funcs.iter().map(|_| a.new_label()).collect();
@@ -178,6 +182,8 @@ impl<'m> Gen<'m> {
             funcs,
             data_off: Vec::new(),
             rt: None,
+            slots: None,
+            limit: None,
             stop_div0: d,
             stop_shift: s,
             stop_overflow: o,
@@ -192,14 +198,14 @@ impl<'m> Gen<'m> {
     }
 
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
-    fn place_data(&mut self, bss: bool) -> usize {
+    pub(super) fn place_data(&mut self, bss: bool) -> usize {
         let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
         self.data_off = offs;
         zeroed
     }
 
     /// The shared exits for the checks that stop the program.
-    fn stop_stubs(&mut self) {
+    pub(super) fn stop_stubs(&mut self) {
         // The stubs that say where first: each loads its place and joins the shared routine at its `_at` entry.
         let places = std::mem::take(&mut self.traps.order);
         for (sym, loc, label) in places {
@@ -246,7 +252,7 @@ impl<'m> Gen<'m> {
     }
 
     /// Selects and allocates `f`; also gives the registers a call of it destroys.
-    fn prepare(
+    pub(super) fn prepare(
         &mut self,
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
@@ -273,7 +279,7 @@ impl<'m> Gen<'m> {
         if dump {
             eprintln!("{}", mf.print(&target));
         }
-        super::ralloc::allocate(&mut mf, &target, reg_limit());
+        super::ralloc::allocate(&mut mf, &target, self.limit.unwrap_or_else(reg_limit));
         if dump {
             eprintln!("after allocation:\n{}", mf.print(&target));
         }
@@ -283,7 +289,7 @@ impl<'m> Gen<'m> {
         Ok((mf, w))
     }
 
-    fn function(&mut self, fi: usize, mf: super::mir::MFunc) {
+    pub(super) fn function(&mut self, fi: usize, mf: super::mir::MFunc) {
         let label = self.funcs[fi];
         let mut env = super::x86_emit::Env {
             a: &mut self.a,
@@ -298,6 +304,7 @@ impl<'m> Gen<'m> {
             ],
             rt: self.rt.as_ref().expect("the runtime is emitted first"),
             traps: &mut self.traps,
+            slots: self.slots,
         };
         super::x86_emit::emit(&mut env, &mf, label);
     }

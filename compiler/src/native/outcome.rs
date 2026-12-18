@@ -139,6 +139,12 @@ pub fn run_captured(image: &[u8], base: u64, limits: &Limits) -> Result<Outcome,
     result
 }
 
+/// Runs the code at `entry` (already mapped in this process) in a child process. The caller owns the
+/// window and gives it back afterwards.
+pub fn run_entry(entry: usize, limits: &Limits) -> Result<Outcome, String> {
+    fork_and_wait(entry, limits)
+}
+
 fn fork_and_wait(entry: usize, limits: &Limits) -> Result<Outcome, String> {
     let mut out_p = [0i32; 2];
     let mut err_p = [0i32; 2];
