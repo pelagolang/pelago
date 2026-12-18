@@ -161,6 +161,8 @@ pub(crate) struct Lowerer<'a> {
     pub instances: HashMap<(DefId, Vec<(DefId, Ty)>), FuncId>,
     pub jobs: Vec<Job<'a>>,
     pub global_data: HashMap<DefId, u32>,
+    /// While a literal constant is lowered: the float literal and the type its use asks for.
+    pub lit_override: Option<(ModuleId, u32, u32, Ty)>,
     pub thunks: Vec<closure::ThunkJob>,
     pub names: HashMap<String, u32>,
     pub layouts: HashMap<Ty, Layout>,
@@ -214,6 +216,7 @@ pub fn lower_with(
         instances: HashMap::new(),
         jobs: Vec::new(),
         global_data: HashMap::new(),
+        lit_override: None,
         thunks: Vec::new(),
         names: HashMap::new(),
         layouts: HashMap::new(),

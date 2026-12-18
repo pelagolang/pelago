@@ -24,14 +24,22 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+/// The files read from disk: module path and text.
+type DiskFiles = Rc<Vec<(String, String)>>;
+
 pub struct Server {
     root: Option<PathBuf>,
     /// Open documents by normalised uri: the uri the client used and the text.
     docs: HashMap<String, (String, String)>,
+    /// The check of each package for the documents as they are now (dropped on every edit).
+    cache: HashMap<String, Rc<Analysis>>,
     /// The latest checks, newest last: a check is found again by its package and a fingerprint
     /// of every file's text, so opening, closing and undoing back to a text already checked
-    /// costs nothing, and a file changed on disk is never served stale.
-    cache: Vec<(String, u64, Rc<Analysis>)>,
+    /// costs nothing.
+    history: Vec<(String, u64, Rc<Analysis>)>,
+    /// The `.pel` files under the workspace root as read from disk (module, text). Read once per
+    /// edit, not once per request; dropped whenever the documents change.
+    disk: std::cell::RefCell<Option<DiskFiles>>,
     /// The uris that currently have diagnostics shown.
     published: HashSet<String>,
     shutting_down: bool,
@@ -87,6 +95,26 @@ fn failure(id: &Json, code: i64, message: &str) -> Json {
     ])
 }
 
+fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
+    obj(vec![
+        ("name", text(item.name.clone())),
+        ("kind", num(item.kind)),
+        ("uri", text_json(uri)),
+        (
+            "range",
+            range_json(map, item.range.start as usize, item.range.end as usize),
+        ),
+        (
+            "selectionRange",
+            range_json(
+                map,
+                item.name_span.start as usize,
+                item.name_span.end as usize,
+            ),
+        ),
+    ])
+}
+
 fn range_json(map: &LineMap, start: usize, end: usize) -> Json {
     let (l1, c1) = map.position(start);
     let (l2, c2) = map.position(end);
@@ -104,7 +132,9 @@ impl Server {
         Server {
             root: None,
             docs: HashMap::new(),
-            cache: Vec::new(),
+            cache: HashMap::new(),
+            history: Vec::new(),
+            disk: std::cell::RefCell::new(None),
             published: HashSet::new(),
             shutting_down: false,
             exited: false,
@@ -147,6 +177,7 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
+                    self.invalidate();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
@@ -165,6 +196,7 @@ impl Server {
                 if let (Some(uri), Some(src)) = (uri, src) {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
+                    self.invalidate();
                     if self.debounce {
                         // Syntax errors of this file are cheap: show them now. The whole
                         // package is checked in `flush`, when the edits stop.
@@ -184,11 +216,34 @@ impl Server {
                     .and_then(Json::str)
                 {
                     self.docs.remove(&norm(uri));
+                    self.invalidate();
                     out.extend(self.diagnostics_for(uri));
                 }
             }
-            (m, Some(id)) if m.starts_with("textDocument/") => {
-                let r = self.request(m, &params);
+            ("workspace/symbol", Some(id)) => {
+                let query = params.get("query").and_then(Json::str).unwrap_or("");
+                out.push(reply(id, self.workspace_symbols(query)));
+            }
+            (m, Some(id)) if m.starts_with("textDocument/") || m.starts_with("callHierarchy/") => {
+                let started = std::time::Instant::now();
+                // A bug in one query must not end the server: the editor would show its
+                // "loading" tooltip until it restarted us. The request fails, the server lives.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.request(m, &params)
+                }));
+                let took = started.elapsed();
+                if took > std::time::Duration::from_secs(1) {
+                    eprintln!("pelago lsp: {m} took {:.1} s", took.as_secs_f64());
+                }
+                let Ok(r) = r else {
+                    self.invalidate();
+                    out.push(failure(
+                        id,
+                        -32603,
+                        "the language server failed on this request",
+                    ));
+                    return out;
+                };
                 out.push(match r {
                     // The client shows the message of the error to the user.
                     Some(v) if v.get("renameRefused").is_some() => failure(
@@ -206,6 +261,48 @@ impl Server {
             _ => {}
         }
         out
+    }
+
+    /// The answer to `workspace/symbol`: the package of any open document is searched.
+    fn workspace_symbols(&mut self, query: &str) -> Json {
+        let mut uris: Vec<String> = self.docs.values().map(|(u, _)| u.clone()).collect();
+        uris.sort();
+        let Some(a) = uris.iter().find_map(|u| self.analysis_for(u)) else {
+            return Json::Arr(Vec::new());
+        };
+        let mut out = Vec::new();
+        for f in a.workspace_symbols(query, 200) {
+            let Some((u, _)) = a.modules.iter().find(|(_, x)| *x == f.module) else {
+                continue;
+            };
+            let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
+            let map = LineMap::new(&a.program.module(f.module).src);
+            let mut fields = vec![
+                ("name", text(f.name)),
+                ("kind", num(f.kind)),
+                (
+                    "location",
+                    obj(vec![
+                        ("uri", text_json(&shown)),
+                        (
+                            "range",
+                            range_json(&map, f.span.start as usize, f.span.end as usize),
+                        ),
+                    ]),
+                ),
+            ];
+            if let Some(c) = f.container {
+                fields.push(("containerName", text(c)));
+            }
+            out.push(obj(fields));
+        }
+        Json::Arr(out)
+    }
+
+    /// Drops the checked packages and the files read from disk: the documents changed.
+    fn invalidate(&mut self) {
+        self.cache.clear();
+        *self.disk.borrow_mut() = None;
     }
 
     /// Is a package check waiting for the edits to stop?
@@ -276,7 +373,16 @@ impl Server {
                     ("documentFormattingProvider", Json::Bool(true)),
                     (
                         "codeActionProvider",
-                        obj(vec![("codeActionKinds", strs(&["quickfix"]))]),
+                        obj(vec![(
+                            "codeActionKinds",
+                            strs(&[
+                                "quickfix",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "source.organizeImports",
+                                "source.fixAll",
+                            ]),
+                        )]),
                     ),
                     (
                         "renameProvider",
@@ -287,6 +393,19 @@ impl Server {
                         obj(vec![("triggerCharacters", strs(&["(", ","]))]),
                     ),
                     ("documentSymbolProvider", Json::Bool(true)),
+                    ("documentHighlightProvider", Json::Bool(true)),
+                    ("workspaceSymbolProvider", Json::Bool(true)),
+                    ("foldingRangeProvider", Json::Bool(true)),
+                    ("selectionRangeProvider", Json::Bool(true)),
+                    ("callHierarchyProvider", Json::Bool(true)),
+                    (
+                        "codeLensProvider",
+                        obj(vec![("resolveProvider", Json::Bool(false))]),
+                    ),
+                    ("typeDefinitionProvider", Json::Bool(true)),
+                    ("implementationProvider", Json::Bool(true)),
+                    ("inlayHintProvider", Json::Bool(true)),
+                    ("documentRangeFormattingProvider", Json::Bool(true)),
                     (
                         "completionProvider",
                         obj(vec![("triggerCharacters", strs(&["."]))]),
@@ -328,24 +447,36 @@ impl Server {
 
     /// The checked package that holds `uri`.
     fn analysis_for(&mut self, uri: &str) -> Option<Rc<Analysis>> {
+        // The cache is asked before the files are gathered: a request that follows an earlier one
+        // (hover after semantic colours, say) must not read the whole workspace again.
+        let path = uri_to_path(uri)?;
+        let early = match &self.root {
+            Some(root) if path.starts_with(root) => root.to_string_lossy().into_owned(),
+            _ => norm(uri),
+        };
+        if let Some(a) = self.cache.get(&early) {
+            return Some(a.clone());
+        }
         let (key, name, files) = self.package_of(uri)?;
         let fp = fingerprint(&files);
         if let Some(i) = self
-            .cache
+            .history
             .iter()
             .position(|(k, f, _)| *k == key && *f == fp)
         {
             // Most recently used last.
-            let hit = self.cache.remove(i);
+            let hit = self.history.remove(i);
             let a = hit.2.clone();
-            self.cache.push(hit);
+            self.history.push(hit);
+            self.cache.insert(key, a.clone());
             return Some(a);
         }
         let a = Rc::new(analyze(&name, &files));
-        self.cache.push((key, fp, a.clone()));
-        if self.cache.len() > CACHE_SIZE {
-            self.cache.remove(0);
+        self.history.push((key.clone(), fp, a.clone()));
+        if self.history.len() > CACHE_SIZE {
+            self.history.remove(0);
         }
+        self.cache.insert(key, a.clone());
         Some(a)
     }
 
@@ -355,10 +486,18 @@ impl Server {
         let path = uri_to_path(uri)?;
         let (key, name, files) = match &self.root {
             Some(root) if path.starts_with(root) => {
-                let mut found: Vec<(String, String)> = Vec::new();
-                let _ = crate::package::collect_files(root, root, &mut found);
+                let found = {
+                    let mut slot = self.disk.borrow_mut();
+                    slot.get_or_insert_with(|| {
+                        let mut found: Vec<(String, String)> = Vec::new();
+                        let _ = crate::package::collect_files(root, root, &mut found);
+                        Rc::new(found)
+                    })
+                    .clone()
+                };
                 let mut files: Vec<SourceFile> = found
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(|(module, text)| SourceFile {
                         uri: path_to_uri(&root.join(format!("{}.pel", module.replace('.', "/")))),
                         module,
@@ -521,8 +660,10 @@ impl Server {
     // ---- Requests --------------------------------------------------------------------------------
 
     fn request(&mut self, method: &str, params: &Json) -> Option<Json> {
+        // The call hierarchy hands back the item it gave out instead of a document.
         let uri = params
             .get("textDocument")
+            .or_else(|| params.get("item"))
             .and_then(|d| d.get("uri"))
             .and_then(Json::str)?
             .to_string();
@@ -532,7 +673,9 @@ impl Server {
         let src = a.program.module(m).src.clone();
         let map = LineMap::new(&src);
         let off = || {
-            let pos = params.get("position")?;
+            let pos = params
+                .get("position")
+                .or_else(|| params.get("item")?.get("selectionRange")?.get("start"))?;
             Some(map.offset(
                 pos.get("line")?.int()? as u32,
                 pos.get("character")?.int()? as u32,
@@ -671,6 +814,53 @@ impl Server {
                     ("activeParameter", num(active as f64)),
                 ]))
             }
+            "textDocument/documentHighlight" => {
+                let hs = a.highlights(m, off()?);
+                Some(Json::Arr(
+                    hs.into_iter()
+                        .map(|(s, decl)| {
+                            obj(vec![
+                                ("range", range_json(&map, s.start as usize, s.end as usize)),
+                                // 2 is a read, 3 a write: the declaration is where it is set.
+                                ("kind", num(if decl { 3.0 } else { 2.0 })),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "textDocument/foldingRange" => Some(Json::Arr(
+                a.folding_ranges(m)
+                    .into_iter()
+                    .map(|(a, b, comment)| {
+                        let mut f = vec![("startLine", num(a)), ("endLine", num(b))];
+                        if comment {
+                            f.push(("kind", text("comment")));
+                        }
+                        obj(f)
+                    })
+                    .collect(),
+            )),
+            "textDocument/selectionRange" => {
+                let positions = params.get("positions").and_then(Json::arr)?;
+                let mut out = Vec::new();
+                for p in positions {
+                    let line = p.get("line").and_then(Json::int)? as u32;
+                    let ch = p.get("character").and_then(Json::int)? as u32;
+                    let chain = a.selection_chain(m, map.offset(line, ch));
+                    // A linked list: each range names its parent, outermost last.
+                    let mut node = Json::Null;
+                    for s in chain.iter().rev() {
+                        let mut f =
+                            vec![("range", range_json(&map, s.start as usize, s.end as usize))];
+                        if node != Json::Null {
+                            f.push(("parent", node));
+                        }
+                        node = obj(f);
+                    }
+                    out.push(node);
+                }
+                Some(Json::Arr(out))
+            }
             "textDocument/documentSymbol" => {
                 fn conv(map: &LineMap, s: &analysis::Symbol) -> Json {
                     let r = range_json(map, s.span.start as usize, s.span.end as usize);
@@ -688,6 +878,185 @@ impl Server {
                 Some(Json::Arr(
                     a.symbols(m).iter().map(|s| conv(&map, s)).collect(),
                 ))
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let item = a.call_hierarchy_item(m, off()?)?;
+                Some(Json::Arr(vec![call_item_json(&map, &uri, &item)]))
+            }
+            "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls" => {
+                let incoming = method == "callHierarchy/incomingCalls";
+                let calls = if incoming {
+                    a.incoming_calls(m, off()?)
+                } else {
+                    a.outgoing_calls(m, off()?)
+                };
+                let mut out = Vec::new();
+                for (item, spans) in calls {
+                    // The item of another file needs that file's uri and text.
+                    let (iuri, imap) = match a.modules.iter().find(|(_, x)| *x == item.module) {
+                        Some((u, _)) => (
+                            self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone()),
+                            LineMap::new(&a.program.module(item.module).src),
+                        ),
+                        None => (
+                            library_uri(&a.program, item.module)?,
+                            LineMap::new(&a.program.module(item.module).src),
+                        ),
+                    };
+                    // The call sites are in this function when the calls go out, and in the
+                    // caller when they come in.
+                    let site_map = if incoming { &imap } else { &map };
+                    let ranges = Json::Arr(
+                        spans
+                            .iter()
+                            .map(|s| range_json(site_map, s.start as usize, s.end as usize))
+                            .collect(),
+                    );
+                    out.push(obj(vec![
+                        (
+                            if incoming { "from" } else { "to" },
+                            call_item_json(&imap, &iuri, &item),
+                        ),
+                        ("fromRanges", ranges),
+                    ]));
+                }
+                Some(Json::Arr(out))
+            }
+            "textDocument/codeLens" => {
+                let mut out = Vec::new();
+                for l in a.lenses(m) {
+                    let range = range_json(&map, l.span.start as usize, l.span.end as usize);
+                    let (line, ch) = map.position(l.span.start as usize);
+                    if l.is_main {
+                        out.push(obj(vec![
+                            ("range", range.clone()),
+                            (
+                                "command",
+                                obj(vec![
+                                    ("title", text("\u{25B6} Run")),
+                                    ("command", text("pelago.run")),
+                                    ("arguments", Json::Arr(vec![text_json(&uri)])),
+                                ]),
+                            ),
+                        ]));
+                    }
+                    let title = match l.uses.len() {
+                        1 => "1 reference".to_string(),
+                        n => format!("{n} references"),
+                    };
+                    // Clicking opens the editor's references view (the extension converts the
+                    // arguments); clients that do not know the command show the text only.
+                    let places: Vec<Json> = l
+                        .uses
+                        .iter()
+                        .filter_map(|(f, s)| location(*f, *s))
+                        .collect();
+                    out.push(obj(vec![
+                        ("range", range),
+                        (
+                            "command",
+                            obj(vec![
+                                ("title", text(title)),
+                                ("command", text("pelago.showReferences")),
+                                (
+                                    "arguments",
+                                    Json::Arr(vec![
+                                        text_json(&uri),
+                                        obj(vec![("line", num(line)), ("character", num(ch))]),
+                                        Json::Arr(places),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]));
+                }
+                Some(Json::Arr(out))
+            }
+            "textDocument/typeDefinition" => {
+                let (fm, s) = a.type_definition(m, off()?)?;
+                location(fm, s)
+            }
+            "textDocument/implementation" => {
+                let found = a.implementations(m, off()?);
+                Some(Json::Arr(
+                    found
+                        .into_iter()
+                        .filter_map(|(f, s)| location(f, s))
+                        .collect(),
+                ))
+            }
+            "textDocument/inlayHint" => {
+                let r = params.get("range")?;
+                let corner = |k: &str| -> Option<usize> {
+                    let p = r.get(k)?;
+                    Some(map.offset(
+                        p.get("line")?.int()? as u32,
+                        p.get("character")?.int()? as u32,
+                    ))
+                };
+                let hints = a.inlay_hints(m, corner("start")?, corner("end")?);
+                Some(Json::Arr(
+                    hints
+                        .into_iter()
+                        .map(|h| {
+                            let (l, c) = map.position(h.at as usize);
+                            let mut f = vec![
+                                (
+                                    "position",
+                                    obj(vec![("line", num(l)), ("character", num(c))]),
+                                ),
+                                ("label", text(h.label)),
+                                ("kind", num(if h.is_type { 1.0 } else { 2.0 })),
+                            ];
+                            if h.is_type {
+                                f.push(("paddingLeft", Json::Bool(false)));
+                            } else {
+                                f.push(("paddingRight", Json::Bool(true)));
+                            }
+                            obj(f)
+                        })
+                        .collect(),
+                ))
+            }
+            "textDocument/rangeFormatting" => {
+                // The formatter works on whole files. It runs on the document and the part that
+                // changes is offered when it touches the range; a file with errors is left alone.
+                let config = uri_to_path(&uri)
+                    .and_then(|p| crate::config::Config::find(&p).ok())
+                    .map(|c| c.fmt)
+                    .unwrap_or_default();
+                let formatted = match crate::fmt::format_with(&src, &config) {
+                    Ok(f) if f != src => f,
+                    _ => return Some(Json::Arr(Vec::new())),
+                };
+                let r = params.get("range")?;
+                let line_of = |k: &str| r.get(k)?.get("line")?.int();
+                let (first, last) = (line_of("start")? as usize, line_of("end")? as usize);
+                let old: Vec<&str> = src.split_inclusive('\n').collect();
+                let new: Vec<&str> = formatted.split_inclusive('\n').collect();
+                let mut p = 0;
+                while p < old.len() && p < new.len() && old[p] == new[p] {
+                    p += 1;
+                }
+                let mut sfx = 0;
+                while sfx < old.len() - p
+                    && sfx < new.len() - p
+                    && old[old.len() - 1 - sfx] == new[new.len() - 1 - sfx]
+                {
+                    sfx += 1;
+                }
+                // The changed lines are old[p..old.len() - sfx]; they must meet the range.
+                let end = (old.len() - sfx).max(p + 1);
+                if end <= first || p > last {
+                    return Some(Json::Arr(Vec::new()));
+                }
+                let start_off: usize = old[..p].iter().map(|l| l.len()).sum();
+                let end_off: usize = old[..old.len() - sfx].iter().map(|l| l.len()).sum();
+                let replacement: String = new[p..new.len() - sfx].concat();
+                Some(Json::Arr(vec![obj(vec![
+                    ("range", range_json(&map, start_off, end_off)),
+                    ("newText", text(replacement)),
+                ])]))
             }
             "textDocument/formatting" => {
                 // One edit that replaces the whole document; none when it is already formatted
@@ -717,30 +1086,135 @@ impl Server {
                 let (from, to) = (at("start")?, at("end")?);
                 let mut fixes = a.suggestion_fixes(m);
                 fixes.extend(a.unused_imports(m));
-                Some(Json::Arr(
-                    fixes
-                        .into_iter()
-                        .filter(|f| f.trigger.start <= to && from <= f.trigger.end)
-                        .map(|f| {
-                            let edit = obj(vec![
-                                (
-                                    "range",
-                                    range_json(&map, f.edit.start as usize, f.edit.end as usize),
-                                ),
-                                ("newText", text(f.new_text)),
-                            ]);
-                            obj(vec![
-                                ("title", text(f.title)),
-                                ("kind", text("quickfix")),
-                                (
-                                    "edit",
-                                    obj(vec![(
-                                        "changes",
-                                        obj(vec![(uri.as_str(), Json::Arr(vec![edit]))]),
-                                    )]),
-                                ),
-                            ])
+                let wanted = |kind: &str| {
+                    // `only` lists the kinds the client asks for; a kind matches by prefix.
+                    params
+                        .get("context")
+                        .and_then(|c| c.get("only"))
+                        .and_then(Json::arr)
+                        .is_none_or(|o| {
+                            o.iter()
+                                .filter_map(Json::str)
+                                .any(|k| kind == k || kind.starts_with(&format!("{k}.")))
                         })
+                };
+                // Whole-file actions: they ignore the range, and never offer overlapping edits.
+                let whole = |title: &str, kind: &str, set: &[&analysis::Fix]| -> Option<Json> {
+                    let mut set: Vec<&&analysis::Fix> = set.iter().collect();
+                    set.sort_by_key(|f| f.edit.start);
+                    let mut edits = Vec::new();
+                    let mut end = 0u32;
+                    for f in set {
+                        if f.edit.start < end {
+                            continue;
+                        }
+                        end = f.edit.end;
+                        edits.push(obj(vec![
+                            (
+                                "range",
+                                range_json(&map, f.edit.start as usize, f.edit.end as usize),
+                            ),
+                            ("newText", text(f.new_text.clone())),
+                        ]));
+                    }
+                    // Offered only when asked for (a lightbulb at every cursor would be noise).
+                    let asked = params.get("context").and_then(|c| c.get("only")).is_some();
+                    if edits.is_empty() || !asked || !wanted(kind) {
+                        return None;
+                    }
+                    Some(obj(vec![
+                        ("title", text(title)),
+                        ("kind", text(kind)),
+                        (
+                            "edit",
+                            obj(vec![(
+                                "changes",
+                                obj(vec![(uri.as_str(), Json::Arr(edits))]),
+                            )]),
+                        ),
+                    ]))
+                };
+                let unused = a.unused_imports(m);
+                let mut sources: Vec<Json> = Vec::new();
+                sources.extend(whole(
+                    "Remove all unused imports",
+                    "source.organizeImports",
+                    &unused.iter().collect::<Vec<_>>(),
+                ));
+                sources.extend(whole(
+                    "Apply all fixes",
+                    "source.fixAll",
+                    &fixes.iter().collect::<Vec<_>>(),
+                ));
+                let refactors: Vec<Json> = a
+                    .refactors(m, from as usize, to as usize)
+                    .into_iter()
+                    .filter(|r| wanted(r.kind))
+                    .map(|r| {
+                        let edits: Vec<Json> = r
+                            .edits
+                            .into_iter()
+                            .map(|(sp, t)| {
+                                obj(vec![
+                                    (
+                                        "range",
+                                        range_json(&map, sp.start as usize, sp.end as usize),
+                                    ),
+                                    ("newText", text(t)),
+                                ])
+                            })
+                            .collect();
+                        obj(vec![
+                            ("title", text(r.title)),
+                            ("kind", text(r.kind)),
+                            (
+                                "edit",
+                                obj(vec![(
+                                    "changes",
+                                    obj(vec![(uri.as_str(), Json::Arr(edits))]),
+                                )]),
+                            ),
+                        ])
+                    })
+                    .collect();
+                sources.extend(refactors);
+                let quick = if wanted("quickfix") {
+                    fixes
+                } else {
+                    Vec::new()
+                };
+                Some(Json::Arr(
+                    sources
+                        .into_iter()
+                        .chain(
+                            quick
+                                .into_iter()
+                                .filter(|f| f.trigger.start <= to && from <= f.trigger.end)
+                                .map(|f| {
+                                    let edit = obj(vec![
+                                        (
+                                            "range",
+                                            range_json(
+                                                &map,
+                                                f.edit.start as usize,
+                                                f.edit.end as usize,
+                                            ),
+                                        ),
+                                        ("newText", text(f.new_text)),
+                                    ]);
+                                    obj(vec![
+                                        ("title", text(f.title)),
+                                        ("kind", text("quickfix")),
+                                        (
+                                            "edit",
+                                            obj(vec![(
+                                                "changes",
+                                                obj(vec![(uri.as_str(), Json::Arr(vec![edit]))]),
+                                            )]),
+                                        ),
+                                    ])
+                                }),
+                        )
                         .collect(),
                 ))
             }

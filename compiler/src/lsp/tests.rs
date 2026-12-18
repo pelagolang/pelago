@@ -868,3 +868,348 @@ fn a_text_checked_before_is_not_checked_again() {
     assert!(Rc::ptr_eq(&first, &third));
     assert!(third.diags.is_empty());
 }
+
+#[test]
+fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
+    let dir = std::env::temp_dir().join(format!("pelago-lsp-walk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["node_modules/dep", ".git/hooks"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::write(dir.join(sub).join("broken.pel"), "fn (((\n").unwrap();
+    }
+    let main_src = "fn main() {\n    print(1)\n}\n";
+    std::fs::write(dir.join("main.pel"), main_src).unwrap();
+    let root = path_to_uri(&dir);
+    let mut s = Server::new();
+    s.handle(&request(
+        1,
+        "initialize",
+        obj(vec![("rootUri", text(root.clone()))]),
+    ));
+    let main_uri = format!("{root}/main.pel");
+    let d = diagnostics(&open(&mut s, &main_uri, main_src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    // The first query read the disk; a file added now is not seen until the next edit, which is
+    // what keeps a hover from walking the whole workspace again.
+    s.handle(&request(2, "textDocument/hover", at(&main_uri, 0, 4)));
+    assert!(s.disk.borrow().is_some());
+    s.handle(&note(
+        "textDocument/didChange",
+        obj(vec![
+            ("textDocument", doc(&main_uri)),
+            (
+                "contentChanges",
+                Json::Arr(vec![obj(vec![("text", text(main_src))])]),
+            ),
+        ]),
+    ));
+    s.handle(&request(3, "textDocument/hover", at(&main_uri, 0, 4)));
+    assert!(s.disk.borrow().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn highlights_workspace_symbols_folding_and_selection() {
+    let mut s = Server::new();
+    open(&mut s, URI, SRC);
+    // `add` is declared on line 0 and called on line 2.
+    let r = result(s.handle(&request(
+        1,
+        "textDocument/documentHighlight",
+        at(URI, 2, 14),
+    )));
+    let lines: Vec<i64> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("range")?.get("start")?.get("line")?.int())
+        .collect();
+    assert_eq!(lines, vec![0, 2], "{r:?}");
+    // The declaration is marked as a write.
+    assert_eq!(r.arr().unwrap()[0].get("kind").and_then(Json::int), Some(3));
+
+    let r = result(s.handle(&request(
+        2,
+        "workspace/symbol",
+        obj(vec![("query", text("ad"))]),
+    )));
+    let names: Vec<&str> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.get("name").and_then(Json::str))
+        .collect();
+    assert!(names.contains(&"add"), "{names:?}");
+    assert!(!names.contains(&"main"), "{names:?}");
+
+    // `fn main() {` .. `}` spans lines 1 to 4: it folds lines 1 to 3.
+    let r = result(s.handle(&request(
+        3,
+        "textDocument/foldingRange",
+        obj(vec![("textDocument", doc(URI))]),
+    )));
+    let folds: Vec<(i64, i64)> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|f| Some((f.get("startLine")?.int()?, f.get("endLine")?.int()?)))
+        .collect();
+    assert_eq!(folds, vec![(1, 3)], "{r:?}");
+
+    // The selection around `x` in `add(1, 2)` widens: word, inside the call, the call, the body.
+    let r = result(s.handle(&request(
+        4,
+        "textDocument/selectionRange",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            ("positions", Json::Arr(vec![pos(2, 20)])),
+        ]),
+    )));
+    let mut depth = 0;
+    let mut node = r.arr().unwrap()[0].clone();
+    let mut last_start = i64::MAX;
+    while node != Json::Null {
+        let start = node.get("range").unwrap().get("start").unwrap();
+        let (l, c) = (
+            start.get("line").and_then(Json::int).unwrap(),
+            start.get("character").and_then(Json::int).unwrap(),
+        );
+        assert!(l * 1000 + c <= last_start, "ranges must widen");
+        last_start = l * 1000 + c;
+        depth += 1;
+        node = node.get("parent").cloned().unwrap_or(Json::Null);
+    }
+    assert!(depth >= 4, "depth {depth}");
+}
+
+#[test]
+fn inlay_hints_type_and_implementation_and_range_formatting() {
+    let mut s = Server::new();
+    open(&mut s, URI, SRC);
+    // `const x = add(1, 2)`: a type after `x`, and the parameter names before the arguments.
+    let r = result(s.handle(&request(
+        1,
+        "textDocument/inlayHint",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            ("range", obj(vec![("start", pos(0, 0)), ("end", pos(5, 0))])),
+        ]),
+    )));
+    let labels: Vec<String> = r
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("label").and_then(Json::str).map(String::from))
+        .collect();
+    assert_eq!(labels, vec![": int", "a:", "b:"], "{r:?}");
+
+    // Type definition and implementations.
+    let src = "interface shape {\n    fn area(self) -> int\n}\nstruct sq { side: int }\nimpl shape for sq {\n    fn area(self) -> int = self.side * self.side\n}\nfn main() {\n    const s = sq { side: 2 }\n    print(s.area())\n}\n";
+    let uri = "file:///work/shapes.pel";
+    let d = diagnostics(&open(&mut s, uri, src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    let r = result(s.handle(&request(2, "textDocument/typeDefinition", at(uri, 8, 10))));
+    assert_eq!(
+        r.get("range")
+            .unwrap()
+            .get("start")
+            .unwrap()
+            .get("line")
+            .and_then(Json::int),
+        Some(3),
+        "{r:?}"
+    );
+    let r = result(s.handle(&request(3, "textDocument/implementation", at(uri, 0, 12))));
+    assert_eq!(r.arr().unwrap().len(), 1, "{r:?}");
+    let r = result(s.handle(&request(4, "textDocument/implementation", at(uri, 1, 8))));
+    assert_eq!(r.arr().unwrap().len(), 1, "{r:?}");
+
+    // Range formatting changes only what the formatter changes, and only near the range.
+    let messy = "fn a() {\n    print(1)\n}\nfn b()   {\nprint(2)\n}\n";
+    let uri2 = "file:///work/messy.pel";
+    open(&mut s, uri2, messy);
+    let mut fmt = |l1: i64, l2: i64| {
+        result(s.handle(&request(
+            5,
+            "textDocument/rangeFormatting",
+            obj(vec![
+                ("textDocument", doc(uri2)),
+                (
+                    "range",
+                    obj(vec![("start", pos(l1, 0)), ("end", pos(l2, 0))]),
+                ),
+                ("options", obj(vec![])),
+            ]),
+        )))
+    };
+    assert_eq!(fmt(3, 5).arr().unwrap().len(), 1);
+    assert_eq!(fmt(0, 2).arr().unwrap().len(), 0);
+}
+
+#[test]
+fn call_hierarchy_code_lens_and_source_actions() {
+    let mut s = Server::new();
+    let src = "import { sqrt } = std.math\nfn helper(x: int) -> int = x + 1\nfn twice(x: int) -> int {\n    helper(helper(x))\n}\nfn main() {\n    print(twice(1))\n}\n";
+    let uri = "file:///work/calls.pel";
+    open(&mut s, uri, src);
+    // The hierarchy of `twice`: `main` calls it, and it calls `helper`.
+    let item = result(s.handle(&request(
+        1,
+        "textDocument/prepareCallHierarchy",
+        at(uri, 2, 4),
+    )));
+    let item = item.arr().unwrap()[0].clone();
+    assert_eq!(item.get("name").and_then(Json::str), Some("twice"));
+    let incoming = result(s.handle(&request(
+        2,
+        "callHierarchy/incomingCalls",
+        obj(vec![("item", item.clone())]),
+    )));
+    let names: Vec<&str> = incoming
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("from")?.get("name")?.str())
+        .collect();
+    assert_eq!(names, vec!["main"], "{incoming:?}");
+    let outgoing = result(s.handle(&request(
+        3,
+        "callHierarchy/outgoingCalls",
+        obj(vec![("item", item)]),
+    )));
+    let calls = outgoing.arr().unwrap();
+    assert_eq!(calls.len(), 1, "{outgoing:?}");
+    assert_eq!(
+        calls[0].get("to").unwrap().get("name").and_then(Json::str),
+        Some("helper")
+    );
+    // Two calls to `helper` in one place group together.
+    assert_eq!(
+        calls[0]
+            .get("fromRanges")
+            .and_then(Json::arr)
+            .map(<[Json]>::len),
+        Some(2)
+    );
+
+    // Code lens: `helper` is used twice, `twice` once.
+    let lens = result(s.handle(&request(
+        4,
+        "textDocument/codeLens",
+        obj(vec![("textDocument", doc(uri))]),
+    )));
+    let titles: Vec<&str> = lens
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("command")?.get("title")?.str())
+        .collect();
+    assert!(titles.contains(&"2 references"), "{titles:?}");
+    assert!(titles.contains(&"1 reference"), "{titles:?}");
+
+    // The unused import goes with one source action.
+    let acts = result(s.handle(&request(
+        5,
+        "textDocument/codeAction",
+        obj(vec![
+            ("textDocument", doc(uri)),
+            ("range", obj(vec![("start", pos(7, 0)), ("end", pos(7, 0))])),
+            (
+                "context",
+                obj(vec![
+                    ("diagnostics", Json::Arr(vec![])),
+                    ("only", Json::Arr(vec![text("source.organizeImports")])),
+                ]),
+            ),
+        ]),
+    )));
+    let acts = acts.arr().unwrap();
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert_eq!(
+        acts[0].get("kind").and_then(Json::str),
+        Some("source.organizeImports")
+    );
+}
+
+#[test]
+fn refactors_extract_and_inline_and_the_lens_commands() {
+    let mut s = Server::new();
+    let src = "fn main() {\n    const a = 3\n    const b = a * 2 + 1\n    print(b)\n}\n";
+    let uri = "file:///work/refactor.pel";
+    let d = diagnostics(&open(&mut s, uri, src));
+    assert!(d.iter().all(|(_, m)| m.is_empty()), "{d:?}");
+    let actions = |s: &mut Server, id: i64, a: (i64, i64), b: (i64, i64)| {
+        result(s.handle(&request(
+            id,
+            "textDocument/codeAction",
+            obj(vec![
+                ("textDocument", doc(uri)),
+                (
+                    "range",
+                    obj(vec![("start", pos(a.0, a.1)), ("end", pos(b.0, b.1))]),
+                ),
+                ("context", obj(vec![("diagnostics", Json::Arr(vec![]))])),
+            ]),
+        )))
+    };
+    let titles = |r: &Json| -> Vec<String> {
+        r.arr()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.get("title").and_then(Json::str).map(String::from))
+            .collect()
+    };
+    // `a * 2 + 1` selected: both extractions are offered.
+    let r = actions(&mut s, 1, (2, 14), (2, 23));
+    let t = titles(&r);
+    assert!(t.contains(&"Extract to constant".to_string()), "{t:?}");
+    assert!(t.contains(&"Extract to function".to_string()), "{t:?}");
+    let f = r
+        .arr()
+        .unwrap()
+        .iter()
+        .find(|x| x.get("title").and_then(Json::str) == Some("Extract to function"))
+        .unwrap();
+    let edits = f
+        .get("edit")
+        .unwrap()
+        .get("changes")
+        .unwrap()
+        .get(uri)
+        .unwrap()
+        .arr()
+        .unwrap();
+    let new_text: Vec<&str> = edits
+        .iter()
+        .filter_map(|e| e.get("newText").and_then(Json::str))
+        .collect();
+    assert!(
+        new_text[0].starts_with("fn extracted(a: int) -> int {"),
+        "{new_text:?}"
+    );
+    assert_eq!(new_text[1], "extracted(a)");
+
+    // The cursor on `a` offers to inline it (one use, no call).
+    let r = actions(&mut s, 2, (1, 11), (1, 11));
+    assert!(
+        titles(&r).contains(&"Inline constant `a`".to_string()),
+        "{r:?}"
+    );
+
+    // The lens commands: run `main`, show the references.
+    let lens = result(s.handle(&request(
+        3,
+        "textDocument/codeLens",
+        obj(vec![("textDocument", doc(uri))]),
+    )));
+    let cmds: Vec<&str> = lens
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.get("command")?.get("command")?.str())
+        .collect();
+    assert!(
+        cmds.contains(&"pelago.run") && cmds.contains(&"pelago.showReferences"),
+        "{cmds:?}"
+    );
+}

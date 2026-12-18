@@ -336,6 +336,25 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
+        // A module-level `const` of a type kept in memory (a soft float): its value is built where
+        // it is used, the way a scalar one is in `global_value`.
+        if let Some(c) = variant.filter(|v| self.res.def(*v).kind == DefKind::Const) {
+            if let Some(g) = self.globals.get(&c) {
+                let (file, init) = (g.file, g.init);
+                let lit = matches!(init.kind, ExprKind::Float).then_some((
+                    file,
+                    init.span.start,
+                    init.span.end,
+                    t,
+                ));
+                let saved = std::mem::replace(&mut self.f.file, file);
+                let outer = std::mem::replace(&mut self.lit_override, lit);
+                let r = self.into(init, dst, t);
+                self.lit_override = outer;
+                self.f.file = saved;
+                return r;
+            }
+        }
         let Some(v) = variant.filter(|v| self.res.def(*v).kind == DefKind::Variant) else {
             return self.unsupported(e.span, "this name as a value");
         };
@@ -496,8 +515,15 @@ impl<'a> Lowerer<'a> {
                 let (file, init) = (g.file, g.init);
                 // The initializer is evaluated where the constant is used.
                 let saved = self.f.file;
+                // A literal constant takes the type of the place that uses it.
+                let lit = match (&init.kind, self.ty_of(e)) {
+                    (ExprKind::Float, Some(t)) => Some((file, init.span.start, init.span.end, t)),
+                    _ => None,
+                };
                 self.f.file = file;
+                let outer = std::mem::replace(&mut self.lit_override, lit);
                 let r = self.expr(init);
+                self.lit_override = outer;
                 self.f.file = saved;
                 r
             }
