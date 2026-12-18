@@ -1095,7 +1095,7 @@ impl Machine<'_> {
                         std::fs::rename(&path, self.os.resolve(&to))
                     }
                     // symlink(target = path, link = aux): the target text is stored as given, the link is a path.
-                    10 => {
+                    10 | 13 => {
                         let mut e2 = c as usize;
                         while self.mem.get(e2).is_some_and(|&x| x != 0) {
                             e2 += 1;

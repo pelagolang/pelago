@@ -115,7 +115,7 @@ fn writeTemp(temp: str, text: str) -> void ! io_error {
 //~ target is untouched and the temporary file is removed. The target's permissions are not kept (the new file gets
 //~ the default ones). This protects against a program stopping or another process reading in the middle, and the
 //~ new file is flushed to the storage device (`fsync`) before the swap, so a power cut leaves the old or the new
-//~ content (on the targets that have the call: Linux, and macOS on Apple silicon; elsewhere the flush is skipped).
+//~ content.
 pub fn writeAtomic(path: str, text: str) -> void ! io_error {
     if hasZero(path) { return err(zeroError("writing", path)) }
     const temp = tempBeside(path)
@@ -220,20 +220,25 @@ fn linkFailed(rc: int, verb: str, name: str) -> io_error {
 
 //~ Makes `link` a symbolic link whose text is `target`. The target is stored as written (a relative target is read
 //~ from the folder of the link, not from where the program runs) and need not exist. A link that is already there
-//~ is an `alreadyExists` error. Linux and macOS on Apple silicon; elsewhere an error of kind `other` with code 0.
+//~ is an `alreadyExists` error. On Windows a link to a folder is a different kind of link from one to a file, so the
+//~ target is looked at (a relative one from the folder of the link): link to something that does not exist yet and
+//~ you get a file link. Windows needs developer mode or the privilege to make links; without them the call is a
+//~ `denied` error. A target written with `/` is stored with `\` there.
 pub fn symlink(target: str, link: str) -> void ! io_error {
     if hasZero(target) { return err(zeroError("linking", target)) }
     if hasZero(link) { return err(zeroError("linking", link)) }
     const t = cstr(target)
     const l = cstr(link)
-    const rc = rtOsFs(10, t, rtAddrInt(l))
+    var op = 10
+    if isDirectory(path.join(path.parent(link) ?? "", target)) { op = 13 }
+    const rc = rtOsFs(op, t, rtAddrInt(l))
     rtFree(t)
     rtFree(l)
     if rc < 0 { return err(linkFailed(rc, "linking", link)) }
 }
 
 //~ The text of the symbolic link `path`, as it was made (not resolved). A path that is not a link is an `invalid`
-//~ error. Same targets as `symlink`.
+//~ error. On Windows only links made as symbolic links are read (a junction is not one).
 pub fn readLink(path: str) -> string ! io_error {
     if hasZero(path) { return err(zeroError("reading", path)) }
     const p = cstr(path)
@@ -261,9 +266,17 @@ pub fn readLink(path: str) -> string ! io_error {
     err(io_error { kind: io_kind.invalid, code: 36, message: "reading the link #path: the text is too long" })
 }
 
+fn hasDrive(p: str) -> bool = p.len() > 1 && p.byteAt(1) == 58
+
+/// The root a path starts at: `C:/` for a drive, else `/`.
+fn rootOf(p: str) -> string {
+    if hasDrive(p) { return "#(p[0..2])/" }
+    "/"
+}
+
 //~ The real path of `p`: made absolute, with every `.` and `..` resolved and every symbolic link replaced by what it
 //~ points to. The path must exist. More than 40 links on the way (a loop) is an `other` error with code 40. Where
-//~ `readLink` and the current directory exist (Linux, macOS on Apple silicon); elsewhere an error.
+//~ `readLink` and the current directory exist; on a target without them an error.
 pub fn canonicalize(p: str) -> string ! io_error {
     /// What is left to walk, as a stack: the next component is the last.
     var todo: [string] = []
@@ -271,6 +284,7 @@ pub fn canonicalize(p: str) -> string ! io_error {
     var parts = path.components(start)
     for c of parts { todo.insert!(0, "#c") }
     var done: [string] = []
+    var root = rootOf(start)
     var links = 0
     while todo.len() > 0 {
         const c = "#(todo[todo.len() - 1])"
@@ -280,7 +294,7 @@ pub fn canonicalize(p: str) -> string ! io_error {
             if done.len() > 0 { done.pop!() }
             continue
         }
-        var here = "/"
+        var here = copy root
         var k = 0
         while k < done.len() {
             here = path.join(here, done[k])
@@ -293,7 +307,10 @@ pub fn canonicalize(p: str) -> string ! io_error {
                 if links > 40 {
                     return err(io_error { kind: io_kind.other, code: 40, message: "resolving #p: too many links" })
                 }
-                if path.isAbsolute(t) { done = [] }
+                if path.isAbsolute(t) {
+                    done = []
+                    if hasDrive(t) { root = rootOf(t) }
+                }
                 var rest: [string] = []
                 for x of path.components(t) { rest.push!("#x") }
                 var r = rest.len()
@@ -309,7 +326,7 @@ pub fn canonicalize(p: str) -> string ! io_error {
             }
         }
     }
-    var out = "/"
+    var out = root
     var k = 0
     while k < done.len() {
         out = path.join(out, done[k])

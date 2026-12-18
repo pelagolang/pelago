@@ -46,7 +46,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 27] = [
+pub const IMPORTS: [&str; 34] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -73,6 +73,13 @@ pub const IMPORTS: [&str; 27] = [
     "MoveFileExW",
     "GetFileInformationByHandleEx",
     "Sleep",
+    "GetCurrentDirectoryW",
+    "SetCurrentDirectoryW",
+    "GetCurrentProcessId",
+    "GetComputerNameW",
+    "CreateSymbolicLinkW",
+    "DeviceIoControl",
+    "FlushFileBuffers",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -89,7 +96,14 @@ pub(super) const IMP_CREATE_DIRECTORY: usize = 22;
 pub(super) const IMP_MOVE_FILE: usize = 23;
 pub(super) const IMP_FILE_INFO_BY_HANDLE: usize = 24;
 pub(super) const IMP_SLEEP: usize = 25;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 26;
+pub(super) const IMP_GET_CWD: usize = 26;
+pub(super) const IMP_SET_CWD: usize = 27;
+pub(super) const IMP_GET_PID: usize = 28;
+pub(super) const IMP_COMPUTER_NAME: usize = 29;
+pub(super) const IMP_SYMLINK: usize = 30;
+pub(super) const IMP_IOCTL: usize = 31;
+pub(super) const IMP_FLUSH: usize = 32;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 33;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -1950,6 +1964,7 @@ fn emit_os(
         let (sym, rdl, fsy) = (a.new_label(), a.new_label(), a.new_label());
         for (k, l) in [
             (10, sym),
+            (13, sym),
             (11, rdl),
             (12, fsy),
             (0, acc),
@@ -2642,6 +2657,16 @@ fn emit_os(
                 a.new_label(),
                 a.new_label(),
             );
+            let freeing = a.new_label();
+            let (cwd, chd, pid, host, fsy, sym, rdl) = (
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+            );
             // wide(utf8 = rdi) -> rax: the UTF-16 copy in a block of its own (never longer than twice the bytes).
             a.bind(wide);
             a.push(RBX);
@@ -2682,28 +2707,255 @@ fn emit_os(
             a.push(R14);
             a.push(R15);
             a.mov_rr(R12, RDI, 8);
-            // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so
-            // before the "path" argument, which for them is no path, is converted.
-            let unsupported = a.new_label();
-            a.alu_ri(Alu::Cmp, R12, 5, 8);
-            a.jcc(Cc::A, unsupported);
             a.mov_rr(R13, RDX, 8);
             a.alu_rr(Alu::Xor, R14, R14, 4);
+            a.alu_rr(Alu::Xor, RBX, RBX, 4);
+            // The operations whose "path" operand is no path (a buffer, a record, a handle, nothing) are not
+            // converted: the current directory (6), process id (8), host name (9) and `fsync` (12). Above 13 there is
+            // nothing.
+            let unsupported = a.new_label();
+            for (k, l) in [(6, cwd), (8, pid), (9, host), (12, fsy)] {
+                a.alu_ri(Alu::Cmp, R12, k, 8);
+                a.jcc(Cc::E, l);
+            }
+            a.alu_ri(Alu::Cmp, R12, 13, 8);
+            a.jcc(Cc::A, unsupported);
             a.mov_rr(RDI, RSI, 8);
             a.call(wide);
             a.mov_rr(RBX, RAX, 8);
-            let no2 = a.new_label();
-            a.alu_ri(Alu::Cmp, R12, 4, 8);
-            a.jcc(Cc::Ne, no2);
+            // The second path: the new name of `rename` (4), the link of `symlink` (10 and 13).
+            let (no2, two) = (a.new_label(), a.new_label());
+            for k in [4, 10, 13] {
+                a.alu_ri(Alu::Cmp, R12, k, 8);
+                a.jcc(Cc::E, two);
+            }
+            a.jmp(no2);
+            a.bind(two);
             a.mov_rr(RDI, R13, 8);
             a.call(wide);
             a.mov_rr(R14, RAX, 8);
             a.bind(no2);
-            for (k, l) in [(0, stat), (5, stat), (1, del), (2, rmd), (3, mkd), (4, ren)] {
+            for (k, l) in [
+                (0, stat),
+                (5, stat),
+                (1, del),
+                (2, rmd),
+                (3, mkd),
+                (4, ren),
+                (7, chd),
+                (10, sym),
+                (13, sym),
+                (11, rdl),
+            ] {
                 a.alu_ri(Alu::Cmp, R12, k, 8);
                 a.jcc(Cc::E, l);
             }
             a.jmp(bad_op);
+            // chdir (7): `SetCurrentDirectoryW(path)`.
+            a.bind(chd);
+            a.mov_rr(RCX, RBX, 8);
+            win_call(a, IMP_SET_CWD, |_| {});
+            a.jmp(fin);
+            // pid (8).
+            a.bind(pid);
+            win_call(a, IMP_GET_PID, |_| {});
+            a.mov_rr(R12, RAX, 8);
+            a.jmp(freeing);
+            // fsync (12): the "path" is a handle from `open`; `FlushFileBuffers`.
+            a.bind(fsy);
+            a.mov_rr(RCX, RSI, 8);
+            win_call(a, IMP_FLUSH, |_| {});
+            a.jmp(fin);
+            // getcwd (6): the buffer is `rsi`, its size `aux` (r13). The directory comes in UTF-16 into a block
+            // of its own, then goes to the buffer as UTF-8. The result is the length without the zero, or -34 (too
+            // small, ERANGE) as on Linux, so the caller asks again with a bigger buffer.
+            a.bind(cwd);
+            a.mov_rr(R15, RSI, 8);
+            a.lea(RDI, mem_idx(R13, R13, 1, 2));
+            a.call(rt.alloc);
+            a.mov_rr(R14, RAX, 8);
+            a.mov_rr(RCX, R13, 8);
+            a.mov_rr(RDX, R14, 8);
+            win_call(a, IMP_GET_CWD, |_| {});
+            let (cwd_small, cwd_conv) = (a.new_label(), a.new_label());
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, fail);
+            a.alu_rr(Alu::Cmp, RAX, R13, 8);
+            a.jcc(Cc::Ae, cwd_small);
+            a.bind(cwd_conv);
+            a.mov_ri(RCX, 65001);
+            a.alu_rr(Alu::Xor, RDX, RDX, 4);
+            a.mov_rr(R8, R14, 8);
+            a.mov_ri(R9, -1);
+            win_call7(a, IMP_WIDE_CHAR, |a| {
+                a.store(mem(RSP, 32), R15, 8);
+                a.store(mem(RSP, 40), R13, 8);
+                a.store_imm(mem(RSP, 48), 0, 8);
+                a.store_imm(mem(RSP, 56), 0, 8);
+            });
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, cwd_small);
+            a.lea(R12, mem(RAX, -1));
+            a.jmp(freeing);
+            a.bind(cwd_small);
+            a.mov_ri(R12, -34);
+            a.jmp(freeing);
+            // host name (9): the record is `rsi`; `GetComputerNameW` into a block of 256 bytes (the name at the start,
+            // its size in characters at 192), then UTF-8 at offset 65 of the record, 64 bytes at most.
+            a.bind(host);
+            a.mov_rr(R15, RSI, 8);
+            a.mov_ri(RDI, 256);
+            a.call(rt.alloc);
+            a.mov_rr(R14, RAX, 8);
+            a.store_imm(mem(R14, 192), 64, 4);
+            a.mov_rr(RCX, R14, 8);
+            a.lea(RDX, mem(R14, 192));
+            win_call(a, IMP_COMPUTER_NAME, |_| {});
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, fail);
+            a.mov_ri(RCX, 65001);
+            a.alu_rr(Alu::Xor, RDX, RDX, 4);
+            a.mov_rr(R8, R14, 8);
+            a.mov_ri(R9, -1);
+            win_call7(a, IMP_WIDE_CHAR, |a| {
+                a.lea(RAX, mem(R15, 65));
+                a.store(mem(RSP, 32), RAX, 8);
+                a.store_imm(mem(RSP, 40), 64, 8);
+                a.store_imm(mem(RSP, 48), 0, 8);
+                a.store_imm(mem(RSP, 56), 0, 8);
+            });
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, fail);
+            a.alu_rr(Alu::Xor, R12, R12, 4);
+            a.jmp(freeing);
+            // symlink (10 file, 13 directory): `CreateSymbolicLinkW(link = r14, target = rbx, flags)`; flag 2 lets a
+            // program without the privilege make links when the system's developer mode is on, 1 is a directory.
+            // A target written with `/` is turned into `\`, the form the system stores.
+            let (sw, sw_next, sw_done, sw_dir) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.bind(sym);
+            a.alu_rr(Alu::Xor, RCX, RCX, 4);
+            a.bind(sw);
+            a.load_ext(RAX, mem_idx(RBX, RCX, 2, 0), 2, false, true);
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, sw_done);
+            a.alu_ri(Alu::Cmp, RAX, 47, 4);
+            a.jcc(Cc::Ne, sw_next);
+            a.mov_ri(RDX, 92);
+            a.store(mem_idx(RBX, RCX, 2, 0), RDX, 2);
+            a.bind(sw_next);
+            a.alu_ri(Alu::Add, RCX, 1, 8);
+            a.jmp(sw);
+            a.bind(sw_done);
+            a.mov_rr(RCX, R14, 8);
+            a.mov_rr(RDX, RBX, 8);
+            a.mov_ri(R8, 2);
+            a.alu_ri(Alu::Cmp, R12, 13, 8);
+            a.jcc(Cc::Ne, sw_dir);
+            a.mov_ri(R8, 3);
+            a.bind(sw_dir);
+            win_call(a, IMP_SYMLINK, |_| {});
+            // A BOOLEAN: only the low byte means anything.
+            a.alu_ri(Alu::And, RAX, 0xFF, 4);
+            a.jmp(fin);
+            // readlink (11): open the link itself (`FILE_FLAG_OPEN_REPARSE_POINT`, and `BACKUP_SEMANTICS` for a
+            // directory link), `FSCTL_GET_REPARSE_POINT` into a block of 16 KiB, then the print name (the text the user
+            // wrote, else the substitute name) as UTF-8 into the caller's buffer; the aux record is { buffer, size }.
+            // Not a link: -22 (EINVAL). A text that does not fit: the size (the caller asks again with a bigger
+            // buffer).
+            let (rl_notlink, rl_have, rl_sub, rl_conv, rl_empty, rl_fail, rl_done) = (
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+            );
+            a.bind(rdl);
+            a.mov_rr(RCX, RBX, 8);
+            a.alu_rr(Alu::Xor, RDX, RDX, 4);
+            a.mov_ri(R8, 7);
+            a.alu_rr(Alu::Xor, R9, R9, 4);
+            win_call7(a, IMP_CREATE_FILE, |a| {
+                a.store_imm(mem(RSP, 32), 3, 8); // OPEN_EXISTING
+                a.store_imm(mem(RSP, 40), 0x0220_0000, 8);
+                a.store_imm(mem(RSP, 48), 0, 8);
+            });
+            a.mov_rr(R15, RAX, 8);
+            a.alu_ri(Alu::Cmp, R15, -1, 8);
+            a.jcc(Cc::E, fail);
+            a.mov_ri(RDI, 16400);
+            a.call(rt.alloc);
+            a.mov_rr(R14, RAX, 8);
+            a.mov_rr(RCX, R15, 8);
+            a.mov_ri(RDX, 0x9_00A8); // FSCTL_GET_REPARSE_POINT
+            a.alu_rr(Alu::Xor, R8, R8, 4);
+            a.alu_rr(Alu::Xor, R9, R9, 4);
+            win_call7(a, IMP_IOCTL, |a| {
+                a.store(mem(RSP, 32), R14, 8);
+                a.store_imm(mem(RSP, 40), 16384, 8);
+                a.lea(RAX, mem(R14, 16384));
+                a.store(mem(RSP, 48), RAX, 8);
+                a.store_imm(mem(RSP, 56), 0, 8);
+            });
+            a.mov_rr(R12, RAX, 8);
+            a.test_rr(R12, R12, 4);
+            a.jcc(Cc::Ne, rl_have);
+            // The error first (the close would not change it, but read it before anything else).
+            win_call(a, IMP_GET_LAST_ERROR, |_| {});
+            a.mov_rr(R12, RAX, 8);
+            a.mov_rr(RCX, R15, 8);
+            win_call(a, IMP_CLOSE_HANDLE, |_| {});
+            a.alu_ri(Alu::Cmp, R12, 4390, 4); // ERROR_NOT_A_REPARSE_POINT
+            a.jcc(Cc::E, rl_notlink);
+            a.jmp(rl_fail);
+            a.bind(rl_have);
+            a.mov_rr(RCX, R15, 8);
+            win_call(a, IMP_CLOSE_HANDLE, |_| {});
+            a.load_ext(RAX, mem(R14, 0), 4, false, true);
+            a.mov_ri(RCX, 0xA000_000C);
+            a.alu_rr(Alu::Cmp, RAX, RCX, 8);
+            a.jcc(Cc::Ne, rl_notlink);
+            // rcx: the name's byte length, rdx: its offset in the path buffer; the print name, or the substitute
+            // name when there is no print name.
+            a.load_ext(RCX, mem(R14, 14), 2, false, true);
+            a.load_ext(RDX, mem(R14, 12), 2, false, true);
+            a.test_rr(RCX, RCX, 8);
+            a.jcc(Cc::Ne, rl_conv);
+            a.bind(rl_sub);
+            a.load_ext(RCX, mem(R14, 10), 2, false, true);
+            a.load_ext(RDX, mem(R14, 8), 2, false, true);
+            a.bind(rl_conv);
+            a.test_rr(RCX, RCX, 8);
+            a.jcc(Cc::E, rl_empty);
+            a.shift_imm(Shift::Shr, RCX, 1, 8);
+            a.mov_rr(R9, RCX, 8);
+            a.lea(R8, mem_idx(R14, RDX, 1, 20));
+            a.mov_ri(RCX, 65001);
+            a.alu_rr(Alu::Xor, RDX, RDX, 4);
+            win_call7(a, IMP_WIDE_CHAR, |a| {
+                a.load(RAX, mem(R13, 0), 8);
+                a.store(mem(RSP, 32), RAX, 8);
+                a.load(RAX, mem(R13, 8), 8);
+                a.store(mem(RSP, 40), RAX, 8);
+                a.store_imm(mem(RSP, 48), 0, 8);
+                a.store_imm(mem(RSP, 56), 0, 8);
+            });
+            a.mov_rr(R12, RAX, 8);
+            a.test_rr(R12, R12, 4);
+            a.jcc(Cc::Ne, rl_done);
+            a.load(R12, mem(R13, 8), 8); // did not fit: the caller's size, so it asks again with more room
+            a.jmp(rl_done);
+            a.bind(rl_empty);
+            a.alu_rr(Alu::Xor, R12, R12, 4);
+            a.bind(rl_done);
+            a.jmp(freeing);
+            a.bind(rl_notlink);
+            a.mov_ri(R12, -22);
+            a.jmp(freeing);
+            a.bind(rl_fail);
+            a.jmp(fail);
             // exists (0) and stat (5): `GetFileAttributesExW(path, 0, &data)`; the record is 36 bytes (attributes at 0,
             // size high at 28, size low at 32).
             a.bind(stat);
@@ -2759,7 +3011,6 @@ fn emit_os(
             a.jcc(Cc::E, fail);
             a.bind(ok_exit);
             a.alu_rr(Alu::Xor, R12, R12, 4);
-            let freeing = a.new_label();
             a.jmp(freeing);
             // The error number, read before anything else can change it.
             a.bind(fail);
@@ -2772,6 +3023,9 @@ fn emit_os(
             a.jcc(Cc::E, nf);
             a.alu_ri(Alu::Cmp, RAX, 5, 4);
             a.jcc(Cc::E, den);
+            a.alu_ri(Alu::Cmp, RAX, 183, 4); // ERROR_ALREADY_EXISTS
+            a.jcc(Cc::Ne, other);
+            a.mov_ri(R12, -17);
             a.jmp(other);
             a.bind(nf);
             a.mov_ri(R12, -4);

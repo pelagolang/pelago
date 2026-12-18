@@ -1,5 +1,5 @@
 /// `env.currentDir`, `env.setCurrentDir`, `os.pid` and `os.hostname`: relative paths follow the program's own
-/// directory. A target without these calls yet (Windows and macOS, for now) answers with an error from the first
+/// directory. A target without these calls answers with an error from the first
 /// one, and prints the expected lines without running the rest, so the same output holds on every target.
 import std.env
 import std.os

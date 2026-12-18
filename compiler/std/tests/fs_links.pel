@@ -1,6 +1,6 @@
-/// Symbolic links: `fs.symlink`, `fs.readLink` and `fs.canonicalize`. A target without these calls yet (Windows
-/// natively) answers the first with an error and prints the expected lines without running the rest, so the same
-/// output holds on every target; `canonicalize` needs the current directory, which some targets lack too.
+/// Symbolic links: `fs.symlink`, `fs.readLink` and `fs.canonicalize`. A target that cannot make links (Windows without
+/// developer mode) answers the first with an error and prints the expected lines without running the rest, so the same
+/// output holds on every target.
 import std.fs
 import std.path
 
