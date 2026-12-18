@@ -133,6 +133,7 @@ fn supported(f: &Func) -> bool {
             Op::CallPtr(tys, ret, _, args) => {
                 !vec(*ret) && !tys.iter().any(|t| vec(*t)) && !args.iter().any(|a| vec(f.ty(*a)))
             }
+            Op::CallForeign(..) => false,
             _ => true,
         })
 }
@@ -1010,6 +1011,7 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
+            Op::CallForeign(..) => unreachable!("`supported` refuses foreign calls"),
             Op::Os(k, a, b, c) => {
                 let ops = [self.src(*a), self.src(*b), self.src(*c)];
                 let args = (0..k.arity())

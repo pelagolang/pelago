@@ -210,6 +210,7 @@ fn writes_memory(op: &Op) -> bool {
         Op::Store(..)
             | Op::Call(..)
             | Op::CallPtr(..)
+            | Op::CallForeign(..)
             | Op::MemCopy(..)
             | Op::Alloc(_)
             | Op::Realloc(..)

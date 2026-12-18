@@ -83,6 +83,9 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, super::Os::Linux | super::Os::Windows) && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }
+    if super::uses_foreign(m) {
+        return Err(super::FOREIGN_REFUSED.to_string());
+    }
     let main_fn = m
         .funcs
         .iter()

@@ -27,7 +27,7 @@ pub fn stats_of(m: &Module) -> Stats {
                     Op::Slot(..) => s.slots += 1,
                     Op::Load(..) => s.loads += 1,
                     Op::Store(..) => s.stores += 1,
-                    Op::Call(..) | Op::CallPtr(..) => s.calls += 1,
+                    Op::Call(..) | Op::CallPtr(..) | Op::CallForeign(..) => s.calls += 1,
                     _ => {}
                 }
             }

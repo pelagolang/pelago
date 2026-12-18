@@ -48,9 +48,12 @@ fn once(f: &mut Func) -> bool {
         .blocks
         .iter()
         .map(|b| {
-            b.insts
-                .iter()
-                .any(|&i| matches!(f.insts[i].op, Op::Call(..) | Op::CallPtr(..)))
+            b.insts.iter().any(|&i| {
+                matches!(
+                    f.insts[i].op,
+                    Op::Call(..) | Op::CallPtr(..) | Op::CallForeign(..)
+                )
+            })
         })
         .collect();
     for (bi, b) in f.blocks.iter().enumerate() {

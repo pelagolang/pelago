@@ -1386,6 +1386,16 @@ impl Machine<'_> {
                 get(env),
             )?,
             Op::Os(k, a, b, c) => self.os_op(vals, *k, [a, b, c])?,
+            Op::CallForeign(id, _) => {
+                let name = self
+                    .m
+                    .foreign
+                    .get(*id as usize)
+                    .map_or("?", |g| g.symbol.as_str());
+                return Err(format!(
+                    "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
+                ));
+            }
             Op::CtxSwitch(save, to) => {
                 self.ctx_switch(addr(&get(save))?, addr(&get(to))?)?;
                 Val::Unit

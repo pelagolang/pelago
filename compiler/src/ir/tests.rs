@@ -721,3 +721,80 @@ fn vectors_agree_with_integers_natively() {
         assert_eq!((r.err.as_str(), r.code), ("", 0), "AArch64");
     }
 }
+
+#[test]
+fn foreign_calls_are_checked_against_the_table() {
+    use crate::ir::ForeignFn;
+    let mut m = Module::default();
+    let cos = m.add_foreign(ForeignFn {
+        lib: Some("m".into()),
+        symbol: "cos".into(),
+        params: vec![IrTy::F64],
+        ret: IrTy::F64,
+        variadic: false,
+    });
+    let printf = m.add_foreign(ForeignFn {
+        lib: None,
+        symbol: "printf".into(),
+        params: vec![IrTy::Ptr],
+        ret: IrTy::Int(32),
+        variadic: true,
+    });
+    // The same declaration twice is one entry.
+    assert_eq!(m.add_foreign(m.foreign[cos as usize].clone()), cos);
+    let mut f = Func::new("main", &[], IrTy::Void);
+    let b = f.entry();
+    let x = f
+        .emit(b, Op::Const(IrTy::F64, Const::Float(1.0)), Some(IrTy::F64))
+        .unwrap();
+    let p = f
+        .emit(b, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))
+        .unwrap();
+    let p = f
+        .emit(
+            b,
+            Op::Cast(CastKind::IntToPtr, p, IrTy::Ptr),
+            Some(IrTy::Ptr),
+        )
+        .unwrap();
+    f.emit(b, Op::CallForeign(cos, vec![x]), Some(IrTy::F64));
+    f.emit(b, Op::CallForeign(printf, vec![p, x]), Some(IrTy::Int(32)));
+    f.terminate(b, Term::Return(None));
+    m.add(f);
+    assert_eq!(verify_module(&m), Vec::<String>::new());
+    let text = print_module(&m);
+    assert!(text.contains("callforeign m:cos(v0)"), "{text}");
+    assert!(text.contains("callforeign printf(v2, v0)"), "{text}");
+
+    // Too few arguments, a wrong type, and a missing declaration.
+    for bad in [
+        Op::CallForeign(cos, vec![]),
+        Op::CallForeign(cos, vec![p]),
+        Op::CallForeign(cos, vec![x, x]),
+        Op::CallForeign(printf, vec![]),
+        Op::CallForeign(9, vec![x]),
+    ] {
+        let mut g = Func::new("bad", &[], IrTy::Void);
+        let b = g.entry();
+        let x = g
+            .emit(b, Op::Const(IrTy::F64, Const::Float(1.0)), Some(IrTy::F64))
+            .unwrap();
+        let p = g
+            .emit(b, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))
+            .unwrap();
+        let p = g
+            .emit(
+                b,
+                Op::Cast(CastKind::IntToPtr, p, IrTy::Ptr),
+                Some(IrTy::Ptr),
+            )
+            .unwrap();
+        let _ = (x, p);
+        g.emit(b, bad, Some(IrTy::F64));
+        g.terminate(b, Term::Return(None));
+        let mut n = m.clone();
+        n.funcs.clear();
+        n.add(g);
+        assert!(!verify_module(&n).is_empty());
+    }
+}

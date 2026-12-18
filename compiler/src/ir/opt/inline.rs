@@ -155,7 +155,7 @@ pub fn is_leaf(f: &Func) -> bool {
     !f.blocks.iter().flat_map(|b| &b.insts).any(|&i| {
         matches!(
             &f.insts[i].op,
-            Op::Call(..) | Op::CallPtr(..) | Op::Slot(..)
+            Op::Call(..) | Op::CallPtr(..) | Op::CallForeign(..) | Op::Slot(..)
         )
     })
 }

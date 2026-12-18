@@ -264,6 +264,7 @@ fn inputs(op: &Op) -> Vec<Value> {
             v.extend(args.iter().copied());
             v
         }
+        Op::CallForeign(_, args) => args.clone(),
     }
 }
 
@@ -507,6 +508,48 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
             let want = if *ret == IrTy::Void { None } else { Some(*ret) };
             if result_ty != want {
                 e.push("the result type differs from the signature's".to_string());
+            }
+        }
+        Op::CallForeign(id, args) => {
+            if let Some(g) = m.and_then(|m| m.foreign.get(*id as usize)) {
+                let few = args.len() < g.params.len();
+                if few || (!g.variadic && args.len() != g.params.len()) {
+                    e.push(format!(
+                        "`{}` takes {} arguments, but {} were given",
+                        g.symbol,
+                        g.params.len(),
+                        args.len()
+                    ));
+                } else {
+                    for (i, (a, want)) in args.iter().zip(g.params.iter()).enumerate() {
+                        if t(*a) != Some(*want) {
+                            e.push(format!(
+                                "argument {} of `{}` has the wrong type",
+                                i + 1,
+                                g.symbol
+                            ));
+                        }
+                    }
+                    // A C variadic takes numbers and addresses only (the extra operands have no declared type).
+                    for a in args.iter().skip(g.params.len()) {
+                        if !matches!(t(*a), Some(ty) if ty != IrTy::Void && ty != IrTy::V2I64) {
+                            e.push(format!(
+                                "an extra argument of `{}` cannot be passed to C",
+                                g.symbol
+                            ));
+                        }
+                    }
+                }
+                let want = if g.ret == IrTy::Void {
+                    None
+                } else {
+                    Some(g.ret)
+                };
+                if result_ty != want {
+                    e.push("the result type differs from the signature's".to_string());
+                }
+            } else if m.is_some() {
+                e.push("a call to a foreign function that is not declared".to_string());
             }
         }
         Op::Print(p, n) => {

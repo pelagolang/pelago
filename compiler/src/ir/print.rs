@@ -140,6 +140,15 @@ fn inst_text(f: &Func, i: &Inst, m: Option<&Module>) -> String {
                 vs(args)
             )
         }
+        Op::CallForeign(id, args) => match m.and_then(|m| m.foreign.get(*id as usize)) {
+            Some(g) => format!(
+                "callforeign {}{}({})",
+                g.lib.as_deref().map_or(String::new(), |l| format!("{l}:")),
+                g.symbol,
+                vs(args)
+            ),
+            None => format!("callforeign #{id}({})", vs(args)),
+        },
         Op::Print(p, n) => format!("print {}, {}", v(*p), v(*n)),
         Op::Load(ty, p) => format!("load {}, {}", ty.name(), v(*p)),
         Op::Store(p, x) => format!("store {}, {}", v(*p), v(*x)),

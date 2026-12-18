@@ -330,6 +330,7 @@ impl Op {
                 f(*p);
                 args.iter().for_each(|v| f(*v));
             }
+            Op::CallForeign(_, args) => args.iter().for_each(|v| f(*v)),
         }
     }
 
@@ -383,6 +384,7 @@ impl Op {
                 *p = f(*p);
                 args.iter_mut().for_each(|v| *v = f(*v));
             }
+            Op::CallForeign(_, args) => args.iter_mut().for_each(|v| *v = f(*v)),
         }
     }
 

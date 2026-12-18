@@ -14,6 +14,9 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
+    if super::uses_foreign(m) {
+        return Err(super::FOREIGN_REFUSED.to_string());
+    }
     let main_fn = m
         .funcs
         .iter()
