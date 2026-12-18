@@ -47,11 +47,33 @@ pub fn eprintln(text: str) {
 /// The code `failure` reads as "the bytes are not UTF-8" (no operating system error is this large).
 const badUtf8: int = -1000
 
+/// The top bit of each byte of a word, the line feed in each byte, and the low bit of each byte: the constants of the
+/// word-at-a-time scans.
+const highBits: int = -9187201950435737472
+const feeds: int = 723401728380766730
+const lowBits: int = 72340172838076673
+
+/// The index of the first line feed at or after `from` (below `end`), or `end` when there is none. Looks at eight bytes
+/// at a time: a word has a zero byte after the xor when one of its bytes is a line feed.
+fn findFeed(data: ptr, from: int, end: int) -> int {
+    var i = from
+    while i + 8 <= end {
+        const x = rtLoadInt(rtOffset(data, i)) ^ feeds
+        if ((x -% lowBits) & ((x ^ -1) & highBits)) != 0 { break }
+        i += 8
+    }
+    while i < end && rtLoadByte(rtOffset(data, i)) != 10 { i += 1 }
+    i
+}
+
 /// Whether `n` bytes at `data` are well-formed UTF-8: no stray or missing continuation bytes, no overlong
 /// forms, no surrogates, nothing above U+10FFFF.
 fn utf8Ok(data: ptr, n: int) -> bool {
     var i = 0
     while i < n {
+        /// Eight ASCII bytes at a time.
+        while i + 8 <= n && (rtLoadInt(rtOffset(data, i)) & highBits) == 0 { i += 8 }
+        if i >= n { break }
         const b = rtLoadByte(rtOffset(data, i))
         if b < 128 {
             i += 1
@@ -383,7 +405,7 @@ impl file {
     }
 
     //~ Waits until the data written to the file has reached the device (`fsync`). On Windows the file must have
-//~ been opened for writing.
+    //~ been opened for writing.
     pub fn sync(self) -> void ! io_error {
         const rc = rtOsIo(4, self.fd, 0)
         if rc < 0 { return err(failureOs(rc, "syncing", self.name)) }
@@ -496,7 +518,10 @@ pub fn writeAll<W: writer>(inout w: W, data: [byte..]) -> void ! io_error {
 }
 
 //~ Writes all of `text` to `w`.
-pub fn writeText<W: writer>(inout w: W, text: str) -> void ! io_error = writeAll(w!, text.bytes().toList())
+pub fn writeText<W: writer>(inout w: W, text: str) -> void ! io_error = writeAll(
+    w!,
+    text.bytes().toList(),
+)
 
 //~ Moves everything `r` has left into `w` and gives how many bytes that was.
 pub fn copyAll<R: reader, W: writer>(inout r: R, inout w: W) -> int ! io_error {
@@ -551,3 +576,218 @@ pub fn readAll() -> string ! io_error = stdin.readAll!()
 
 //~ Everything left on standard input, as bytes.
 pub fn readBytes() -> [byte] ! io_error = stdin.readBytes!()
+
+/// The bytes a buffer starts with: what `buf_reader` and `buf_writer` hold unless told otherwise.
+const bufSize: int = 8192
+
+//~ A reader with a buffer in front of another: it reads the inner reader in big pieces, so `readLine` and
+//~ small reads cost one system call per few thousand bytes. Makes `readLine`, `readLineInto`, `readUntil`,
+//~ `readLines` and `peek` available on any reader.
+pub struct buf_reader<R: reader> {
+    inner: R
+    buf: [byte]
+    pos: int
+    end: int
+
+    init(sink inner: R) {
+        self.inner = inner
+        self.buf = [0; 8192].toList()
+        self.pos = 0
+        self.end = 0
+    }
+}
+
+//~ A `buf_reader` with a buffer of `capacity` bytes (at least 16).
+pub fn bufReaderWith<R: reader>(sink inner: R, capacity: int) -> buf_reader<R> {
+    var r = buf_reader(inner)
+    const room = if capacity > 16 { capacity } else { 16 }
+    r.buf = [0; 16].toList()
+    while r.buf.len() < room { r.buf.push!(0) }
+    r
+}
+
+impl<R: reader> buf_reader<R> {
+    /// Makes sure the buffer holds something: how many bytes it has, or 0 at the end of the input.
+    fn fill(inout self) -> int ! io_error {
+        if self.pos < self.end { return ok(self.end - self.pos) }
+        const k = self.inner.read!(self.buf[..]!)?
+        self.pos = 0
+        self.end = k
+        ok(k)
+    }
+
+    //~ The next byte without taking it, `none` at the end of the input.
+    pub fn peek(inout self) -> byte? ! io_error {
+        const k = self.fill!()?
+        if k == 0 { return ok(none) }
+        ok(self.buf[self.pos])
+    }
+
+    //~ Reads the next line into `out` (which is emptied first), without its line ending (`\n` or `\r\n`).
+    //~ Gives `false` at the end of the input, when there was no line left. A last line with no ending still
+    //~ counts. Reusing one `string` for every line allocates nothing per line.
+    pub fn readLineInto(inout self, inout out: string) -> bool ! io_error {
+        const o = rtAddrOf(out)
+        rtHdrSetLen(o, 0)
+        var got = false
+        while true {
+            const k = self.fill!()?
+            if k == 0 { break }
+            got = true
+            const data = rtHdrData(rtAddrOf(self.buf))
+            const i = findFeed(data, self.pos, self.end)
+            if i > self.pos { rtStrPush(o, rtOffset(data, self.pos), i - self.pos) }
+            if i < self.end {
+                self.pos = i + 1
+                break
+            }
+            self.pos = self.end
+        }
+        if !got { return ok(false) }
+        const n = rtHdrLen(o)
+        if n > 0 && rtLoadByte(rtOffset(rtHdrData(o), n - 1)) == 13 { rtHdrSetLen(o, n - 1) }
+        if !textOk(out) { return err(build(io_kind.invalidUtf8, 0, "reading", "the input")) }
+        ok(true)
+    }
+
+    //~ The next line without its line ending, `none` at the end of the input.
+    pub fn readLine(inout self) -> string? ! io_error {
+        var line = ""
+        if !self.readLineInto!(line!)? { return ok(none) }
+        ok(line)
+    }
+
+    //~ Every line that is left, in order.
+    pub fn readLines(inout self) -> [string] ! io_error {
+        var out: [string] = []
+        var line = ""
+        while self.readLineInto!(line!)? { out.push!(copy line) }
+        ok(out)
+    }
+
+    //~ The bytes up to and including the next `delim`, or what is left when the input ends first. `none`
+    //~ when nothing is left.
+    pub fn readUntil(inout self, delim: byte) -> [byte]? ! io_error {
+        var out: [byte] = []
+        var got = false
+        while true {
+            const k = self.fill!()?
+            if k == 0 { break }
+            got = true
+            var found = false
+            while self.pos < self.end && !found {
+                const b = self.buf[self.pos]
+                out.push!(b)
+                self.pos += 1
+                if b == delim { found = true }
+            }
+            if found { break }
+        }
+        if !got { return ok(none) }
+        ok(out)
+    }
+}
+
+impl<R: reader> reader for buf_reader<R> {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const want = buf.len()
+        if want == 0 { return ok(0) }
+        /// Nothing buffered and a big request: skip the copy.
+        if self.pos == self.end && want >= self.buf.len() { return self.inner.read!(buf!) }
+        const k = self.fill!()?
+        if k == 0 { return ok(0) }
+        const n = if k < want { k } else { want }
+        rtCopy(rtHdrData(rtAddrOf(buf)), rtOffset(rtHdrData(rtAddrOf(self.buf)), self.pos), n)
+        self.pos += n
+        ok(n)
+    }
+}
+
+//~ A writer with a buffer in front of another: small writes are gathered and written in one piece. Call
+//~ `flush` to push the bytes on; they are also pushed when the value goes out of scope, and a failure
+//~ then stops the program (it cannot be reported from there), so call `flush` where a failure must be
+//~ handled.
+pub struct buf_writer<W: writer> {
+    inner: W
+    buf: [byte]
+    cap: int
+
+    init(sink inner: W) {
+        self.inner = inner
+        self.buf = []
+        self.cap = 8192
+    }
+
+    deinit {
+        if self.buf.len() > 0 {
+            const r = self.drain!()
+            if r is err(_) { panic("flushing the output failed") }
+        }
+    }
+}
+
+//~ A `buf_writer` with a buffer of `capacity` bytes (at least 16).
+pub fn bufWriterWith<W: writer>(sink inner: W, capacity: int) -> buf_writer<W> {
+    var w = buf_writer(inner)
+    w.cap = if capacity > 16 { capacity } else { 16 }
+    w
+}
+
+impl<W: writer> buf_writer<W> {
+    /// Writes the buffered bytes to the inner writer and empties the buffer.
+    fn drain(inout self) -> void ! io_error {
+        const n = self.buf.len()
+        var done = 0
+        while done < n {
+            const k = self.inner.write!(self.buf[done..])?
+            if k == 0 {
+                rtHdrSetLen(rtAddrOf(self.buf), 0)
+                return err(build(io_kind.writeZero, 0, "writing", "the output"))
+            }
+            done += k
+        }
+        rtHdrSetLen(rtAddrOf(self.buf), 0)
+    }
+}
+
+impl<W: writer> buf_writer<W> {
+    //~ Writes all of `text`: the same as `io.writeText(w!, text)`, without the copy of the text into bytes.
+    pub fn writeText(inout self, text: str) -> void ! io_error {
+        const n = text.len()
+        if n > 0 {
+            if self.buf.len() + n > self.cap { self.drain!()? }
+            if n >= self.cap {
+                writeAll(self.inner!, text.bytes().toList())?
+            } else {
+                const h = rtAddrOf(self.buf)
+                const len = rtHdrLen(h)
+                rtGrow(h, 1, len + n)
+                rtCopy(rtOffset(rtHdrData(h), len), rtHdrData(rtAddrOf(text)), n)
+                rtHdrSetLen(h, len + n)
+            }
+        }
+    }
+}
+
+impl<W: writer> writer for buf_writer<W> {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        if n == 0 { return ok(0) }
+        if self.buf.len() + n > self.cap {
+            self.drain!()?
+            /// Bigger than the buffer: straight through.
+            if n >= self.cap { return self.inner.write!(data) }
+        }
+        const h = rtAddrOf(self.buf)
+        const len = rtHdrLen(h)
+        rtGrow(h, 1, len + n)
+        rtCopy(rtOffset(rtHdrData(h), len), rtHdrData(rtAddrOf(data)), n)
+        rtHdrSetLen(h, len + n)
+        ok(n)
+    }
+
+    fn flush(inout self) -> void ! io_error {
+        self.drain!()?
+        self.inner.flush!()?
+    }
+}
