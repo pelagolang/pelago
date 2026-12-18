@@ -414,6 +414,19 @@ fn run_inner(
 }
 
 impl Machine<'_> {
+    /// The error for a foreign call. Kept out of line: the instruction loop's frame is deep in recursion.
+    #[cold]
+    #[inline(never)]
+    fn foreign_refused(&self, id: u32) -> String {
+        let name = self
+            .m
+            .foreign
+            .get(id as usize)
+            .map_or("?", |g| g.symbol.as_str());
+        format!(
+            "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
+        )
+    }
     fn call(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
         let r = self.call_inner(fi, args);
         if let Err(msg) = &r {
@@ -1386,16 +1399,7 @@ impl Machine<'_> {
                 get(env),
             )?,
             Op::Os(k, a, b, c) => self.os_op(vals, *k, [a, b, c])?,
-            Op::CallForeign(id, _) => {
-                let name = self
-                    .m
-                    .foreign
-                    .get(*id as usize)
-                    .map_or("?", |g| g.symbol.as_str());
-                return Err(format!(
-                    "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
-                ));
-            }
+            Op::CallForeign(id, _) => return Err(self.foreign_refused(*id)),
             Op::CtxSwitch(save, to) => {
                 self.ctx_switch(addr(&get(save))?, addr(&get(to))?)?;
                 Val::Unit
