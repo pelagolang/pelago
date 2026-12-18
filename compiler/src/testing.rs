@@ -22,6 +22,22 @@ pub struct TestCase {
     pub line: u32,
     /// The function the block became.
     pub func: String,
+    /// True for a file in a `tests/` folder: the whole file is the test (its `main`).
+    pub file: bool,
+}
+
+impl TestCase {
+    /// The label shown in lists and used by `--filter`: `module: name`, `module:line`, or just the
+    /// module for a file in a `tests/` folder.
+    pub fn label(&self) -> String {
+        if self.file {
+            self.module.clone()
+        } else if self.name.is_empty() {
+            format!("{}:{}", self.module, self.line)
+        } else {
+            format!("{}: {}", self.module, self.name)
+        }
+    }
 }
 
 /// The module that holds the generated `main`.
@@ -34,6 +50,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
     let mut cases: Vec<TestCase> = Vec::new();
     let mut out: Vec<(String, String)> = Vec::new();
     for (module, src) in files {
+        let in_tests_folder = module.split('.').any(|seg| seg == "tests");
         let lex = tokenize(&src);
         let index = LineIndex::new(&src);
         let toks: Vec<_> = lex.tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
@@ -71,6 +88,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     name,
                     line: line as u32,
                     func: func.clone(),
+                    file: false,
                 });
                 // Same width when it fits, so columns on that line stay where they were.
                 let mut rep = format!("pub fn {func}()");
@@ -79,6 +97,37 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     rep.push(' ');
                 }
                 edits.push((t.span.start as usize, end, rep));
+            } else if in_tests_folder
+                && depth == 0
+                && t.kind == TokenKind::Ident
+                && text == "main"
+                && i > 0
+                && src[toks[i - 1].span.start as usize..toks[i - 1].span.end as usize] == *"fn"
+            {
+                // A file in `tests/`: its `main` is the test.
+                let func = format!("t__{}", cases.len());
+                let (line, _) = index.line_col(&src, t.span.start);
+                cases.push(TestCase {
+                    module: module.clone(),
+                    name: String::new(),
+                    line: line as u32,
+                    func: func.clone(),
+                    file: true,
+                });
+                let public = i > 1
+                    && src[toks[i - 2].span.start as usize..toks[i - 2].span.end as usize]
+                        == *"pub";
+                let rep = if public {
+                    func
+                } else {
+                    format!("pub fn {func}")
+                };
+                let start = if public {
+                    t.span.start as usize
+                } else {
+                    toks[i - 1].span.start as usize
+                };
+                edits.push((start, t.span.end as usize, rep));
             } else if at_item
                 && depth == 0
                 && t.kind == TokenKind::Ident
@@ -193,13 +242,7 @@ pub fn command(args: &[String]) -> i32 {
             path.to_string()
         }
     };
-    let label = |c: &TestCase| {
-        if c.name.is_empty() {
-            format!("{}:{}", c.module, c.line)
-        } else {
-            format!("{}: {}", c.module, c.name)
-        }
-    };
+    let label = |c: &TestCase| c.label();
     let chosen: Vec<usize> = (0..cases.len())
         .filter(|&i| {
             filter

@@ -62,3 +62,40 @@ fn filter_list_and_exit_code() {
     assert!(out.starts_with("[{\"name\":"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_tests_folder_has_one_test_per_file() {
+    let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-folder", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(
+        dir.join("util.pel"),
+        "pub fn twice(x: int) -> int = x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.pel"),
+        "import { twice } = .util\nfn main() {\n    print(twice(2))\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tests/good.pel"),
+        "import { twice } = ..util\nfn main() {\n    assert(twice(4) == 8)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tests/bad.pel"),
+        "import { twice } = ..util\nfn main() {\n    assert(twice(4) == 9)\n}\n",
+    )
+    .unwrap();
+    let (out, code) = pelago(&[], &dir);
+    assert!(out.contains("ok    tests.good"), "{out}");
+    assert!(out.contains("FAIL  tests.bad"), "{out}");
+    assert!(
+        !out.contains("\n4\n"),
+        "the package's own main must not run: {out}"
+    );
+    assert_eq!(code, 1);
+    let (out, _) = pelago(&["--filter", "good"], &dir);
+    assert!(out.contains("1 test") && !out.contains("bad"), "{out}");
+}
