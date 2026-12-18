@@ -18,7 +18,6 @@
 
 import std.env
 import std.io
-import std.os
 import std.path
 
 /// Whether the path holds a zero byte, which no operating system accepts in a name.
@@ -82,14 +81,18 @@ pub fn appendText(path: str, text: str) -> void ! io_error {
     f.write!(text)
 }
 
-/// A temporary name beside `target` that nothing uses yet: `.name.tmp<pid>-<n>` in the same folder (a rename
+/// A temporary name beside `target` that nothing uses yet: `.name.tmp<random>-<n>` in the same folder (a rename
 /// stays on one file system only when both names are in one folder).
 fn tempBeside(target: str) -> string {
     const name = path.fileName(target)
     const dir = path.parent(target) ?? ""
+    /// Random from the system, so two processes writing the same target pick different names (0 if there is none).
+    const words = [0]
+    var salt = 0
+    if rtOsRandom(rtHdrData(rtAddrOf(words)), 8) >= 0 { salt = words[0] }
     var n = 0
     while true {
-        const leaf = ".#name.tmp#(os.pid())-#n"
+        const leaf = ".#name.tmp#salt-#n"
         const candidate = if dir.isEmpty() { "#leaf" } else { path.join(dir, leaf) }
         if !exists(candidate) || n > 1000 { return candidate }
         n += 1
