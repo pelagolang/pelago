@@ -92,6 +92,7 @@ pelago run hello.pel                # build machine code in memory and run `main
 pelago run --interp hello.pel       # the IR interpreter instead (--opt optimises first, --stats counts steps)
 pelago build -o hello hello.pel     # write a native executable, optimised by default
 pelago check src                    # parse, resolve names and check types of a file or a directory
+pelago test src                     # run the `test "name" { }` blocks of a file or a directory
 pelago fmt --check .                # check formatting; drop --check to format in place
 ```
 
@@ -102,6 +103,7 @@ pelago fmt --check .                # check formatting; drop --check to format i
 | `pelago run <path>` | build and run `main`; `--interp` uses the IR interpreter, with `--opt` and `--stats` |
 | `pelago build [-o out] <path>` | native executable; `--target=linux\|windows\|macos`, `--arch=x86_64\|aarch64` (macOS is AArch64 only), `--symbols` keeps symbols for gdb and objdump |
 | `pelago check <path>` | names and types, no code generation |
+| `pelago test [--filter text] [--list] [--json] <path>` | run each `test "name" { }` block on its own in the interpreter; exit code 1 if one stops |
 | `pelago ir <path>` | lower to the IR, verify it and print it |
 | `pelago fmt [--check] <path>...` | the formatter; `-` filters standard input; configured by `pelago.yaml` |
 | `pelago lsp` | the language server, over stdio |
