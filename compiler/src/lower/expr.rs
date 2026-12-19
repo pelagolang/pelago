@@ -35,6 +35,44 @@ impl<'a> Lowerer<'a> {
         &m.src[span.start as usize..span.end as usize]
     }
 
+    /// `int.MAX`, `float.EPSILON`: a constant of a built-in number type.
+    pub(crate) fn type_const(&self, e: &Expr) -> Option<crate::typeconst::TypeConst> {
+        let ExprKind::Field {
+            base,
+            name,
+            optional: false,
+        } = &e.kind
+        else {
+            return None;
+        };
+        let ExprKind::Name(id) = &base.kind else {
+            return None;
+        };
+        let def = self.res.use_at(self.f.file, id.span.start)?;
+        if self.res.def(def).kind != DefKind::BuiltinType {
+            return None;
+        }
+        crate::typeconst::lookup(&self.res.def(def).name, self.src_text(name.span))
+    }
+
+    fn type_const_value(&mut self, e: &Expr) -> Res {
+        use crate::typeconst::TypeConst;
+        let Some(c) = self.type_const(e) else {
+            return self.unsupported(e.span, "this constant");
+        };
+        let Some(t) = self.ty_of(e) else {
+            return self.unsupported(e.span, "a constant of unknown type");
+        };
+        let Some(ty) = self.scalar_of(t) else {
+            return self.unsupported(e.span, "a constant of this type");
+        };
+        Res::Val(match c {
+            TypeConst::Int(v) => self.konst(ty, Const::Int(v), e.span),
+            TypeConst::Bits(v) => self.konst(ty, Const::Int(v as i128), e.span),
+            TypeConst::Float(v) => self.konst(ty, Const::Float(v), e.span),
+        })
+    }
+
     /// The (concrete) type of an expression.
     pub(crate) fn ty_of(&mut self, e: &Expr) -> Option<Ty> {
         let key = (self.f.file, e.span.start, e.span.end);
@@ -194,6 +232,7 @@ impl<'a> Lowerer<'a> {
             } => self.convert(e, value),
             ExprKind::Is { value, pattern } => self.is_expr(e, value, pattern),
             ExprKind::In { lhs, rhs } => self.in_expr(e, lhs, rhs),
+            ExprKind::Field { .. } if self.type_const(e).is_some() => self.type_const_value(e),
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. } => {
                 self.place_expr(e)
             }
