@@ -570,6 +570,14 @@ impl Analysis {
         let mut out: Vec<(String, u32)> = Vec::new();
         if after_dot {
             let dot = start - 1;
+            // `int.` offers the constants of the type (`MIN`, `MAX`, `BITS`).
+            let before = &src[..dot];
+            let word_start = before
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |i| i + 1);
+            for n in crate::typeconst::names(&before[word_start..]) {
+                out.push((n.to_string(), 21));
+            }
             // The type of the expression just before the dot.
             let owner_ty = self
                 .typed

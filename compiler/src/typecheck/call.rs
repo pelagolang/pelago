@@ -304,6 +304,37 @@ impl<'p> Checker<'p> {
         optional: bool,
         exp: Exp,
     ) -> Ty {
+        // A constant of a built-in number type: `int.MAX`, `float.EPSILON`.
+        if let ExprKind::Name(id) = &base.kind {
+            if let Some(bdef) = self
+                .used(id)
+                .filter(|d| self.def(*d).kind == DefKind::BuiltinType)
+            {
+                let tyname = self.def(bdef).name.clone();
+                let field = self.text(name).to_string();
+                if let Some(c) = crate::typeconst::lookup(&tyname, &field) {
+                    self.record(base, self.tt.unknown);
+                    return match c {
+                        crate::typeconst::TypeConst::Int(_) => {
+                            self.builtin_type(&tyname, &[], name.span)
+                        }
+                        crate::typeconst::TypeConst::Bits(_) => self.tt.int,
+                        crate::typeconst::TypeConst::Float(_) => self.tt.float,
+                    };
+                }
+                let known = crate::typeconst::names(&tyname);
+                if !known.is_empty() {
+                    self.err(
+                        name.span,
+                        format!(
+                            "`{tyname}` has no constant `{field}`; it has {}",
+                            known.join(", ")
+                        ),
+                    );
+                    return self.tt.unknown;
+                }
+            }
+        }
         // A path through a module or a type: the resolver already knows the target.
         if let Some(def) = self.used(name) {
             self.record(base, self.tt.unknown);

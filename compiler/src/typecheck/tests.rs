@@ -1658,3 +1658,12 @@ fn inheritance_rules_are_enforced() {
         "is `abstract`",
     );
 }
+
+#[test]
+fn constants_of_the_number_types() {
+    clean("fn t() -> int { int.MAX }");
+    clean("fn t() -> uint8 { uint8.MAX }");
+    clean("fn t() -> float { float.EPSILON }");
+    flagged("fn t() -> int { int.HUGE }", "has no constant `HUGE`");
+    flagged("fn t() -> int { uint8.MAX }", "is expected");
+}
