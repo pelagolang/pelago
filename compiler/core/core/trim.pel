@@ -118,8 +118,9 @@ fn trim_chunks(s: int) -> int {
         trim_st(reg +% j * 16 +% 8, e)
         i = i +% 1
     }
-    /// One word per chunk: the bytes of it that are on a free list, then -1 once the chunk is to go.
-    const sz = ((n * 8) +% 4095) & -4096
+    /// One word per chunk: the bytes of it that are on a free list, then -1 once the chunk is to go. The size is a multiple
+    /// of 16 KiB, the page size of Apple silicon, which refuses to protect or unmap anything smaller.
+    const sz = ((n * 8) +% 16383) & -16384
     const scratch = rtOsReserve(sz)
     if scratch <= 0 { return 0 }
     if rtOsCommit(rtIntAddr(scratch), sz) != 0 {
