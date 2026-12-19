@@ -400,10 +400,17 @@ pub enum OsKind {
     /// `()`: the address of the runtime's state words (the allocator's region and lock, the stack's base), or 0 where
     /// the target keeps none that the library may read. Only `core` reads it, to trim memory.
     State,
+    /// `(op, fd, arg)`: one call on an open descriptor. `op` 0, 1 and 2 seek to `arg` bytes from the start, the
+    /// current position and the end, and give the new position; 3 asks whether the descriptor is a terminal
+    /// (1 or 0); 4 flushes the file's data to the device (`fsync`); 5 sets the file's length to `arg` (the
+    /// position is not moved). 0 or more, or a negative `OS_*` error (`OS_FAIL` where the target has no such
+    /// call yet, and for any other failure; the operations on a terminal or a pipe that cannot seek give
+    /// the system's error number, negated).
+    Io,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 24] = [
+    pub const ALL: [OsKind; 25] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -428,6 +435,7 @@ impl OsKind {
         OsKind::FutexWake,
         OsKind::Discard,
         OsKind::State,
+        OsKind::Io,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -445,6 +453,7 @@ impl OsKind {
                 | OsKind::Dents
                 | OsKind::Random
                 | OsKind::Sleep
+                | OsKind::Io
         )
     }
 
@@ -474,6 +483,7 @@ impl OsKind {
             OsKind::FutexWake => "os_futex_wake",
             OsKind::Discard => "os_discard",
             OsKind::State => "os_state",
+            OsKind::Io => "os_io",
         }
     }
 
@@ -500,7 +510,8 @@ impl OsKind {
             | OsKind::Dents
             | OsKind::AtomicCas
             | OsKind::ThreadStart
-            | OsKind::FutexWait => 3,
+            | OsKind::FutexWait
+            | OsKind::Io => 3,
         }
     }
 }

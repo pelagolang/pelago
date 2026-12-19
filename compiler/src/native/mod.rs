@@ -80,6 +80,8 @@ pub struct Uses {
     pub ctx: bool,
     /// The OS memory calls (`Op::Os`).
     pub os: bool,
+    /// `OsKind::Io` (seek, terminal check, sync, resize): its routine is only linked when a program calls it.
+    pub io: bool,
     /// `OsKind::ThreadStart`: the heap and the output buffer need their lock (AArch64 only; x86-64 always has it).
     pub threads: bool,
     /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
@@ -110,6 +112,7 @@ impl Uses {
         fmod: true,
         ctx: true,
         os: true,
+        io: true,
         threads: true,
         state: true,
     };
@@ -136,6 +139,9 @@ impl Uses {
                     Op::CtxInit(..) | Op::CtxSwitch(..) => u.ctx = true,
                     Op::Os(k, ..) => {
                         u.os = true;
+                        if *k == crate::ir::OsKind::Io {
+                            u.io = true;
+                        }
                         if *k == crate::ir::OsKind::ThreadStart {
                             u.threads = true;
                         }

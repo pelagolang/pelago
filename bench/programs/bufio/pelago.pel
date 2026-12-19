@@ -1,0 +1,30 @@
+import std.fs
+import std.io
+
+fn writing(path: str) -> void ! io_error {
+    var w = io.buf_writer(fs.create(path)?)
+    for i of 0..3000000 {
+        w.writeText!("the quick brown fox jumps\n")?
+    }
+    w.flush!()?
+}
+
+fn reading(path: str) -> void ! io_error {
+    var r = io.buf_reader(fs.open(path)?)
+    var line = ""
+    var n = 0
+    var total = 0
+    while r.readLineInto!(line!)? {
+        n += 1
+        total += line.len()
+    }
+    print(n)
+    print(total)
+}
+
+fn main() -> void ! io_error {
+    const path = "pelago_bufio_bench.tmp"
+    writing(path)?
+    reading(path)?
+    fs.removeFile(path)?
+}

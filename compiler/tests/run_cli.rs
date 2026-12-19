@@ -557,8 +557,8 @@ fn run(dir: str) -> void ! io_error {
     const empty = fs.readText(path)?
     print(empty.len())
     var g = fs.create(path)?
-    g.write!("x")?
-    g.write!("yz")?
+    g.writeText!("x")?
+    g.writeText!("yz")?
     var h = fs.open(path)?
     print(h.readAll!()?)
     print(h.readLine!()?)
