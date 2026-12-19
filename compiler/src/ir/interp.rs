@@ -90,8 +90,9 @@ fn bits_of(t: IrTy) -> u32 {
 const FUNC_BASE: usize = 1 << 40;
 const STACK_SIZE: usize = 8 << 20;
 /// Deep chains (a list of ten thousand boxes) recurse once per node; the host thread that runs the
-/// machine gets a big stack for it.
-const HOST_STACK: usize = if cfg!(windows) { 3 << 29 } else { 1 << 30 };
+/// machine gets a big stack for it (address space only: pages are used as the recursion goes). A debug build
+/// takes about 10 KiB a level, so a hundred thousand levels need most of a GiB, and more on AArch64.
+const HOST_STACK: usize = if cfg!(windows) { 3 << 29 } else { 1 << 31 };
 const MAX_DEPTH: u32 = 200_000;
 /// Stack left for the error path when the stack check stops a run.
 const STACK_MARGIN: usize = 1 << 20;
