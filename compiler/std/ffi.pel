@@ -1,0 +1,122 @@
+/// Helpers for calling C: the C type names, C strings, memory access by address, and the error number.
+///
+/// A foreign function is declared with `ext "C" fn` (see the language reference); this module holds what its
+/// callers keep needing. The C names are aliases, so a binding reads like the C header and stays right on every
+/// target (`long` is 32 bits on Windows and 64 on Linux and macOS).
+///
+/// ```
+/// import std.ffi
+///
+/// ext "C" fn strlen(s: ptr) -> csize
+///
+/// fn main() {
+///     const s = ffi.cstr("pelago")
+///     print(unsafe { strlen(s.ptr()) })   /// 6
+/// }
+/// ```
+
+//~ C's `int`, `unsigned`, `char`, `short`, `long long` and their unsigned forms.
+pub type cint = int32
+pub type cuint = uint32
+pub type cchar = int8
+pub type cuchar = uint8
+pub type cshort = int16
+pub type cushort = uint16
+pub type clonglong = int64
+pub type culonglong = uint64
+//~ C's `size_t` and `ssize_t` (the targets here have 64-bit addresses).
+pub type csize = uint64
+pub type cssize = int64
+
+//~ C's `long` and `unsigned long`: 32 bits on Windows, 64 bits elsewhere.
+meta if target.os == windows {
+    pub type clong = int32
+    pub type culong = uint32
+} else {
+    pub type clong = int64
+    pub type culong = uint64
+}
+
+//~ A zero-terminated copy of some text, for a C function that takes a `const char*`. It owns its memory (freed
+//~ when it goes out of scope), so the address `ptr` gives stays valid as long as the value lives.
+pub struct cstring {
+    data: ptr
+    size: int
+
+    init(data: ptr, size: int) {
+        self.data = data
+        self.size = size
+    }
+
+    deinit {
+        rtFree(self.data)
+    }
+}
+
+//~ The text as a C string, or `none` when it holds a zero byte (C would read only the part before it).
+pub fn cstr(text: str) -> option<cstring> {
+    const n = text.len()
+    const p = rtAlloc(n + 1)
+    var i = 0
+    while i < n {
+        const b = text.byteAt(i)
+        if b == 0 {
+            rtFree(p)
+            return none
+        }
+        rtStoreByte(rtOffset(p, i), b)
+        i += 1
+    }
+    rtStoreByte(rtOffset(p, n), 0)
+    cstring(p, n)
+}
+
+impl cstring {
+    //~ The address of the first byte, for a `ptr` parameter. Pass it only while this value is alive.
+    pub fn ptr(self) -> ptr = self.data
+
+    //~ The length in bytes, without the terminating zero.
+    pub fn len(self) -> int = self.size
+}
+
+//~ The text a C function gave: the bytes from `p` up to the first zero, copied. The bytes are not checked to be
+//~ UTF-8, and `p` must point at a zero-terminated block.
+pub unsafe fn fromC(p: ptr) -> string {
+    var out = ""
+    var i = 0
+    while rtLoadByte(rtOffset(p, i)) != 0 {
+        out.pushByte!(rtLoadByte(rtOffset(p, i)))
+        i += 1
+    }
+    out
+}
+
+//~ The value of type `T` at `p` plus `offset` bytes.
+pub unsafe fn read<T>(p: ptr, offset: int) -> T = rtRead<T>(rtOffset(p, offset))
+
+//~ Stores `value` at `p` plus `offset` bytes.
+pub unsafe fn write<T>(p: ptr, offset: int, sink value: T) {
+    rtWrite<T>(rtOffset(p, offset), sink value)
+}
+
+meta if target.os == linux {
+    @symbol("__errno_location")
+    ext "C" fn errnoLocation() -> ptr
+}
+
+meta if target.os == macos {
+    @symbol("__error")
+    ext "C" fn errnoLocation() -> ptr
+}
+
+meta if target.os == windows {
+    @symbol("_errno")
+    ext "C" fn errnoLocation() -> ptr
+}
+
+//~ The C library's error number (`errno`) of this thread: what the last foreign call that failed left. Read it
+//~ right after the call; nothing in between may call C.
+pub fn errno() -> int {
+    const p = unsafe { errnoLocation() }
+    unsafe { rtRead<int32>(p) } to int
+}

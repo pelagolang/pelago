@@ -1244,11 +1244,14 @@ impl<'p> Checker<'p> {
                 continue;
             }
             let Some(sp) = named.next() else { break };
-            if !matches!(p.mode, None | Some(Mode::Let)) {
-                self.err(
+            match p.mode {
+                None | Some(Mode::Let) => {}
+                // C gets the address of a copy; the copy is written back after the call.
+                Some(Mode::Inout) => {}
+                Some(_) => self.err(
                     p.name.span,
-                    "a foreign parameter is passed by value: `inout` and `sink` are not supported for foreign functions yet",
-                );
+                    "a foreign parameter is passed by value or, with `inout`, by address: `sink` does not apply",
+                ),
             }
             if !self.ffi_type_ok(sp.ty, false) {
                 let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);

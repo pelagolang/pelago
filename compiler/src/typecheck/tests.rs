@@ -1601,9 +1601,12 @@ fn foreign_signatures_use_c_types() {
     flagged("ext \"C\" fn f() -> string", "C cannot take or give this");
     flagged("ext \"C\" fn f(x: int128)", "C cannot take or give this");
     flagged("ext \"C\" fn f(x: [int])", "C cannot take or give this");
+    // `inout` is C's pointer to a copy; `sink` has no C meaning.
+    clean("ext \"C\" fn f(inout x: int32)");
+    flagged("ext \"C\" fn f(sink x: int32)", "`sink` does not apply");
     flagged(
-        "ext \"C\" fn f(inout x: int32)",
-        "not supported for foreign functions yet",
+        "ext \"C\" fn f(inout x: [int])",
+        "C cannot take or give this",
     );
 }
 
