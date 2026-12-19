@@ -160,7 +160,7 @@ impl<'a> Lowerer<'a> {
                         };
                         self.store_scalar_ty(ptr, id);
                         handle = Some(ptr);
-                        self.f.locals.insert(
+                        self.bind_local(
                             d,
                             Local::Slot {
                                 ptr,
@@ -1745,7 +1745,7 @@ impl<'a> Lowerer<'a> {
                 self.pop_scope();
                 if let Some(v) = v {
                     let _ = s;
-                    self.f.locals.insert(def, Local::Val(v));
+                    self.bind_local(def, Local::Val(v));
                 }
             }
             _ => {
@@ -1757,7 +1757,7 @@ impl<'a> Lowerer<'a> {
                     return;
                 }
                 let flag = self.own(slot, vt, true);
-                self.f.locals.insert(
+                self.bind_local(
                     def,
                     Local::Slot {
                         ptr: slot,
@@ -2397,7 +2397,7 @@ impl<'a> Lowerer<'a> {
             self.branch(c, body_b, exit);
         }
         if let Some(d) = var {
-            self.f.locals.insert(d, Local::Val(i));
+            self.bind_local(d, Local::Val(i));
         }
         let depth = self.f.scopes.len();
         self.f.loops.push(LoopCtx {

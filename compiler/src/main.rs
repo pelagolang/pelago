@@ -112,6 +112,7 @@ fn real_main() {
                 }
             }
         }
+        Some("dap") => std::process::exit(pelago::dap::run_stdio()),
         Some("test") => {
             let rest: Vec<String> = args.collect();
             std::process::exit(pelago::testing::command(&rest));

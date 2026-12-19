@@ -175,6 +175,53 @@ impl<'a> Lowerer<'a> {
         Span::at(n, line as u32)
     }
 
+    /// Makes `local` the home of the definition `def`, and tells a debugger about it.
+    pub(crate) fn bind_local(&mut self, def: DefId, local: Local) {
+        self.note_debug_var(def, &local);
+        self.f.locals.insert(def, local);
+    }
+
+    fn note_debug_var(&mut self, def: DefId, local: &Local) {
+        use crate::ir::{DebugKind, DebugLoc, DebugVar};
+        if !self.debug {
+            return;
+        }
+        let d = self.res.def(def);
+        // Names the compiler makes up have no source to show.
+        if d.name.is_empty() || d.name.starts_with('$') || d.span == Span::default() {
+            return;
+        }
+        let Some(&ty) = self.typed.local_tys.get(&def) else {
+            return;
+        };
+        let (name, span) = (d.name.clone(), d.span);
+        let loc = match local {
+            Local::Val(v) => DebugLoc::Val(*v),
+            Local::Slot { ptr, .. } => DebugLoc::Mem(*ptr),
+        };
+        let shown = self.typed.show(ty);
+        let kind = match self.typed.types.kind(self.typed.types.shallow(ty)) {
+            TyKind::Int(k) if k.bits() <= 64 => DebugKind::Int {
+                bytes: (k.bits() / 8) as u8,
+                signed: k.signed(),
+            },
+            TyKind::Float(crate::types::FloatKind::F32) => DebugKind::Float { bytes: 4 },
+            TyKind::Float(crate::types::FloatKind::F64) => DebugKind::Float { bytes: 8 },
+            TyKind::Bool => DebugKind::Bool,
+            TyKind::Char => DebugKind::Char,
+            TyKind::String | TyKind::Str => DebugKind::Text,
+            _ => DebugKind::Other,
+        };
+        let from = self.loc_of(span);
+        self.f.func.vars.push(DebugVar {
+            name,
+            ty: shown,
+            kind,
+            loc,
+            from,
+        });
+    }
+
     pub(crate) fn konst(&mut self, ty: IrTy, c: Const, span: Span) -> Value {
         self.emit(Op::Const(ty, c), Some(ty), span)
             .unwrap_or(Value(0))
