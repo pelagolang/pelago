@@ -1,0 +1,15 @@
+import std.time
+
+fn clocks() -> void ! io_error {
+    const a = time.now()?
+    const b = a.plus(time.seconds(5))
+    print(b - a)
+    print((b - a) * 3 + time.seconds(1))
+    print((b - a) == b.since(a))
+}
+
+fn main() {
+    const d = time.seconds(3)
+    print(d * 2, d / 2, time.seconds(1) * 0)
+    print(clocks().isOk())
+}

@@ -1287,3 +1287,19 @@ fn tests_in_the_tests_folder_get_a_run_lens_and_other_files_do_not() {
     assert!(run_lenses(&mut s, &uri).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn completion_after_a_number_type_name_offers_its_constants() {
+    let mut s = started();
+    open(&mut s, URI, "fn main() {\n    const m = int.\n}\n");
+    let r = result(s.handle(&request(2, "textDocument/completion", at(URI, 1, 18))));
+    let items = r.arr().or_else(|| r.get("items").and_then(Json::arr));
+    let labels: Vec<String> = items
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|i| i.get("label").and_then(Json::str).map(str::to_string))
+        .collect();
+    for want in ["MIN", "MAX", "BITS"] {
+        assert!(labels.contains(&want.to_string()), "{labels:?}");
+    }
+}
