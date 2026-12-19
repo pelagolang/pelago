@@ -205,6 +205,7 @@ impl<'p> Checker<'p> {
             TyKind::Unknown | TyKind::Var(_) | TyKind::Never | TyKind::Error => true,
             TyKind::Param(g) => self.bounds_of(g).contains(&iface),
             TyKind::Any(i) => self.iface_closure(i).contains(&iface),
+            TyKind::Adt(d, _) if self.relaxed_ops.contains(&(d, iface)) => false,
             TyKind::Adt(d, args) => self.adt_provides(t, d, &args, iface, depth),
             _ => self.builtin_provides(t, iface, depth) || self.impl_provides(t, iface, depth),
         }
@@ -973,7 +974,21 @@ impl<'p> Checker<'p> {
                 let b = self.tt.subst(found.sig.ret, &found.map);
                 ok &= self.tt.unify(a, b);
             }
-            if !ok {
+            // An operator may take another type on the right and give another type back (`duration * int`,
+            // `later - earlier`). Such an impl works for the operator, but the type then no longer provides the
+            // interface for a generic bound, which assumes `Self` on both sides.
+            let relaxed = !ok
+                && matches!(name.as_str(), "add" | "sub" | "mul" | "div" | "rem")
+                && self.is_core_def(iface)
+                && want.params.len() == 1
+                && found.sig.params.len() == 1
+                && want.has_self
+                && found.sig.has_self;
+            if relaxed {
+                if let TyKind::Adt(d, _) = self.kind_of(self_ty) {
+                    self.relaxed_ops.insert((d, iface));
+                }
+            } else if !ok {
                 let w = self.sig_text(&want, &imap);
                 let g = self.sig_text(&found.sig, &found.map);
                 self.err(

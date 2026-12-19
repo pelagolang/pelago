@@ -350,6 +350,8 @@ pub(crate) struct Checker<'p> {
     adt_generics: HashMap<DefId, Vec<DefId>>,
     /// The declaration of each `obj`, for the rules of inheritance.
     obj_items: HashMap<DefId, &'p Item>,
+    /// `(type, operator interface)` pairs whose impl takes another right-hand type or gives another result type.
+    relaxed_ops: std::collections::HashSet<(DefId, DefId)>,
     field_tys: HashMap<DefId, Ty>,
     variant_fields: HashMap<DefId, Vec<(Option<String>, Ty)>>,
     alias_tys: HashMap<DefId, (Vec<DefId>, Ty)>,
@@ -463,6 +465,7 @@ impl<'p> Checker<'p> {
             sig_busy: Vec::new(),
             adt_generics: HashMap::new(),
             obj_items: HashMap::new(),
+            relaxed_ops: std::collections::HashSet::new(),
             field_tys: HashMap::new(),
             variant_fields: HashMap::new(),
             alias_tys: HashMap::new(),

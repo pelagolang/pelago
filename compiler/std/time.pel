@@ -497,3 +497,18 @@ impl rem for duration {
     //~ `d % other`: what is left after whole `other`s.
     fn rem(self, other: duration) -> duration = duration { nanos: self.nanos % other.nanos }
 }
+
+impl mul for duration {
+    //~ `d * 2`: the duration `n` times as long. Same as `d.times(n)`.
+    fn mul(self, n: int) -> duration = self.times(n)
+}
+
+impl div for duration {
+    //~ `d / 2`: the duration cut into `n` equal parts. Same as `d.divInt(n)`.
+    fn div(self, n: int) -> duration = self.divInt(n)
+}
+
+impl sub for instant {
+    //~ `later - earlier`: how long after `earlier` this instant is. Same as `later.since(earlier)`.
+    fn sub(self, earlier: instant) -> duration = self.since(earlier)
+}
