@@ -774,7 +774,8 @@ impl Machine<'_> {
             | OsKind::AtomicSwap
             | OsKind::ThreadStart
             | OsKind::FutexWait
-            | OsKind::FutexWake => return self.os_layer(k, a, b, c),
+            | OsKind::FutexWake
+            | OsKind::Io => return self.os_layer(k, a, b, c),
             OsKind::Reserve => {
                 if !sized(a) {
                     OS_BAD
@@ -1010,6 +1011,46 @@ impl Machine<'_> {
             // One task at a time here: no threads, a wait returns at once (the caller looks again), nobody to wake.
             OsKind::ThreadStart => OS_FAIL,
             OsKind::FutexWait | OsKind::FutexWake => 0,
+            // (op, fd, arg): the calls on an open descriptor. The standard streams are pipes here: no seek, no
+            // terminal, nothing to sync or cut.
+            OsKind::Io => {
+                use std::io::{Seek, SeekFrom};
+                let file = (a >= 0 && b >= 3)
+                    .then(|| self.os.files.get(b as usize - 3))
+                    .flatten()
+                    .and_then(|f| f.as_ref());
+                match (a, file) {
+                    (3, _) => 0,
+                    (0..=2, None) if (0..=2).contains(&b) => -29, // ESPIPE
+                    (4, None) if (0..=2).contains(&b) => 0,
+                    (5, None) if (0..=2).contains(&b) => -22,
+                    (0..=2, Some(mut f)) => {
+                        let from = match a {
+                            0 if c < 0 => return Ok(-22),
+                            0 => SeekFrom::Start(c as u64),
+                            1 => SeekFrom::Current(c),
+                            _ => SeekFrom::End(c),
+                        };
+                        match f.seek(from) {
+                            Ok(p) => p as i64,
+                            Err(e) => -os_errno(&e),
+                        }
+                    }
+                    (4, Some(f)) => match f.sync_all() {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    (5, Some(f)) => match if c < 0 {
+                        Err(std::io::Error::from_raw_os_error(22))
+                    } else {
+                        f.set_len(c as u64)
+                    } {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    _ => OS_BAD,
+                }
+            }
             OsKind::Sleep => {
                 if a < 0 || !(0..1_000_000_000).contains(&b) {
                     return Ok(OS_BAD);
@@ -1064,8 +1105,8 @@ impl Machine<'_> {
                     end += 1;
                 }
                 self.check(b as usize, end - b as usize + 1)?;
-                let path = String::from_utf8_lossy(&self.mem[b as usize..end]).into_owned();
-                let path = self.os.resolve(&path).to_string_lossy().into_owned();
+                let raw = String::from_utf8_lossy(&self.mem[b as usize..end]).into_owned();
+                let path = self.os.resolve(&raw).to_string_lossy().into_owned();
                 let fail = |e: std::io::Error| match e.kind() {
                     std::io::ErrorKind::NotFound => OS_NOENT,
                     std::io::ErrorKind::PermissionDenied => OS_ACCES,
@@ -1084,6 +1125,50 @@ impl Machine<'_> {
                         self.check(c as usize, e2 - c as usize + 1)?;
                         let to = String::from_utf8_lossy(&self.mem[c as usize..e2]).into_owned();
                         std::fs::rename(&path, self.os.resolve(&to))
+                    }
+                    // symlink(target = path, link = aux): the target text is stored as given, the link is a path.
+                    10 | 13 => {
+                        let mut e2 = c as usize;
+                        while self.mem.get(e2).is_some_and(|&x| x != 0) {
+                            e2 += 1;
+                        }
+                        self.check(c as usize, e2 - c as usize + 1)?;
+                        let link = String::from_utf8_lossy(&self.mem[c as usize..e2]).into_owned();
+                        let link = self.os.resolve(&link);
+                        #[cfg(unix)]
+                        let made = std::os::unix::fs::symlink(&raw, &link);
+                        #[cfg(windows)]
+                        let made = {
+                            let dir = link
+                                .parent()
+                                .map(|d| d.join(&raw))
+                                .is_some_and(|t| t.is_dir());
+                            if dir {
+                                std::os::windows::fs::symlink_dir(&raw, &link)
+                            } else {
+                                std::os::windows::fs::symlink_file(&raw, &link)
+                            }
+                        };
+                        made
+                    }
+                    // readlink(path, aux = { buffer, size }): the link's text (cut at `size`); its length is the result.
+                    11 => {
+                        self.check(c as usize, 16)?;
+                        let q = c as usize;
+                        let buf =
+                            i64::from_le_bytes(self.mem[q..q + 8].try_into().unwrap()) as usize;
+                        let size = i64::from_le_bytes(self.mem[q + 8..q + 16].try_into().unwrap())
+                            as usize;
+                        match std::fs::read_link(&path) {
+                            Ok(t) => {
+                                let text = t.to_string_lossy().into_owned();
+                                let n = text.len().min(size);
+                                self.check(buf, n)?;
+                                self.mem[buf..buf + n].copy_from_slice(&text.as_bytes()[..n]);
+                                return Ok(n as i64);
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     // chdir: only the program's own idea of the current directory changes.
                     7 => std::fs::canonicalize(&path).and_then(|full| {

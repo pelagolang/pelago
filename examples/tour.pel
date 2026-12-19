@@ -382,7 +382,12 @@ const names_by_id: braid<int, string; 4> = (1, "one", 2, "two")
 const blank: (int, string; 6) = (0, ""; 6)
 fn braids(t: braid<uint8, uint16; 6>) -> uint16 = t.second(0) + t.second(-1)
 ext fn puts(s: ptr) -> int
-ext "C" fn abs(x: int) -> int
+@link("m")
+ext "C" fn cos(x: float64) -> float64
+@symbol("strlen")
+ext "C" fn cStrLen(s: ptr) -> int
+ext "C" fn printf(fmt: ptr, ...) -> int32
+unsafe fn raw_poke(p: ptr) { }
 
 test "addition works" {
     assert(add(1, 2) == 3)

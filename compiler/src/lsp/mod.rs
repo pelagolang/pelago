@@ -924,6 +924,22 @@ impl Server {
             }
             "textDocument/codeLens" => {
                 let mut out = Vec::new();
+                for t in a.test_blocks(m) {
+                    out.push(obj(vec![
+                        (
+                            "range",
+                            range_json(&map, t.span.start as usize, t.span.end as usize),
+                        ),
+                        (
+                            "command",
+                            obj(vec![
+                                ("title", text("\u{25B6} Run test")),
+                                ("command", text("pelago.runTest")),
+                                ("arguments", Json::Arr(vec![text_json(&uri), text(t.label)])),
+                            ]),
+                        ),
+                    ]));
+                }
                 for l in a.lenses(m) {
                     let range = range_json(&map, l.span.start as usize, l.span.end as usize);
                     let (line, ch) = map.position(l.span.start as usize);

@@ -1,0 +1,12 @@
+none
+some("one")
+some("two")
+true
+1
+none
+some("")
+true
+true
+true
+some("/nowhere")
+false

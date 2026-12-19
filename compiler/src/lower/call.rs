@@ -244,6 +244,13 @@ impl<'a> Lowerer<'a> {
         if self.is_intrinsic(def) {
             return self.intrinsic_call(e, def, &map, recv, args, dst);
         }
+        if self
+            .fns
+            .get(&def)
+            .is_some_and(|f| f.mods.is_ext && f.mods.ext_abi.is_some())
+        {
+            return self.unsupported(e.span, "a call to a foreign function (not built yet)");
+        }
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");
         };
@@ -381,7 +388,13 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        let slot = if info.has_self && any_slot.is_none() {
+        // `super.m()` runs the base's method itself, not the version of the actual type.
+        let via_super = matches!(
+            sources.first(),
+            Some(ArgSource::Expr(r))
+                if matches!(r.kind, ExprKind::SelfValue) && self.src_text(r.span) == "super"
+        );
+        let slot = if info.has_self && any_slot.is_none() && !via_super {
             self.virtual_slot(def)
         } else {
             None

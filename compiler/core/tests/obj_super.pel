@@ -1,0 +1,23 @@
+open obj animal {
+    name: string
+    open fn speak(self) -> string = "..."
+    open fn intro(self) -> string = "#(self.name) says #(self.speak())"
+}
+
+open obj dog : animal {
+    override fn speak(self) -> string = "Woof"
+    override fn intro(self) -> string = "The dog: #(super.intro())"
+}
+
+obj puppy : dog {
+    override fn speak(self) -> string = "Yip"
+}
+
+fn main() {
+    const d = dog { name: "Rex" }
+    const p = puppy { name: "Bit" }
+    print(d.intro())
+    print(p.intro())
+    const a: animal = p
+    print(a.intro())
+}

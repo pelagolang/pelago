@@ -1,6 +1,7 @@
 //! Operators written by the program (`impl add for vec`), the pipe operator and conversions.
 
 use super::call::ArgSource;
+use super::memnum::MemNum;
 use super::*;
 
 impl<'a> Lowerer<'a> {
@@ -349,11 +350,20 @@ impl<'a> Lowerer<'a> {
             self.store_at(dst, f.off, flag);
         }
         // The step is kept as an `int`; a range of another kind of number has the step 1.
-        if step.is_some() && self.mem_num(fs[0].ty).is_some() {
+        if let (Some(s), Some(MemNum::Soft(_))) = (step, self.mem_num(fs[0].ty)) {
+            let _ = s;
             return self.unsupported(
                 e.span,
                 "a `step` on a range of this type kept in a variable",
             );
+        }
+        if let (Some(s), Some(MemNum::Wide(n, signed))) = (step, self.mem_num(fs[0].ty)) {
+            let Some(p) = self.wide_operand(s, fs[0].ty) else {
+                return Res::Never;
+            };
+            let v = self.wide_to_i64(p, n, signed);
+            self.store_at(dst, fs[5].off, v);
+            return Res::Unit;
         }
         let int_step = match (step, self.scalar_of(fs[0].ty)) {
             (Some(s), Some(ty)) if ty.is_int() => {
