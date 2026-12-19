@@ -549,7 +549,7 @@ fn main() -> void {
         j += 1
     }
     print(sum)
-    print(n > 0)
+    print(n)
 }
 "#;
     let (out, err, code) = run(&[], src);

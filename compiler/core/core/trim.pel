@@ -102,7 +102,8 @@ fn trim_find(reg: int, n: int, p: int) -> int {
 fn trim_chunks(s: int) -> int {
     const reg = trim_ld(s +% 192)
     const n = trim_ld(s +% 200)
-    if reg == 0 || n == 0 { return 0 }
+    if reg == 0 { return -1 }
+    if n == 0 { return -10 }
     /// The table is in the order the chunks were left; the lookups below want it sorted by address.
     var i = 1
     while i < n {
@@ -122,10 +123,10 @@ fn trim_chunks(s: int) -> int {
     /// of 16 KiB, the page size of Apple silicon, which refuses to protect or unmap anything smaller.
     const sz = ((n * 8) +% 16383) & -16384
     const scratch = rtOsReserve(sz)
-    if scratch <= 0 { return 0 }
+    if scratch <= 0 { return -2 }
     if rtOsCommit(rtIntAddr(scratch), sz) != 0 {
         rtOsRelease(rtIntAddr(scratch), sz)
-        return 0
+        return -3
     }
     var c = 0
     while c < TRIM_CHUNK_CLASSES {
@@ -150,6 +151,7 @@ fn trim_chunks(s: int) -> int {
         i = i +% 1
     }
     var total = 0
+    if !any { rtOsRelease(rtIntAddr(scratch), sz); return -100 -% n }
     if any {
         c = 0
         while c < TRIM_CHUNK_CLASSES {
@@ -174,7 +176,8 @@ fn trim_chunks(s: int) -> int {
             const base = trim_ld(reg +% i * 16)
             const end = trim_ld(reg +% i * 16 +% 8)
             if trim_ld(scratch +% i * 8) == -1 {
-                if rtOsRelease(rtIntAddr(base), TRIM_CHUNK) == 0 { total = total +% TRIM_CHUNK }
+                const rr = rtOsRelease(rtIntAddr(base), TRIM_CHUNK)
+                if rr == 0 { total = total +% TRIM_CHUNK } else { total = total -% 1000000 +% rr }
             } else {
                 trim_st(reg +% kept * 16, base)
                 trim_st(reg +% kept * 16 +% 8, end)
