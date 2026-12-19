@@ -777,6 +777,7 @@ pub struct TypeDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant {
     pub docs: Vec<Span>,
+    pub attrs: Vec<Attr>,
     pub name: Ident,
     pub fields: Vec<VariantField>,
     pub discriminant: Option<Expr>,
