@@ -18,6 +18,47 @@ impl<T> range<T> {
 }
 
 impl range<int> {
+    //~ The start, or `none` for a range with no start (`..5`).
+    fn start(self) -> int? {
+        const h = rtAddrOf(self)
+        if !rtLoadBool(rtOffset(h, 17)) { return none }
+        return rtLoadInt(h)
+    }
+
+    //~ The end as written, or `none` for a range with no end (`3..`). `0..=5` has the end 5.
+    fn end(self) -> int? {
+        const h = rtAddrOf(self)
+        if !rtLoadBool(rtOffset(h, 18)) { return none }
+        return rtLoadInt(rtOffset(h, 8))
+    }
+
+    //~ How many values `iter()` gives. Stops on an open range, like `iter()` does.
+    fn len(self) -> int {
+        const h = rtAddrOf(self)
+        if !rtLoadBool(rtOffset(h, 17)) { panic("an open range with no start has no length") }
+        if !rtLoadBool(rtOffset(h, 18)) { panic("an open range with no end has no length") }
+        const first = rtLoadInt(h)
+        const last = rtLoadInt(rtOffset(h, 8))
+        const step = rtLoadInt(rtOffset(h, 24))
+        if step == 0 { panic("range step is zero") }
+        const inclusive = rtLoadBool(rtOffset(h, 16))
+        var n = 0
+        var i = first
+        if step > 0 {
+            if i > last || (i == last && !inclusive) { return 0 }
+            const span = last - i
+            n = span / step + 1
+            if !inclusive && span % step == 0 { n -= 1 }
+        } else {
+            if i < last || (i == last && !inclusive) { return 0 }
+            const span = i - last
+            const down = 0 - step
+            n = span / down + 1
+            if !inclusive && span % down == 0 { n -= 1 }
+        }
+        return n
+    }
+
     fn iter(self) -> iter<int> {
         const h = rtAddrOf(self)
         if !rtLoadBool(rtOffset(h, 17)) { panic("an open range with no start cannot be iterated") }
@@ -104,7 +145,10 @@ impl int {
     fn min(self, other: int) -> int = self < other ? self : other
     fn max(self, other: int) -> int = self > other ? self : other
 
+    //~ `self` to the power of `exponent` (a whole number). Stops the program on a negative exponent and when the
+    //~ result does not fit; `checkedPow` returns `none` instead of stopping.
     fn pow(self, exponent: int) -> int {
+        if exponent < 0 { panic("pow: negative exponent") }
         var result = 1
         var i = 0
         while i < exponent {
@@ -112,6 +156,27 @@ impl int {
             i += 1
         }
         result
+    }
+
+    //~ `self` to the power of `exponent`, or `none` when the exponent is negative or the result does not fit.
+    fn checkedPow(self, exponent: int) -> int? {
+        if exponent < 0 { return none }
+        var result = 1
+        var i = 0
+        while i < exponent {
+            const next = result.checkedMul(self)
+            if next == none { return none }
+            result = next ?? 0
+            i += 1
+        }
+        return result
+    }
+
+    //~ `self` as a `char`, or `none` when it is not a Unicode scalar value (above 0x10FFFF or a surrogate).
+    fn toCharChecked(self) -> char? {
+        if self < 0 || self > 1114111 { return none }
+        if self >= 55296 && self <= 57343 { return none }
+        return rtToChar(self)
     }
 
     fn checkedAdd(self, other: int) -> int? {
@@ -219,4 +284,126 @@ impl char {
     fn isSpace(self) -> bool = rtIsSpace(self to int)
     fn toUpper(self) -> char = self.isLower() ? rtToChar((self to int) - 32) : self
     fn toLower(self) -> char = self.isUpper() ? rtToChar((self to int) + 32) : self
+}
+
+impl int8 {
+    fn abs(self) -> int8 = self < 0 ? 0 - self : self
+    fn min(self, other: int8) -> int8 = self < other ? self : other
+    fn max(self, other: int8) -> int8 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> int8 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: int8 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl int16 {
+    fn abs(self) -> int16 = self < 0 ? 0 - self : self
+    fn min(self, other: int16) -> int16 = self < other ? self : other
+    fn max(self, other: int16) -> int16 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> int16 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: int16 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl int32 {
+    fn abs(self) -> int32 = self < 0 ? 0 - self : self
+    fn min(self, other: int32) -> int32 = self < other ? self : other
+    fn max(self, other: int32) -> int32 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> int32 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: int32 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl uint8 {
+    fn min(self, other: uint8) -> uint8 = self < other ? self : other
+    fn max(self, other: uint8) -> uint8 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> uint8 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: uint8 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl uint16 {
+    fn min(self, other: uint16) -> uint16 = self < other ? self : other
+    fn max(self, other: uint16) -> uint16 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> uint16 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: uint16 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl uint32 {
+    fn min(self, other: uint32) -> uint32 = self < other ? self : other
+    fn max(self, other: uint32) -> uint32 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> uint32 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: uint32 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
+}
+
+impl uint64 {
+    fn min(self, other: uint64) -> uint64 = self < other ? self : other
+    fn max(self, other: uint64) -> uint64 = self > other ? self : other
+
+    //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
+    fn pow(self, exponent: int) -> uint64 {
+        if exponent < 0 { panic("pow: negative exponent") }
+        var result: uint64 = 1
+        var i = 0
+        while i < exponent {
+            result *= self
+            i += 1
+        }
+        result
+    }
 }
