@@ -1591,3 +1591,70 @@ fn window_types_borrow_part_of_a_list() {
     );
     flagged("fn f(w: [int..]) { }\nfn t() { f([\"a\"]) }", "");
 }
+
+#[test]
+fn foreign_signatures_use_c_types() {
+    clean("ext \"C\" fn c_abs(x: int32) -> int32\nfn f() -> int32 = unsafe { c_abs(-3) }");
+    clean("ext \"C\" fn c_sqrt(x: float64) -> float64\nfn f() -> float64 = unsafe { c_sqrt(4.0) }");
+    clean("ext \"C\" fn c_exit(code: int32) -> never");
+    flagged("ext \"C\" fn f(s: string)", "C cannot take or give this");
+    flagged("ext \"C\" fn f() -> string", "C cannot take or give this");
+    flagged("ext \"C\" fn f(x: int128)", "C cannot take or give this");
+    flagged("ext \"C\" fn f(x: [int])", "C cannot take or give this");
+    flagged(
+        "ext \"C\" fn f(inout x: int32)",
+        "not supported for foreign functions yet",
+    );
+}
+
+#[test]
+fn unsafe_is_enforced() {
+    let decl = "ext \"C\" fn c_abs(x: int32) -> int32\nunsafe fn danger() -> int = 1\n";
+    flagged(
+        &format!("{decl}fn f() -> int32 = c_abs(1)"),
+        "is a foreign function",
+    );
+    flagged(
+        &format!("{decl}fn f() -> int = danger()"),
+        "is an `unsafe fn`",
+    );
+    clean(&format!("{decl}fn f() -> int32 = unsafe {{ c_abs(1) }}"));
+    clean(&format!("{decl}fn f() -> int = unsafe {{ danger() }}"));
+    clean(&format!("{decl}unsafe fn g() -> int32 = c_abs(1)"));
+    clean(&format!("{decl}unsafe fn g() -> int = danger()"));
+    // The block does not leak out of the function it is in.
+    flagged(
+        &format!("{decl}fn f() -> int32 {{ unsafe {{ c_abs(1) }}; c_abs(2) }}"),
+        "is a foreign function",
+    );
+}
+
+#[test]
+fn inheritance_rules_are_enforced() {
+    clean(
+        "open obj a { open fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+    );
+    clean("abstract obj s { abstract fn area(self) -> int }\nobj q : s { override fn area(self) -> int = 4 }");
+    flagged("obj a { x: int }\nobj b : a { }", "mark it `open`");
+    flagged("final obj a { x: int }\nobj b : a { }", "it is `final`");
+    flagged(
+        "open obj a { fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+        "is not `open` in the base",
+    );
+    flagged(
+        "open obj a { final fn f(self) -> int = 1 }\nobj b : a { override fn f(self) -> int = 2 }",
+        "is `final` in the base",
+    );
+    flagged(
+        "open obj a { }\nobj b : a { override fn f(self) -> int = 2 }",
+        "no method to replace",
+    );
+    flagged(
+        "abstract obj s { abstract fn area(self) -> int }\nobj q : s { }",
+        "must give a body to: area",
+    );
+    flagged(
+        "abstract obj s { x: int }\nfn t() { const v = s { x: 1 } }",
+        "is `abstract`",
+    );
+}

@@ -36,7 +36,9 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 7] = [
+const KNOWN_ATTRS: [&str; 9] = [
+    "link",
+    "symbol",
     "derive",
     "json",
     "regex",
@@ -366,8 +368,85 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The rules for `ext "C" fn name(...) -> T`: a function the system's loader provides.
+    fn check_foreign_fn(&mut self, i: &Item, f: &FnDecl, owner: Option<Owner>) {
+        if let Some(sp) = i.mods.ext_abi {
+            let abi = self.src[sp.start as usize..sp.end as usize].trim_matches('"');
+            if abi != "C" {
+                self.error(sp, "the only foreign calling convention is `\"C\"`");
+            }
+        }
+        if owner.is_some() {
+            self.error(
+                f.name.span,
+                "a foreign function stands on its own: it cannot be inside a type or an `impl`",
+            );
+        }
+        if f.kind != FnKind::Fn {
+            self.error(f.name.span, "`init` and `deinit` cannot be foreign");
+        }
+        if !f.generics.params.is_empty() {
+            self.error(f.name.span, "a foreign function cannot be generic");
+        }
+        if i.mods.is_async || i.mods.is_meta || i.mods.is_abstract || i.mods.is_open {
+            self.error(
+                f.name.span,
+                "a foreign function cannot be `async`, `meta`, `abstract` or `open`",
+            );
+        }
+        for p in &f.params {
+            if p.default.is_some() {
+                self.error(
+                    p.span,
+                    "a foreign function has no default values: C has none",
+                );
+            }
+            if p.variadic && self.name(&p.name) != "..." {
+                self.error(
+                    p.span,
+                    "a C variadic is written `...` alone, after the fixed parameters",
+                );
+            }
+        }
+        let (mut link, mut symbol) = (0, 0);
+        for a in &i.attrs {
+            let n = self.name(&a.name);
+            let strings = a.args.iter().all(|e| matches!(e.kind, ExprKind::Str(_)));
+            match n {
+                "link" => link += 1,
+                "symbol" => {
+                    symbol += 1;
+                    if a.args.len() != 1 || !strings {
+                        self.error(
+                            a.span,
+                            "`@symbol(\"name\")` takes one text: the name the library exports",
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if n == "link" && (a.args.is_empty() || !strings) {
+                self.error(a.span, "`@link(\"name\")` takes the library's name (a file name such as \"libm.so.6\" is used as written; for different files per system, declare the function inside `meta if target.os == ...`)");
+            }
+        }
+        if link > 1 || symbol > 1 {
+            self.error(i.span, "give `@link` and `@symbol` once each");
+        }
+    }
+
     fn check_fn(&mut self, i: &Item, f: &FnDecl, owner: Option<Owner>) {
         let in_type = owner.is_some();
+        let foreign = i.mods.is_ext && i.mods.ext_abi.is_some();
+        if foreign {
+            self.check_foreign_fn(i, f, owner);
+        } else {
+            for a in &i.attrs {
+                let n = self.name(&a.name);
+                if n == "link" || n == "symbol" {
+                    self.error(a.name.span, format!("`@{n}` belongs on an `ext \"C\" fn`"));
+                }
+            }
+        }
         // Parameters.
         let mut names: Vec<&str> = Vec::new();
         let last = f.params.len().saturating_sub(1);
@@ -384,6 +463,14 @@ impl<'a> Checker<'a> {
                 }
                 if p.variadic || p.default.is_some() {
                     self.error(p.span, "`self` cannot be variadic or have a default");
+                }
+            } else if self.name(&p.name) == "..." {
+                // A C variadic: only closing the list of a foreign function.
+                if !foreign || idx != last || idx == 0 {
+                    self.error(
+                        p.span,
+                        "`...` alone marks a C variadic: it closes the parameters of an `ext \"C\" fn`, after at least one fixed parameter",
+                    );
                 }
             } else {
                 if p.ty.is_none() {

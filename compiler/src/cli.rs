@@ -272,16 +272,28 @@ fn native_build(
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
     }
-    let opts = crate::native::gen::Options {
+    let mut opts = crate::native::gen::Options {
         leak_check: flags.contains(&"--leak-check"),
         target: os,
         symbols: flags.contains(&"--symbols"),
+        base: None,
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
         crate::native::Arch::Aarch64 => crate::native::gen_a64::compile,
     };
-    let image = match compile(module, "main", &opts) {
+    // `run` on Linux loads the program into this process: ask the kernel for a place first and build
+    // the image for it, so nothing the compiler has mapped can be in the way.
+    let in_process = cfg!(target_os = "linux")
+        && !build
+        && out_name.is_none()
+        && !flags.contains(&"--spawn")
+        && !crate::native::uses_process(module);
+    #[cfg(target_os = "linux")]
+    if in_process {
+        opts.base = crate::native::load::reserve().ok();
+    }
+    let mut image = match compile(module, "main", &opts) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("native build failed: {e}");
@@ -294,16 +306,63 @@ fn native_build(
     #[cfg(target_os = "linux")]
     // A program that uses the operating system layer wants the kernel's start block (arguments, standard
     // input), so it runs as a process of its own.
-    if !build
-        && out_name.is_none()
-        && !flags.contains(&"--spawn")
-        && !crate::native::uses_process(module)
-    {
+    #[cfg(target_os = "linux")]
+    if in_process && flags.contains(&"--outcome") {
+        // The program runs in a child process; what happened is printed as one JSON object.
+        use crate::native::outcome::{run_captured, Limits};
+        let num = |name: &str| -> Option<u64> {
+            flags
+                .iter()
+                .find_map(|f| f.strip_prefix(name))
+                .and_then(|v| v.parse().ok())
+        };
+        let d = Limits::default();
+        let limits = Limits {
+            wall_ms: num("--timeout-ms=").or(d.wall_ms),
+            cpu_secs: num("--cpu-secs="),
+            address_space: num("--memory-mb=").map(|m| m << 20),
+            max_output: num("--max-output=").map_or(d.max_output, |n| n as usize),
+        };
+        timer.report();
+        let Some(base) = opts.base else {
+            eprintln!("--outcome needs address space the system would not give");
+            std::process::exit(2);
+        };
+        match run_captured(&image, base, &limits) {
+            Ok(o) => {
+                println!("{}", o.to_json());
+                std::process::exit(match o.status {
+                    crate::native::outcome::Status::Exited(c) => c,
+                    _ => 1,
+                });
+            }
+            Err(e) => {
+                eprintln!("cannot run the program: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if in_process {
         // `run` only returns on failure; report the phases first, the program ends the process.
         timer.report();
-        let Err(e) = crate::native::load::run(&image);
+        let Err(e) = match opts.base {
+            Some(base) => crate::native::load::run_at(&image, base),
+            None => crate::native::load::run(&image),
+        };
         if std::env::var_os("PELAGO_VERBOSE").is_some() {
             eprintln!("in-process run unavailable: {e}");
+        }
+        // The file path below runs the image at the usual address.
+        if let Some(base) = opts.base.take() {
+            crate::native::load::release(base);
+            image = match compile(module, "main", &opts) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("native build failed: {e}");
+                    std::process::exit(1);
+                }
+            };
         }
     }
     #[cfg(unix)]

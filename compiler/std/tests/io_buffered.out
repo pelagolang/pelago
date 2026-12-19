@@ -1,0 +1,12 @@
+some(108)
+1: line 0 of the file
+2: line 1 of the file
+7: crlf line
+8: no ending
+8
+none
+some([108, 105, 110, 101, 32])
+[48, 32, 111]
+8
+kept and more
+true

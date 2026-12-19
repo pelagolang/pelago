@@ -1,6 +1,7 @@
 //! Operators written by the program (`impl add for vec`), the pipe operator and conversions.
 
 use super::call::ArgSource;
+use super::memnum::MemNum;
 use super::*;
 
 impl<'a> Lowerer<'a> {
@@ -316,13 +317,13 @@ impl<'a> Lowerer<'a> {
             start,
             end,
             inclusive,
-            ..
+            step,
         } = &e.kind
         else {
             return self.unsupported(e.span, "this range");
         };
         let fs = self.struct_fields(t);
-        if fs.len() != 5 {
+        if fs.len() != 6 {
             return self.unsupported(e.span, "a range of this type");
         }
         for (side, f) in [(start, &fs[0]), (end, &fs[1])] {
@@ -344,10 +345,38 @@ impl<'a> Lowerer<'a> {
             }
         }
         let flags = [*inclusive, start.is_some(), end.is_some()];
-        for (f, v) in fs[2..].iter().zip(flags) {
+        for (f, v) in fs[2..5].iter().zip(flags) {
             let flag = self.konst(IrTy::Bool, Const::Bool(v), e.span);
             self.store_at(dst, f.off, flag);
         }
+        // The step is kept as an `int`; a range of another kind of number has the step 1.
+        if let (Some(s), Some(MemNum::Soft(_))) = (step, self.mem_num(fs[0].ty)) {
+            let _ = s;
+            return self.unsupported(
+                e.span,
+                "a `step` on a range of this type kept in a variable",
+            );
+        }
+        if let (Some(s), Some(MemNum::Wide(n, signed))) = (step, self.mem_num(fs[0].ty)) {
+            let Some(p) = self.wide_operand(s, fs[0].ty) else {
+                return Res::Never;
+            };
+            let v = self.wide_to_i64(p, n, signed);
+            self.store_at(dst, fs[5].off, v);
+            return Res::Unit;
+        }
+        let int_step = match (step, self.scalar_of(fs[0].ty)) {
+            (Some(s), Some(ty)) if ty.is_int() => {
+                let signed = self.signed_of(s);
+                match self.scalar(s) {
+                    Some(v) => Some(self.resize(v, IrTy::I64, signed, e.span)),
+                    None => return Res::Never,
+                }
+            }
+            _ => None,
+        };
+        let step_v = int_step.unwrap_or_else(|| self.i64c(1));
+        self.store_at(dst, fs[5].off, step_v);
         Res::Unit
     }
 }

@@ -30,6 +30,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
     ("core.arena", include_str!("../core/core/arena.pel")),
     ("core.pool", include_str!("../core/core/pool.pel")),
     ("core.heap", include_str!("../core/core/heap.pel")),
+    ("core.trim", include_str!("../core/core/trim.pel")),
     ("core.columns", include_str!("../core/core/columns.pel")),
     ("core.objects", include_str!("../core/core/objects.pel")),
     ("core.braid", include_str!("../core/core/braid.pel")),
@@ -417,6 +418,16 @@ impl Program {
     /// Reads a package from disk. `root` is a directory (every `.pel` file below it is a module)
     /// or a single `.pel` file (a package of one module).
     pub fn add_package_from_path(&mut self, root: &Path) -> Result<PackageId, String> {
+        self.add_package_from_path_mapped(root, |files| files)
+    }
+
+    /// Like `add_package_from_path`; `map` may change the list of `(module path, source)` files
+    /// before they are parsed (`pelago test` rewrites test blocks this way).
+    pub fn add_package_from_path_mapped(
+        &mut self,
+        root: &Path,
+        map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
+    ) -> Result<PackageId, String> {
         let mut files: Vec<(String, String)> = Vec::new();
         let name;
         if root.is_dir() {
@@ -440,6 +451,7 @@ impl Program {
             return Err(format!("no `.pel` files in `{}`", root.display()));
         }
         files.sort();
+        let files = map(files);
         let refs: Vec<(&str, &str)> = files
             .iter()
             .map(|(p, s)| (p.as_str(), s.as_str()))

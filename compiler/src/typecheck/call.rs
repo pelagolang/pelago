@@ -427,6 +427,13 @@ impl<'p> Checker<'p> {
             }
             return self.tt.unknown;
         };
+        if self.obj_items.get(&def).is_some_and(|i| i.mods.is_abstract) {
+            let name = self.def(def).name.clone();
+            self.err(
+                e.span,
+                format!("`{name}` is `abstract`: create one of its derived objs instead"),
+            );
+        }
         let gens = self.adt_generics(def);
         let map: HashMap<DefId, Ty> = if args.is_empty() {
             self.fresh_map(&gens, e.span)
@@ -772,6 +779,7 @@ impl<'p> Checker<'p> {
         match d.kind {
             DefKind::Fn => {
                 self.check_meta_call(e, def);
+                self.check_unsafe_call(e.span, def);
                 let Some(sig) = self.fn_sig(def) else {
                     for a in args {
                         self.check_expr(&a.value, Exp::Any);
@@ -1152,6 +1160,7 @@ impl<'p> Checker<'p> {
             self.err(name.span, msg);
             return self.tt.unknown;
         };
+        self.check_unsafe_call(e.span, m.def);
         self.note_member(name.span, m.def);
         if !m.sig.has_self {
             let s = self.show(recv);

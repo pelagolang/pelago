@@ -46,7 +46,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 34] = [
+pub const IMPORTS: [&str; 36] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -73,13 +73,15 @@ pub const IMPORTS: [&str; 34] = [
     "MoveFileExW",
     "GetFileInformationByHandleEx",
     "Sleep",
+    "SetFilePointerEx",
+    "FlushFileBuffers",
+    "SetFileInformationByHandle",
     "GetCurrentDirectoryW",
     "SetCurrentDirectoryW",
     "GetCurrentProcessId",
     "GetComputerNameW",
     "CreateSymbolicLinkW",
     "DeviceIoControl",
-    "FlushFileBuffers",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -96,14 +98,16 @@ pub(super) const IMP_CREATE_DIRECTORY: usize = 22;
 pub(super) const IMP_MOVE_FILE: usize = 23;
 pub(super) const IMP_FILE_INFO_BY_HANDLE: usize = 24;
 pub(super) const IMP_SLEEP: usize = 25;
-pub(super) const IMP_GET_CWD: usize = 26;
-pub(super) const IMP_SET_CWD: usize = 27;
-pub(super) const IMP_GET_PID: usize = 28;
-pub(super) const IMP_COMPUTER_NAME: usize = 29;
-pub(super) const IMP_SYMLINK: usize = 30;
-pub(super) const IMP_IOCTL: usize = 31;
-pub(super) const IMP_FLUSH: usize = 32;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 33;
+pub(super) const IMP_SET_FILE_POINTER: usize = 26;
+pub(super) const IMP_FLUSH_FILE_BUFFERS: usize = 27;
+pub(super) const IMP_SET_FILE_INFO: usize = 28;
+pub(super) const IMP_GET_CWD: usize = 29;
+pub(super) const IMP_SET_CWD: usize = 30;
+pub(super) const IMP_GET_PID: usize = 31;
+pub(super) const IMP_COMPUTER_NAME: usize = 32;
+pub(super) const IMP_SYMLINK: usize = 33;
+pub(super) const IMP_IOCTL: usize = 34;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 35;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -168,6 +172,9 @@ pub(super) const REGION_MIN: i32 = 1 << 24;
 /// Linux: the region starts with the class table (`CLASSES` entries of 32 bytes: free list, bump
 /// pointer, bump limit, block size) and then the span table at this offset (one byte per 64 KiB span).
 pub(super) const SPAN_TABLE: i32 = 2048;
+/// Linux: a word of the region's header (after the class table, before the span table): 1 + the lowest span index that
+/// may be free again after a trim, 0 when none is. Read and written by `core/trim.pel` as well as by the refill.
+pub(super) const SPAN_HINT: i32 = 2040;
 
 /// Emits the class of the payload size in `rdi` (at most [`REGION_MAX`]) into `dst`: classes 16 to 256 bytes in
 /// steps of 16, then four per doubling. Clobbers `rax`, `rcx`, `rdx`; keeps `rdi`. Ends at `done` (the label is
@@ -209,7 +216,7 @@ fn emit_class(a: &mut Asm, dst: Reg, big: Label, done: Label) {
 /// by the caller): classes 16 to 256 bytes in steps of 16, then four per doubling up to
 /// [`REGION_MAX`]; blocks come from 64 KiB spans bump-carved out of one reserved region, with no header.
 /// A reused block is cleared; a carved one is zero already. Ends with `ret`; larger sizes jump to `large`.
-fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
+fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     let (big, classed, have_region, retry, bump, zero, done, refill) = (
         a.new_label(),
         a.new_label(),
@@ -295,6 +302,39 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.shift_imm(Shift::Shl, RCX, 4, 8);
     a.bind(have_bs);
     a.store(mem(RSI, 24), RCX, 8);
+    let have_span = a.new_label();
+    if trim {
+        // A span that `std.os.trimMemory` gave back (table byte 255) is taken before a fresh one. The word at
+        // `SPAN_HINT` is 1 + the lowest index that may hold one, 0 when none does; its pages read as zero.
+        let (fresh, scan, miss, found) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.load(R8, mem(R9, SPAN_HINT), 8);
+        a.test_rr(R8, R8, 8);
+        a.jcc(Cc::E, fresh);
+        state(a, R10, 0);
+        a.load(RDX, mem(R10, 16), 8);
+        a.alu_rr(Alu::Sub, RDX, R9, 8);
+        a.shift_imm(Shift::Shr, RDX, 16, 8); // the spans handed out so far
+        a.lea(RAX, mem(R8, -1));
+        a.bind(scan);
+        a.alu_rr(Alu::Cmp, RAX, RDX, 8);
+        a.jcc(Cc::Ae, miss);
+        a.load_ext(R10, mem_idx(R9, RAX, 1, SPAN_TABLE), 1, false, true);
+        a.alu_ri(Alu::Cmp, R10, 255, 8);
+        a.jcc(Cc::E, found);
+        a.alu_ri(Alu::Add, RAX, 1, 8);
+        a.jmp(scan);
+        a.bind(miss);
+        a.store_imm(mem(R9, SPAN_HINT), 0, 8);
+        a.jmp(fresh);
+        a.bind(found);
+        a.lea(R8, mem(RAX, 2));
+        a.store(mem(R9, SPAN_HINT), R8, 8);
+        a.shift_imm(Shift::Shl, RAX, 16, 8);
+        a.alu_rr(Alu::Add, RAX, R9, 8);
+        a.jmp(have_span);
+        a.bind(fresh);
+    }
     state(a, R10, 0);
     a.load(RAX, mem(R10, 16), 8); // the next unused span
     a.load(R8, mem(R10, 8), 8);
@@ -303,6 +343,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.alu_rr(Alu::Cmp, RDX, R8, 8);
     a.jcc(Cc::A, oom);
     a.store(mem(R10, 16), RDX, 8);
+    a.bind(have_span);
     a.mov_rr(R8, RAX, 8);
     a.alu_rr(Alu::Sub, R8, R9, 8);
     a.shift_imm(Shift::Shr, R8, 16, 8);
@@ -393,7 +434,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 22],
+    pub os: [Label; 25],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -449,7 +490,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 22].map(|_| a.new_label()),
+        os: [(); 25].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1228,7 +1269,7 @@ pub fn emit_for(
             a.new_label(),
         );
         if !win {
-            emit_region_alloc(a, large, oom);
+            emit_region_alloc(a, large, oom, uses.state);
         }
         if win {
             a.alu_ri(Alu::Cmp, RBX, SMALL_MAX, 8);
@@ -1382,6 +1423,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             mt.then_some((main_tb as usize, flush_all)),
+            uses.io,
         );
     }
 
@@ -1705,6 +1747,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    io: bool,
 ) {
     let mt = threads.is_some();
     let (main_tb, flush_all) = threads.unwrap_or((0, flush));
@@ -1853,6 +1896,27 @@ fn emit_os(
         a.syscall();
         a.jmp(os_error);
     }
+    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    a.bind(rt.os[22]);
+    page_aligned(a, RDI, bad);
+    page_size(a, RSI, bad);
+    if win {
+        a.mov_ri(RAX, -3);
+        a.ret();
+    } else {
+        a.mov_ri(RDX, 4); // MADV_DONTNEED
+        a.mov_ri(RAX, 28);
+        a.syscall();
+        a.jmp(os_error);
+    }
+    // state(): the address of the runtime's state words. Windows keeps its free lists there: nothing to read.
+    a.bind(rt.os[23]);
+    if win {
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    } else {
+        state(a, RAX, 0);
+    }
+    a.ret();
     // The exits.
     a.bind(bad);
     a.mov_ri(RAX, -2);
@@ -1961,12 +2025,11 @@ fn emit_os(
         a.mov_rr(RDI, RSI, 8);
         a.mov_rr(RSI, RDX, 8);
         let (cwd, chd, pid, utsn) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
-        let (sym, rdl, fsy) = (a.new_label(), a.new_label(), a.new_label());
+        let (sym, rdl) = (a.new_label(), a.new_label());
         for (k, l) in [
             (10, sym),
             (13, sym),
             (11, rdl),
-            (12, fsy),
             (0, acc),
             (1, unl),
             (2, rmd),
@@ -1995,7 +2058,7 @@ fn emit_os(
         a.mov_ri(RAX, 80); // chdir
         a.jmp(go);
         // symlink(target = path, link = aux), readlink(path, aux = { buffer, size }) (the length, not cut at a zero)
-        // and fsync(descriptor = the path operand).
+
         a.bind(sym);
         a.mov_ri(RAX, 88);
         a.jmp(go);
@@ -2003,9 +2066,6 @@ fn emit_os(
         a.load(RSI, mem(R8, 0), 8);
         a.load(RDX, mem(R8, 8), 8);
         a.mov_ri(RAX, 89);
-        a.jmp(go);
-        a.bind(fsy);
-        a.mov_ri(RAX, 74);
         a.jmp(go);
         a.bind(pid);
         a.mov_ri(RAX, 39); // getpid
@@ -2250,6 +2310,62 @@ fn emit_os(
             a.ret();
         }
     }
+    if !win && io {
+        // io(op = rdi, fd = rsi, arg = rdx): the calls of `OsKind::Io` on a descriptor. 0 to 2 are `lseek` (the
+        // op is the `whence`), 3 `ioctl(TCGETS)` (1 for a terminal), 4 `fsync`, 5 `ftruncate`; anything
+        // else -2. The result is 0 or more, or the negative errno.
+        let (seek, tty, sync, cut, tty_no) = (
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+        );
+        a.bind(rt.os[24]);
+        a.alu_ri(Alu::Cmp, RDI, 3, 8);
+        a.jcc(Cc::B, seek);
+        a.jcc(Cc::E, tty);
+        a.alu_ri(Alu::Cmp, RDI, 4, 8);
+        a.jcc(Cc::E, sync);
+        a.alu_ri(Alu::Cmp, RDI, 5, 8);
+        a.jcc(Cc::E, cut);
+        a.mov_ri(RAX, -2);
+        a.ret();
+        a.bind(seek);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDI, RSI, 8);
+        a.mov_rr(RSI, RDX, 8);
+        a.mov_rr(RDX, RCX, 8);
+        a.mov_ri(RAX, 8); // lseek
+        a.syscall();
+        a.ret();
+        a.bind(tty);
+        a.alu_ri(Alu::Sub, RSP, 64, 8);
+        a.mov_rr(RDI, RSI, 8);
+        a.mov_ri(RSI, 0x5401); // TCGETS
+        a.mov_rr(RDX, RSP, 8);
+        a.mov_ri(RAX, 16); // ioctl
+        a.syscall();
+        a.alu_ri(Alu::Add, RSP, 64, 8);
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::Ne, tty_no);
+        a.mov_ri(RAX, 1);
+        a.ret();
+        a.bind(tty_no);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.ret();
+        a.bind(sync);
+        a.mov_rr(RDI, RSI, 8);
+        a.mov_ri(RAX, 74); // fsync
+        a.syscall();
+        a.ret();
+        a.bind(cut);
+        a.mov_rr(RDI, RSI, 8);
+        a.mov_rr(RSI, RDX, 8);
+        a.mov_ri(RAX, 77); // ftruncate
+        a.syscall();
+        a.ret();
+    }
     if win {
         // The handle for descriptor `rdi` in `rax`: 0, 1 and 2 are the standard handles, anything else is a
         // handle from `open`.
@@ -2316,6 +2432,89 @@ fn emit_os(
                 a.mov_ri(RAX, -3);
             }
             a.bind(out);
+            a.alu_ri(Alu::Add, RSP, 16, 8);
+            a.pop(R13);
+            a.pop(R12);
+            a.pop(RBX);
+            a.ret();
+        }
+        if io {
+            // io(op = rdi, fd = rsi, arg = rdx): the calls of `OsKind::Io` through kernel32: 0 to 2 `SetFilePointerEx`
+            // (the op is the move method), 3 `GetConsoleMode` (1 for a console), 4 `FlushFileBuffers`, 5
+            // `SetFileInformationByHandle` with the end-of-file class (the position stays); anything else -2. 0 or
+            // more, or -3 when the call fails.
+            let (io_seek, io_tty, io_sync, io_cut, io_fail, io_out, io_bad) = (
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+            );
+            a.bind(rt.os[24]);
+            a.push(RBX);
+            a.push(R12);
+            a.push(R13);
+            a.alu_ri(Alu::Sub, RSP, 16, 8);
+            a.mov_rr(RBX, RDI, 8);
+            a.mov_rr(R12, RDX, 8);
+            a.mov_rr(RDI, RSI, 8);
+            std_handle(a);
+            a.mov_rr(R13, RAX, 8);
+            a.alu_ri(Alu::Cmp, RBX, 3, 8);
+            a.jcc(Cc::B, io_seek);
+            a.jcc(Cc::E, io_tty);
+            a.alu_ri(Alu::Cmp, RBX, 4, 8);
+            a.jcc(Cc::E, io_sync);
+            a.alu_ri(Alu::Cmp, RBX, 5, 8);
+            a.jcc(Cc::E, io_cut);
+            a.bind(io_bad);
+            a.mov_ri(RAX, -2);
+            a.jmp(io_out);
+            a.bind(io_seek);
+            a.mov_rr(RCX, R13, 8);
+            a.mov_rr(RDX, R12, 8);
+            a.mov_rr(R8, RSP, 8);
+            a.mov_rr(R9, RBX, 8);
+            win_call(a, IMP_SET_FILE_POINTER, |_| {});
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, io_fail);
+            a.load(RAX, mem(RSP, 0), 8);
+            a.jmp(io_out);
+            a.bind(io_tty);
+            a.mov_rr(RCX, R13, 8);
+            a.mov_rr(RDX, RSP, 8);
+            win_call(a, IMP_GET_CONSOLE_MODE, |_| {});
+            let io_no = a.new_label();
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, io_no);
+            a.mov_ri(RAX, 1);
+            a.jmp(io_out);
+            a.bind(io_no);
+            a.alu_rr(Alu::Xor, RAX, RAX, 4);
+            a.jmp(io_out);
+            a.bind(io_sync);
+            a.mov_rr(RCX, R13, 8);
+            win_call(a, IMP_FLUSH_FILE_BUFFERS, |_| {});
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, io_fail);
+            a.alu_rr(Alu::Xor, RAX, RAX, 4);
+            a.jmp(io_out);
+            a.bind(io_cut);
+            a.store(mem(RSP, 0), R12, 8);
+            a.mov_rr(RCX, R13, 8);
+            a.mov_ri(RDX, 6); // FileEndOfFileInfo
+            a.mov_rr(R8, RSP, 8);
+            a.mov_ri(R9, 8);
+            win_call(a, IMP_SET_FILE_INFO, |_| {});
+            a.test_rr(RAX, RAX, 4);
+            a.jcc(Cc::E, io_fail);
+            a.alu_rr(Alu::Xor, RAX, RAX, 4);
+            a.jmp(io_out);
+            a.bind(io_fail);
+            a.mov_ri(RAX, -3);
+            a.bind(io_out);
             a.alu_ri(Alu::Add, RSP, 16, 8);
             a.pop(R13);
             a.pop(R12);
@@ -2658,8 +2857,7 @@ fn emit_os(
                 a.new_label(),
             );
             let freeing = a.new_label();
-            let (cwd, chd, pid, host, fsy, sym, rdl) = (
-                a.new_label(),
+            let (cwd, chd, pid, host, sym, rdl) = (
                 a.new_label(),
                 a.new_label(),
                 a.new_label(),
@@ -2711,10 +2909,10 @@ fn emit_os(
             a.alu_rr(Alu::Xor, R14, R14, 4);
             a.alu_rr(Alu::Xor, RBX, RBX, 4);
             // The operations whose "path" operand is no path (a buffer, a record, a handle, nothing) are not
-            // converted: the current directory (6), process id (8), host name (9) and `fsync` (12). Above 13 there is
+            // converted: the current directory (6), process id (8), host name (9). Above 13 there is
             // nothing.
             let unsupported = a.new_label();
-            for (k, l) in [(6, cwd), (8, pid), (9, host), (12, fsy)] {
+            for (k, l) in [(6, cwd), (8, pid), (9, host)] {
                 a.alu_ri(Alu::Cmp, R12, k, 8);
                 a.jcc(Cc::E, l);
             }
@@ -2761,11 +2959,6 @@ fn emit_os(
             win_call(a, IMP_GET_PID, |_| {});
             a.mov_rr(R12, RAX, 8);
             a.jmp(freeing);
-            // fsync (12): the "path" is a handle from `open`; `FlushFileBuffers`.
-            a.bind(fsy);
-            a.mov_rr(RCX, RSI, 8);
-            win_call(a, IMP_FLUSH, |_| {});
-            a.jmp(fin);
             // getcwd (6): the buffer is `rsi`, its size `aux` (r13). The directory comes in UTF-16 into a block
             // of its own, then goes to the buffer as UTF-8. The result is the length without the zero, or -34 (too
             // small, ERANGE) as on Linux, so the caller asks again with a bigger buffer.

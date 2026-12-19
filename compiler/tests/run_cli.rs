@@ -396,6 +396,130 @@ fn the_language_heap_agrees_with_the_built_in_one() {
     }
 }
 
+/// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
+/// lists held (it reads `VmRSS`, so Linux only).
+#[cfg(target_os = "linux")]
+const TRIM_SRC: &str = r#"import std.os
+import std.fs
+
+fn rss() -> int ! io_error {
+    const text = fs.readText("/proc/self/status")?
+    var out = 0
+    for line in text.lines() {
+        if line.startsWith("VmRSS:") {
+            var d = 0
+            for ch in line.chars() {
+                if ch >= '0' && ch <= '9' { d = d * 10 + ((ch to int) - 48) }
+            }
+            out = d
+        }
+    }
+    ok(out)
+}
+
+fn main() -> void ! io_error {
+    var keep: [[int]] = []
+    var i = 0
+    while i < 100000 {
+        var v: [int] = []
+        v.push!(i)
+        keep.push!(v!!)
+        i += 1
+    }
+    const peak = rss()?
+    keep = []
+    const n = os.trimMemory()
+    const after = rss()?
+    var again = 0
+    var j = 0
+    while j < 100000 {
+        var v: [int] = []
+        v.push!(j)
+        again += v[0]
+        j += 1
+    }
+    print(again)
+    print(n >= 0)
+    print(if n > 0 && peak - after > 3000 { "gave back" } else { "kept" })
+}
+"#;
+
+/// `std.os.trimMemory` gives the pages of freed blocks back: the resident size of the process falls by most of what the
+/// freed list held (Linux on x86-64, where the allocator is the built-in one). Elsewhere it gives 0 and nothing breaks.
+#[cfg(target_os = "linux")] // reads /proc/self/status
+#[test]
+fn trimming_gives_resident_memory_back() {
+    let src = TRIM_SRC;
+    let linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let modes: Vec<&[&str]> = if linux_x86 {
+        vec![&[][..], &["--interp"], &["--heap=pelago"]]
+    } else {
+        vec![&["--interp"][..]]
+    };
+    for flags in modes {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(code, 0, "{flags:?} {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(&lines[..2], ["4999950000", "true"], "{flags:?}");
+        let want = if linux_x86 && flags.is_empty() {
+            "gave back"
+        } else {
+            // The interpreter and the language heap have no such region: nothing is given back, nothing breaks.
+            "kept"
+        };
+        assert_eq!(lines[2], want, "{flags:?}");
+    }
+}
+
+/// The same on AArch64 Linux: built with `--arch=aarch64` and run natively on an ARM machine or under `qemu-aarch64`;
+/// skipped where neither is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn trimming_gives_resident_memory_back_on_aarch64() {
+    let runner: Option<&str> = if cfg!(target_arch = "aarch64") {
+        Some("")
+    } else if Command::new("qemu-aarch64")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some("qemu-aarch64")
+    } else {
+        None
+    };
+    let Some(runner) = runner else {
+        eprintln!("skipped: no AArch64 machine or qemu-aarch64");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "pelago-trim-a64-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("prog.pel"), dir.join("prog"));
+    std::fs::write(&src, TRIM_SRC).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--arch=aarch64", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let ran = if runner.is_empty() {
+        Command::new(&exe).output().unwrap()
+    } else {
+        Command::new(runner).arg(&exe).output().unwrap()
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(ran.status.success(), "{out} {ran:?}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["4999950000", "true", "gave back"]
+    );
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {
@@ -433,8 +557,8 @@ fn run(dir: str) -> void ! io_error {
     const empty = fs.readText(path)?
     print(empty.len())
     var g = fs.create(path)?
-    g.write!("x")?
-    g.write!("yz")?
+    g.writeText!("x")?
+    g.writeText!("yz")?
     var h = fs.open(path)?
     print(h.readAll!()?)
     print(h.readLine!()?)

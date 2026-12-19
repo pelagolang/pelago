@@ -22,6 +22,11 @@ pub ext fn rtOsRelease(p: ptr, size: int) -> int
 pub ext fn rtOsRemap(p: ptr, old: int, new: int) -> int
 //~ Asks the system not to use huge pages for a range (only a hint; does nothing where there are none).
 pub ext fn rtOsAdviseNohuge(p: ptr, size: int) -> int
+//~ The contents of the whole pages of a range are dead: gives them back to the system and keeps the range mapped (they read as zero
+//~ afterwards). `0`, or `-3` where the target has no such call yet.
+pub ext fn rtOsDiscard(p: ptr, size: int) -> int
+//~ The address of the runtime's state words (see `trim.pel`), or `0` where the target keeps none the library may read.
+pub ext fn rtOsState() -> int
 //~ The address a number names, for the results of the calls above.
 pub ext fn rtIntAddr(n: int) -> ptr
 //~ The address of the k-th (0 to 63, a literal) word of a zeroed, writable block of static data the compiler keeps for the library's own state.
@@ -90,6 +95,7 @@ pub ext fn rtFutexWait(p: ptr, expected: int, nanos: int) -> int
 pub ext fn rtFutexWake(p: ptr, n: int) -> int
 pub ext fn rtOsFs(op: int, path: ptr, aux: int) -> int
 pub ext fn rtOsDents(fd: int, buf: ptr, n: int) -> int
+pub ext fn rtOsIo(op: int, fd: int, arg: int) -> int
 //~ `rtOsRandom(p, n)` fills `n` bytes (1 to 256) at `p` from the system's random generator: 0, or a negative error
 //~ (-3 where the target has no such call yet: Windows).
 pub ext fn rtOsRandom(p: ptr, n: int) -> int

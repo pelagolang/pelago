@@ -72,13 +72,13 @@ pub fn readBytes(path: str) -> [byte] ! io_error {
 //~ Writes the text as the whole content of the file, creating or emptying it first.
 pub fn writeText(path: str, text: str) -> void ! io_error {
     var f = create(path)?
-    f.write!(text)
+    f.writeText!(text)
 }
 
 //~ Adds the text at the end of the file, creating it if needed.
 pub fn appendText(path: str, text: str) -> void ! io_error {
     var f = append(path)?
-    f.write!(text)
+    f.writeText!(text)
 }
 
 /// A temporary name beside `target` that nothing uses yet: `.name.tmp<random>-<n>` in the same folder (a rename
@@ -100,14 +100,11 @@ fn tempBeside(target: str) -> string {
     ""
 }
 
-/// Writes the text to the new file and has the system put it on the storage device before the file is closed. A
-/// target that has no such call yet (`code` 0) just goes without.
+/// Writes the text to the new file and has the system put it on the storage device before the file is closed.
 fn writeTemp(temp: str, text: str) -> void ! io_error {
     var f = create(temp)?
-    f.write!(text)?
-    if f.sync() is err(e) {
-        if e.code != 0 { return err(e) }
-    }
+    f.writeText!(text)?
+    f.sync()?
 }
 
 //~ Writes the text as the whole content of the file so that no reader ever sees half of it: the text goes to a

@@ -80,8 +80,12 @@ pub struct Uses {
     pub ctx: bool,
     /// The OS memory calls (`Op::Os`).
     pub os: bool,
+    /// `OsKind::Io` (seek, terminal check, sync, resize): its routine is only linked when a program calls it.
+    pub io: bool,
     /// `OsKind::ThreadStart`: the heap and the output buffer need their lock (AArch64 only; x86-64 always has it).
     pub threads: bool,
+    /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
+    pub state: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -108,7 +112,9 @@ impl Uses {
         fmod: true,
         ctx: true,
         os: true,
+        io: true,
         threads: true,
+        state: true,
     };
 
     /// The routines the module's instructions can call (a little too many is fine, too few is not).
@@ -133,8 +139,14 @@ impl Uses {
                     Op::CtxInit(..) | Op::CtxSwitch(..) => u.ctx = true,
                     Op::Os(k, ..) => {
                         u.os = true;
+                        if *k == crate::ir::OsKind::Io {
+                            u.io = true;
+                        }
                         if *k == crate::ir::OsKind::ThreadStart {
                             u.threads = true;
+                        }
+                        if *k == crate::ir::OsKind::State {
+                            u.state = true;
                         }
                         // Opening a file builds a block for the path on Windows.
                         if *k == crate::ir::OsKind::Open {
@@ -164,6 +176,8 @@ pub mod gen_a64;
 pub mod load;
 pub mod macho;
 pub mod mir;
+#[cfg(target_os = "linux")]
+pub mod outcome;
 pub mod pe;
 pub mod ralloc;
 pub mod regs;
