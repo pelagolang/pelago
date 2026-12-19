@@ -86,6 +86,9 @@ pub struct Uses {
     pub threads: bool,
     /// `OsKind::State`: the library may trim memory, so the allocator can reuse spans that were given back (Linux x86-64).
     pub state: bool,
+    /// The program loaded the C library: the offset of the loader-table word that holds its `exit`, which the
+    /// program's exit goes through so that the library flushes what it buffered (`printf`) and runs its `atexit`s.
+    pub c_exit: Option<u32>,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -102,6 +105,73 @@ pub fn uses_foreign(m: &crate::ir::Module) -> bool {
         .iter()
         .flat_map(|f| &f.insts)
         .any(|i| matches!(&i.op, Op::CallForeign(..)))
+}
+
+/// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
+/// library): a bare name gets the system's usual spelling, a name with a `.` or `/` is used as written.
+pub fn library_file(lib: Option<&str>, os: Os) -> String {
+    let named = |n: &str| n.contains('.') || n.contains('/');
+    match (os, lib) {
+        (_, Some(n)) if named(n) => n.to_string(),
+        (Os::Linux, None | Some("c")) => "libc.so.6".to_string(),
+        (Os::Linux, Some("m")) => "libm.so.6".to_string(),
+        (Os::Linux, Some("dl")) => "libdl.so.2".to_string(),
+        (Os::Linux, Some("pthread")) => "libpthread.so.0".to_string(),
+        (Os::Linux, Some(n)) => format!("lib{n}.so"),
+        (Os::MacOs, None | Some("c" | "m" | "dl" | "pthread" | "System")) => {
+            "/usr/lib/libSystem.B.dylib".to_string()
+        }
+        (Os::MacOs, Some(n)) => format!("/usr/lib/lib{n}.dylib"),
+        (Os::Windows, None | Some("c" | "m")) => "ucrtbase.dll".to_string(),
+        (Os::Windows, Some(n)) => format!("{n}.dll"),
+    }
+}
+
+/// What the loader is asked for, one entry per foreign function of the module and one more at the end: the
+/// C library's `exit` (see `Uses::c_exit`). Each is the library file and the symbol.
+pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = m
+        .foreign
+        .iter()
+        .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
+        .collect();
+    v.push((library_file(None, os), "exit".to_string()));
+    v
+}
+
+/// The imports of a Windows program, or none when it calls no foreign function.
+pub fn windows_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
+    if uses_foreign(m) {
+        import_list(m, Os::Windows)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The offset of each import's word in the table the loader fills (`Sect::Idata`), in the order of
+/// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
+pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
+    let list = import_list(m, os);
+    match os {
+        Os::Windows => pe::foreign_slots(&list),
+        _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
+    }
+}
+
+/// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
+/// use) and one symbol per import.
+pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
+    let list = import_list(m, os);
+    let mut libs: Vec<String> = Vec::new();
+    for (f, _) in &list {
+        if !libs.contains(f) {
+            libs.push(f.clone());
+        }
+    }
+    elf::Dynamic {
+        libs,
+        syms: list.into_iter().map(|(_, s)| s).collect(),
+    }
 }
 
 /// Whether the module uses `OsKind::Write`, `Read`, `Exit` or `Argv`.
@@ -128,7 +198,17 @@ impl Uses {
         io: true,
         threads: true,
         state: true,
+        c_exit: None,
     };
+
+    /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
+    pub fn of_for(m: &crate::ir::Module, os: Os) -> Uses {
+        let mut u = Uses::of(m);
+        if uses_foreign(m) {
+            u.c_exit = foreign_slots(m, os).last().copied();
+        }
+        u
+    }
 
     /// The routines the module's instructions can call (a little too many is fine, too few is not).
     pub fn of(m: &crate::ir::Module) -> Uses {

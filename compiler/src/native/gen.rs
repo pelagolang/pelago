@@ -86,7 +86,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, super::Os::Linux | super::Os::Windows) && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }
-    if super::uses_foreign(m) {
+    if !matches!(opts.target, Os::Linux | Os::Windows) && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
     let main_fn = m
@@ -95,6 +95,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         .position(|f| f.name == entry)
         .ok_or_else(|| format!("no function `{entry}`"))?;
     let mut g = Gen::new(m);
+    g.foreign_slots = super::foreign_slots(m, opts.target);
+    g.win = opts.target == Os::Windows;
     let main_label = g.funcs[main_fn];
     let rt = rt::emit_for(
         &mut g.a,
@@ -103,7 +105,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of(m),
+        super::Uses::of_for(m, opts.target),
         &used_files(m),
     );
     g.rt = Some(rt);
@@ -136,6 +138,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
     match opts.target {
+        Os::Linux if super::uses_foreign(m) => elf::write_dyn(
+            &g.a,
+            opts.base.unwrap_or(elf::BASE),
+            &g.ro,
+            &g.data,
+            bss,
+            opts.symbols.then_some(&syms[..]),
+            &super::dynamic_imports(m, Os::Linux),
+        ),
         Os::Linux => elf::write(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -144,7 +155,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             bss,
             opts.symbols.then_some(&syms[..]),
         ),
-        Os::Windows => pe::write(&g.a, &g.ro, &g.data, 0),
+        Os::Windows => pe::write(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
     }
 }
@@ -164,6 +175,8 @@ pub(super) struct Gen<'m> {
     /// The table entry of each function of `m` (empty: its own number), and the counter the code adds to.
     pub(super) slot_map: Vec<u32>,
     pub(super) counter: Option<u32>,
+    pub(super) foreign_slots: Vec<u32>,
+    pub(super) win: bool,
     stop_div0: Label,
     stop_shift: Label,
     stop_overflow: Label,
@@ -192,6 +205,8 @@ impl<'m> Gen<'m> {
             data: Blob::default(),
             funcs,
             data_off: Vec::new(),
+            foreign_slots: Vec::new(),
+            win: false,
             rt: None,
             slots: None,
             limit: None,
@@ -270,7 +285,7 @@ impl<'m> Gen<'m> {
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
     ) -> Result<(super::mir::MFunc, super::mir::RegSet), String> {
-        let Some(mut mf) = super::x86_select::select(f) else {
+        let Some(mut mf) = super::x86_select::select(f, &self.m.foreign, self.win) else {
             return Err(format!(
                 "`{}` uses a value the x86-64 selector does not handle",
                 f.name
@@ -309,6 +324,7 @@ impl<'m> Gen<'m> {
             ro: &mut self.ro,
             funcs: &self.funcs,
             data_off: &self.data_off,
+            foreign_slots: &self.foreign_slots,
             stops: [
                 self.stop_div0,
                 self.stop_shift,

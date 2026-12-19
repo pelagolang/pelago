@@ -84,7 +84,19 @@ pub fn layout_for(
     rodata_len: usize,
     data_len: usize,
 ) -> Layout {
-    let text = base + TEXT_OFF;
+    layout_at(arch, base, TEXT_OFF, text_len, rodata_len, data_len)
+}
+
+/// The same with the code starting `text_off` bytes into the file (a dynamic program has more program headers).
+fn layout_at(
+    arch: Arch,
+    base: u64,
+    text_off: u64,
+    text_len: usize,
+    rodata_len: usize,
+    data_len: usize,
+) -> Layout {
+    let text = base + text_off;
     let rodata = align_up(text + text_len as u64, 16);
     let seg1_end = rodata + rodata_len as u64;
     // The data starts right after the read-only part in the file, and a page further on in
@@ -96,6 +108,127 @@ pub fn layout_for(
         data,
         bss: data + data_len as u64,
     }
+}
+
+/// What a program that calls foreign functions asks of the system's dynamic loader: the loader's path,
+/// the libraries to load and the symbols to bind. Symbol `i` is bound into word `i` of a table in
+/// the program's data (the code calls through it), with every binding done at start (`BIND_NOW`), so a
+/// missing library or symbol is reported before the program runs.
+pub struct Dynamic {
+    pub libs: Vec<String>,
+    pub syms: Vec<String>,
+}
+
+/// The program headers of a dynamic program: interpreter, three loads, dynamic, stack.
+const DYN_PHNUM: u64 = 6;
+/// Where its code starts in the file (after the headers and the interpreter's path).
+const DYN_TEXT_OFF: u64 = 0x200;
+
+fn interp_path(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "/lib64/ld-linux-x86-64.so.2",
+        Arch::Aarch64 => "/lib/ld-linux-aarch64.so.1",
+    }
+}
+
+/// The tables the loader reads, the read-only ones (hash, symbols, strings, relocations) and the
+/// writable ones (the dynamic array, then the table of bound addresses).
+struct DynBlobs {
+    ro: Vec<u8>,
+    /// Offsets inside `ro`.
+    rw_len: usize,
+    got_off: usize,
+}
+
+fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<u8>) {
+    let mut strtab: Vec<u8> = vec![0];
+    let add = |s: &str, t: &mut Vec<u8>| {
+        let at = t.len() as u32;
+        t.extend_from_slice(s.as_bytes());
+        t.push(0);
+        at
+    };
+    let lib_names: Vec<u32> = d.libs.iter().map(|l| add(l, &mut strtab)).collect();
+    let sym_names: Vec<u32> = d.syms.iter().map(|l| add(l, &mut strtab)).collect();
+    let n = d.syms.len();
+    // The hash table has one bucket and no symbol the program defines: lookups from other objects
+    // find nothing, as they should.
+    let mut hash = W(Vec::new());
+    hash.u32(1);
+    hash.u32(n as u32 + 1);
+    for _ in 0..(1 + n + 1) {
+        hash.u32(0);
+    }
+    let mut symtab = W(vec![0; 24]);
+    for &nm in &sym_names {
+        symtab.u32(nm);
+        symtab.0.push(0x12); // global function (undefined)
+        symtab.0.push(0);
+        symtab.u16(0);
+        symtab.u64(0);
+        symtab.u64(0);
+    }
+    let align8 = |v: &mut Vec<u8>| {
+        while !v.len().is_multiple_of(8) {
+            v.push(0);
+        }
+    };
+    let mut ro = Vec::new();
+    let hash_at = ro_at + ro.len() as u64;
+    ro.extend_from_slice(&hash.0);
+    align8(&mut ro);
+    let symtab_at = ro_at + ro.len() as u64;
+    ro.extend_from_slice(&symtab.0);
+    align8(&mut ro);
+    let strtab_at = ro_at + ro.len() as u64;
+    ro.extend_from_slice(&strtab);
+    align8(&mut ro);
+    let rela_at = ro_at + ro.len() as u64;
+    // The dynamic array: needed libraries, the tables, and the flags that ask for immediate binding.
+    let dyn_entries = d.libs.len() + 12;
+    let got_off = dyn_entries * 16;
+    let glob_dat: u64 = match arch {
+        Arch::X86_64 => 6,
+        Arch::Aarch64 => 1025,
+    };
+    let mut rela = W(Vec::new());
+    for i in 0..n {
+        rela.u64(rw_at + got_off as u64 + 8 * i as u64);
+        rela.u64(((i as u64 + 1) << 32) | glob_dat);
+        rela.u64(0);
+    }
+    ro.extend_from_slice(&rela.0);
+    let mut dynamic = W(Vec::new());
+    let mut tag = |t: u64, v: u64| {
+        dynamic.u64(t);
+        dynamic.u64(v);
+    };
+    for &nm in &lib_names {
+        tag(1, u64::from(nm));
+    }
+    tag(4, hash_at);
+    tag(5, strtab_at);
+    tag(6, symtab_at);
+    tag(10, strtab.len() as u64);
+    tag(11, 24);
+    tag(7, rela_at);
+    tag(8, rela.0.len() as u64);
+    tag(9, 24);
+    tag(30, 8); // DF_BIND_NOW
+    tag(0x6fff_fffb, 1); // DF_1_NOW
+    tag(0, 0);
+    tag(0, 0);
+    let mut rw = dynamic.0;
+    debug_assert_eq!(rw.len(), got_off);
+    rw.extend(std::iter::repeat_n(0u8, 8 * n));
+    (
+        DynBlobs {
+            ro,
+            rw_len: rw.len(),
+            got_off,
+        },
+        rw,
+    )
 }
 
 struct W(Vec<u8>);
@@ -136,6 +269,53 @@ pub fn write(
         data,
         bss,
         syms,
+        None,
+    )
+}
+
+/// A program that calls foreign functions: dynamically linked, with the loader's tables (see [`Dynamic`]).
+#[allow(clippy::too_many_arguments)]
+pub fn write_dyn(
+    asm: &Asm,
+    base: u64,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    syms: Option<&[Symbol]>,
+    dynamic: &Dynamic,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        (Arch::X86_64, base),
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        syms,
+        Some(dynamic),
+    )
+}
+
+/// The same for AArch64 code.
+#[allow(clippy::too_many_arguments)]
+pub fn write_a64_dyn(
+    asm: &super::a64::Asm,
+    base: u64,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    syms: Option<&[Symbol]>,
+    dynamic: &Dynamic,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        (Arch::Aarch64, base),
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        syms,
+        Some(dynamic),
     )
 }
 
@@ -156,10 +336,12 @@ pub fn write_a64(
         data,
         bss,
         syms,
+        None,
     )
 }
 
 /// `finish` turns the code into its final bytes once the addresses of the sections are known.
+#[allow(clippy::too_many_arguments)]
 fn write_with(
     (arch, base): (Arch, u64),
     code_len: usize,
@@ -168,17 +350,36 @@ fn write_with(
     data: &Blob,
     bss: usize,
     syms: Option<&[Symbol]>,
+    dynamic: Option<&Dynamic>,
 ) -> Result<Vec<u8>, String> {
     let align = page(arch);
-    let lay = layout_for(arch, base, code_len, rodata.bytes.len(), data.bytes.len());
+    let text_off = if dynamic.is_some() {
+        DYN_TEXT_OFF
+    } else {
+        TEXT_OFF
+    };
+    // The loader's read-only tables follow the constants, inside the first segment.
+    let ro_len = rodata.bytes.len();
+    let dyn_ro_at = align_up(ro_len as u64, 8);
+    let tables = dynamic.map(|d| {
+        // Sizes first: the addresses the tables hold depend on where they end up.
+        let probe = dyn_blobs(arch, d, 0, 0);
+        probe.0.ro.len() as u64
+    });
+    let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
+    let lay = layout_at(arch, base, text_off, code_len, ro_total, data.bytes.len());
+    // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
+    let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
+    let built = dynamic.map(|d| dyn_blobs(arch, d, lay.rodata + dyn_ro_at, rw_at));
+    let got = built.as_ref().map_or(0, |(b, _)| rw_at + b.got_off as u64);
     let text = finish(SectAddrs {
         text: lay.text,
         rodata: lay.rodata,
         data: lay.data,
-        idata: 0,
+        idata: got,
     })?;
     let ro_off = lay.rodata - base;
-    let seg1_size = ro_off + rodata.bytes.len() as u64;
+    let seg1_size = ro_off + ro_total as u64;
     let data_off = align_up(seg1_size, 16);
 
     let mut w = W(Vec::new());
@@ -198,7 +399,11 @@ fn write_with(
     w.u32(0);
     w.u16(EHDR as u16);
     w.u16(PHDR as u16);
-    w.u16(3);
+    w.u16(if dynamic.is_some() {
+        DYN_PHNUM as u16
+    } else {
+        3
+    });
     w.u16(64); // section header size
     let shnum_at = w.0.len();
     w.u16(0);
@@ -215,6 +420,22 @@ fn write_with(
             w.u64(memsz);
             w.u64(align);
         };
+    let interp = interp_path(arch);
+    let interp_off = EHDR + DYN_PHNUM * PHDR;
+    // Where the writable segment sits in the file: after the data, a page boundary.
+    let rw_off = align_up(data_off + data.bytes.len() as u64, align);
+    if let Some((b, _)) = &built {
+        // PT_INTERP, read-only
+        w.u32(3);
+        w.u32(4);
+        w.u64(interp_off);
+        w.u64(base + interp_off);
+        w.u64(base + interp_off);
+        w.u64(interp.len() as u64 + 1);
+        w.u64(interp.len() as u64 + 1);
+        w.u64(1);
+        let _ = b;
+    }
     phdr(&mut w, 5, 0, base, seg1_size, seg1_size, align);
     phdr(
         &mut w,
@@ -225,6 +446,19 @@ fn write_with(
         data.bytes.len() as u64 + bss as u64,
         align,
     );
+    if let Some((b, _)) = &built {
+        // The writable tables, then PT_DYNAMIC over the first part of them.
+        for (ty, len) in [(1u32, b.rw_len), (2, b.got_off)] {
+            w.u32(ty);
+            w.u32(6);
+            w.u64(rw_off);
+            w.u64(rw_at);
+            w.u64(rw_at);
+            w.u64(len as u64);
+            w.u64(len as u64);
+            w.u64(if ty == 1 { align } else { 8 });
+        }
+    }
     // PT_GNU_STACK with flags 6 (read, write; no execute)
     w.u32(0x6474_E551);
     w.u32(6);
@@ -232,12 +466,25 @@ fn write_with(
         w.u64(0);
     }
     w.u64(16);
-    w.pad_to(TEXT_OFF as usize);
+    if dynamic.is_some() {
+        w.pad_to(interp_off as usize);
+        w.0.extend_from_slice(interp.as_bytes());
+        w.0.push(0);
+    }
+    w.pad_to(text_off as usize);
     w.0.extend_from_slice(&text);
     w.pad_to(ro_off as usize);
     w.0.extend_from_slice(&rodata.bytes);
+    if let Some((b, _)) = &built {
+        w.pad_to((ro_off + dyn_ro_at) as usize);
+        w.0.extend_from_slice(&b.ro);
+    }
     w.pad_to(data_off as usize);
     w.0.extend_from_slice(&data.bytes);
+    if let Some((_, rw)) = &built {
+        w.pad_to(rw_off as usize);
+        w.0.extend_from_slice(rw);
+    }
 
     // Section headers, symbols and names (for tools only).
     let Some(syms) = syms else {
@@ -310,7 +557,7 @@ fn write_with(
         1,
         6,
         lay.text,
-        TEXT_OFF,
+        text_off,
         text.len() as u64,
         0,
         0,
