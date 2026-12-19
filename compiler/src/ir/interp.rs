@@ -90,9 +90,19 @@ fn bits_of(t: IrTy) -> u32 {
 const FUNC_BASE: usize = 1 << 40;
 const STACK_SIZE: usize = 8 << 20;
 /// Deep chains (a list of ten thousand boxes) recurse once per node; the host thread that runs the
-/// machine gets a big stack for it.
-const HOST_STACK: usize = if cfg!(windows) { 3 << 29 } else { 1 << 30 };
+/// machine gets a big stack for it (address space only: pages are used as the recursion goes). A debug build
+/// takes about 10 KiB a level, so a hundred thousand levels need most of a GiB, and more on AArch64.
+const HOST_STACK: usize = if cfg!(windows) { 3 << 29 } else { 1 << 31 };
 const MAX_DEPTH: u32 = 200_000;
+/// Stack left for the error path when the stack check stops a run.
+const STACK_MARGIN: usize = 1 << 20;
+
+/// The address above which a thread of `size` bytes of stack, called from here, must stay.
+#[inline(never)]
+fn host_limit(size: usize) -> usize {
+    let here = 0u8;
+    (&here as *const u8 as usize).saturating_sub(size.saturating_sub(STACK_MARGIN))
+}
 /// A context started by `CtxInit` runs on a host thread of its own; it gets a smaller host stack and call depth.
 const CTX_HOST_STACK: usize = 64 << 20;
 const CTX_MAX_DEPTH: u32 = 20_000;
@@ -239,6 +249,10 @@ struct Machine<'m> {
     max_steps: u64,
     depth: u32,
     max_depth: u32,
+    /// The lowest address of the host thread's stack the interpreter may use (0: no limit). The depth limit
+    /// alone is not enough: how much stack a call takes depends on the build (a debug build on another
+    /// architecture has much larger frames), so a deep recursion is also stopped by where the stack is.
+    host_lo: usize,
     trace: Vec<String>,
     /// Where the stop that is unwinding happened (the innermost place that knew), once it has.
     stop_at: Span,
@@ -390,6 +404,7 @@ fn run_inner(
         max_steps,
         depth: 0,
         max_depth: MAX_DEPTH,
+        host_lo: 0,
         trace: Vec::new(),
         stop_at: Span::default(),
         stack_lo: stack_base,
@@ -424,6 +439,7 @@ fn run_inner(
         std::thread::Builder::new()
             .stack_size(HOST_STACK)
             .spawn_scoped(s, || {
+                mc.host_lo = host_limit(HOST_STACK);
                 let r = mc.start(i, &call_args);
                 mc.shutdown();
                 r
@@ -684,7 +700,8 @@ impl Machine<'_> {
 
     fn call_inner<const DBG: bool>(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
         self.depth += 1;
-        if self.depth > self.max_depth {
+        let here = 0u8;
+        if self.depth > self.max_depth || (&here as *const u8 as usize) < self.host_lo {
             return Err("the stack is full".to_string());
         }
         let f = &self.m.funcs[fi];
@@ -812,6 +829,7 @@ impl Machine<'_> {
             self.stack_hi,
             self.depth,
             self.max_depth,
+            self.host_lo,
         );
         let baton = self.baton.clone();
         if !self.ctxs[id].started {
@@ -834,6 +852,7 @@ impl Machine<'_> {
                     mc.sp = lo;
                     mc.depth = 0;
                     mc.max_depth = CTX_MAX_DEPTH;
+                    mc.host_lo = host_limit(CTX_HOST_STACK);
                     let r = mc.start(code, &[env]);
                     let msg = match r {
                         Err(m) => m,
@@ -877,6 +896,7 @@ impl Machine<'_> {
             self.stack_hi,
             self.depth,
             self.max_depth,
+            self.host_lo,
         ) = saved;
         self.me = me;
         Ok(())

@@ -34,6 +34,7 @@ pub mod span;
 pub mod testing;
 pub mod token;
 pub mod typecheck;
+pub mod typeconst;
 pub mod types;
 pub mod values;
 pub mod version;

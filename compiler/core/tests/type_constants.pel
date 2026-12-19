@@ -1,0 +1,15 @@
+fn main() {
+    print(int.MAX, int.MIN)
+    print(int8.MIN, int8.MAX, uint8.MAX, byte.MAX)
+    print(int16.MAX, uint16.MAX, int32.MIN, uint32.MAX)
+    print(uint64.MAX, int64.MAX, uint.MAX)
+    print(int.BITS, uint8.BITS, int32.BITS)
+    print(float.MAX, float.EPSILON, float.MIN_POSITIVE)
+    print(float.INF, float.NEG_INF, float.NAN)
+    const top: uint8 = uint8.MAX
+    const wide: int = uint32.MAX to int
+    print(top, wide + 1)
+    var n = int8.MAX
+    if n == 127 { print("typed as int8") }
+    print(int.MAX.checkedAdd(1))
+}

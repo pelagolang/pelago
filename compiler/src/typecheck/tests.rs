@@ -1658,3 +1658,28 @@ fn inheritance_rules_are_enforced() {
         "is `abstract`",
     );
 }
+
+#[test]
+fn constants_of_the_number_types() {
+    clean("fn t() -> int { int.MAX }");
+    clean("fn t() -> uint8 { uint8.MAX }");
+    clean("fn t() -> float { float.EPSILON }");
+    flagged("fn t() -> int { int.HUGE }", "has no constant `HUGE`");
+    flagged("fn t() -> int { uint8.MAX }", "is expected");
+}
+
+#[test]
+fn operators_may_take_another_right_hand_type_and_give_another_result() {
+    let base = "struct len { n: int }\nstruct area { n: int }\nimpl mul for len { fn mul(self, k: int) -> len = len { n: self.n * k } }\nimpl sub for area { fn sub(self, o: area) -> len = len { n: self.n - o.n } }\n";
+    clean(&format!("{base}fn t(a: len) -> len {{ a * 3 }}"));
+    clean(&format!("{base}fn t(a: area, b: area) -> len {{ a - b }}"));
+    flagged(
+        &format!("{base}fn t(a: len) -> len {{ a * a }}"),
+        "is expected",
+    );
+    // A generic bound assumes `Self` on both sides, so such a type does not satisfy it.
+    flagged(
+        &format!("{base}fn twice<T: mul>(a: T, b: T) -> T {{ a * b }}\nfn t(a: len) -> len {{ twice(a, a) }}"),
+        "mul",
+    );
+}
