@@ -266,7 +266,7 @@ impl<'a> Lowerer<'a> {
         self.start(body_b);
         self.copy_bytes(iv, cur, self.mem_bytes(m));
         if let Some(d) = var {
-            self.f.locals.insert(
+            self.bind_local(
                 d,
                 Local::Slot {
                     ptr: iv,
