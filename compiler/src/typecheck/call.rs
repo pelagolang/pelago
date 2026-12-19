@@ -427,6 +427,13 @@ impl<'p> Checker<'p> {
             }
             return self.tt.unknown;
         };
+        if self.obj_items.get(&def).is_some_and(|i| i.mods.is_abstract) {
+            let name = self.def(def).name.clone();
+            self.err(
+                e.span,
+                format!("`{name}` is `abstract`: create one of its derived objs instead"),
+            );
+        }
         let gens = self.adt_generics(def);
         let map: HashMap<DefId, Ty> = if args.is_empty() {
             self.fresh_map(&gens, e.span)
