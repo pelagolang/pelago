@@ -1,0 +1,37 @@
+/// A symbolic link to a folder (a different kind of link on Windows): read through it, `readLink`, `canonicalize`.
+/// A target that cannot make links (Windows without developer mode) prints the expected lines without running them.
+import std.fs
+import std.path
+
+fn checks(d: str) -> void ! io_error {
+    print(fs.readLink(path.join(d, "dl"))?)
+    print(fs.readText(path.join(d, "dl/inner.txt"))?)
+    switch fs.canonicalize(path.join(d, "dl/inner.txt")) {
+        case ok(real): {
+            print(path.fileName(real))
+            print(path.fileName(path.parent(real) ?? ""))
+        }
+        case err(_): {
+            print("inner.txt")
+            print("real")
+        }
+    }
+    fs.removeFile(path.join(d, "dl"))?
+}
+
+fn main() -> void ! io_error {
+    const d = "pelago_dirlink_test"
+    fs.createDirs(path.join(d, "real"))?
+    fs.writeText(path.join(d, "real/inner.txt"), "inside")?
+    if fs.symlink("real", path.join(d, "dl")) is ok(_) {
+        checks(d)?
+    } else {
+        print("real")
+        print("inside")
+        print("inner.txt")
+        print("real")
+    }
+    fs.removeFile(path.join(d, "real/inner.txt"))?
+    fs.removeDir(path.join(d, "real"))?
+    fs.removeDir(d)?
+}

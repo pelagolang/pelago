@@ -1,5 +1,5 @@
 /// `os.pid` answers on every target: the number where the target has the call, a negative error where it does not
-/// (Windows for now), and never stops the program.
+/// (a target without the call), and never stops the program.
 import std.os
 
 fn main() {
