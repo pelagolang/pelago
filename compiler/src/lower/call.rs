@@ -244,12 +244,8 @@ impl<'a> Lowerer<'a> {
         if self.is_intrinsic(def) {
             return self.intrinsic_call(e, def, &map, recv, args, dst);
         }
-        if self
-            .fns
-            .get(&def)
-            .is_some_and(|f| f.mods.is_ext && f.mods.ext_abi.is_some())
-        {
-            return self.unsupported(e.span, "a call to a foreign function (not built yet)");
+        if self.is_foreign(def) {
+            return self.foreign_call(e, def, args);
         }
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");

@@ -354,6 +354,7 @@ fn analyse(f: &Func, dom: &Dom, lp: &Loop) -> Option<Plan> {
             match &f.insts[ii].op {
                 Op::Call(..)
                 | Op::CallPtr(..)
+                | Op::CallForeign(..)
                 | Op::MemCopy(..)
                 | Op::Alloc(_)
                 | Op::Realloc(..)
@@ -811,6 +812,7 @@ fn push_plan(x: &Facts, dom: &Dom, counter: &Counter) -> Option<Push> {
             match op {
                 Op::Call(..)
                 | Op::CallPtr(..)
+                | Op::CallForeign(..)
                 | Op::MemCopy(..)
                 | Op::Alloc(_)
                 | Op::Realloc(..)

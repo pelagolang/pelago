@@ -68,6 +68,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                     Op::Store(..)
                         | Op::Call(..)
                         | Op::CallPtr(..)
+                        | Op::CallForeign(..)
                         | Op::MemCopy(..)
                         | Op::Alloc(_)
                         | Op::Realloc(..)

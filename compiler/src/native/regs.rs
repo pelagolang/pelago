@@ -273,6 +273,7 @@ pub(super) fn inst_uses(op: &Op, out: &mut Vec<Value>) {
             out.push(*p);
             out.extend(args.iter().copied());
         }
+        Op::CallForeign(_, args) => out.extend(args.iter().copied()),
     }
 }
 

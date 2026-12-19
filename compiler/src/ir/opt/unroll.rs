@@ -178,6 +178,7 @@ fn unroll(f: &mut Func, h: BlockId, b: BlockId) -> bool {
             f.insts[k].op,
             Op::Call(..)
                 | Op::CallPtr(..)
+                | Op::CallForeign(..)
                 | Op::Alloc(_)
                 | Op::Realloc(..)
                 | Op::Os(..)

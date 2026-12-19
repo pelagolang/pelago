@@ -91,6 +91,19 @@ pub struct Uses {
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
 pub const PROCESS_REFUSED: &str = "the operating system layer is not built for this target";
 
+/// What a program that calls a foreign function cannot yet be built for.
+pub const FOREIGN_REFUSED: &str =
+    "calling foreign functions (`ext \"C\" fn`) is not built for this target yet";
+
+/// Whether the module calls a foreign function.
+pub fn uses_foreign(m: &crate::ir::Module) -> bool {
+    use crate::ir::Op;
+    m.funcs
+        .iter()
+        .flat_map(|f| &f.insts)
+        .any(|i| matches!(&i.op, Op::CallForeign(..)))
+}
+
 /// Whether the module uses `OsKind::Write`, `Read`, `Exit` or `Argv`.
 pub fn uses_process(m: &crate::ir::Module) -> bool {
     use crate::ir::Op;

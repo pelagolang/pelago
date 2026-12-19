@@ -4324,3 +4324,32 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
         }
     }
 }
+
+#[test]
+fn foreign_calls_lower_to_the_foreign_table() {
+    let l = lowered(
+        "@link(\"m\")\next \"C\" fn cos(x: float64) -> float64\n\
+         @symbol(\"strlen\")\next \"C\" fn cStrLen(s: ptr) -> int\n\
+         ext \"C\" fn printf(fmt: ptr, ...) -> int32\n\
+         fn go() -> float64 {\n  unsafe { printf(rtNull(), 1, 2.5) }\n  unsafe { cStrLen(rtNull()) }\n  unsafe { cos(0.0) }\n}\n",
+    );
+    let names: Vec<(&str, Option<&str>, bool)> = l
+        .module
+        .foreign
+        .iter()
+        .map(|g| (g.symbol.as_str(), g.lib.as_deref(), g.variadic))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("printf", None, true),
+            ("strlen", None, false),
+            ("cos", Some("m"), false)
+        ]
+    );
+    let text = print_module(&l.module);
+    assert!(text.contains("callforeign m:cos("), "{text}");
+    // The interpreter says why it cannot run it.
+    let e = run(&l.module, "go", &[]).unwrap_err();
+    assert!(e.contains("foreign function"), "{e}");
+}

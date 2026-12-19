@@ -584,6 +584,9 @@ pub enum Op {
     CtxSwitch(Value, Value),
     /// An operating system memory call (see `OsKind`); the operands past its arity repeat the first.
     Os(OsKind, Value, Value, Value),
+    /// Call a function of a foreign library, by its number in `Module::foreign`. The operands past the
+    /// declared parameters (a C variadic's) carry their own types.
+    CallForeign(u32, Vec<Value>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -695,9 +698,25 @@ pub struct DebugVar {
     pub from: Span,
 }
 
+/// A function the system's loader provides from a library outside the program (`ext "C" fn`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct ForeignFn {
+    /// The library as the program names it (`m`, `libm.so.6`), or none for the system's C library.
+    pub lib: Option<String>,
+    /// The symbol the library exports.
+    pub symbol: String,
+    pub params: Vec<IrTy>,
+    /// `IrTy::Void` for no result.
+    pub ret: IrTy,
+    /// A C variadic: calls may pass more arguments than `params`.
+    pub variadic: bool,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Module {
     pub funcs: Vec<Func>,
+    /// The foreign functions the program calls (see `Op::CallForeign`).
+    pub foreign: Vec<ForeignFn>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.
@@ -711,6 +730,15 @@ pub struct Module {
 pub const DATA_WORDS: usize = 64;
 
 impl Module {
+    /// Adds a foreign function and gives its number (an equal declaration is shared).
+    pub fn add_foreign(&mut self, f: ForeignFn) -> u32 {
+        if let Some(i) = self.foreign.iter().position(|g| *g == f) {
+            return i as u32;
+        }
+        self.foreign.push(f);
+        self.foreign.len() as u32 - 1
+    }
+
     /// Adds static data and gives its number (equal data is shared).
     pub fn add_data(&mut self, bytes: &[u8]) -> u32 {
         if let Some(i) = self.data.iter().position(|d| d == bytes) {

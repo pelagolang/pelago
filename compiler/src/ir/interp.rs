@@ -479,6 +479,19 @@ fn run_inner(
 }
 
 impl Machine<'_> {
+    /// The error for a foreign call. Kept out of line: the instruction loop's frame is deep in recursion.
+    #[cold]
+    #[inline(never)]
+    fn foreign_refused(&self, id: u32) -> String {
+        let name = self
+            .m
+            .foreign
+            .get(id as usize)
+            .map_or("?", |g| g.symbol.as_str());
+        format!(
+            "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
+        )
+    }
     /// A debug run reached an instruction at `place`. When it is a new line of the running function the hook
     /// is told; `false` says the debugger ended the run.
     /// `call` for a debug run: the frame is on the debugger's call stack while it runs.
@@ -1718,6 +1731,7 @@ impl Machine<'_> {
                 get(env),
             )?,
             Op::Os(k, a, b, c) => self.os_op(vals, *k, [a, b, c])?,
+            Op::CallForeign(id, _) => return Err(self.foreign_refused(*id)),
             Op::CtxSwitch(save, to) => {
                 self.ctx_switch(addr(&get(save))?, addr(&get(to))?)?;
                 Val::Unit

@@ -22,6 +22,7 @@ mod cmp;
 mod coll;
 mod ctl;
 mod expr;
+mod foreign;
 mod func;
 mod glue;
 mod intr;
