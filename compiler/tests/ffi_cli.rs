@@ -36,7 +36,7 @@ ext "C" fn cos(x: float64) -> float64
 @link("m")
 ext "C" fn pow(x: float64, y: float64) -> float64
 ext "C" fn abs(x: int32) -> int32
-ext "C" fn labs(x: int64) -> int64
+ext "C" fn llabs(x: int64) -> int64
 ext "C" fn toupper(c: int32) -> int32
 ext "C" fn strlen(s: ptr) -> int
 
@@ -55,7 +55,7 @@ fn main() {
     print(unsafe { pow(2.0, 10.0) })
     print(unsafe { abs(-7) })
     print(unsafe { abs(-2147483647) })
-    print(unsafe { labs(-123456789012) })
+    print(unsafe { llabs(-123456789012) })
     print(unsafe { toupper(97) })
     print(unsafe { strlen(cstr("pelagos")) })
 }
@@ -212,16 +212,41 @@ mod windows {
         }
     }
 
+    /// `ucrtbase.dll` exports no `printf` family function that takes `...` and returns text (they are header
+    /// functions there), so the call with six arguments, two on the stack, goes to the library's own
+    /// `va_list` entry; a variadic call with a float goes to `_cprintf` (the console is not there in CI, only
+    /// the call itself is checked).
     #[test]
-    fn a_variadic_call_passes_its_floats() {
-        let src = VARIADIC
-            .replace(
-                "ext \"C\" fn snprintf(",
-                "@symbol(\"_snprintf\")\next \"C\" fn snprintf(",
-            )
-            .replace("    unsafe { printf(cstr(\"from C\\n\")) }\n", "")
-            .replace("ext \"C\" fn printf(fmt: ptr, ...) -> int32\n", "");
-        let (out, err, code, _) = pelago(&["run"], &src);
+    fn six_arguments_and_a_variadic_float() {
+        let src = r#"
+ext "C" fn __stdio_common_vsprintf(opts: uint64, buf: ptr, n: uint64, fmt: ptr, loc: ptr, args: ptr) -> int32
+ext "C" fn _cprintf(fmt: ptr, ...) -> int32
+
+fn cstr(s: str) -> ptr {
+    const p = rtAlloc(s.len() + 1)
+    var i = 0
+    for b in s.bytes() {
+        rtStoreByte(rtOffset(p, i), b)
+        i += 1
+    }
+    p
+}
+
+fn main() {
+    const buf = rtAlloc(64)
+    const va = rtAlloc(24)
+    rtStoreInt(va, 42)
+    rtStoreFloat(rtOffset(va, 8), 2.5)
+    rtStorePtr(rtOffset(va, 16), cstr("ok"))
+    const n = unsafe { __stdio_common_vsprintf(0, buf, 64, cstr("v=%d %.2f %s"), rtNull(), va) }
+    print(n)
+    print(rtLoadByte(rtOffset(buf, 0)) to int)
+    print(rtLoadByte(rtOffset(buf, 3)) to int)
+    print(rtLoadByte(rtOffset(buf, 11)) to int)
+    unsafe { _cprintf(cstr("%d %.2f\n"), 7, 1.5) }
+}
+"#;
+        let (out, err, code, _) = pelago(&["run"], src);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "12\n118\n50\n107\n", "{err}");
     }
