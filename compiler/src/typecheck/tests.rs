@@ -1669,17 +1669,43 @@ fn constants_of_the_number_types() {
 }
 
 #[test]
-fn operators_may_take_another_right_hand_type_and_give_another_result() {
-    let base = "struct len { n: int }\nstruct area { n: int }\nimpl mul for len { fn mul(self, k: int) -> len = len { n: self.n * k } }\nimpl sub for area { fn sub(self, o: area) -> len = len { n: self.n - o.n } }\n";
+fn operators_with_a_right_hand_type_and_a_result() {
+    let base = "struct len { n: int }\nstruct area { n: int }\nimpl mul<int> for len { fn mul(self, k: int) -> len = len { n: self.n * k } }\nimpl mul<float> for len { fn mul(self, k: float) -> len = len { n: self.n } }\nimpl sub<area, len> for area { fn sub(self, o: area) -> len = len { n: self.n - o.n } }\n";
     clean(&format!("{base}fn t(a: len) -> len {{ a * 3 }}"));
+    clean(&format!("{base}fn t(a: len) -> len {{ a * 1.5 }}"));
     clean(&format!("{base}fn t(a: area, b: area) -> len {{ a - b }}"));
     flagged(
         &format!("{base}fn t(a: len) -> len {{ a * a }}"),
-        "is expected",
+        "does not take `len` on the right",
     );
-    // A generic bound assumes `Self` on both sides, so such a type does not satisfy it.
+    // The written arguments must match the method.
+    flagged(
+        "struct v { n: int }\nimpl mul<int> for v { fn mul(self, k: float) -> v = v { n: 1 } }",
+        "does not match `impl mul<int, v>`",
+    );
+    flagged(
+        "struct v { n: int }\nimpl mul<int, v, v> for v { fn mul(self, k: int) -> v = v { n: 1 } }",
+        "at most two type arguments",
+    );
+    // Without arguments the impl is the same-type form, which a generic bound can rely on.
+    clean("struct v { n: int }\nimpl mul for v { fn mul(self, o: v) -> v = v { n: self.n * o.n } }\nfn twice<T: mul>(a: T, b: T) -> T { a * b }\nfn t(a: v) -> v { twice(a, a) }");
+    flagged(
+        "struct v { n: int }\nimpl mul for v { fn mul(self, o: int) -> v = v { n: 1 } }",
+        "does not match",
+    );
+    // An impl with arguments does not satisfy the bound, which assumes the same type on both sides.
     flagged(
         &format!("{base}fn twice<T: mul>(a: T, b: T) -> T {{ a * b }}\nfn t(a: len) -> len {{ twice(a, a) }}"),
         "mul",
+    );
+    // The same-type impl and the explicit ones can live side by side.
+    clean("struct v { n: int }\nimpl mul for v { fn mul(self, o: v) -> v = v { n: self.n * o.n } }\nimpl mul<int> for v { fn mul(self, k: int) -> v = v { n: self.n * k } }\nfn t(a: v) -> v { a * a * 2 }");
+}
+
+#[test]
+fn an_operator_bound_takes_no_type_arguments_yet() {
+    flagged(
+        "fn scale<T: mul<int, T>>(a: T) -> T { a }",
+        "takes no type arguments yet",
     );
 }

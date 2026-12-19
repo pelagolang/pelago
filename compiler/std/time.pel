@@ -498,17 +498,27 @@ impl rem for duration {
     fn rem(self, other: duration) -> duration = duration { nanos: self.nanos % other.nanos }
 }
 
-impl mul for duration {
+impl mul<int> for duration {
     //~ `d * 2`: the duration `n` times as long. Same as `d.times(n)`.
     fn mul(self, n: int) -> duration = self.times(n)
 }
 
-impl div for duration {
+impl div<int> for duration {
     //~ `d / 2`: the duration cut into `n` equal parts. Same as `d.divInt(n)`.
     fn div(self, n: int) -> duration = self.divInt(n)
 }
 
-impl sub for instant {
+impl sub<instant, duration> for instant {
     //~ `later - earlier`: how long after `earlier` this instant is. Same as `later.since(earlier)`.
     fn sub(self, earlier: instant) -> duration = self.since(earlier)
+}
+
+impl mul<float> for duration {
+    //~ `d * 1.5`: the duration scaled by a float, rounded to the nearest nanosecond.
+    fn mul(self, f: float) -> duration = duration { nanos: ((self.nanos to float) * f).roundInt() }
+}
+
+impl div<float> for duration {
+    //~ `d / 2.5`: the duration cut by a float, rounded to the nearest nanosecond.
+    fn div(self, f: float) -> duration = duration { nanos: ((self.nanos to float) / f).roundInt() }
 }
