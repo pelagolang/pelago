@@ -43,7 +43,7 @@ pub fn hostname() -> string ! io_error {
 }
 
 //~ Gives the pages of freed memory back to the system, for a program that holds on for a long time after a burst of work.
-//~ Returns the bytes handed back (0 where the target cannot do it yet: today only Linux on x86-64 can). Nothing a
+//~ Returns the bytes handed back (0 where there is nothing to give back, in the interpreter, and with `--heap=pelago`). Nothing a
 //~ program can see changes except how much memory the system counts for it, and the page faults when the memory is used again.
 pub fn trimMemory() -> int = trim_memory()
 

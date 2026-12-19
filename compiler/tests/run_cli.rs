@@ -520,6 +520,48 @@ fn trimming_gives_resident_memory_back_on_aarch64() {
     );
 }
 
+/// On Windows and macOS the allocator hands out 1 MiB chunks, and `trimMemory` gives back the ones whose blocks are all
+/// free. A program that fills many chunks, drops the lists, trims and builds again must see a positive count and correct,
+/// zeroed memory afterwards (there is no portable way to read the resident size here, so the count is the check).
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn trimming_releases_chunks_off_linux() {
+    let src = r#"import std.os
+
+fn main() -> void {
+    var keep: [[int]] = []
+    var i = 0
+    while i < 200000 {
+        var v: [int] = []
+        v.push!(i)
+        keep.push!(v!!)
+        i += 1
+    }
+    keep = []
+    const n = os.trimMemory()
+    var sum = 0
+    var j = 0
+    while j < 200000 {
+        var v: [int] = []
+        v.push!(j)
+        v.push!(1)
+        sum += v[0] + v[1] + v.len()
+        j += 1
+    }
+    print(sum)
+    print(n > 0)
+}
+"#;
+    // `run` is the interpreter on macOS by default; `--native` builds and runs the executable.
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!(code, 0, "{err}");
+    let want = (0..200000i64).map(|j| j + 3).sum::<i64>();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [want.to_string(), String::from("true")]
+    );
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {

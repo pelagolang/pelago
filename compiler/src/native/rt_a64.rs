@@ -21,14 +21,15 @@
 use super::a64::*;
 use super::elf::Blob;
 use super::rt::{
-    IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE, IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY,
-    IMP_CREATE_FILE, IMP_DELETE_FILE, IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES,
-    IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD,
-    IMP_GET_LAST_ERROR, IMP_GET_PID, IMP_GET_STD_HANDLE, IMP_IOCTL, IMP_MOVE_FILE, IMP_MULTI_BYTE,
-    IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM,
-    IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SLEEP, IMP_SYMLINK,
-    IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR,
-    IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE,
+    CHUNK_BYTES, CHUNK_TABLE, CHUNK_TABLE_ENTRIES, IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE,
+    IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_DELETE_FILE, IMP_ENVIRONMENT,
+    IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS,
+    IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR, IMP_GET_PID, IMP_GET_STD_HANDLE,
+    IMP_IOCTL, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE,
+    IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER,
+    IMP_SLEEP, IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT,
+    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT,
+    SPAN_TABLE,
 };
 use super::{Os, Uses};
 
@@ -234,6 +235,42 @@ fn win_call(a: &mut Asm, import: usize) {
     a.lea_sect(X16, Sect::Idata, super::pe::iat_slot(import));
     a.ldr(X16, X16, 0, 8);
     a.blr(X16);
+}
+
+/// Windows and macOS, when the program reads the state: the chunk being left (`x10` points at its bump position, the
+/// word after is its end) gets an entry in the chunk table: its base and where carving stopped, so that `core/trim.pel`
+/// can tell a chunk whose every block is free. The table is taken from the system the first time. `x0`, `x10` and
+/// `x19` to `x22` are kept; `x9` and `x11` to `x15` are lost.
+fn emit_retire_chunk(a: &mut Asm, os: Os) {
+    let (done, have) = (a.new_label(), a.new_label());
+    a.ldr(X11, X10, 8, 8); // the end of the chunk being left, 0 for the first chunk
+    a.cbz(X11, done);
+    state(a, X12, CHUNK_TABLE);
+    a.ldr(X13, X12, 0, 8);
+    a.cbnz(X13, have);
+    a.stp_pre(X0, X10, SP, -16);
+    a.mov_ri(X1, 4096 * 16);
+    map_x1(a, os, 0x22);
+    a.mov_rr(X13, X0);
+    a.ldp_post(X0, X10, SP, 16);
+    failed(a, os, X13, done);
+    state(a, X12, CHUNK_TABLE);
+    a.str(X13, X12, 0, 8);
+    a.bind(have);
+    a.ldr(X14, X12, 8, 8); // the count
+    a.cmp_ri(X14, CHUNK_TABLE_ENTRIES as u32);
+    a.b_cond(Cond::Hs, done);
+    a.lsl_ri(X15, X14, 4);
+    a.add_rr(X15, X15, X13); // this entry
+    a.ldr(X11, X10, 8, 8);
+    a.mov_ri(X9, CHUNK_BYTES);
+    a.sub_rr(X11, X11, X9); // the base of the chunk being left
+    a.str(X11, X15, 0, 8);
+    a.ldr(X11, X10, 0, 8); // where carving stopped
+    a.str(X11, X15, 8, 8);
+    a.add_ri(X14, X14, 1);
+    a.str(X14, X12, 8, 8);
+    a.bind(done);
 }
 
 /// Fresh zeroed read-write memory (`mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0)` on Linux,
@@ -1232,6 +1269,9 @@ pub fn emit_for(
             mmap(a, os, CHUNK, 0x22);
             failed(a, os, X0, oom);
             state(a, X10, 96);
+            if uses.state {
+                emit_retire_chunk(a, os);
+            }
             a.str(X0, X10, 0, 8);
             a.mov_ri(X9, CHUNK);
             a.add_rr(X9, X0, X9);
@@ -2282,13 +2322,10 @@ fn emit_os(
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
-    // state(): the address of the runtime's state words (Linux); Windows and macOS keep none the library may read.
+    // state(): the address of the runtime's state words, with the kind of allocator in the low four bits.
     start(a, rt.os[23]);
-    if win || mac {
-        a.mov_ri(X0, 0);
-    } else {
-        state(a, X0, 0);
-    }
+    state(a, X0, 0);
+    a.add_ri(X0, X0, if win || mac { 2 } else { 1 }); // the low bits say which allocator: 1 the region's, 2 the chunks'
     finish(a);
     // ---- the process calls: write(fd, ptr, len), read(fd, ptr, len), exit(status), argv(), open(path, mode),
     // close(fd). Results: a count or descriptor, or a negative error. ---------------------------------------

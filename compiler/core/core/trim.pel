@@ -1,22 +1,34 @@
 /// Giving freed pages back to the system, for `std.os.trimMemory` and `std.os.trimStack`.
 ///
-/// The allocator the compiler builds into a program (Linux, x86-64) cuts one reserved region into 64 KiB spans, one class of
+/// The allocator the compiler builds into a program (Linux) cuts one reserved region into 64 KiB spans, one class of
 /// block to a span, and keeps a free list per class. It never gave a span back. `trim_memory` finds the spans whose every
 /// block is on a free list, takes those blocks off the lists, tells the system the pages are dead (`rtOsDiscard`: they read as
 /// zero again, so the span is as good as a fresh one) and marks the span free in the region's span table (the byte 255); the
-/// allocator takes such a span before it carves a fresh one. Where the target keeps no such region (`rtOsState` gives 0:
-/// Windows, AArch64, the interpreter, the `--heap=pelago` heap) both functions give 0 and change nothing.
+/// allocator takes such a span before it carves a fresh one.
+///
+/// Windows and macOS have no region: their allocator takes chunks of 1 MiB from the system, carves blocks from the
+/// newest, and keeps twelve free lists (block sizes 32 bytes to 64 KiB, doubling). A program that reads the state also
+/// keeps a table with an entry (base, where carving stopped) for every chunk it has left. `trim_chunks` finds the
+/// chunks whose carved bytes are all on the free lists, takes those blocks off the lists and gives the chunks back.
+///
+/// `rtOsState` gives the address of the state words with the allocator's kind in the low four bits (1 the region's, 2 the
+/// chunks'). Where the target keeps neither (the interpreter, the `--heap=pelago` heap) it gives 0 and both functions
+/// return 0 and change nothing.
 ///
 /// The words of the runtime state used here (offsets from `rtOsState`, see `native/rt.rs`): 0 the region base, 8 its size,
 /// 16 the next unused span, 120 the one freed large block kept for reuse, 144 the base of the start stack, 176 and 184 the
 /// allocator lock. In the region: the class table (`TRIM_CLASSES` entries of 32 bytes: free list, bump position, bump limit,
-/// block size), then at 2040 the hint word, then at 2048 the span table, one byte per 64 KiB.
+/// block size), then at 2040 the hint word, then at 2048 the span table, one byte per 64 KiB. For the chunks: 0 to 88 the
+/// free list heads (class `k` holds blocks of `32 << k` bytes: a 16-byte header with the class, the link at 16), 96 and 104
+/// the bump position and end of the newest chunk, 192 the chunk table, 200 its count.
 
 /// The classes of the region allocator (the count is fixed by `emit_region_alloc` in `native/rt.rs`).
 const TRIM_CLASSES: int = 36
 const TRIM_TABLE: int = 2048
 const TRIM_HINT: int = 2040
 const TRIM_STACK: int = 1073741824
+const TRIM_CHUNK: int = 1048576
+const TRIM_CHUNK_CLASSES: int = 12
 
 fn trim_ld(a: int) -> int = rtLoadInt(rtIntAddr(a))
 
@@ -54,13 +66,125 @@ fn trim_give(base: int, from: int, to: int) {
 
 //~ Gives back the spans of the region whose blocks are all free, and the cached large block. Returns the bytes handed back.
 pub fn trim_memory() -> int {
-    const s = rtOsState()
-    if s == 0 { return 0 }
+    const v = rtOsState()
+    if v == 0 { return 0 }
+    const s = v & -16
+    const kind = v & 15
+    if kind == 2 {
+        trim_lock(s)
+        const given = trim_chunks(s)
+        trim_unlock(s)
+        return given
+    }
     const base = trim_ld(s)
     if base == 0 { return 0 }
     trim_lock(s)
     const total = trim_spans(s, base) +% trim_large(s)
     trim_unlock(s)
+    total
+}
+
+//~ The index of the chunk of the (sorted) table that holds `p`, or -1.
+fn trim_find(reg: int, n: int, p: int) -> int {
+    var lo = 0
+    var hi = n
+    while lo < hi {
+        const mid = (lo +% hi) >> 1
+        if trim_ld(reg +% mid * 16) <= p { lo = mid +% 1 } else { hi = mid }
+    }
+    if lo == 0 { return -1 }
+    const i = lo -% 1
+    if p < trim_ld(reg +% i * 16) +% TRIM_CHUNK { return i }
+    -1
+}
+
+//~ Windows and macOS: gives back the chunks (1 MiB each) that the program has left and whose every carved block is free.
+fn trim_chunks(s: int) -> int {
+    const reg = trim_ld(s +% 192)
+    const n = trim_ld(s +% 200)
+    if reg == 0 || n == 0 { return 0 }
+    /// The table is in the order the chunks were left; the lookups below want it sorted by address.
+    var i = 1
+    while i < n {
+        const b = trim_ld(reg +% i * 16)
+        const e = trim_ld(reg +% i * 16 +% 8)
+        var j = i
+        while j > 0 && trim_ld(reg +% (j -% 1) * 16) > b {
+            trim_st(reg +% j * 16, trim_ld(reg +% (j -% 1) * 16))
+            trim_st(reg +% j * 16 +% 8, trim_ld(reg +% (j -% 1) * 16 +% 8))
+            j = j -% 1
+        }
+        trim_st(reg +% j * 16, b)
+        trim_st(reg +% j * 16 +% 8, e)
+        i = i +% 1
+    }
+    /// One word per chunk: the bytes of it that are on a free list, then -1 once the chunk is to go. The size is a multiple
+    /// of 16 KiB, the page size of Apple silicon, which refuses to protect or unmap anything smaller.
+    const sz = ((n * 8) +% 16383) & -16384
+    const scratch = rtOsReserve(sz)
+    if scratch <= 0 { return 0 }
+    if rtOsCommit(rtIntAddr(scratch), sz) != 0 {
+        rtOsRelease(rtIntAddr(scratch), sz)
+        return 0
+    }
+    var c = 0
+    while c < TRIM_CHUNK_CLASSES {
+        const size = 32 << c
+        var p = trim_ld(s +% c * 8)
+        while p != 0 {
+            const k = trim_find(reg, n, p)
+            if k >= 0 { trim_st(scratch +% k * 8, trim_ld(scratch +% k * 8) +% size) }
+            p = trim_ld(p +% 16)
+        }
+        c = c +% 1
+    }
+    var any = false
+    i = 0
+    while i < n {
+        const base = trim_ld(reg +% i * 16)
+        const carved = trim_ld(reg +% i * 16 +% 8) -% base
+        if carved > 0 && trim_ld(scratch +% i * 8) == carved {
+            trim_st(scratch +% i * 8, -1)
+            any = true
+        }
+        i = i +% 1
+    }
+    var total = 0
+    if any {
+        c = 0
+        while c < TRIM_CHUNK_CLASSES {
+            const e = s +% c * 8
+            var prev = 0
+            var p = trim_ld(e)
+            while p != 0 {
+                const next = trim_ld(p +% 16)
+                const k = trim_find(reg, n, p)
+                if k >= 0 && trim_ld(scratch +% k * 8) == -1 {
+                    if prev == 0 { trim_st(e, next) } else { trim_st(prev +% 16, next) }
+                } else {
+                    prev = p
+                }
+                p = next
+            }
+            c = c +% 1
+        }
+        var kept = 0
+        i = 0
+        while i < n {
+            const base = trim_ld(reg +% i * 16)
+            const end = trim_ld(reg +% i * 16 +% 8)
+            if trim_ld(scratch +% i * 8) == -1 {
+                if rtOsRelease(rtIntAddr(base), TRIM_CHUNK) == 0 { total = total +% TRIM_CHUNK }
+            } else {
+                trim_st(reg +% kept * 16, base)
+                trim_st(reg +% kept * 16 +% 8, end)
+                kept = kept +% 1
+            }
+            i = i +% 1
+        }
+        trim_st(s +% 200, kept)
+    }
+    rtOsRelease(rtIntAddr(scratch), sz)
     total
 }
 
@@ -164,8 +288,10 @@ fn trim_spans(s: int, base: int) -> int {
 //~ Gives back the pages of this stack that lie below the running function (a deep call that has returned leaves them behind).
 //~ Returns the bytes of address space it advised: most of them were never touched. 0 on a stack that is not the start stack.
 pub fn trim_stack() -> int {
-    const s = rtOsState()
-    if s == 0 { return 0 }
+    const v = rtOsState()
+    if v == 0 { return 0 }
+    if (v & 15) != 1 { return 0 }
+    const s = v & -16
     const base = trim_ld(s +% 144)
     if base == 0 { return 0 }
     var here = 0
