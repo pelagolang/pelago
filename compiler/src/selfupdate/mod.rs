@@ -163,7 +163,12 @@ fn saved_channel(exe: &Path) -> Option<Channel> {
 /// replaced, so it is renamed aside (and removed on the next update).
 fn install(new_bin: &Path, exe: &Path) -> Result<(), String> {
     let dir = exe.parent().ok_or("the binary has no folder")?;
-    let staged = dir.join(".pelago.new");
+    let name = exe
+        .file_name()
+        .ok_or("the binary has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let staged = dir.join(format!(".{name}.new"));
     std::fs::copy(new_bin, &staged)
         .map_err(|e| format!("cannot write next to {}: {e}", exe.display()))?;
     #[cfg(unix)]
@@ -331,7 +336,19 @@ fn update(args: &[String]) -> Result<(), String> {
                 cand.version
             ));
         }
-        install(&new_bin, &exe)
+        install(&new_bin, &exe)?;
+        // The compiler binary travels with the driver: update it too where it was installed.
+        let companion = if cfg!(windows) {
+            "pelagoc.exe"
+        } else {
+            "pelagoc"
+        };
+        let new_companion = new_bin.with_file_name(companion);
+        let old_companion = exe.with_file_name(companion);
+        if new_companion.is_file() && old_companion.is_file() {
+            install(&new_companion, &old_companion)?;
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
     result?;
