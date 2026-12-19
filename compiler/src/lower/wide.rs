@@ -360,6 +360,14 @@ impl<'a> Lowerer<'a> {
                 }
                 Res::Unit
             }
+            Punct::StarStar => {
+                let nn = self.i64c(n as i64);
+                let s = self.konst(IrTy::Bool, Const::Bool(signed), span);
+                if let Some(over) = self.call_core("rtWidePow", vec![dst, pa, pb, nn, s]) {
+                    self.stop_if(over, "arithmetic overflow");
+                }
+                Res::Unit
+            }
             Punct::Slash | Punct::Percent => {
                 let b = self.wload(pb, n);
                 let mut any = b[0];
@@ -508,6 +516,50 @@ impl<'a> Lowerer<'a> {
         let z = self.i64c(0);
         let c = if negate { CmpOp::Eq } else { CmpOp::Ne };
         self.emit(Op::Cmp(c, lt, z), Some(IrTy::Bool), SP)
+    }
+
+    /// The wide integer at `p` as an `i64`, stopping when it does not fit (the step of a range kept in a variable).
+    pub(crate) fn wide_to_i64(&mut self, p: Value, n: u32, signed: bool) -> Value {
+        let ws = self.wload(p, n);
+        let sign = if signed {
+            let k = self.i64c(63);
+            self.wbin(BinOp::Shr, ws[0], k)
+        } else {
+            self.i64c(0)
+        };
+        let mut diff = self.i64c(0);
+        for w in &ws[1..] {
+            let x = self.wbin(BinOp::Xor, *w, sign);
+            diff = self.wbin(BinOp::Or, diff, x);
+        }
+        if !signed {
+            // An unsigned value must also stay below 2^63.
+            let top = self.i64c_shr63(ws[0]);
+            diff = self.wbin(BinOp::Or, diff, top);
+        }
+        let bad = self.wflag(diff);
+        self.stop_if(bad, "range step is too large");
+        ws[0]
+    }
+
+    fn i64c_shr63(&mut self, v: Value) -> Value {
+        let k = self.i64c(63);
+        self.wbin(BinOp::UShr, v, k)
+    }
+
+    /// An `i64` as a wide integer of `n` words in a fresh slot.
+    pub(crate) fn wide_from_i64(&mut self, v: Value, n: u32, signed: bool) -> Value {
+        let slot = self.slot_bytes(8 * n, 8);
+        let fill = if signed {
+            let k = self.i64c(63);
+            self.wbin(BinOp::Shr, v, k)
+        } else {
+            self.i64c(0)
+        };
+        let mut ws = vec![fill; n as usize];
+        ws[0] = v;
+        self.wstore(slot, &ws);
+        slot
     }
 
     /// `cur += step` in place, stopping on overflow; without a step, `cur += 1`.

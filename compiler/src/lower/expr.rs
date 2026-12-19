@@ -134,7 +134,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Labeled { label, body } => {
                 let name = self.src_text(label.span).to_string();
                 if let ExprKind::Block(b) = &body.kind {
-                    return self.labeled_block(e, name, b);
+                    return self.labeled_block(e, name, b, None);
                 }
                 self.f.pending_label = Some(name);
                 let r = self.expr(body);
@@ -377,6 +377,13 @@ impl<'a> Lowerer<'a> {
                 self.ternary(e, cond, then, else_, Some(dst), t)
             }
             ExprKind::Loop(body) => self.loop_expr(e, body, Some(dst), t),
+            ExprKind::Labeled { label, body } if matches!(body.kind, ExprKind::Block(_)) => {
+                let name = self.src_text(label.span).to_string();
+                let ExprKind::Block(b) = &body.kind else {
+                    unreachable!()
+                };
+                self.labeled_block(e, name, b, Some(dst))
+            }
             ExprKind::Switch(s) => self.switch_expr(e, s, Some(dst), t),
             ExprKind::Call { callee, args, mark } => self.call(e, callee, args, *mark, Some(dst)),
             ExprKind::Try(inner) => self.try_expr(e, inner, Some(dst)),
@@ -2005,15 +2012,26 @@ impl<'a> Lowerer<'a> {
     }
 
     /// `name: { ... }`: a block that `break name` (or `break name value`) leaves early.
-    fn labeled_block(&mut self, e: &'a Expr, name: String, b: &'a Block) -> Res {
+    fn labeled_block(
+        &mut self,
+        e: &'a Expr,
+        name: String,
+        b: &'a Block,
+        dst: Option<Value>,
+    ) -> Res {
         let rt = self.ty_of(e).unwrap_or(self.types.void);
         let want = rt;
         let params: Vec<IrTy> = match self.repr(rt) {
             Repr::Scalar(s) => vec![s],
-            Repr::Mem(_) => {
+            Repr::Mem(_) if dst.is_none() => {
                 return self.unsupported(e.span, "a labelled block with a value of this type")
             }
             _ => vec![],
+        };
+        let break_dst = if matches!(self.repr(rt), Repr::Mem(_)) {
+            dst
+        } else {
+            None
         };
         let exit = self.new_block(&params);
         let depth = self.f.scopes.len();
@@ -2022,10 +2040,10 @@ impl<'a> Lowerer<'a> {
             cont: exit,
             exit,
             break_ty: params.first().copied(),
-            break_dst: None,
+            break_dst,
             scope_depth: depth,
         });
-        let r = self.block(b, None, want);
+        let r = self.block(b, break_dst, want);
         self.f.loops.pop();
         match r {
             Res::Never => {}
