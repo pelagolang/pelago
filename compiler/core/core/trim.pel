@@ -67,7 +67,7 @@ fn trim_give(base: int, from: int, to: int) {
 //~ Gives back the spans of the region whose blocks are all free, and the cached large block. Returns the bytes handed back.
 pub fn trim_memory() -> int {
     const v = rtOsState()
-    if v == 0 { return 7000020 }
+    if v == 0 { return 0 }
     const s = v & -16
     const kind = v & 15
     if kind == 2 {
@@ -76,7 +76,6 @@ pub fn trim_memory() -> int {
         trim_unlock(s)
         return given
     }
-    if kind != 1 { return 7000030 +% kind }
     const base = trim_ld(s)
     if base == 0 { return 0 }
     trim_lock(s)
@@ -103,8 +102,7 @@ fn trim_find(reg: int, n: int, p: int) -> int {
 fn trim_chunks(s: int) -> int {
     const reg = trim_ld(s +% 192)
     const n = trim_ld(s +% 200)
-    if reg == 0 { return 7000001 }
-    if n == 0 { return 7000010 }
+    if reg == 0 || n == 0 { return 0 }
     /// The table is in the order the chunks were left; the lookups below want it sorted by address.
     var i = 1
     while i < n {
@@ -124,10 +122,10 @@ fn trim_chunks(s: int) -> int {
     /// of 16 KiB, the page size of Apple silicon, which refuses to protect or unmap anything smaller.
     const sz = ((n * 8) +% 16383) & -16384
     const scratch = rtOsReserve(sz)
-    if scratch <= 0 { return 7000002 }
+    if scratch <= 0 { return 0 }
     if rtOsCommit(rtIntAddr(scratch), sz) != 0 {
         rtOsRelease(rtIntAddr(scratch), sz)
-        return 7000003
+        return 0
     }
     var c = 0
     while c < TRIM_CHUNK_CLASSES {
@@ -152,7 +150,6 @@ fn trim_chunks(s: int) -> int {
         i = i +% 1
     }
     var total = 0
-    if !any { rtOsRelease(rtIntAddr(scratch), sz); return 7000100 +% n }
     if any {
         c = 0
         while c < TRIM_CHUNK_CLASSES {
@@ -177,8 +174,7 @@ fn trim_chunks(s: int) -> int {
             const base = trim_ld(reg +% i * 16)
             const end = trim_ld(reg +% i * 16 +% 8)
             if trim_ld(scratch +% i * 8) == -1 {
-                const rr = rtOsRelease(rtIntAddr(base), TRIM_CHUNK)
-                if rr == 0 { total = total +% TRIM_CHUNK } else { total = total +% 7000500 +% (0 -% rr) }
+                if rtOsRelease(rtIntAddr(base), TRIM_CHUNK) == 0 { total = total +% TRIM_CHUNK }
             } else {
                 trim_st(reg +% kept * 16, base)
                 trim_st(reg +% kept * 16 +% 8, end)

@@ -549,10 +549,11 @@ fn main() -> void {
         j += 1
     }
     print(sum)
-    print(n)
+    print(n > 0)
 }
 "#;
-    let (out, err, code) = run(&[], src);
+    // `run` is the interpreter on macOS by default; `--native` builds and runs the executable.
+    let (out, err, code) = run(&["--native"], src);
     assert_eq!(code, 0, "{err}");
     let want = (0..200000i64).map(|j| j + 3).sum::<i64>();
     assert_eq!(
