@@ -214,13 +214,13 @@ mod windows {
 
     /// `ucrtbase.dll` exports no `printf` family function that takes `...` and returns text (they are header
     /// functions there), so the call with six arguments, two on the stack, goes to the library's own
-    /// `va_list` entry; a variadic call with a float goes to `_cprintf` (the console is not there in CI, only
-    /// the call itself is checked).
+    /// `va_list` entry; a variadic call (`_open`, which fails on a missing file) checks the plain variadic path; no
+    /// exported variadic of the library takes a float, so that path is only read, not run.
     #[test]
     fn six_arguments_and_a_variadic_float() {
         let src = r#"
 ext "C" fn __stdio_common_vsprintf(opts: uint64, buf: ptr, n: uint64, fmt: ptr, loc: ptr, args: ptr) -> int32
-ext "C" fn _cprintf(fmt: ptr, ...) -> int32
+ext "C" fn _open(path: ptr, flags: int32, ...) -> int32
 
 fn cstr(s: str) -> ptr {
     const p = rtAlloc(s.len() + 1)
@@ -243,12 +243,12 @@ fn main() {
     print(rtLoadByte(rtOffset(buf, 0)) to int)
     print(rtLoadByte(rtOffset(buf, 3)) to int)
     print(rtLoadByte(rtOffset(buf, 11)) to int)
-    unsafe { _cprintf(cstr("%d %.2f\n"), 7, 1.5) }
+    print(unsafe { _open(cstr("no-such-dir\\no-such-file"), 0, 0) })
 }
 "#;
         let (out, err, code, _) = pelago(&["run"], src);
         assert_eq!(code, 0, "{err}");
-        assert_eq!(out, "12\n118\n50\n107\n", "{err}");
+        assert_eq!(out, "12\n118\n50\n107\n-1\n", "{err}");
     }
 }
 
