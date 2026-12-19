@@ -1821,12 +1821,19 @@ fn win_open(a: &mut Asm, rt: &Runtime) {
     a.mov_ri(X19, -1);
     a.b(created);
     a.bind(converted);
-    let (rd, wr, go) = (a.new_label(), a.new_label(), a.new_label());
+    let (rd, wr, go, newf) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    // The flag form (bit 6): the disposition is in bits 0 to 2, the access in the top 32 bits.
+    a.tst_ri(X20, 0x40);
+    a.b_cond(Cond::Ne, newf);
     a.cbz(X20, rd);
     a.cmp_ri(X20, 1);
     a.b_cond(Cond::Eq, wr);
     a.mov_ri(X1, 4); // FILE_APPEND_DATA
     a.mov_ri(X4, 4); // OPEN_ALWAYS
+    a.b(go);
+    a.bind(newf);
+    a.lsr_ri(X1, X20, 32);
+    a.and_ri(X4, X20, 7);
     a.b(go);
     a.bind(wr);
     a.mov_ri(X1, 0x4000_0000); // GENERIC_WRITE
@@ -2458,8 +2465,12 @@ fn emit_os(
     } else if win {
         win_open(a, rt);
     } else {
-        let (rd, wr, go) = (a.new_label(), a.new_label(), a.new_label());
+        let (rd, wr, go, newf) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
         a.mov_rr(X4, X0);
+        // Bit 6 of the mode marks the flag form `fs.openWith` uses: the `open` flags are in bits 8 to 19 (Linux)
+        // or 20 to 31 (macOS).
+        a.tst_ri(X1, 0x40);
+        a.b_cond(Cond::Ne, newf);
         a.cbz(X1, rd);
         a.cmp_ri(X1, 1);
         a.b_cond(Cond::Eq, wr);
@@ -2467,6 +2478,10 @@ fn emit_os(
         a.b(go);
         a.bind(wr);
         a.mov_ri(X2, if mac { 0x601 } else { 0x241 }); // write only, create, truncate
+        a.b(go);
+        a.bind(newf);
+        a.lsr_ri(X2, X1, if mac { 20 } else { 8 });
+        a.and_ri(X2, X2, 0xFFF);
         a.b(go);
         a.bind(rd);
         a.mov_ri(X2, 0);
