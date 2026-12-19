@@ -23,7 +23,7 @@ obj hand : eq, hash {
 obj plain { a: int, b: [int] }
 
 @derive(clone, eq, hash)
-obj animal { name: string }
+open obj animal { name: string }
 
 @derive(clone, eq, hash)
 obj dog : animal { age: int }

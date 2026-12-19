@@ -21,13 +21,15 @@
 use super::a64::*;
 use super::elf::Blob;
 use super::rt::{
-    IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE,
-    IMP_DELETE_FILE, IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES,
-    IMP_FILE_INFO_BY_HANDLE, IMP_GET_CONSOLE_MODE, IMP_GET_LAST_ERROR, IMP_GET_STD_HANDLE,
-    IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE,
-    IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SLEEP, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE,
-    IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX,
-    REGION_MIN, SPAN_TABLE,
+    CHUNK_BYTES, CHUNK_TABLE, CHUNK_TABLE_ENTRIES, IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE,
+    IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_DELETE_FILE, IMP_ENVIRONMENT,
+    IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS,
+    IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR, IMP_GET_PID, IMP_GET_STD_HANDLE,
+    IMP_IOCTL, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE,
+    IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER,
+    IMP_SLEEP, IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT,
+    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT,
+    SPAN_TABLE,
 };
 use super::{Os, Uses};
 
@@ -93,6 +95,14 @@ enum Sys {
     Chdir,
     Getpid,
     Uname,
+    /// `fcntl` (macOS: `F_GETPATH` gives the current directory) and `sysctl` (macOS: the host name).
+    Fcntl,
+    Sysctl,
+    Symlinkat,
+    Readlinkat,
+    Lseek,
+    Fsync,
+    Ftruncate,
 }
 
 /// The call numbers: the generic Linux ones, and the BSD ones of macOS (`mremap` and `madvise`
@@ -135,9 +145,17 @@ fn number(os: Os, call: Sys) -> i64 {
         Sys::Rmdir => (0, 137),
         Sys::Select => (0, 93),
         Sys::Getcwd => (17, 0),
-        Sys::Chdir => (49, 0),
-        Sys::Getpid => (172, 0),
+        Sys::Chdir => (49, 12),
+        Sys::Getpid => (172, 20),
         Sys::Uname => (160, 0),
+        Sys::Fcntl => (25, 92),
+        Sys::Sysctl => (0, 202),
+        // `symlinkat` and `readlinkat` on Linux; the plain `symlink` and `readlink` on macOS.
+        Sys::Symlinkat => (36, 57),
+        Sys::Readlinkat => (78, 58),
+        Sys::Lseek => (62, 199),
+        Sys::Fsync => (82, 95),
+        Sys::Ftruncate => (46, 201),
     };
     if os == Os::MacOs {
         mac
@@ -186,7 +204,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 24],
+    pub os: [Label; 25],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -217,6 +235,42 @@ fn win_call(a: &mut Asm, import: usize) {
     a.lea_sect(X16, Sect::Idata, super::pe::iat_slot(import));
     a.ldr(X16, X16, 0, 8);
     a.blr(X16);
+}
+
+/// Windows and macOS, when the program reads the state: the chunk being left (`x10` points at its bump position, the
+/// word after is its end) gets an entry in the chunk table: its base and where carving stopped, so that `core/trim.pel`
+/// can tell a chunk whose every block is free. The table is taken from the system the first time. `x0`, `x10` and
+/// `x19` to `x22` are kept; `x9` and `x11` to `x15` are lost.
+fn emit_retire_chunk(a: &mut Asm, os: Os) {
+    let (done, have) = (a.new_label(), a.new_label());
+    a.ldr(X11, X10, 8, 8); // the end of the chunk being left, 0 for the first chunk
+    a.cbz(X11, done);
+    state(a, X12, CHUNK_TABLE);
+    a.ldr(X13, X12, 0, 8);
+    a.cbnz(X13, have);
+    a.stp_pre(X0, X10, SP, -16);
+    a.mov_ri(X1, 4096 * 16);
+    map_x1(a, os, 0x22);
+    a.mov_rr(X13, X0);
+    a.ldp_post(X0, X10, SP, 16);
+    failed(a, os, X13, done);
+    state(a, X12, CHUNK_TABLE);
+    a.str(X13, X12, 0, 8);
+    a.bind(have);
+    a.ldr(X14, X12, 8, 8); // the count
+    a.cmp_ri(X14, CHUNK_TABLE_ENTRIES as u32);
+    a.b_cond(Cond::Hs, done);
+    a.lsl_ri(X15, X14, 4);
+    a.add_rr(X15, X15, X13); // this entry
+    a.ldr(X11, X10, 8, 8);
+    a.mov_ri(X9, CHUNK_BYTES);
+    a.sub_rr(X11, X11, X9); // the base of the chunk being left
+    a.str(X11, X15, 0, 8);
+    a.ldr(X11, X10, 0, 8); // where carving stopped
+    a.str(X11, X15, 8, 8);
+    a.add_ri(X14, X14, 1);
+    a.str(X14, X12, 8, 8);
+    a.bind(done);
 }
 
 /// Fresh zeroed read-write memory (`mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0)` on Linux,
@@ -335,7 +389,7 @@ fn emit_class(a: &mut Asm, dst: Reg, big: Label, done: Label) {
 /// header. Class entries (free list, bump pointer, bump limit, block size) sit at the start of the
 /// region; the span table follows at `SPAN_TABLE`. Ends with the epilogue and `ret`; larger sizes jump to
 /// `large`. `x20` the class, `x21` its entry, `x22` the block, `x9` the region base.
-fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
+fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     let (big, classed, have_region, retry, bump, zero, done, refill) = (
         a.new_label(),
         a.new_label(),
@@ -420,6 +474,40 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.lsl_ri(X13, X13, 4);
     a.bind(have_bs);
     a.str(X13, X21, 24, 8);
+    let have_span = a.new_label();
+    if trim {
+        // A span that `std.os.trimMemory` gave back (table byte 255) is taken before a fresh one. The word at
+        // `SPAN_HINT` is 1 + the lowest index that may hold one, 0 when none does; its pages read as zero.
+        let (fresh, scan, miss, found) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.ldr(X12, X9, SPAN_HINT, 8);
+        a.cbz(X12, fresh);
+        state(a, X10, 0);
+        a.ldr(X14, X10, 16, 8);
+        a.sub_rr(X14, X14, X9);
+        a.lsr_ri(X14, X14, 16); // the spans handed out so far
+        a.sub_ri(X11, X12, 1);
+        a.bind(scan);
+        a.cmp_rr(X11, X14);
+        a.b_cond(Cond::Hs, miss);
+        a.add_rr(X15, X9, X11);
+        a.ldr(X15, X15, SPAN_TABLE, 1);
+        a.cmp_ri(X15, 255);
+        a.b_cond(Cond::Eq, found);
+        a.add_ri(X11, X11, 1);
+        a.b(scan);
+        a.bind(miss);
+        a.str(XZR, X9, SPAN_HINT, 8);
+        a.b(fresh);
+        a.bind(found);
+        a.add_ri(X12, X11, 2);
+        a.str(X12, X9, SPAN_HINT, 8);
+        a.lsl_ri(X11, X11, 16);
+        a.add_rr(X11, X11, X9);
+        a.mov_ri(X15, 65536);
+        a.b(have_span);
+        a.bind(fresh);
+    }
     state(a, X10, 0);
     a.ldr(X11, X10, 16, 8); // the next unused span
     a.ldr(X12, X10, 8, 8);
@@ -429,6 +517,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.cmp_rr(X14, X12);
     a.b_cond(Cond::Hi, oom);
     a.str(X14, X10, 16, 8);
+    a.bind(have_span);
     a.sub_rr(X12, X11, X9);
     a.lsr_ri(X12, X12, 16);
     a.add_rr(X12, X12, X9);
@@ -532,7 +621,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 24].map(|_| a.new_label()),
+        os: [(); 25].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -1142,7 +1231,7 @@ pub fn emit_for(
             a.new_label(),
         );
         if os == Os::Linux {
-            emit_region_alloc(a, large, oom);
+            emit_region_alloc(a, large, oom, uses.state);
         } else {
             a.mov_ri(X9, SMALL_MAX);
             a.cmp_rr(X19, X9);
@@ -1180,6 +1269,9 @@ pub fn emit_for(
             mmap(a, os, CHUNK, 0x22);
             failed(a, os, X0, oom);
             state(a, X10, 96);
+            if uses.state {
+                emit_retire_chunk(a, os);
+            }
             a.str(X0, X10, 0, 8);
             a.mov_ri(X9, CHUNK);
             a.add_rr(X9, X0, X9);
@@ -1281,6 +1373,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             threads.then_some((main_tb as usize, flush_all)),
+            uses.io,
         );
         if threads {
             let (alloc_mt, free_mt) = (a.new_label(), a.new_label());
@@ -2064,6 +2157,7 @@ fn emit_thread_caches(
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
     rt: &Runtime,
@@ -2072,6 +2166,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    io: bool,
 ) {
     let win = os == Os::Windows;
     let (main_tb, flush_all) = threads.unwrap_or((0, flush));
@@ -2227,9 +2322,10 @@ fn emit_os(
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
-    // state(): the runtime's state words are not readable by the library on this target yet.
+    // state(): the address of the runtime's state words, with the kind of allocator in the low four bits.
     start(a, rt.os[23]);
-    a.mov_ri(X0, 0);
+    state(a, X0, 0);
+    a.add_ri(X0, X0, if win || mac { 2 } else { 1 }); // the low bits say which allocator: 1 the region's, 2 the chunks'
     finish(a);
     // ---- the process calls: write(fd, ptr, len), read(fd, ptr, len), exit(status), argv(), open(path, mode),
     // close(fd). Results: a count or descriptor, or a negative error. ---------------------------------------
@@ -2646,37 +2742,250 @@ fn emit_os(
         leave(a);
         a.ret();
         a.bind(after);
-        // This routine uses `x23` too (the `stat` record, then the result), and callers keep values there:
-        // save it, like the other routines that use more than `enter` does.
+        // This routine uses `x23` and `x24` too (the result; the caller's buffer or a handle), and callers keep
+        // values there: save them, like the other routines that use more than `enter` does.
         a.sub_ri(SP, SP, 16);
         a.str(X23, SP, 0, 8);
+        a.str(X24, SP, 8, 8);
         // Redo the entry: `start` made it before the jump, which skipped over the helper only.
-        // x19 the path, x20 the second path (`rename`), x21 `aux`, x22 the operation, x23 the `stat` record.
+        // x19 the path, x20 the second path (`rename`, `symlink`) or a block, x21 `aux`, x22 the operation, x23 the
+        // `stat` record, then the result, x24 the caller's buffer, record or handle.
         a.mov_rr(X22, X0);
-        // Operations above 5 (current directory, process id, host name) have no Windows form yet: say so before
-        // the "path" argument, which for them is no path, is converted.
-        let unsupported = a.new_label();
-        a.cmp_ri(X22, 5);
-        a.b_cond(Cond::Hi, unsupported);
         a.mov_rr(X21, X2);
+        a.mov_rr(X24, X1);
+        a.mov_ri(X19, 0);
+        a.mov_ri(X20, 0);
+        let (cwd, chd, pid, host, sym, rdl) = (
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+        );
+        // The operations whose "path" operand is no path (a buffer, a record, a handle, nothing) are not converted:
+        // the current directory (6), process id (8), host name (9). Above 13 there is nothing.
+        let unsupported = a.new_label();
+        for (k, l) in [(6, cwd), (8, pid), (9, host)] {
+            a.cmp_ri(X22, k);
+            a.b_cond(Cond::Eq, l);
+        }
+        a.cmp_ri(X22, 13);
+        a.b_cond(Cond::Hi, unsupported);
         a.mov_rr(X0, X1);
         a.bl(wide);
         a.mov_rr(X19, X0);
-        a.mov_ri(X20, 0);
-        let no2 = a.new_label();
-        a.cmp_ri(X22, 4);
-        a.b_cond(Cond::Ne, no2);
+        let (no2, two) = (a.new_label(), a.new_label());
+        for k in [4, 10, 13] {
+            a.cmp_ri(X22, k);
+            a.b_cond(Cond::Eq, two);
+        }
+        a.b(no2);
+        a.bind(two);
         a.mov_rr(X0, X21);
         a.bl(wide);
         a.mov_rr(X20, X0);
         a.bind(no2);
-        for (k, l) in [(0, stat), (5, stat), (1, del), (2, rmd), (3, mkd), (4, ren)] {
+        for (k, l) in [
+            (0, stat),
+            (5, stat),
+            (1, del),
+            (2, rmd),
+            (3, mkd),
+            (4, ren),
+            (7, chd),
+            (10, sym),
+            (13, sym),
+            (11, rdl),
+        ] {
             a.cmp_ri(X22, k);
             a.b_cond(Cond::Eq, l);
         }
         a.b(bad_op);
-        // exists (0) and stat (5): `GetFileAttributesExW(path, 0, &data)`; the record is 36 bytes (attributes at 0,
-        // size high at 28, size low at 32).
+        // chdir (7).
+        a.bind(chd);
+        a.mov_rr(X0, X19);
+        win_call(a, IMP_SET_CWD);
+        a.b(fin);
+        // pid (8).
+        a.bind(pid);
+        win_call(a, IMP_GET_PID);
+        a.uxt(X23, X0, 32);
+        a.b(freeing);
+        // getcwd (6): the buffer is `x24`, its size `aux`. The directory comes in UTF-16 into a block of its own,
+        // then goes to the buffer as UTF-8. The result is the length without the zero, or -34 (too small, ERANGE)
+        // as on Linux, so the caller asks again with a bigger buffer.
+        let (cwd_small, cwd_conv) = (a.new_label(), a.new_label());
+        a.bind(cwd);
+        a.lsl_ri(X0, X21, 1);
+        a.add_ri(X0, X0, 2);
+        a.bl(rt.alloc);
+        a.mov_rr(X20, X0);
+        a.mov_rr(X0, X21);
+        a.mov_rr(X1, X20);
+        win_call(a, IMP_GET_CWD);
+        a.uxt(X0, X0, 32);
+        a.cbz(X0, fail);
+        a.cmp_rr(X0, X21);
+        a.b_cond(Cond::Hs, cwd_small);
+        a.bind(cwd_conv);
+        a.mov_ri(X0, 65001);
+        a.mov_ri(X1, 0);
+        a.mov_rr(X2, X20);
+        a.mov_ri(X3, -1);
+        a.mov_rr(X4, X24);
+        a.mov_rr(X5, X21);
+        a.mov_ri(X6, 0);
+        a.mov_ri(X7, 0);
+        win_call(a, IMP_WIDE_CHAR);
+        a.uxt(X0, X0, 32);
+        a.cbz(X0, cwd_small);
+        a.sub_ri(X23, X0, 1);
+        a.b(freeing);
+        a.bind(cwd_small);
+        a.mov_ri(X23, -34);
+        a.b(freeing);
+        // host name (9): the record is `x24`; `GetComputerNameW` into a block of 256 bytes (the name at the start,
+        // its size in characters at 192), then UTF-8 at offset 65 of the record, 64 bytes at most.
+        a.bind(host);
+        a.mov_ri(X0, 256);
+        a.bl(rt.alloc);
+        a.mov_rr(X20, X0);
+        a.mov_ri(X9, 64);
+        a.str(X9, X20, 192, 4);
+        a.mov_rr(X0, X20);
+        a.add_ri(X1, X20, 192);
+        win_call(a, IMP_COMPUTER_NAME);
+        a.uxt(X0, X0, 32);
+        a.cbz(X0, fail);
+        a.mov_ri(X0, 65001);
+        a.mov_ri(X1, 0);
+        a.mov_rr(X2, X20);
+        a.mov_ri(X3, -1);
+        a.add_ri(X4, X24, 65);
+        a.mov_ri(X5, 64);
+        a.mov_ri(X6, 0);
+        a.mov_ri(X7, 0);
+        win_call(a, IMP_WIDE_CHAR);
+        a.uxt(X0, X0, 32);
+        a.cbz(X0, fail);
+        a.b(ok_exit);
+        // symlink (10 file, 13 directory): `CreateSymbolicLinkW(link = x20, target = x19, flags)`; flag 2 lets a
+        // program without the privilege make links when the system's developer mode is on, 1 is a directory. A
+        // target written with `/` is turned into `\`, the form the system stores.
+        let (sw, sw_next, sw_done, sw_dir) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.bind(sym);
+        a.mov_ri(X9, 0);
+        a.bind(sw);
+        a.lsl_ri(X10, X9, 1);
+        a.add_rr(X10, X19, X10);
+        a.ldr(X11, X10, 0, 2);
+        a.cbz(X11, sw_done);
+        a.cmp_ri(X11, 47);
+        a.b_cond(Cond::Ne, sw_next);
+        a.mov_ri(X12, 92);
+        a.str(X12, X10, 0, 2);
+        a.bind(sw_next);
+        a.add_ri(X9, X9, 1);
+        a.b(sw);
+        a.bind(sw_done);
+        a.mov_rr(X0, X20);
+        a.mov_rr(X1, X19);
+        a.mov_ri(X2, 2);
+        a.cmp_ri(X22, 13);
+        a.b_cond(Cond::Ne, sw_dir);
+        a.mov_ri(X2, 3);
+        a.bind(sw_dir);
+        win_call(a, IMP_SYMLINK);
+        // A BOOLEAN: only the low byte means anything.
+        a.uxt(X0, X0, 8);
+        a.b(fin);
+        // readlink (11): open the link itself (`FILE_FLAG_OPEN_REPARSE_POINT`, and `BACKUP_SEMANTICS` for a
+        // directory link), `FSCTL_GET_REPARSE_POINT` into a block of 16 KiB, then the print name (the text the user
+        // wrote, else the substitute name) as UTF-8 into the caller's buffer; the aux record is { buffer, size }.
+        // Not a link: -22 (EINVAL). A text that does not fit: the size (the caller asks again with a bigger buffer).
+        let (rl_notlink, rl_have, rl_conv, rl_empty, rl_done) = (
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+            a.new_label(),
+        );
+        a.bind(rdl);
+        a.mov_rr(X0, X19);
+        a.mov_ri(X1, 0);
+        a.mov_ri(X2, 7);
+        a.mov_ri(X3, 0);
+        a.mov_ri(X4, 3); // OPEN_EXISTING
+        a.mov_ri(X5, 0x0220_0000);
+        a.mov_ri(X6, 0);
+        win_call(a, IMP_CREATE_FILE);
+        a.mov_rr(X24, X0);
+        a.mov_ri(X9, -1);
+        a.cmp_rr(X24, X9);
+        a.b_cond(Cond::Eq, fail);
+        a.mov_ri(X0, 16400);
+        a.bl(rt.alloc);
+        a.mov_rr(X20, X0);
+        a.mov_rr(X0, X24);
+        a.mov_ri(X1, 0x9_00A8); // FSCTL_GET_REPARSE_POINT
+        a.mov_ri(X2, 0);
+        a.mov_ri(X3, 0);
+        a.mov_rr(X4, X20);
+        a.mov_ri(X5, 16384);
+        a.mov_ri(X6, 16384);
+        a.add_rr(X6, X20, X6);
+        a.mov_ri(X7, 0);
+        win_call(a, IMP_IOCTL);
+        a.uxt(X23, X0, 32);
+        a.cbnz(X23, rl_have);
+        // The error first (the close would not change it, but read it before anything else).
+        win_call(a, IMP_GET_LAST_ERROR);
+        a.uxt(X23, X0, 32);
+        a.mov_rr(X0, X24);
+        win_call(a, IMP_CLOSE_HANDLE);
+        a.mov_ri(X9, 4390); // ERROR_NOT_A_REPARSE_POINT
+        a.cmp_rr(X23, X9);
+        a.b_cond(Cond::Eq, rl_notlink);
+        a.b(fail);
+        a.bind(rl_have);
+        a.mov_rr(X0, X24);
+        win_call(a, IMP_CLOSE_HANDLE);
+        a.ldr(X9, X20, 0, 4);
+        a.mov_ri(X10, 0xA000_000C);
+        a.cmp_rr(X9, X10);
+        a.b_cond(Cond::Ne, rl_notlink);
+        // x1: the name's byte length, x2: its offset in the path buffer; the print name, or the substitute name
+        // when there is no print name.
+        a.ldr(X1, X20, 14, 2);
+        a.ldr(X2, X20, 12, 2);
+        a.cbnz(X1, rl_conv);
+        a.ldr(X1, X20, 10, 2);
+        a.ldr(X2, X20, 8, 2);
+        a.bind(rl_conv);
+        a.cbz(X1, rl_empty);
+        a.lsr_ri(X3, X1, 1);
+        a.add_rr(X2, X2, X20);
+        a.add_ri(X2, X2, 20);
+        a.mov_ri(X0, 65001);
+        a.mov_ri(X1, 0);
+        a.ldr(X4, X21, 0, 8);
+        a.ldr(X5, X21, 8, 8);
+        a.mov_ri(X6, 0);
+        a.mov_ri(X7, 0);
+        win_call(a, IMP_WIDE_CHAR);
+        a.uxt(X23, X0, 32);
+        a.cbnz(X23, rl_done);
+        a.ldr(X23, X21, 8, 8); // did not fit: the caller's size, so it asks again with more room
+        a.b(rl_done);
+        a.bind(rl_empty);
+        a.mov_ri(X23, 0);
+        a.bind(rl_done);
+        a.b(freeing);
+        a.bind(rl_notlink);
+        a.mov_ri(X23, -22);
+        a.b(freeing);
         a.bind(stat);
         a.sub_ri(SP, SP, 48);
         a.mov_from_sp(X23);
@@ -2742,6 +3051,9 @@ fn emit_os(
         a.b_cond(Cond::Eq, nf);
         a.cmp_ri(X0, 5);
         a.b_cond(Cond::Eq, den);
+        a.cmp_ri(X0, 183); // ERROR_ALREADY_EXISTS
+        a.b_cond(Cond::Ne, done);
+        a.mov_ri(X23, -17);
         a.b(done);
         a.bind(nf);
         a.mov_ri(X23, -4);
@@ -2759,6 +3071,7 @@ fn emit_os(
         a.bind(no_free2);
         a.mov_rr(X0, X23);
         a.ldr(X23, SP, 0, 8);
+        a.ldr(X24, SP, 8, 8);
         a.add_ri(SP, SP, 16);
         finish(a);
         a.bind(bad_op);
@@ -2767,6 +3080,7 @@ fn emit_os(
         a.bind(unsupported);
         a.mov_ri(X0, -2);
         a.ldr(X23, SP, 0, 8);
+        a.ldr(X24, SP, 8, 8);
         a.add_ri(SP, SP, 16);
         finish(a);
     } else {
@@ -2782,6 +3096,7 @@ fn emit_os(
         a.mov_rr(X9, X0); // the operation
         a.mov_rr(X10, X2); // aux
         let (cwd, chd, pid, utsn) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (sym, rdl) = (a.new_label(), a.new_label());
         for (k, l) in [
             (0, acc),
             (1, unl),
@@ -2793,19 +3108,90 @@ fn emit_os(
             (7, chd),
             (8, pid),
             (9, utsn),
+            (10, sym),
+            (13, sym),
+            (11, rdl),
         ] {
             a.cmp_ri(X9, k);
             a.b_cond(Cond::Eq, l);
         }
         a.mov_ri(X0, -2);
         a.ret();
-        // The current directory, process id and host name: Linux only (-3 on macOS). `getcwd(buffer, size)` and
+        // The current directory, process id and host name (macOS has no `getcwd`: it asks for the path of ".")  `getcwd(buffer, size)` and
         // `uname(record)` take the path operand as their first argument; the kernel's length for `getcwd` counts
         // the zero, the result does not.
         a.bind(cwd);
         if mac {
-            a.mov_ri(X0, -3);
+            // macOS has no `getcwd` call: open "." and ask for its path (`fcntl(fd, F_GETPATH, buffer)` wants a
+            // buffer of 1024 bytes), then copy it to the caller's buffer if it fits with its zero (else -34, ERANGE, as
+            // on Linux, so the caller asks again with a bigger buffer).
+            let (lerr, lfail, lstr, lend, lcopy, lcend, lsmall) = (
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+                a.new_label(),
+            );
+            a.sub_ri(SP, SP, 1056);
+            a.mov_rr(X11, X1);
+            a.mov_rr(X12, X10);
+            a.mov_ri(X9, 46);
+            a.str(X9, SP, 1024, 1);
+            a.mov_ri(X9, 0);
+            a.str(X9, SP, 1025, 1);
+            a.add_ri(X0, SP, 1024);
+            a.mov_ri(X1, 0);
+            a.mov_ri(X2, 0);
+            sys(a, os, Sys::Open);
+            a.cmp_ri(X0, 0);
+            a.b_cond(Cond::Lt, lerr);
+            a.mov_rr(X13, X0);
+            a.mov_ri(X1, 50); // F_GETPATH
+            a.mov_from_sp(X2);
+            sys(a, os, Sys::Fcntl);
+            a.mov_rr(X14, X0);
+            a.mov_rr(X0, X13);
+            sys(a, os, Sys::Close);
+            a.cmp_ri(X14, 0);
+            a.b_cond(Cond::Lt, lfail);
+            a.mov_ri(X0, 0);
+            a.mov_from_sp(X2);
+            a.bind(lstr);
+            a.add_rr(X3, X2, X0);
+            a.ldr(X4, X3, 0, 1);
+            a.cbz(X4, lend);
+            a.add_ri(X0, X0, 1);
+            a.b(lstr);
+            a.bind(lend);
+            a.cmp_rr(X0, X12);
+            a.b_cond(Cond::Hs, lsmall);
+            a.mov_ri(X5, 0);
+            a.bind(lcopy);
+            a.cmp_rr(X5, X0);
+            a.b_cond(Cond::Hs, lcend);
+            a.add_rr(X3, X2, X5);
+            a.ldr(X4, X3, 0, 1);
+            a.add_rr(X6, X11, X5);
+            a.str(X4, X6, 0, 1);
+            a.add_ri(X5, X5, 1);
+            a.b(lcopy);
+            a.bind(lcend);
+            a.mov_ri(X4, 0);
+            a.add_rr(X6, X11, X0);
+            a.str(X4, X6, 0, 1);
+            a.add_ri(SP, SP, 1056);
             a.ret();
+            a.bind(lsmall);
+            a.add_ri(SP, SP, 1056);
+            a.mov_ri(X0, -34);
+            a.ret();
+            a.bind(lfail);
+            a.mov_rr(X0, X14);
+            a.bind(lerr);
+            a.add_ri(SP, SP, 1056);
+            a.b(res);
         } else {
             a.mov_rr(X0, X1);
             a.mov_rr(X1, X10);
@@ -2818,30 +3204,85 @@ fn emit_os(
             a.ret();
         }
         a.bind(chd);
-        if mac {
-            a.mov_ri(X0, -3);
-            a.ret();
-        } else {
-            a.mov_rr(X0, X1);
-            sys(a, os, Sys::Chdir);
-            a.b(res);
-        }
+        a.mov_rr(X0, X1);
+        sys(a, os, Sys::Chdir);
+        a.b(res);
         a.bind(pid);
-        if mac {
-            a.mov_ri(X0, -3);
-        } else {
-            sys(a, os, Sys::Getpid);
-        }
+        sys(a, os, Sys::Getpid);
         a.ret();
         a.bind(utsn);
         if mac {
-            a.mov_ri(X0, -3);
-            a.ret();
+            // `sysctl({ CTL_KERN, KERN_HOSTNAME }, 2, buffer, &size, 0, 0)` into a buffer of 256 bytes, then the first
+            // 63 bytes and a zero to offset 65 of the record, where Linux's `uname` puts the node name.
+            let (herr, hl, hend) = (a.new_label(), a.new_label(), a.new_label());
+            a.sub_ri(SP, SP, 288);
+            a.mov_rr(X11, X1);
+            a.mov_ri(X9, 1);
+            a.str(X9, SP, 0, 4);
+            a.mov_ri(X9, 10);
+            a.str(X9, SP, 4, 4);
+            a.mov_ri(X9, 256);
+            a.str(X9, SP, 8, 8);
+            a.mov_from_sp(X0);
+            a.mov_ri(X1, 2);
+            a.add_ri(X2, SP, 16);
+            a.add_ri(X3, SP, 8);
+            a.mov_ri(X4, 0);
+            a.mov_ri(X5, 0);
+            sys(a, os, Sys::Sysctl);
+            a.cmp_ri(X0, 0);
+            a.b_cond(Cond::Lt, herr);
+            a.mov_ri(X5, 0);
+            a.add_ri(X8, SP, 16);
+            a.bind(hl);
+            a.cmp_ri(X5, 63);
+            a.b_cond(Cond::Hs, hend);
+            a.add_rr(X6, X8, X5);
+            a.ldr(X4, X6, 0, 1);
+            a.cbz(X4, hend);
+            a.add_rr(X7, X11, X5);
+            a.str(X4, X7, 65, 1);
+            a.add_ri(X5, X5, 1);
+            a.b(hl);
+            a.bind(hend);
+            a.mov_ri(X4, 0);
+            a.add_rr(X7, X11, X5);
+            a.str(X4, X7, 65, 1);
+            a.mov_ri(X0, 0);
+            a.bind(herr);
+            a.add_ri(SP, SP, 288);
+            a.b(res);
         } else {
             a.mov_rr(X0, X1);
             sys(a, os, Sys::Uname);
             a.b(res);
         }
+        // symlink(target = path, link = aux), readlink(path, aux = { buffer, size }): the length.
+        a.bind(sym);
+        if mac {
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X10);
+        } else {
+            a.mov_rr(X0, X1);
+            a.mov_ri(X1, -100);
+            a.mov_rr(X2, X10);
+        }
+        sys(a, os, Sys::Symlinkat);
+        a.b(res);
+        a.bind(rdl);
+        if mac {
+            a.mov_rr(X0, X1);
+            a.ldr(X1, X10, 0, 8);
+            a.ldr(X2, X10, 8, 8);
+        } else {
+            a.mov_rr(X9, X1);
+            a.mov_ri(X0, -100);
+            a.mov_rr(X1, X9);
+            a.ldr(X2, X10, 0, 8);
+            a.ldr(X3, X10, 8, 8);
+        }
+        sys(a, os, Sys::Readlinkat);
+        a.b(res);
         // Linux: every call starts with `dirfd = AT_FDCWD` and the path in `x1`. macOS: the plain calls, the path
         // moved to `x0` (the system call overwrites `x1`, so the operation's other argument is set after).
         a.bind(acc);
@@ -3265,6 +3706,126 @@ fn emit_os(
         for i in [19, 20, 21] {
             a.bind(rt.os[i]);
             a.mov_ri(X0, -3);
+            a.ret();
+        }
+    }
+    if io {
+        // io(op, fd, arg): the calls of `OsKind::Io`. 0 to 2 are `lseek` (the op is the `whence`; `SetFilePointerEx` on
+        // Windows), 3 asks whether `fd` is a terminal (`ioctl`; `GetConsoleMode`), 4 `fsync` (`FlushFileBuffers`), 5
+        // `ftruncate` (`SetFileInformationByHandle`, end-of-file class); anything else -2. 0 or more, or the
+        // negative errno (-3 on Windows).
+        let (io_seek, io_tty, io_sync, io_cut) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        start(a, rt.os[24]);
+        if win {
+            let (raw, have, fail, out) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.sub_ri(SP, SP, 16);
+            a.mov_rr(X19, X0);
+            a.mov_rr(X20, X2);
+            a.mov_rr(X0, X1);
+            a.cmp_ri(X0, 3);
+            a.b_cond(Cond::Ge, raw);
+            a.mov_ri(X9, -10);
+            a.sub_rr(X0, X9, X0);
+            win_call(a, IMP_GET_STD_HANDLE);
+            a.bind(raw);
+            a.bind(have);
+            a.mov_rr(X21, X0);
+            a.cmp_ri(X19, 3);
+            a.b_cond(Cond::Lo, io_seek);
+            a.b_cond(Cond::Eq, io_tty);
+            a.cmp_ri(X19, 4);
+            a.b_cond(Cond::Eq, io_sync);
+            a.cmp_ri(X19, 5);
+            a.b_cond(Cond::Eq, io_cut);
+            a.mov_ri(X0, -2);
+            a.b(out);
+            a.bind(io_seek);
+            a.mov_rr(X0, X21);
+            a.mov_rr(X1, X20);
+            a.mov_from_sp(X2);
+            a.mov_rr(X3, X19);
+            win_call(a, IMP_SET_FILE_POINTER);
+            a.uxt(X0, X0, 32); // a BOOL
+            a.cbz(X0, fail);
+            a.ldr(X0, SP, 0, 8);
+            a.b(out);
+            a.bind(io_tty);
+            let no = a.new_label();
+            a.mov_rr(X0, X21);
+            a.mov_from_sp(X1);
+            win_call(a, IMP_GET_CONSOLE_MODE);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, no);
+            a.mov_ri(X0, 1);
+            a.b(out);
+            a.bind(no);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(io_sync);
+            a.mov_rr(X0, X21);
+            win_call(a, IMP_FLUSH_FILE_BUFFERS);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, fail);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(io_cut);
+            a.str(X20, SP, 0, 8);
+            a.mov_rr(X0, X21);
+            a.mov_ri(X1, 6); // FileEndOfFileInfo
+            a.mov_from_sp(X2);
+            a.mov_ri(X3, 8);
+            win_call(a, IMP_SET_FILE_INFO);
+            a.uxt(X0, X0, 32);
+            a.cbz(X0, fail);
+            a.mov_ri(X0, 0);
+            a.b(out);
+            a.bind(fail);
+            a.mov_ri(X0, -3);
+            a.bind(out);
+            a.add_ri(SP, SP, 16);
+            leave(a);
+            a.ret();
+        } else {
+            a.cmp_ri(X0, 3);
+            a.b_cond(Cond::Lo, io_seek);
+            a.b_cond(Cond::Eq, io_tty);
+            a.cmp_ri(X0, 4);
+            a.b_cond(Cond::Eq, io_sync);
+            a.cmp_ri(X0, 5);
+            a.b_cond(Cond::Eq, io_cut);
+            a.mov_ri(X0, -2);
+            a.ret();
+            a.bind(io_seek);
+            a.mov_rr(X9, X0);
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X2);
+            a.mov_rr(X2, X9);
+            sys(a, os, Sys::Lseek);
+            a.ret();
+            a.bind(io_tty);
+            a.sub_ri(SP, SP, 80);
+            a.mov_rr(X0, X1);
+            a.mov_ri(X1, if mac { 0x4048_7413 } else { 0x5401 }); // TIOCGETA, TCGETS
+            a.mov_from_sp(X2);
+            sys(a, os, Sys::Ioctl);
+            a.add_ri(SP, SP, 80);
+            let no = a.new_label();
+            a.cbnz(X0, no);
+            a.mov_ri(X0, 1);
+            a.ret();
+            a.bind(no);
+            a.mov_ri(X0, 0);
+            a.ret();
+            a.bind(io_sync);
+            a.mov_rr(X0, X1);
+            sys(a, os, Sys::Fsync);
+            a.ret();
+            a.bind(io_cut);
+            a.mov_rr(X0, X1);
+            a.mov_rr(X1, X2);
+            sys(a, os, Sys::Ftruncate);
             a.ret();
         }
     }

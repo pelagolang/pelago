@@ -204,7 +204,7 @@ impl<'a> Lowerer<'a> {
 
     fn bind_alias(&mut self, name: &Ident, ptr: Value, ty: Ty) {
         if let Some(def) = self.binding_def(name) {
-            self.f.locals.insert(
+            self.bind_local(
                 def,
                 Local::Slot {
                     ptr,
@@ -685,7 +685,7 @@ impl<'a> Lowerer<'a> {
         self.start(body);
         let ps = self.f.func.block_params(body).to_vec();
         for ((d, t), pv) in defs.iter().zip(tys.iter()).zip(ps) {
-            self.f.locals.insert(
+            self.bind_local(
                 *d,
                 Local::Slot {
                     ptr: pv,
@@ -727,7 +727,7 @@ impl<'a> Lowerer<'a> {
                             self.copy_mem(own_slot, part, f.ty);
                             let flag = self.own(own_slot, f.ty, true);
                             if let Some(def) = self.binding_def(name) {
-                                self.f.locals.insert(
+                                self.bind_local(
                                     def,
                                     Local::Slot {
                                         ptr: own_slot,

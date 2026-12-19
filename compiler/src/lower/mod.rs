@@ -184,6 +184,8 @@ pub(crate) struct Lowerer<'a> {
     /// The number each source file has in `Module::files` (locations name files by it), and each file's lines.
     pub file_nums: HashMap<ModuleId, u32>,
     pub line_idx: HashMap<ModuleId, crate::span::LineIndex>,
+    /// Keep the source variables of each function (`Func::vars`).
+    pub debug: bool,
 }
 
 pub fn lower(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
@@ -197,6 +199,21 @@ pub fn lower_with(
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+) -> Lowered {
+    lower_inner(program, res, typed, language_heap, false)
+}
+
+/// Like `lower`, and every function lists its source variables (`Func::vars`) for a debugger.
+pub fn lower_debug(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
+    lower_inner(program, res, typed, false, true)
+}
+
+fn lower_inner(
+    program: &Program,
+    res: &Resolved,
+    typed: &Typed,
+    language_heap: bool,
+    debug: bool,
 ) -> Lowered {
     let types = typed.types.clone();
     let void = types.void;
@@ -235,6 +252,7 @@ pub fn lower_with(
         meta_limits: Vec::new(),
         file_nums: HashMap::new(),
         line_idx: HashMap::new(),
+        debug,
     };
     lw.index();
     // Roots: every function of the program that needs no type arguments.
@@ -880,7 +898,7 @@ impl<'a> Lowerer<'a> {
                         let slot = self.slot_for(ty);
                         self.store_scalar_ty(slot, v);
                         let flag = self.own(slot, ty, true);
-                        self.f.locals.insert(
+                        self.bind_local(
                             def,
                             Local::Slot {
                                 ptr: slot,
@@ -889,7 +907,7 @@ impl<'a> Lowerer<'a> {
                             },
                         );
                     } else {
-                        self.f.locals.insert(def, Local::Val(v));
+                        self.bind_local(def, Local::Val(v));
                     }
                 }
                 Pass::Ptr => {
@@ -905,7 +923,7 @@ impl<'a> Lowerer<'a> {
                     if !matches!(mode, Some(Mode::Inout | Mode::Sink)) {
                         self.f.func.let_ptrs.push(p);
                     }
-                    self.f.locals.insert(def, Local::Slot { ptr: p, ty, flag });
+                    self.bind_local(def, Local::Slot { ptr: p, ty, flag });
                 }
             }
         }
@@ -924,7 +942,7 @@ impl<'a> Lowerer<'a> {
                 };
                 self.fill_defaults(ptr, st);
                 if let Some(sd) = sd {
-                    self.f.locals.insert(
+                    self.bind_local(
                         sd,
                         Local::Slot {
                             ptr,

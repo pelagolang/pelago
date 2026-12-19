@@ -198,6 +198,8 @@ pub struct Asm {
     pub pad_jumps: bool,
     /// The position of the latest label bound.
     last_bound: usize,
+    /// Labels that name code outside this assembler, at an absolute address (see [`Asm::chunk_after`]).
+    externs: std::collections::HashMap<u32, u64>,
 }
 
 fn fits_i8(v: i64) -> bool {
@@ -215,6 +217,30 @@ impl Asm {
 
     pub fn here(&self) -> usize {
         self.code.len()
+    }
+
+    /// An assembler for more code that sits after `base` in memory and calls into it: it starts with the
+    /// same labels, and every label `base` bound names its absolute address (`text` is where `base`'s
+    /// code starts). A label `base` left unbound stays unbound, to be bound here. Used to compile one
+    /// function at a time against a runtime emitted once.
+    pub fn chunk_after(base: &Asm, text: u64) -> Asm {
+        let mut a = Asm::new();
+        a.pad_jumps = base.pad_jumps;
+        a.labels = vec![None; base.labels.len()];
+        for (i, l) in base.labels.iter().enumerate() {
+            if let Some(off) = l {
+                a.externs.insert(i as u32, text + *off as u64);
+            }
+        }
+        for (l, addr) in &base.externs {
+            a.externs.insert(*l, *addr);
+        }
+        a
+    }
+
+    /// Makes `l` name the code at an absolute address, for a label this assembler never binds.
+    pub fn bind_extern(&mut self, l: Label, addr: u64) {
+        self.externs.insert(l.0, addr);
     }
 
     pub fn new_label(&mut self) -> Label {
@@ -521,6 +547,16 @@ impl Asm {
         self.op(None, true, &[0x8D], dst.0, Rm::RipSect(s, off), false, 0);
     }
 
+    /// `add dword [rip + section + offset], v`.
+    pub fn add_sect_imm(&mut self, s: Sect, off: u32, v: i8) {
+        self.alu_ixm(Alu::Add, Rm::RipSect(s, off), i32::from(v), 4, &[]);
+    }
+
+    /// `mov dst, [rip + section + offset]` (64 bits).
+    pub fn load_sect(&mut self, dst: Reg, s: Sect, off: u32) {
+        self.op(None, true, &[0x8B], dst.0, Rm::RipSect(s, off), false, 0);
+    }
+
     pub fn push(&mut self, r: Reg) {
         if r.0 >= 8 {
             self.byte(0x41);
@@ -719,6 +755,11 @@ impl Asm {
     /// `call [rip + section + offset]`: through a pointer stored in memory (a Windows import).
     pub fn call_mem_sect(&mut self, s: Sect, off: u32) {
         self.op(None, false, &[0xFF], 2, Rm::RipSect(s, off), false, 0);
+    }
+
+    /// `jmp [rip + section + offset]`.
+    pub fn jmp_mem_sect(&mut self, s: Sect, off: u32) {
+        self.op(None, false, &[0xFF], 4, Rm::RipSect(s, off), false, 0);
     }
 
     pub fn jmp_reg(&mut self, r: Reg) {
@@ -948,11 +989,14 @@ impl Asm {
         for f in &self.fixups {
             let end = text as i64 + f.at as i64 + 4 + f.extra as i64;
             let target = match f.kind {
-                FixKind::Label(l) => {
-                    let off = self.labels[l.0 as usize]
-                        .ok_or_else(|| format!("label {} was never bound", l.0))?;
-                    text as i64 + off as i64
-                }
+                FixKind::Label(l) => match self.labels[l.0 as usize] {
+                    Some(off) => text as i64 + off as i64,
+                    None => *self
+                        .externs
+                        .get(&l.0)
+                        .ok_or_else(|| format!("label {} was never bound", l.0))?
+                        as i64,
+                },
                 FixKind::Sect(s, off) => {
                     let base = match s {
                         Sect::Text => text,
@@ -1008,5 +1052,56 @@ mod pad_tests {
         a.nops(6);
         a.align(16, 8);
         assert_eq!(a.here(), 16);
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn a_chunk_reaches_the_code_before_it_by_absolute_address() {
+        let mut base = Asm::new();
+        let f = base.new_label();
+        base.bind(f);
+        base.ret();
+        base.nops(15);
+        // A label of the base that the chunk calls: 0x1000 is where the base's code starts.
+        let mut chunk = Asm::chunk_after(&base, 0x1000);
+        chunk.call(f);
+        let at = |text| SectAddrs {
+            text,
+            ..SectAddrs::default()
+        };
+        let bytes = chunk.finish(at(0x2000)).unwrap();
+        // call rel32 from the end of the instruction (0x2005) to 0x1000.
+        assert_eq!(bytes[0], 0xE8);
+        assert_eq!(
+            i32::from_le_bytes(bytes[1..5].try_into().unwrap()),
+            0x1000 - 0x2005
+        );
+        // The chunk can bind labels the base left alone.
+        let g = chunk.new_label();
+        chunk.bind(g);
+        chunk.call(g);
+        assert!(chunk.finish(at(0x2000)).is_ok());
+    }
+
+    #[test]
+    fn a_call_through_the_table_is_ff_15() {
+        let mut a = Asm::new();
+        a.call_mem_sect(Sect::Data, 8);
+        let bytes = a
+            .finish(SectAddrs {
+                text: 0x1000,
+                data: 0x3000,
+                ..SectAddrs::default()
+            })
+            .unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0x15]);
+        assert_eq!(
+            i32::from_le_bytes(bytes[2..6].try_into().unwrap()),
+            0x3008 - 0x1006
+        );
     }
 }

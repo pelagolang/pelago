@@ -1213,3 +1213,38 @@ fn refactors_extract_and_inline_and_the_lens_commands() {
         "{cmds:?}"
     );
 }
+
+#[test]
+fn a_test_block_gets_a_run_lens_with_the_filter_label() {
+    let mut s = Server::new();
+    let src =
+        "fn add(a: int, b: int) -> int = a + b\ntest \"adds\" {\n    assert(add(1, 2) == 3)\n}\n";
+    let uri = "file:///work/maths.pel";
+    open(&mut s, uri, src);
+    let lens = result(s.handle(&request(
+        1,
+        "textDocument/codeLens",
+        obj(vec![("textDocument", doc(uri))]),
+    )));
+    let run = lens
+        .arr()
+        .unwrap()
+        .iter()
+        .find(|l| {
+            l.get("command")
+                .and_then(|c| c.get("command"))
+                .and_then(Json::str)
+                == Some("pelago.runTest")
+        })
+        .expect("a run lens");
+    let args = run
+        .get("command")
+        .unwrap()
+        .get("arguments")
+        .and_then(Json::arr)
+        .unwrap();
+    assert_eq!(args[1].str(), Some("maths: adds"));
+    // On the `test` word of line 1.
+    let start = run.get("range").unwrap().get("start").unwrap();
+    assert_eq!(start.get("line").and_then(Json::int), Some(1));
+}

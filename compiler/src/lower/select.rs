@@ -185,7 +185,7 @@ impl<'a> Lowerer<'a> {
                         if let Some(def) =
                             self.res.decls.get(&(self.f.file, name.span.start)).copied()
                         {
-                            self.f.locals.insert(
+                            self.bind_local(
                                 def,
                                 Local::Slot {
                                     ptr: slot,

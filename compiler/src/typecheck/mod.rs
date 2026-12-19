@@ -20,6 +20,7 @@ mod call;
 mod exhaust;
 mod expr;
 mod iface;
+mod inherit;
 mod once;
 mod pat;
 mod stmt;
@@ -347,6 +348,8 @@ pub(crate) struct Checker<'p> {
     fn_sigs: HashMap<DefId, FnSig>,
     sig_busy: Vec<DefId>,
     adt_generics: HashMap<DefId, Vec<DefId>>,
+    /// The declaration of each `obj`, for the rules of inheritance.
+    obj_items: HashMap<DefId, &'p Item>,
     field_tys: HashMap<DefId, Ty>,
     variant_fields: HashMap<DefId, Vec<(Option<String>, Ty)>>,
     alias_tys: HashMap<DefId, (Vec<DefId>, Ty)>,
@@ -459,6 +462,7 @@ impl<'p> Checker<'p> {
             fn_sigs: HashMap::new(),
             sig_busy: Vec::new(),
             adt_generics: HashMap::new(),
+            obj_items: HashMap::new(),
             field_tys: HashMap::new(),
             variant_fields: HashMap::new(),
             alias_tys: HashMap::new(),
@@ -598,6 +602,7 @@ impl<'p> Checker<'p> {
             adts.insert(d, info);
         }
         self.check_finite_sizes(&adts);
+        self.check_inheritance(&adts);
         let impls: Vec<ImplEntry> = (0..self.impls.len())
             .map(|i| {
                 let im = &self.impls[i];
@@ -954,6 +959,9 @@ impl<'p> Checker<'p> {
             ItemKind::Struct(d) | ItemKind::Obj(d) | ItemKind::Interface(d) => {
                 self.register_generics(file, &d.generics, &d.where_);
                 let Some(def) = def else { return };
+                if matches!(item.kind, ItemKind::Obj(_)) {
+                    self.obj_items.insert(def, item);
+                }
                 self.register_derives(file, def, &item.attrs);
                 if item.mods.is_linear {
                     self.linear.insert(def);

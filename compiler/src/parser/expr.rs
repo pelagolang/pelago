@@ -751,6 +751,15 @@ impl Parser<'_> {
                     span: t.span,
                 }
             }
+            // `super` is `self` seen as the base `obj`: `super.speak()` runs the base's method. The type checker and
+            // the lowering tell the two apart by the source text.
+            TokenKind::Keyword(Keyword::Super) => {
+                self.bump();
+                Expr {
+                    kind: ExprKind::SelfValue,
+                    span: t.span,
+                }
+            }
             TokenKind::Keyword(Keyword::SelfType) => {
                 self.bump();
                 Expr {

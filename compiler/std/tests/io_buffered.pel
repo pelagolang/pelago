@@ -1,0 +1,59 @@
+/// `buf_writer`, `buf_reader` and the line functions, over files with small buffers so every boundary is crossed.
+import std.fs
+import std.io
+
+fn writing(path: str) -> void ! io_error {
+    var w = io.bufWriterWith(fs.create(path)?, 16)
+    for i of 0..6 { io.writeText(w!, "line #i of the file\n")? }
+    io.writeText(w!, "crlf line\r\n")?
+    io.writeText(w!, "no ending")?
+    w.flush!()?
+}
+
+fn reading(path: str) -> void ! io_error {
+    var r = io.bufReaderWith(fs.open(path)?, 16)
+    print(r.peek!()?)
+    var line = ""
+    var n = 0
+    while r.readLineInto!(line!)? {
+        n += 1
+        if n <= 2 || n >= 7 { print("#n: #line") }
+    }
+    print(n)
+    print(r.readLine!()?)
+}
+
+fn bytes(path: str) -> void ! io_error {
+    var r = io.buf_reader(fs.open(path)?)
+    const first = r.readUntil!(32 to byte)?
+    print(first)
+    var buf: [byte] = [0; 3].toList()
+    io.readExact(r!, buf[..]!)?
+    print(buf)
+    const lines = r.readLines!()?
+    print(lines.len())
+}
+
+fn dropped(path: str) -> void ! io_error {
+    var w = io.buf_writer(fs.create(path)?)
+    io.writeText(w!, "kept")?
+    io.writeText(w!, " and more")?
+}
+
+fn badText(path: str) -> void ! io_error {
+    var w = fs.create(path)?
+    io.writeAll(w!, [255, 10])?
+}
+
+fn main() -> void ! io_error {
+    const path = "pelago_io_buffered_test.txt"
+    writing(path)?
+    reading(path)?
+    bytes(path)?
+    dropped(path)?
+    print(fs.readText(path)?)
+    badText(path)?
+    var r = io.buf_reader(fs.open(path)?)
+    print(r.readLine!() is err(_))
+    fs.removeFile(path)?
+}

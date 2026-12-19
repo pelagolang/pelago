@@ -15,7 +15,10 @@ mod tests;
 mod verify;
 
 pub(crate) use interp::fold;
-pub use interp::{run, run_capture, run_full, run_os, Capture, OsEnv, Outcome, Val};
+pub use interp::{
+    run, run_capture, run_debug, run_full, run_os, Capture, DebugHook, DebugValue, OsEnv, Outcome,
+    StopInfo, Val,
+};
 pub use print::{print_func, print_module};
 pub use verify::{verify_func, verify_module};
 
@@ -400,10 +403,17 @@ pub enum OsKind {
     /// `()`: the address of the runtime's state words (the allocator's region and lock, the stack's base), or 0 where
     /// the target keeps none that the library may read. Only `core` reads it, to trim memory.
     State,
+    /// `(op, fd, arg)`: one call on an open descriptor. `op` 0, 1 and 2 seek to `arg` bytes from the start, the
+    /// current position and the end, and give the new position; 3 asks whether the descriptor is a terminal
+    /// (1 or 0); 4 flushes the file's data to the device (`fsync`); 5 sets the file's length to `arg` (the
+    /// position is not moved). 0 or more, or a negative `OS_*` error (`OS_FAIL` where the target has no such
+    /// call yet, and for any other failure; the operations on a terminal or a pipe that cannot seek give
+    /// the system's error number, negated).
+    Io,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 24] = [
+    pub const ALL: [OsKind; 25] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -428,6 +438,7 @@ impl OsKind {
         OsKind::FutexWake,
         OsKind::Discard,
         OsKind::State,
+        OsKind::Io,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -445,6 +456,7 @@ impl OsKind {
                 | OsKind::Dents
                 | OsKind::Random
                 | OsKind::Sleep
+                | OsKind::Io
         )
     }
 
@@ -474,6 +486,7 @@ impl OsKind {
             OsKind::FutexWake => "os_futex_wake",
             OsKind::Discard => "os_discard",
             OsKind::State => "os_state",
+            OsKind::Io => "os_io",
         }
     }
 
@@ -500,7 +513,8 @@ impl OsKind {
             | OsKind::Dents
             | OsKind::AtomicCas
             | OsKind::ThreadStart
-            | OsKind::FutexWait => 3,
+            | OsKind::FutexWait
+            | OsKind::Io => 3,
         }
     }
 }
@@ -639,6 +653,49 @@ pub struct Func {
     /// The loads (instruction numbers) whose address comes from a `let` pointer parameter through `ptradd` and
     /// other such loads: frozen for the whole call. Set by `opt::frozen`; an inlined copy never has the mark.
     pub frozen: std::collections::HashSet<usize>,
+    /// The source variables of the function, for a debugger. Set by lowering; the optimiser does not
+    /// keep them in step, so a debug run is not optimised.
+    pub vars: Vec<DebugVar>,
+}
+
+/// How a debugger shows a variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugKind {
+    /// An integer of this many bytes.
+    Int {
+        bytes: u8,
+        signed: bool,
+    },
+    Float {
+        bytes: u8,
+    },
+    Bool,
+    Char,
+    /// `string` or `str`: an address and a length.
+    Text,
+    /// Anything else: only its type is shown.
+    Other,
+}
+
+/// Where a source variable lives while its function runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugLoc {
+    /// In this SSA value.
+    Val(Value),
+    /// In memory at the address this value holds.
+    Mem(Value),
+}
+
+/// A named variable of a function (a parameter, `const`, `var` or pattern name).
+#[derive(Clone, Debug)]
+pub struct DebugVar {
+    pub name: String,
+    /// The type as the source writes it.
+    pub ty: String,
+    pub kind: DebugKind,
+    pub loc: DebugLoc,
+    /// The source line (a location, see `Span::at`) of the declaration; the variable is in scope from there.
+    pub from: Span,
 }
 
 /// A function the system's loader provides from a library outside the program (`ext "C" fn`).
@@ -728,6 +785,7 @@ impl Func {
             leaf: None,
             let_ptrs: Vec::new(),
             frozen: std::collections::HashSet::new(),
+            vars: Vec::new(),
         };
         let entry = f.new_block(params);
         debug_assert_eq!(entry, BlockId(0));

@@ -1,0 +1,26 @@
+fn main() {
+    /// `**` on wide integers; the result must fit the type.
+    const a: int128 = 3
+    const b: int128 = 70
+    print(a ** b)
+    const c: uint256 = 2
+    const d: uint256 = 200
+    print(c ** d)
+    const e: int128 = -2
+    const f: int128 = 101
+    print(e ** f)
+    const g: int128 = 7
+    const z: int128 = 0
+    print(g ** z)
+    const one: int128 = 1
+    const huge: int128 = 170141183460469231731687303715884105727
+    print(one ** huge)
+
+    /// A `step` on a wide range kept in a variable.
+    const r: range<int128> = 0..10 step 3
+    for i of r { print(i) }
+    const dn: range<int128> = 9..0 step -4
+    for i of dn { print(i) }
+    const u: range<uint256> = 1..=9 step 4
+    for i of u { print(i) }
+}

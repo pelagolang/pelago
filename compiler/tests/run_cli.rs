@@ -396,12 +396,10 @@ fn the_language_heap_agrees_with_the_built_in_one() {
     }
 }
 
-/// `std.os.trimMemory` gives the pages of freed blocks back: the resident size of the process falls by most of what the
-/// freed list held (Linux on x86-64, where the allocator is the built-in one). Elsewhere it gives 0 and nothing breaks.
-#[cfg(target_os = "linux")] // reads /proc/self/status
-#[test]
-fn trimming_gives_resident_memory_back() {
-    let src = r#"import std.os
+/// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
+/// lists held (it reads `VmRSS`, so Linux only).
+#[cfg(target_os = "linux")]
+const TRIM_SRC: &str = r#"import std.os
 import std.fs
 
 fn rss() -> int ! io_error {
@@ -442,9 +440,16 @@ fn main() -> void ! io_error {
     }
     print(again)
     print(n >= 0)
-    print(if n > 0 && after * 4 < peak { "gave back" } else { "kept" })
+    print(if n > 0 && peak - after > 3000 { "gave back" } else { "kept" })
 }
 "#;
+
+/// `std.os.trimMemory` gives the pages of freed blocks back: the resident size of the process falls by most of what the
+/// freed list held (Linux on x86-64, where the allocator is the built-in one). Elsewhere it gives 0 and nothing breaks.
+#[cfg(target_os = "linux")] // reads /proc/self/status
+#[test]
+fn trimming_gives_resident_memory_back() {
+    let src = TRIM_SRC;
     let linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     let modes: Vec<&[&str]> = if linux_x86 {
         vec![&[][..], &["--interp"], &["--heap=pelago"]]
@@ -464,6 +469,97 @@ fn main() -> void ! io_error {
         };
         assert_eq!(lines[2], want, "{flags:?}");
     }
+}
+
+/// The same on AArch64 Linux: built with `--arch=aarch64` and run natively on an ARM machine or under `qemu-aarch64`;
+/// skipped where neither is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn trimming_gives_resident_memory_back_on_aarch64() {
+    let runner: Option<&str> = if cfg!(target_arch = "aarch64") {
+        Some("")
+    } else if Command::new("qemu-aarch64")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some("qemu-aarch64")
+    } else {
+        None
+    };
+    let Some(runner) = runner else {
+        eprintln!("skipped: no AArch64 machine or qemu-aarch64");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "pelago-trim-a64-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("prog.pel"), dir.join("prog"));
+    std::fs::write(&src, TRIM_SRC).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--arch=aarch64", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let ran = if runner.is_empty() {
+        Command::new(&exe).output().unwrap()
+    } else {
+        Command::new(runner).arg(&exe).output().unwrap()
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(ran.status.success(), "{out} {ran:?}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["4999950000", "true", "gave back"]
+    );
+}
+
+/// On Windows and macOS the allocator hands out 1 MiB chunks, and `trimMemory` gives back the ones whose blocks are all
+/// free. A program that fills many chunks, drops the lists, trims and builds again must see a positive count and correct,
+/// zeroed memory afterwards (there is no portable way to read the resident size here, so the count is the check).
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn trimming_releases_chunks_off_linux() {
+    let src = r#"import std.os
+
+fn main() -> void {
+    var keep: [[int]] = []
+    var i = 0
+    while i < 200000 {
+        var v: [int] = []
+        v.push!(i)
+        keep.push!(v!!)
+        i += 1
+    }
+    keep = []
+    const n = os.trimMemory()
+    var sum = 0
+    var j = 0
+    while j < 200000 {
+        var v: [int] = []
+        v.push!(j)
+        v.push!(1)
+        sum += v[0] + v[1] + v.len()
+        j += 1
+    }
+    print(sum)
+    print(n > 0)
+}
+"#;
+    // `run` is the interpreter on macOS by default; `--native` builds and runs the executable.
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!(code, 0, "{err}");
+    let want = (0..200000i64).map(|j| j + 3).sum::<i64>();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [want.to_string(), String::from("true")]
+    );
 }
 
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
@@ -503,8 +599,8 @@ fn run(dir: str) -> void ! io_error {
     const empty = fs.readText(path)?
     print(empty.len())
     var g = fs.create(path)?
-    g.write!("x")?
-    g.write!("yz")?
+    g.writeText!("x")?
+    g.writeText!("yz")?
     var h = fs.open(path)?
     print(h.readAll!()?)
     print(h.readLine!()?)

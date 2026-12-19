@@ -384,7 +384,13 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        let slot = if info.has_self && any_slot.is_none() {
+        // `super.m()` runs the base's method itself, not the version of the actual type.
+        let via_super = matches!(
+            sources.first(),
+            Some(ArgSource::Expr(r))
+                if matches!(r.kind, ExprKind::SelfValue) && self.src_text(r.span) == "super"
+        );
+        let slot = if info.has_self && any_slot.is_none() && !via_super {
             self.virtual_slot(def)
         } else {
             None

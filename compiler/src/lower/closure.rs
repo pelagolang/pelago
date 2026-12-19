@@ -346,11 +346,11 @@ impl<'a> Lowerer<'a> {
             match cap.kind {
                 CapKind::Val(s) => {
                     let v = self.load_at(at, 0, s);
-                    self.f.locals.insert(cap.def, Local::Val(v));
+                    self.bind_local(cap.def, Local::Val(v));
                 }
                 CapKind::Ref => {
                     let p = self.load_at(at, 0, IrTy::Ptr);
-                    self.f.locals.insert(
+                    self.bind_local(
                         cap.def,
                         Local::Slot {
                             ptr: p,
@@ -361,7 +361,7 @@ impl<'a> Lowerer<'a> {
                 }
                 CapKind::Sink => {
                     let flag = self.own(at, cap.ty, true);
-                    self.f.locals.insert(
+                    self.bind_local(
                         cap.def,
                         Local::Slot {
                             ptr: at,
@@ -408,7 +408,7 @@ impl<'a> Lowerer<'a> {
                             let slot = self.slot_for(ty);
                             self.store_scalar_ty(slot, v);
                             let flag = self.own(slot, ty, true);
-                            self.f.locals.insert(
+                            self.bind_local(
                                 def,
                                 Local::Slot {
                                     ptr: slot,
@@ -417,7 +417,7 @@ impl<'a> Lowerer<'a> {
                                 },
                             );
                         } else {
-                            self.f.locals.insert(def, Local::Val(v));
+                            self.bind_local(def, Local::Val(v));
                         }
                     }
                 }
@@ -430,7 +430,7 @@ impl<'a> Lowerer<'a> {
                         } else {
                             None
                         };
-                        self.f.locals.insert(def, Local::Slot { ptr: p, ty, flag });
+                        self.bind_local(def, Local::Slot { ptr: p, ty, flag });
                     } else if let Some(Some(pat)) = param_pats.get(i).copied() {
                         let fail = self.stop_block("pattern did not match");
                         self.pat_test(pat, p, ty, fail);
@@ -656,7 +656,7 @@ impl<'a> Lowerer<'a> {
                     let slot = self.slot_for(ty);
                     self.clone_into(ptr, slot, ty);
                     let flag = self.own(slot, ty, true);
-                    self.f.locals.insert(
+                    self.bind_local(
                         def,
                         Local::Slot {
                             ptr: slot,

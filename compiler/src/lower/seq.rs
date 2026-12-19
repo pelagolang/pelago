@@ -1064,6 +1064,20 @@ impl<'a> Lowerer<'a> {
         let inclusive = self.load_at(h, fs[2].off, IrTy::Bool);
         let cur = self.mem_slot(m);
         self.copy_bytes(cur, start, self.mem_bytes(m));
+        // The step is kept as an `i64`; a wide range widens it again.
+        let step = match m {
+            super::memnum::MemNum::Wide(n, signed) => {
+                let sv = self.load_at(h, fs[5].off, IrTy::I64);
+                let zero = self.i64c(0);
+                if let Some(z) =
+                    self.emit(Op::Cmp(CmpOp::Eq, sv, zero), Some(IrTy::Bool), iter.span)
+                {
+                    self.stop_if(z, "range step is zero");
+                }
+                Some(self.wide_from_i64(sv, n, signed))
+            }
+            _ => None,
+        };
         let r = self.for_range_mem_vals(
             label,
             var,
@@ -1072,7 +1086,7 @@ impl<'a> Lowerer<'a> {
             cur,
             end,
             super::expr::Incl::Dynamic(inclusive),
-            None,
+            step,
             body,
             iter.span,
         );

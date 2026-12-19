@@ -175,6 +175,53 @@ pub struct OsEnv {
     pub live_stdin: bool,
 }
 
+/// A local variable as a debugger shows it.
+#[derive(Clone, Debug)]
+pub struct DebugValue {
+    pub name: String,
+    pub ty: String,
+    pub value: String,
+}
+
+/// What a debugger is told when a run stops at a line.
+#[derive(Clone, Debug, Default)]
+pub struct StopInfo {
+    /// The running functions, innermost first: the name and the file and line it is at.
+    pub frames: Vec<(String, Option<(String, u32)>)>,
+    /// The variables of the innermost function that are in scope at the line.
+    pub vars: Vec<DebugValue>,
+    /// Everything the program has written to standard output so far.
+    pub output: String,
+}
+
+/// Watches a run, line by line (see [`run_debug`]).
+pub trait DebugHook: Send {
+    /// Called when execution reaches a new source line: its file number (from 1; see `Module::files`),
+    /// the line and the call depth. To stop, call `snap` and wait as long as needed; return `false` to
+    /// end the run.
+    fn on_line(
+        &mut self,
+        file: u32,
+        line: u32,
+        depth: usize,
+        snap: &mut dyn FnMut() -> StopInfo,
+    ) -> bool;
+}
+
+/// The error a debug run ends with when the debugger says stop.
+const DEBUG_END: &str = "the debugger ended the run";
+
+#[inline(never)]
+fn debug_end() -> String {
+    DEBUG_END.to_string()
+}
+
+/// A running function, for the call stack a debugger shows.
+struct DebugFrame {
+    func: usize,
+    at: Option<(u32, u32)>,
+}
+
 struct Machine<'m> {
     m: &'m Module,
     mem: Vec<u8>,
@@ -203,6 +250,8 @@ struct Machine<'m> {
     me: usize,
     baton: std::sync::Arc<Ctxs>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    hook: Option<Box<dyn DebugHook>>,
+    frames: Vec<DebugFrame>,
 }
 
 /// What a run gave: the result (or the message of a stop), the text written, and the bytes of heap
@@ -231,12 +280,24 @@ pub fn run(m: &Module, name: &str, args: &[Val]) -> Result<Val, String> {
 }
 
 pub fn run_full(m: &Module, name: &str, args: &[Val]) -> Outcome {
-    run_inner(m, name, args, DEFAULT_STEPS, None, OsEnv::default()).0
+    run_inner(m, name, args, DEFAULT_STEPS, None, OsEnv::default(), None).0
 }
 
 /// Like [`run_full`], as a process with the given arguments, environment and standard input.
 pub fn run_os(m: &Module, name: &str, args: &[Val], os: OsEnv) -> Outcome {
-    run_inner(m, name, args, DEFAULT_STEPS, None, os).0
+    run_inner(m, name, args, DEFAULT_STEPS, None, os, None).0
+}
+
+/// Like [`run_os`], with a hook that sees every new source line. The module should come from
+/// `lower_debug` and stay unoptimised, so that lines and variables are there.
+pub fn run_debug(
+    m: &Module,
+    name: &str,
+    args: &[Val],
+    os: OsEnv,
+    hook: Box<dyn DebugHook>,
+) -> Outcome {
+    run_inner(m, name, args, DEFAULT_STEPS * 50, None, os, Some(hook)).0
 }
 
 /// A run that also keeps what is left in memory, for compile-time code (`meta`).
@@ -252,7 +313,8 @@ pub struct Capture {
 /// and its address is the only argument (the function writes its result there, as functions
 /// returning memory values do); the block does not count as a leak.
 pub fn run_capture(m: &Module, name: &str, ret_size: Option<usize>, max_steps: u64) -> Capture {
-    let (outcome, image, ret_addr) = run_inner(m, name, &[], max_steps, ret_size, OsEnv::default());
+    let (outcome, image, ret_addr) =
+        run_inner(m, name, &[], max_steps, ret_size, OsEnv::default(), None);
     Capture {
         outcome,
         image,
@@ -269,6 +331,7 @@ fn run_inner(
     max_steps: u64,
     ret_size: Option<usize>,
     os: OsEnv,
+    hook: Option<Box<dyn DebugHook>>,
 ) -> (Outcome, Vec<u8>, usize) {
     let Some(i) = m.funcs.iter().position(|f| f.name == name) else {
         return (
@@ -339,6 +402,8 @@ fn run_inner(
             started: true,
         }],
         me: 0,
+        hook,
+        frames: Vec::new(),
         baton: std::sync::Arc::new(Ctxs {
             baton: std::sync::Mutex::new(Baton {
                 current: 0,
@@ -359,7 +424,7 @@ fn run_inner(
         std::thread::Builder::new()
             .stack_size(HOST_STACK)
             .spawn_scoped(s, || {
-                let r = mc.call(i, &call_args);
+                let r = mc.start(i, &call_args);
                 mc.shutdown();
                 r
             })
@@ -427,8 +492,179 @@ impl Machine<'_> {
             "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
         )
     }
+    /// A debug run reached an instruction at `place`. When it is a new line of the running function the hook
+    /// is told; `false` says the debugger ended the run.
+    /// `call` for a debug run: the frame is on the debugger's call stack while it runs.
+    #[inline(never)]
+    fn call_watched(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
+        self.frames.push(DebugFrame { func: fi, at: None });
+        let r = self.call_inner::<true>(fi, args);
+        self.frames.pop();
+        if let Err(msg) = &r {
+            if self.trace.len() < 12 && msg != SHUTDOWN && msg != EXIT {
+                self.trace.push(self.m.funcs[fi].name.clone());
+            }
+        }
+        r
+    }
+
+    /// The debug check before an instruction; an error ends the run.
+    #[inline(never)]
+    fn watch(&mut self, f: &Func, vals: &[Val], span: crate::span::Span) -> bool {
+        match span.place() {
+            Some(place) => self.line_reached(f, vals, place),
+            None => true,
+        }
+    }
+
+    #[inline(never)]
+    fn line_reached(&mut self, f: &Func, vals: &[Val], place: (u32, u32)) -> bool {
+        let Some(top) = self.frames.last_mut() else {
+            return true;
+        };
+        if top.at == Some(place) {
+            return true;
+        }
+        top.at = Some(place);
+        let Some(mut hook) = self.hook.take() else {
+            return true;
+        };
+        let depth = self.frames.len();
+        let go = hook.on_line(place.0, place.1, depth, &mut || {
+            self.stop_info(f, vals, place)
+        });
+        self.hook = Some(hook);
+        go
+    }
+
+    /// The call stack, the variables in scope and the output so far.
+    #[inline(never)]
+    fn stop_info(&self, f: &Func, vals: &[Val], place: (u32, u32)) -> StopInfo {
+        let file = |p: Option<(u32, u32)>| {
+            p.and_then(|(n, l)| {
+                self.m
+                    .files
+                    .get(n as usize - 1)
+                    .map(|name| (name.clone(), l))
+            })
+        };
+        let frames = self
+            .frames
+            .iter()
+            .rev()
+            .map(|fr| (self.m.funcs[fr.func].name.clone(), file(fr.at)))
+            .collect();
+        let mut vars: Vec<DebugValue> = Vec::new();
+        for v in &f.vars {
+            // In scope from the line it is declared on (and in the same file).
+            let Some((vf, vl)) = v.from.place() else {
+                continue;
+            };
+            if vf != place.0 || vl > place.1 {
+                continue;
+            }
+            let value = self.show_var(v, vals);
+            // A later declaration of the same name hides the earlier one.
+            vars.retain(|x| x.name != v.name);
+            vars.push(DebugValue {
+                name: v.name.clone(),
+                ty: v.ty.clone(),
+                value,
+            });
+        }
+        StopInfo {
+            frames,
+            vars,
+            output: String::from_utf8_lossy(&self.out).into_owned(),
+        }
+    }
+
+    #[inline(never)]
+    fn read_le(&self, at: usize, bytes: usize) -> Option<u128> {
+        let b = self.mem.get(at..at.checked_add(bytes)?)?;
+        let mut n = 0u128;
+        for (i, x) in b.iter().enumerate() {
+            n |= (*x as u128) << (8 * i);
+        }
+        Some(n)
+    }
+
+    #[inline(never)]
+    fn show_var(&self, v: &crate::ir::DebugVar, vals: &[Val]) -> String {
+        use crate::ir::{DebugKind, DebugLoc};
+        let cell = |x: crate::ir::Value| vals.get(x.0 as usize).copied();
+        let int = |n: u128, bytes: u8, signed: bool| {
+            let bits = 8 * bytes as u32;
+            if signed && bits < 128 && n >> (bits - 1) & 1 == 1 {
+                format!("{}", (n as i128) - (1i128 << bits))
+            } else {
+                format!("{n}")
+            }
+        };
+        // The raw bits of the value, from a register-like cell or from memory.
+        let raw = |bytes: usize| -> Option<u128> {
+            match v.loc {
+                DebugLoc::Val(x) => match cell(x)? {
+                    Val::Int(n) => Some(n),
+                    Val::Bool(b) => Some(b as u128),
+                    Val::Float(f) => Some(if bytes == 4 {
+                        (f as f32).to_bits() as u128
+                    } else {
+                        f.to_bits() as u128
+                    }),
+                    _ => None,
+                },
+                DebugLoc::Mem(x) => match cell(x)? {
+                    Val::Ptr(at) => self.read_le(at, bytes),
+                    _ => None,
+                },
+            }
+        };
+        let shown = match v.kind {
+            DebugKind::Int { bytes, signed } => raw(bytes as usize).map(|n| int(n, bytes, signed)),
+            DebugKind::Float { bytes } => raw(bytes as usize).map(|n| {
+                if bytes == 4 {
+                    f32::from_bits(n as u32).to_string()
+                } else {
+                    f64::from_bits(n as u64).to_string()
+                }
+            }),
+            DebugKind::Bool => raw(1).map(|n| (n & 0xff != 0).to_string()),
+            DebugKind::Char => raw(4)
+                .and_then(|n| char::from_u32(n as u32))
+                .map(|c| format!("{c:?}")),
+            DebugKind::Text => match v.loc {
+                DebugLoc::Mem(x) => match cell(x) {
+                    Some(Val::Ptr(at)) => {
+                        let (p, n) = (self.read_le(at, 8), self.read_le(at + 8, 8));
+                        match (p, n) {
+                            (Some(p), Some(n)) if n < 1 << 20 => self
+                                .mem
+                                .get(p as usize..p as usize + (n as usize).min(200))
+                                .map(|b| format!("{:?}", String::from_utf8_lossy(b))),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            DebugKind::Other => None,
+        };
+        shown.unwrap_or_else(|| format!("<{}>", v.ty))
+    }
+
+    /// Where a run starts a function from outside the interpreter loop.
+    fn start(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
+        if self.hook.is_some() {
+            self.call_watched(fi, args)
+        } else {
+            self.call(fi, args)
+        }
+    }
+
     fn call(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
-        let r = self.call_inner(fi, args);
+        let r = self.call_inner::<false>(fi, args);
         if let Err(msg) = &r {
             if self.trace.len() < 12 && msg != SHUTDOWN && msg != EXIT {
                 self.trace.push(self.m.funcs[fi].name.clone());
@@ -446,7 +682,7 @@ impl Machine<'_> {
         }
     }
 
-    fn call_inner(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
+    fn call_inner<const DBG: bool>(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
         self.depth += 1;
         if self.depth > self.max_depth {
             return Err("the stack is full".to_string());
@@ -468,6 +704,9 @@ impl Machine<'_> {
                     return Err("the step limit was reached".to_string());
                 }
                 let inst = &f.insts[id];
+                if DBG && !self.watch(f, &vals, inst.span) {
+                    return Err(debug_end());
+                }
                 let v = match &inst.op {
                     Op::Slot(size, align) => {
                         let at = match slot_at.get(&id) {
@@ -478,7 +717,7 @@ impl Machine<'_> {
                                 *at
                             }
                             None => {
-                                let Val::Ptr(at) = self.exec(f, &vals, &inst.op)? else {
+                                let Val::Ptr(at) = self.exec::<DBG>(f, &vals, &inst.op)? else {
                                     return Err("a slot gave no address".to_string());
                                 };
                                 slot_at.insert(id, at);
@@ -488,7 +727,7 @@ impl Machine<'_> {
                         let _ = align;
                         Val::Ptr(at)
                     }
-                    op => match self.exec(f, &vals, op) {
+                    op => match self.exec::<DBG>(f, &vals, op) {
                         Ok(v) => v,
                         Err(e) => {
                             self.note(inst.span, &e);
@@ -595,7 +834,7 @@ impl Machine<'_> {
                     mc.sp = lo;
                     mc.depth = 0;
                     mc.max_depth = CTX_MAX_DEPTH;
-                    let r = mc.call(code, &[env]);
+                    let r = mc.start(code, &[env]);
                     let msg = match r {
                         Err(m) => m,
                         Ok(_) => "a context returned; it must switch away instead".to_string(),
@@ -787,7 +1026,8 @@ impl Machine<'_> {
             | OsKind::AtomicSwap
             | OsKind::ThreadStart
             | OsKind::FutexWait
-            | OsKind::FutexWake => return self.os_layer(k, a, b, c),
+            | OsKind::FutexWake
+            | OsKind::Io => return self.os_layer(k, a, b, c),
             OsKind::Reserve => {
                 if !sized(a) {
                     OS_BAD
@@ -1023,6 +1263,46 @@ impl Machine<'_> {
             // One task at a time here: no threads, a wait returns at once (the caller looks again), nobody to wake.
             OsKind::ThreadStart => OS_FAIL,
             OsKind::FutexWait | OsKind::FutexWake => 0,
+            // (op, fd, arg): the calls on an open descriptor. The standard streams are pipes here: no seek, no
+            // terminal, nothing to sync or cut.
+            OsKind::Io => {
+                use std::io::{Seek, SeekFrom};
+                let file = (a >= 0 && b >= 3)
+                    .then(|| self.os.files.get(b as usize - 3))
+                    .flatten()
+                    .and_then(|f| f.as_ref());
+                match (a, file) {
+                    (3, _) => 0,
+                    (0..=2, None) if (0..=2).contains(&b) => -29, // ESPIPE
+                    (4, None) if (0..=2).contains(&b) => 0,
+                    (5, None) if (0..=2).contains(&b) => -22,
+                    (0..=2, Some(mut f)) => {
+                        let from = match a {
+                            0 if c < 0 => return Ok(-22),
+                            0 => SeekFrom::Start(c as u64),
+                            1 => SeekFrom::Current(c),
+                            _ => SeekFrom::End(c),
+                        };
+                        match f.seek(from) {
+                            Ok(p) => p as i64,
+                            Err(e) => -os_errno(&e),
+                        }
+                    }
+                    (4, Some(f)) => match f.sync_all() {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    (5, Some(f)) => match if c < 0 {
+                        Err(std::io::Error::from_raw_os_error(22))
+                    } else {
+                        f.set_len(c as u64)
+                    } {
+                        Ok(()) => 0,
+                        Err(e) => -os_errno(&e),
+                    },
+                    _ => OS_BAD,
+                }
+            }
             OsKind::Sleep => {
                 if a < 0 || !(0..1_000_000_000).contains(&b) {
                     return Ok(OS_BAD);
@@ -1077,8 +1357,8 @@ impl Machine<'_> {
                     end += 1;
                 }
                 self.check(b as usize, end - b as usize + 1)?;
-                let path = String::from_utf8_lossy(&self.mem[b as usize..end]).into_owned();
-                let path = self.os.resolve(&path).to_string_lossy().into_owned();
+                let raw = String::from_utf8_lossy(&self.mem[b as usize..end]).into_owned();
+                let path = self.os.resolve(&raw).to_string_lossy().into_owned();
                 let fail = |e: std::io::Error| match e.kind() {
                     std::io::ErrorKind::NotFound => OS_NOENT,
                     std::io::ErrorKind::PermissionDenied => OS_ACCES,
@@ -1097,6 +1377,50 @@ impl Machine<'_> {
                         self.check(c as usize, e2 - c as usize + 1)?;
                         let to = String::from_utf8_lossy(&self.mem[c as usize..e2]).into_owned();
                         std::fs::rename(&path, self.os.resolve(&to))
+                    }
+                    // symlink(target = path, link = aux): the target text is stored as given, the link is a path.
+                    10 | 13 => {
+                        let mut e2 = c as usize;
+                        while self.mem.get(e2).is_some_and(|&x| x != 0) {
+                            e2 += 1;
+                        }
+                        self.check(c as usize, e2 - c as usize + 1)?;
+                        let link = String::from_utf8_lossy(&self.mem[c as usize..e2]).into_owned();
+                        let link = self.os.resolve(&link);
+                        #[cfg(unix)]
+                        let made = std::os::unix::fs::symlink(&raw, &link);
+                        #[cfg(windows)]
+                        let made = {
+                            let dir = link
+                                .parent()
+                                .map(|d| d.join(&raw))
+                                .is_some_and(|t| t.is_dir());
+                            if dir {
+                                std::os::windows::fs::symlink_dir(&raw, &link)
+                            } else {
+                                std::os::windows::fs::symlink_file(&raw, &link)
+                            }
+                        };
+                        made
+                    }
+                    // readlink(path, aux = { buffer, size }): the link's text (cut at `size`); its length is the result.
+                    11 => {
+                        self.check(c as usize, 16)?;
+                        let q = c as usize;
+                        let buf =
+                            i64::from_le_bytes(self.mem[q..q + 8].try_into().unwrap()) as usize;
+                        let size = i64::from_le_bytes(self.mem[q + 8..q + 16].try_into().unwrap())
+                            as usize;
+                        match std::fs::read_link(&path) {
+                            Ok(t) => {
+                                let text = t.to_string_lossy().into_owned();
+                                let n = text.len().min(size);
+                                self.check(buf, n)?;
+                                self.mem[buf..buf + n].copy_from_slice(&text.as_bytes()[..n]);
+                                return Ok(n as i64);
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     // chdir: only the program's own idea of the current directory changes.
                     7 => std::fs::canonicalize(&path).and_then(|full| {
@@ -1225,7 +1549,7 @@ impl Machine<'_> {
         })
     }
 
-    fn exec(&mut self, f: &Func, vals: &[Val], op: &Op) -> Result<Val, String> {
+    fn exec<const DBG: bool>(&mut self, f: &Func, vals: &[Val], op: &Op) -> Result<Val, String> {
         let get = |v: &Value| vals[v.0 as usize];
         let ty = |v: &Value| f.ty(*v);
         let addr = |v: &Val| -> Result<usize, String> {
@@ -1340,7 +1664,11 @@ impl Machine<'_> {
             Op::Cast(k, a, to) => cast(*k, get(a), bits_of(ty(a)), *to),
             Op::Call(callee, args) => {
                 let argv: Vec<Val> = args.iter().map(get).collect();
-                self.call(callee.0 as usize, &argv)?
+                (if DBG {
+                    self.call_watched(callee.0 as usize, &argv)
+                } else {
+                    self.call(callee.0 as usize, &argv)
+                })?
             }
             Op::CallPtr(_, _, fptr, args) => {
                 let a = addr(&get(fptr))?;
@@ -1348,7 +1676,11 @@ impl Machine<'_> {
                     return Err("called a bad function address".to_string());
                 }
                 let argv: Vec<Val> = args.iter().map(get).collect();
-                self.call(a - FUNC_BASE, &argv)?
+                (if DBG {
+                    self.call_watched(a - FUNC_BASE, &argv)
+                } else {
+                    self.call(a - FUNC_BASE, &argv)
+                })?
             }
             Op::FuncAddr(fid) => Val::Ptr(FUNC_BASE + fid.0 as usize),
             Op::DataAddr(i) => Val::Ptr(self.data_at[*i as usize]),

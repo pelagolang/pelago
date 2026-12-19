@@ -399,6 +399,83 @@ fn generics_are_specialised() {
     assert_eq!(eval(src, "f", &[]), Ok(7));
 }
 
+// ---- A program run in a child process, reported as data -------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native::outcome::Outcome {
+    use crate::native::{gen, gen_a64, load, outcome, Arch, Os};
+    let l = lowered(src);
+    let base = load::reserve().unwrap();
+    let opts = gen::Options {
+        leak_check: false,
+        target: Os::Linux,
+        symbols: false,
+        base: Some(base),
+    };
+    let image = match Arch::host() {
+        Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
+        _ => gen::compile(&l.module, "main", &opts),
+    }
+    .unwrap();
+    outcome::run_captured(&image, base, limits).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_run_reports_output_and_status() {
+    use crate::native::outcome::{Limits, Status};
+    let o = captured("fn main() { print(\"hi\") }", &Limits::default());
+    assert_eq!(o.stdout, b"hi\n");
+    assert_eq!(o.status, Status::Exited(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_stop_is_data_not_a_dead_host() {
+    use crate::native::outcome::{Limits, Status};
+    let src = "fn f(n: int) -> int { return f(n + 1) + 1 }\nfn main() { print(f(0)) }";
+    let o = captured(src, &Limits::default());
+    assert_eq!(o.status, Status::Exited(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("stack overflow"));
+    let o = captured(
+        "fn main() { const a: [int] = [1]\n print(a[3]) }",
+        &Limits::default(),
+    );
+    assert_eq!(
+        o.status,
+        Status::Exited(1),
+        "{:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_captured_loop_is_killed_at_the_wall_limit() {
+    use crate::native::outcome::{Limits, Status};
+    let limits = Limits {
+        wall_ms: Some(300),
+        ..Limits::default()
+    };
+    let o = captured(
+        "fn main() { var i = 0\n while true { i = i + 1 } }",
+        &limits,
+    );
+    assert_eq!(o.status, Status::TimedOut);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn captured_output_is_capped() {
+    use crate::native::outcome::{Limits, Status};
+    let limits = Limits {
+        max_output: 1000,
+        ..Limits::default()
+    };
+    let src = "fn main() { while true { print(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\") } }";
+    assert_eq!(captured(src, &limits).status, Status::OutputLimit);
+}
+
 // ---- Text, lists, printing, ownership --------------------------------------------------------------------
 
 use crate::ir::{run_full, Outcome};
@@ -435,12 +512,52 @@ fn output_of(src: &str) -> String {
     assert_eq!(p.leaked, 0, "the optimiser caused a leak in {src}");
     native_must_agree(&l.module, "plain", src, &o.output);
     native_must_agree(&m, "optimised", src, &o.output);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    tier1_must_agree(&l.module, src, &o.output);
     o.output
 }
 
 /// The native configurations every program runs in: with all the registers, and with only the first
 /// one, two or four of each kind.
 const REG_SETS: [usize; 4] = [usize::MAX, 1, 2, 4];
+
+/// The tiered runtime's baseline tier (functions compiled one by one into memory the process owns, every
+/// value in a frame slot) prints the same and ends the same way as the native build.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
+    use crate::native::{
+        jit::{Jit, JitOptions},
+        load, outcome,
+    };
+    if crate::native::uses_process(m) {
+        return;
+    }
+    let base = load::reserve().unwrap();
+    let jit = match Jit::start(
+        m,
+        base,
+        JitOptions {
+            limit: 0,
+            tiered: false,
+        },
+    ) {
+        Ok(j) => j,
+        Err(e) => panic!("the tier 1 build failed: {e}\n{src}"),
+    };
+    let limits = outcome::Limits {
+        wall_ms: Some(60_000),
+        ..outcome::Limits::default()
+    };
+    let o = outcome::run_entry(jit.entry, &limits).unwrap();
+    load::release(base);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        want,
+        "tier 1 printed something else for {src}\nstderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.status, outcome::Status::Exited(0), "{src}");
+}
 
 /// The third column of the differential test: the native build prints the same, leaks nothing and
 /// exits with status 0. It runs on Linux x86-64 for Linux, and for Windows through Wine (or directly

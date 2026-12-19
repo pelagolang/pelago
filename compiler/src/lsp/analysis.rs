@@ -1900,6 +1900,58 @@ impl Analysis {
     }
 }
 
+/// A `test` block of a module: the `test` word, and the label `pelago test --filter` matches
+/// (`module: name`, or `module:line` for a block without a name).
+pub struct TestBlock {
+    pub span: Span,
+    pub label: String,
+}
+
+impl Analysis {
+    /// The top-level `test` blocks of module `m`.
+    pub fn test_blocks(&self, m: ModuleId) -> Vec<TestBlock> {
+        use crate::ast::{ItemKind, StmtKind};
+        let module = self.program.module(m);
+        let src = module.src.as_str();
+        let map = LineMap::new(src);
+        let mut out = Vec::new();
+        for stmt in &module.file.stmts {
+            let StmtKind::Item(item) = &stmt.kind else {
+                continue;
+            };
+            // A file in a `tests/` folder is one test: its `main`.
+            if let ItemKind::Fn(f) = &item.kind {
+                if &src[f.name.span.start as usize..f.name.span.end as usize] == "main"
+                    && module.path.split('.').any(|seg| seg == "tests")
+                {
+                    out.push(TestBlock {
+                        span: Span::new(f.name.span.start, f.name.span.end),
+                        label: module.path.to_string(),
+                    });
+                }
+                continue;
+            }
+            let ItemKind::Test { name, .. } = &item.kind else {
+                continue;
+            };
+            let at = item.span.start as usize;
+            let label = match name {
+                Some(n) => format!(
+                    "{}: {}",
+                    module.path,
+                    src[n.span.start as usize..n.span.end as usize].trim_matches('"')
+                ),
+                None => format!("{}:{}", module.path, map.position(at).0 + 1),
+            };
+            out.push(TestBlock {
+                span: Span::new(item.span.start, item.span.start + 4),
+                label,
+            });
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod uri_tests {
     use super::*;

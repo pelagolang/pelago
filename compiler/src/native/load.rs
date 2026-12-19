@@ -83,6 +83,9 @@ pub fn segments(image: &[u8]) -> Result<(u64, Vec<Segment>), String> {
     Ok((entry, out))
 }
 
+/// The size of the address space a program is given (see [`reserve`]).
+pub const WINDOW_SIZE: u64 = WINDOW as u64;
+
 /// Address space asked from the kernel for a program: its code, constants and data must fit.
 const WINDOW: usize = 256 << 20;
 
@@ -108,6 +111,15 @@ pub fn reserve() -> Result<u64, String> {
     }
 }
 
+/// Changes the protection of pages inside a window ([`reserve`]); `prot` is `PROT_*` (1 read, 2 write, 4 execute).
+pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), String> {
+    // SAFETY: the caller names pages of a window it owns.
+    if unsafe { mprotect(addr as *mut c_void, len as usize, prot) } != 0 {
+        return Err("cannot change the protection of the program's memory".into());
+    }
+    Ok(())
+}
+
 /// Gives back what [`reserve`] took, when the program cannot run after all.
 pub fn release(base: u64) {
     // SAFETY: the window was mapped by `reserve` and nothing runs in it.
@@ -127,6 +139,17 @@ pub fn run_at(image: &[u8], base: u64) -> Result<std::convert::Infallible, Strin
 }
 
 fn run_inner(image: &[u8], window: Option<u64>) -> Result<std::convert::Infallible, String> {
+    let entry = map(image, window)?;
+    // SAFETY: the image is mapped and protected; its entry never returns.
+    unsafe {
+        let main: extern "C" fn() -> ! = std::mem::transmute(entry);
+        main()
+    }
+}
+
+/// Maps the segments of `image` at their addresses (inside the window [`reserve`] gave, when there is
+/// one), protects them and gives the address of the entry, without running it.
+pub fn map(image: &[u8], window: Option<u64>) -> Result<usize, String> {
     let (entry, segs) = segments(image)?;
     // The images align segments to the largest page any supported kernel uses.
     let page: u64 = if cfg!(target_arch = "aarch64") {
@@ -193,9 +216,8 @@ fn run_inner(image: &[u8], window: Option<u64>) -> Result<std::convert::Infallib
                 return Err("cannot protect the program's memory".into());
             }
         }
-        let main: extern "C" fn() -> ! = std::mem::transmute(entry as usize);
-        main()
     }
+    Ok(entry as usize)
 }
 
 #[cfg(test)]
