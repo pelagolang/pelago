@@ -2016,7 +2016,11 @@ fn emit_os(
         // open(path = rdi, mode = rsi): 0 reads, 1 writes (create, truncate), else appends; permissions 0666
         // before the umask. The descriptor, or -4 (no such file), -5 (denied) or the negative errno (anything else).
         a.bind(rt.os[9]);
-        let (ro, wr, go) = (a.new_label(), a.new_label(), a.new_label());
+        let (ro, wr, go, newf) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        // Bit 6 of the mode marks the flag form `fs.openWith` uses: the Linux `open` flags are in bits 8 to 19.
+        a.mov_rr(RAX, RSI, 8);
+        a.alu_ri(Alu::And, RAX, 0x40, 8);
+        a.jcc(Cc::Ne, newf);
         a.test_rr(RSI, RSI, 8);
         a.jcc(Cc::E, ro);
         a.alu_ri(Alu::Cmp, RSI, 1, 8);
@@ -2025,6 +2029,10 @@ fn emit_os(
         a.jmp(go);
         a.bind(wr);
         a.mov_ri(RSI, 0x241); // O_WRONLY | O_CREAT | O_TRUNC
+        a.jmp(go);
+        a.bind(newf);
+        a.shift_imm(Shift::Shr, RSI, 8, 8);
+        a.alu_ri(Alu::And, RSI, 0xFFF, 8);
         a.jmp(go);
         a.bind(ro);
         a.mov_ri(RSI, 0); // O_RDONLY
@@ -2750,13 +2758,22 @@ fn emit_os(
             a.mov_ri(RBX, -1);
             a.jmp(created);
             a.bind(converted);
-            let (rd, wr, go) = (a.new_label(), a.new_label(), a.new_label());
+            let (rd, wr, go, newf) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            // The flag form (bit 6): the disposition is in bits 0 to 2, the access in the top 32 bits.
+            a.mov_rr(RAX, R12, 8);
+            a.alu_ri(Alu::And, RAX, 0x40, 8);
+            a.jcc(Cc::Ne, newf);
             a.test_rr(R12, R12, 8);
             a.jcc(Cc::E, rd);
             a.alu_ri(Alu::Cmp, R12, 1, 8);
             a.jcc(Cc::E, wr);
             a.mov_ri(R13, 4); // FILE_APPEND_DATA
             a.mov_ri(R12, 4); // OPEN_ALWAYS
+            a.jmp(go);
+            a.bind(newf);
+            a.mov_rr(R13, R12, 8);
+            a.shift_imm(Shift::Shr, R13, 32, 8);
+            a.alu_ri(Alu::And, R12, 7, 8);
             a.jmp(go);
             a.bind(wr);
             a.mov_ri(R13, 0x4000_0000); // GENERIC_WRITE
