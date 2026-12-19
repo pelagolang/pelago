@@ -4353,3 +4353,31 @@ fn foreign_calls_lower_to_the_foreign_table() {
     let e = run(&l.module, "go", &[]).unwrap_err();
     assert!(e.contains("foreign function"), "{e}");
 }
+
+/// Narrow integers and `bool` cross the boundary as 32-bit values extended by the caller (what Apple's
+/// convention requires and what clang-built callees assume; harmless elsewhere), sign-extended for a signed
+/// declared type and zero-extended for an unsigned one. A narrow result is cut to its declared width at
+/// once, and a `bool` result is its low byte compared with zero (C's `_Bool` is only that byte).
+#[test]
+fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
+    let l = lowered(
+        "ext \"C\" fn f(a: int8, b: uint8, c: bool) -> uint8\n\
+         ext \"C\" fn g() -> bool\n\
+         ext \"C\" fn h() -> int16\n\
+         fn go() {\n  unsafe { f(1, 2, true) }\n  unsafe { g() }\n  unsafe { h() }\n}\n",
+    );
+    let sigs: Vec<_> = l
+        .module
+        .foreign
+        .iter()
+        .map(|g| (g.symbol.as_str(), g.params.clone(), g.ret))
+        .collect();
+    let i32t = crate::ir::IrTy::I32;
+    assert_eq!(sigs[0], ("f", vec![i32t; 3], i32t));
+    assert_eq!(sigs[1], ("g", vec![], i32t));
+    assert_eq!(sigs[2], ("h", vec![], i32t));
+    let text = print_module(&l.module);
+    assert!(text.contains("sext"), "{text}");
+    assert!(text.contains("zext"), "{text}");
+    assert!(text.contains("trunc"), "{text}");
+}
