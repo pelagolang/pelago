@@ -1,0 +1,31 @@
+/// `cursor`, and the standard stream handles.
+import std.io
+
+fn main() -> void ! io_error {
+    var c = io.cursorText("hello\nworld\n")
+    var b = io.bufReaderWith(sink c, 4)
+    print(b.readLine!()?)
+    print(b.readLine!()?)
+    print(b.readLine!()? is none)
+
+    var w = io.cursorNew()
+    io.writeText(w!, "abcdef")?
+    print(w.seek!(io.seek_from.start(2))?)
+    io.writeText(w!, "XY")?
+    print(w.text()?)
+    print(w.seek!(io.seek_from.end(2))?)
+    io.writeText(w!, "!")?
+    print(w.bytes().len())
+    print(w.seek!(io.seek_from.current(-100)) is err(_))
+    print(w.position())
+    print(w.seek!(io.seek_from.start(0))?)
+    const rest = io.readToEnd(w!)?
+    print(rest.len())
+
+    var out = io.stdout()
+    io.writeText(out!, "via handle\n")?
+    print("via print")
+    out.flush!()?
+    var err = io.stderr()
+    io.writeText(err!, "")?
+}

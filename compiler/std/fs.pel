@@ -47,6 +47,102 @@ fn openMode(path: str, mode: int) -> io.file ! io_error {
     ok(io.file(fd, sink name))
 }
 
+//~ How `openWith` opens a file: which of reading, writing and appending to allow, and what to do about a file that
+//~ is there or is not. Start from `fs.options()` (nothing allowed) and switch things on; every method gives a new
+//~ value, so the calls chain.
+//~
+//~ ```
+//~ const f = fs.openWith("data.bin", fs.options().read(true).write(true).create(true))?
+//~ ```
+pub struct open_options {
+    reads: bool
+    writes: bool
+    appends: bool
+    creates: bool
+    truncates: bool
+    createsNew: bool
+}
+
+//~ Options that allow nothing yet.
+pub fn options() -> open_options = open_options {
+    reads: false, writes: false, appends: false, creates: false, truncates: false, createsNew: false,
+}
+
+impl open_options {
+    //~ Allows reading.
+    pub fn read(self, on: bool) -> open_options {
+        var o = copy self
+        o.reads = on
+        o
+    }
+    //~ Allows writing at the position (from the start of a new handle), without emptying the file.
+    pub fn write(self, on: bool) -> open_options {
+        var o = copy self
+        o.writes = on
+        o
+    }
+    //~ Every write goes to the end of the file. Implies writing.
+    pub fn append(self, on: bool) -> open_options {
+        var o = copy self
+        o.appends = on
+        o
+    }
+    //~ Creates the file when it is not there (needs `write` or `append`).
+    pub fn create(self, on: bool) -> open_options {
+        var o = copy self
+        o.creates = on
+        o
+    }
+    //~ Empties the file on opening (needs `write`, not `append`).
+    pub fn truncate(self, on: bool) -> open_options {
+        var o = copy self
+        o.truncates = on
+        o
+    }
+    //~ Creates the file and fails with `alreadyExists` when it is there already (needs `write` or `append`;
+    //~ `create` and `truncate` do not matter then).
+    pub fn createNew(self, on: bool) -> open_options {
+        var o = copy self
+        o.createsNew = on
+        o
+    }
+}
+
+/// The flag word of the operating system call: bit 6 marks the form, bits 0 to 2 are the Windows disposition,
+/// bits 8 to 19 the Linux `open` flags, bits 20 to 31 the macOS ones, and the top 32 bits the Windows access.
+fn modeOf(o: open_options) -> int {
+    const w = o.writes || o.appends
+    var access = 0
+    if o.reads && w { access = 2 } else if w { access = 1 }
+    const make = o.creates || o.createsNew
+    var linux = access
+    var mac = access
+    if o.appends { linux = linux | 0x400; mac = mac | 8 }
+    if make { linux = linux | 0x40; mac = mac | 0x200 }
+    if o.truncates && !o.createsNew { linux = linux | 0x200; mac = mac | 0x400 }
+    if o.createsNew { linux = linux | 0x80; mac = mac | 0x800 }
+    var win = 0
+    if o.reads { win = win | 0x80000000 }
+    if o.appends { win = win | 4 } else if o.writes { win = win | 0x40000000 }
+    var disp = 3
+    if o.createsNew { disp = 1 } else if make && o.truncates { disp = 2 } else if make { disp = 4 } else if o.truncates { disp = 5 }
+    0x40 | disp | (linux << 8) | (mac << 20) | (win << 32)
+}
+
+//~ Opens the file the way the options say. An `invalid` error when they make no sense: nothing to do (no
+//~ read, write or append), `truncate` without `write` or with `append`, or `create` without `write` or `append`.
+pub fn openWith(path: str, how: open_options) -> io.file ! io_error {
+    const w = how.writes || how.appends
+    var why = ""
+    if !how.reads && !w { why = "no access was asked for" }
+    else if how.truncates && (!how.writes || how.appends) { why = "truncate needs write, and not append" }
+    else if (how.creates || how.createsNew) && !w { why = "create needs write or append" }
+    if !why.isEmpty() {
+        return err(io_error { kind: io_kind.invalid, code: 0, message: "opening #path: #why" })
+    }
+    openMode(path, modeOf(how))
+}
+
 //~ Opens an existing file for reading.
 pub fn open(path: str) -> io.file ! io_error = openMode(path, 0)
 

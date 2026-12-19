@@ -1199,6 +1199,20 @@ impl Machine<'_> {
                 match b {
                     0 => o.read(true),
                     1 => o.write(true).create(true).truncate(true),
+                    _ if b & 0x40 != 0 => {
+                        // The flag form of `fs.openWith`: the Linux `open` flags are in bits 8 to 19.
+                        let f = (b >> 8) & 0xFFF;
+                        let access = f & 3;
+                        o.read(access == 0 || access == 2)
+                            .write(access == 1 || access == 2)
+                            .append(f & 0x400 != 0)
+                            .truncate(f & 0x200 != 0);
+                        if f & 0x80 != 0 {
+                            o.create_new(true)
+                        } else {
+                            o.create(f & 0x40 != 0)
+                        }
+                    }
                     _ => o.append(true).create(true),
                 };
                 match o.open(&path) {
