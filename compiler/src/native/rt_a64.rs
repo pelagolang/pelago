@@ -22,14 +22,15 @@ use super::a64::*;
 use super::elf::Blob;
 use super::rt::{
     CHUNK_BYTES, CHUNK_TABLE, CHUNK_TABLE_ENTRIES, IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE,
-    IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_DELETE_FILE, IMP_ENVIRONMENT,
-    IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS,
-    IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR, IMP_GET_PID, IMP_GET_STD_HANDLE,
-    IMP_IOCTL, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE,
-    IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER,
-    IMP_SLEEP, IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT,
-    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT,
-    SPAN_TABLE,
+    IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_CREATE_THREAD, IMP_DELETE_FILE,
+    IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE,
+    IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR, IMP_GET_PID,
+    IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE, IMP_IOCTL, IMP_LOAD_LIBRARY, IMP_MOVE_FILE,
+    IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE, IMP_REMOVE_DIRECTORY,
+    IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SLEEP,
+    IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME,
+    IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE,
+    WAIT_ON_ADDRESS,
 };
 use super::{Os, Uses};
 
@@ -2154,6 +2155,195 @@ fn emit_thread_caches(
     }
 }
 
+/// Windows threads, the same design as `rt.rs`: `CreateThread` on a routine that moves to the given stack, calls
+/// `code(arg)`, then clears and wakes the word at `stack_top - 8`. The waits are `WaitOnAddress` and
+/// `WakeByAddress*`, looked up with `GetProcAddress` at the first wait (a short `Sleep` and a re-check without them).
+fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
+    let (thunk, resolve, failed) = (a.new_label(), a.new_label(), a.new_label());
+    // ---- thread_start(code = x0, arg = x1, stack_top = x2) ---------------------------------------------
+    a.bind(rt.os[19]);
+    a.stp_pre(LR, XZR, SP, -16);
+    state(a, X9, 176);
+    a.mov_ri(X10, 1);
+    a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+    assert!(a.and_ri(X2, X2, !15u64));
+    a.sub_ri(X3, X2, 32);
+    a.stp(X1, X0, X3, 0); // the argument, the code
+    a.str(X10, X3, 24, 8); // the word
+    a.mov_ri(X0, 0);
+    a.mov_ri(X1, 0);
+    a.lea_label(X2, thunk);
+    a.mov_ri(X4, 0);
+    state(a, X5, 160);
+    win_call(a, IMP_CREATE_THREAD);
+    a.cbz(X0, failed);
+    win_call(a, IMP_CLOSE_HANDLE);
+    a.mov_ri(X0, 1);
+    a.ldp_post(LR, XZR, SP, 16);
+    a.ret();
+    a.bind(failed);
+    a.mov_ri(X0, -3);
+    a.ldp_post(LR, XZR, SP, 16);
+    a.ret();
+
+    // ---- the routine the new thread starts in: x0 = the block at the top of its stack ------------------
+    let skip = a.new_label();
+    a.bind(thunk);
+    a.stp_pre(FP, LR, SP, -48);
+    a.stp(X19, X20, SP, 16);
+    a.stp(X21, X22, SP, 32);
+    a.mov_from_sp(X19);
+    a.mov_rr(X20, X0);
+    a.ldr(X0, X20, 0, 8);
+    a.ldr(X9, X20, 8, 8);
+    a.add_ri(X21, X20, 24);
+    a.mov_to_sp(X20);
+    a.blr(X9);
+    a.mov_to_sp(X19);
+    a.str(XZR, X21, 0, 8);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.ldr(X9, X9, 0, 8);
+    a.cmp_ri(X9, 0);
+    a.b_cond(Cond::Le, skip);
+    state(a, X10, WAIT_ON_ADDRESS + 16);
+    a.ldr(X10, X10, 0, 8);
+    a.mov_rr(X0, X21);
+    a.blr(X10);
+    a.bind(skip);
+    a.ldp(X21, X22, SP, 32);
+    a.ldp(X19, X20, SP, 16);
+    a.ldp_post(FP, LR, SP, 48);
+    a.mov_ri(X0, 0);
+    a.ret();
+
+    // ---- resolve: the wait functions into the state, or -1 in the first word ----------------------------
+    let (over, rfail, rdone) = (a.new_label(), a.new_label(), a.new_label());
+    let strs = [
+        &b"kernelbase.dll\0"[..],
+        b"WaitOnAddress\0",
+        b"WakeByAddressSingle\0",
+        b"WakeByAddressAll\0",
+    ];
+    let name_labels: Vec<Label> = strs.iter().map(|_| a.new_label()).collect();
+    a.bind(resolve);
+    a.stp_pre(LR, X19, SP, -16);
+    a.b(over);
+    for (l, s) in name_labels.iter().zip(strs) {
+        a.bind(*l);
+        let mut bytes = s.to_vec();
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        for c in bytes.chunks(4) {
+            a.word(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+    }
+    a.bind(over);
+    a.lea_label(X0, name_labels[0]);
+    win_call(a, IMP_LOAD_LIBRARY);
+    a.cbz(X0, rfail);
+    a.mov_rr(X19, X0);
+    for (i, l) in name_labels.iter().enumerate().skip(1) {
+        a.mov_rr(X0, X19);
+        a.lea_label(X1, *l);
+        win_call(a, IMP_GET_PROC_ADDRESS);
+        a.cbz(X0, rfail);
+        state(a, X9, WAIT_ON_ADDRESS + 8 * (i as u32 - 1));
+        a.str(X0, X9, 0, 8);
+    }
+    a.b(rdone);
+    a.bind(rfail);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.mov_ri(X0, -1);
+    a.str(X0, X9, 0, 8);
+    a.bind(rdone);
+    a.ldp_post(LR, X19, SP, 16);
+    a.ret();
+
+    // ---- futex_wait(address = x0, expected = x1, nanoseconds = x2) --------------------------------------
+    let (resolved, poll, inf, go, wdone) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    a.bind(rt.os[20]);
+    a.stp_pre(FP, LR, SP, -64);
+    a.stp(X19, X20, SP, 16);
+    a.str(X21, SP, 32, 8);
+    a.mov_rr(X19, X0);
+    a.mov_rr(X20, X1);
+    a.mov_rr(X21, X2);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.ldr(X9, X9, 0, 8);
+    a.cbnz(X9, resolved);
+    a.bl(resolve);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.ldr(X9, X9, 0, 8);
+    a.bind(resolved);
+    a.add_ri(X10, X9, 1);
+    a.cbz(X10, poll); // -1: not found
+    a.cmp_ri(X21, 0);
+    a.b_cond(Cond::Lt, inf);
+    a.mov_ri(X11, 999_999);
+    a.add_rr(X10, X21, X11);
+    a.mov_ri(X11, 1_000_000);
+    a.udiv(X10, X10, X11);
+    a.mov_ri(X11, 0xFFFF_FFFE);
+    a.cmp_rr(X10, X11);
+    a.csel(X10, X11, X10, Cond::Hi);
+    a.b(go);
+    a.bind(inf);
+    a.mov_ri(X10, 0xFFFF_FFFF);
+    a.bind(go);
+    a.str(X20, SP, 48, 8);
+    a.mov_rr(X3, X10);
+    a.mov_rr(X0, X19);
+    a.mov_from_sp(X1);
+    a.add_ri(X1, X1, 48);
+    a.mov_ri(X2, 8);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.ldr(X9, X9, 0, 8);
+    a.blr(X9);
+    a.b(wdone);
+    // No wait function: look once, sleep a millisecond, and let the caller look again.
+    a.bind(poll);
+    a.ldr(X9, X19, 0, 8);
+    a.cmp_rr(X9, X20);
+    a.b_cond(Cond::Ne, wdone);
+    a.mov_ri(X0, 1);
+    win_call(a, IMP_SLEEP);
+    a.bind(wdone);
+    a.ldr(X21, SP, 32, 8);
+    a.ldp(X19, X20, SP, 16);
+    a.ldp_post(FP, LR, SP, 64);
+    a.mov_ri(X0, 0);
+    a.ret();
+
+    // ---- futex_wake(address = x0, count = x1) ------------------------------------------------------------
+    let (one, wgo, none) = (a.new_label(), a.new_label(), a.new_label());
+    a.bind(rt.os[21]);
+    a.stp_pre(FP, LR, SP, -16);
+    state(a, X9, WAIT_ON_ADDRESS);
+    a.ldr(X9, X9, 0, 8);
+    a.cmp_ri(X9, 0);
+    a.b_cond(Cond::Le, none);
+    a.cmp_ri(X1, 1);
+    a.b_cond(Cond::Eq, one);
+    state(a, X10, WAIT_ON_ADDRESS + 16);
+    a.b(wgo);
+    a.bind(one);
+    state(a, X10, WAIT_ON_ADDRESS + 8);
+    a.bind(wgo);
+    a.ldr(X10, X10, 0, 8);
+    a.blr(X10);
+    a.bind(none);
+    a.ldp_post(FP, LR, SP, 16);
+    a.mov_ri(X0, 0);
+    a.ret();
+}
+
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
@@ -3702,11 +3892,15 @@ fn emit_os(
         sys(a, os, Sys::Futex);
         a.ret();
     } else {
-        // Threads and futexes: not on Windows or macOS (-3).
-        for i in [19, 20, 21] {
-            a.bind(rt.os[i]);
-            a.mov_ri(X0, -3);
-            a.ret();
+        if win {
+            emit_win_threads(a, rt);
+        } else {
+            // Threads and futexes: not on macOS yet (-3).
+            for i in [19, 20, 21] {
+                a.bind(rt.os[i]);
+                a.mov_ri(X0, -3);
+                a.ret();
+            }
         }
     }
     if io {
