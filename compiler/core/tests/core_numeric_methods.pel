@@ -1,0 +1,22 @@
+fn main() {
+    const a: int8 = -5
+    const b: int8 = 3
+    print(a.abs(), a.min(b), a.max(b), b.pow(4))
+    const c: uint8 = 200
+    const d: uint8 = 7
+    print(c.min(d), c.max(d), d.pow(2))
+    const e: int32 = -40000
+    print(e.abs(), e.pow(2))
+    const f: uint64 = 3
+    print(f.pow(40))
+    const g: uint16 = 9
+    print(g.pow(3), g.min(2))
+
+    print(2.pow(10), 3.checkedPow(2), 10.checkedPow(30), 2.checkedPow(-1))
+    print(65.toCharChecked(), 1114112.toCharChecked(), 55296.toCharChecked(), (-1).toCharChecked())
+
+    const r = 3..10 step 3
+    print(r.start(), r.end(), r.len())
+    print((0..5).len(), (0..=5).len(), (5..0 step -2).len(), (5..5).len(), (5..=5).len(), (3..1).len())
+    print((..4).start(), (2..).end())
+}
