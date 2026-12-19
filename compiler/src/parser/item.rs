@@ -319,7 +319,21 @@ impl Parser<'_> {
     fn parse_param(&mut self) -> Param {
         let start = self.tok().span;
         let mode = self.parse_mode();
+        let dots = self.tok().span;
         let variadic = self.eat(Punct::DotDotDot);
+        // A bare `...` closing the list is a C variadic (`ext "C" fn printf(fmt: ptr, ...)`): the checker
+        // decides where it is allowed. Its name is the dots themselves.
+        if variadic && matches!(self.kind(), TokenKind::Punct(Punct::RParen | Punct::Comma)) {
+            return Param {
+                mode,
+                name: Ident { span: dots },
+                is_self: false,
+                variadic: true,
+                ty: None,
+                default: None,
+                span: dots,
+            };
+        }
         let (name, is_self) = if self.at_kw(Keyword::SelfValue) {
             (
                 Ident {

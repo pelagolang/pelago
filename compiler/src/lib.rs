@@ -30,6 +30,7 @@ pub mod resolve;
 pub mod selfupdate;
 pub mod softfloat;
 pub mod span;
+pub mod testing;
 pub mod token;
 pub mod typecheck;
 pub mod types;

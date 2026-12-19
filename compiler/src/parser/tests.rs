@@ -898,6 +898,13 @@ fn labels() {
         one("b: { break b 1 }"),
         "(label b (block (tail (break b 1))))"
     );
+    // A label also starts a value: a block that `break name value` leaves.
+    assert_eq!(
+        one("const v = b: { break b 1 }"),
+        "(const v (label b (block (tail (break b 1)))))"
+    );
+    // The branches of a ternary are not labels: a name before `: {` is the then-value.
+    assert_eq!(one("c ? a : { 1 }"), "(?: c a (block (tail 1)))");
     // Labels do not reach into functions or closures.
     let (out, _) = parse_source("a: loop { f(~> break a) }");
     assert!(out.errors.is_empty());
@@ -1300,4 +1307,27 @@ fn short_modes_in_function_types() {
     assert!(errors("fn f(g: fn(inout int!) ) { }")
         .iter()
         .any(|m| m.contains("write the mode once")));
+}
+
+#[test]
+fn foreign_functions_are_checked() {
+    assert_clean("@link(\"m\") ext \"C\" fn cos(x: float64) -> float64");
+    assert_clean("@symbol(\"strlen\") ext \"C\" fn cStrLen(s: ptr) -> int");
+    assert_clean("ext \"C\" fn printf(fmt: ptr, ...) -> int32");
+    assert_flagged("ext \"Rust\" fn f()", "the only foreign calling convention");
+    assert_flagged("ext \"C\" fn f<T>(x: int)", "cannot be generic");
+    assert_flagged("ext \"C\" fn f(x: int = 1)", "no default values");
+    assert_flagged("ext \"C\" fn f(...)", "after at least one fixed parameter");
+    assert_flagged(
+        "fn f(x: int, ...) { }",
+        "closes the parameters of an `ext \"C\" fn`",
+    );
+    assert_flagged("@link(\"m\") fn f() { }", "belongs on an `ext \"C\" fn`");
+    assert_flagged("@link ext \"C\" fn f()", "takes the library's name");
+    assert_flagged("@symbol(1) ext \"C\" fn f()", "takes one text");
+    assert_flagged("@link(\"a\") @link(\"b\") ext \"C\" fn f()", "once each");
+    assert_flagged(
+        "ext \"C\" fn f(x: int, ...rest: int)",
+        "written `...` alone",
+    );
 }

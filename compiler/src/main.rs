@@ -112,6 +112,10 @@ fn real_main() {
                 }
             }
         }
+        Some("test") => {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(pelago::testing::command(&rest));
+        }
         Some("lsp") => std::process::exit(pelago::lsp::run_stdio()),
         Some("parse-bench") => match args.next() {
             Some(path) => parse_bench(&path),
@@ -157,6 +161,7 @@ fn usage() {
     eprintln!("  run <path>  build machine code and run `main` (`--interp` uses the IR interpreter instead, `--stats` counts steps)");
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
+    eprintln!("  test [--filter text] [--list] [--json] <path>  run the test blocks of a file or directory");
     eprintln!("  check <path>  parse and resolve names of a file or a directory of `.pel` files");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");

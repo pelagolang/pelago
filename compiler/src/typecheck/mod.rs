@@ -372,6 +372,12 @@ pub(crate) struct Checker<'p> {
     meta_params: std::collections::HashSet<DefId>,
     /// The `meta fn` functions.
     meta_fns: std::collections::HashSet<DefId>,
+    /// Functions only `unsafe` code may call: `unsafe fn` and the foreign `ext "C" fn`.
+    unsafe_fns: std::collections::HashSet<DefId>,
+    /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
+    foreign_fns: std::collections::HashSet<DefId>,
+    /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
+    unsafe_depth: u32,
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
     async_fns_decl: std::collections::HashSet<DefId>,
     async_inner: HashMap<DefId, Ty>,
@@ -473,6 +479,9 @@ impl<'p> Checker<'p> {
             top_stmts: Vec::new(),
             meta_params: std::collections::HashSet::new(),
             meta_fns: std::collections::HashSet::new(),
+            unsafe_fns: std::collections::HashSet::new(),
+            foreign_fns: std::collections::HashSet::new(),
+            unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
             meta_depth: 0,
@@ -918,6 +927,15 @@ impl<'p> Checker<'p> {
                 if let (Some(d), true) = (def, item.mods.is_meta) {
                     self.meta_fns.insert(d);
                 }
+                if let Some(d) = def {
+                    let foreign = item.mods.is_ext && item.mods.ext_abi.is_some();
+                    if foreign {
+                        self.foreign_fns.insert(d);
+                    }
+                    if foreign || item.mods.is_unsafe {
+                        self.unsafe_fns.insert(d);
+                    }
+                }
                 if let (Some(d), true) = (def, item.mods.is_async) {
                     self.async_fns_decl.insert(d);
                 }
@@ -1198,6 +1216,72 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// A type C can take or give: sized integers, `float32`/`float64`, `bool`, `char`, `ptr`, and no value.
+    fn ffi_type_ok(&self, t: Ty, result: bool) -> bool {
+        match self.tt.kind_of(t) {
+            TyKind::Int(k) => k.bits() <= 64,
+            TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
+            TyKind::Bool | TyKind::Char | TyKind::Ptr => true,
+            TyKind::Void | TyKind::Never => result,
+            TyKind::Unknown | TyKind::Error => true,
+            _ => false,
+        }
+    }
+
+    fn check_foreign_sig(&mut self, f: &'p FnDecl, params: &[ParamSig], ret: Ty) {
+        let what = "C cannot take or give this: use a sized number (`int32`, `float64`, ...), `bool`, `char` or `ptr`";
+        let mut named = params.iter();
+        for p in &f.params {
+            if p.is_self || p.variadic && p.ty.is_none() {
+                continue;
+            }
+            let Some(sp) = named.next() else { break };
+            if !matches!(p.mode, None | Some(Mode::Let)) {
+                self.err(
+                    p.name.span,
+                    "a foreign parameter is passed by value: `inout` and `sink` are not supported for foreign functions yet",
+                );
+            }
+            if !self.ffi_type_ok(sp.ty, false) {
+                let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
+                self.err(at, what);
+            }
+        }
+        if let Some(t) = &f.ret {
+            if !self.ffi_type_ok(ret, true) {
+                self.err(t.span, what);
+            }
+        }
+    }
+
+    /// A call to an `unsafe fn` or a foreign function needs an `unsafe` block around it (the library
+    /// packages `core` and `std` are trusted: they are the ones that write the wrappers).
+    pub(crate) fn check_unsafe_call(&mut self, span: Span, def: DefId) {
+        if self.unsafe_depth > 0 || !self.unsafe_fns.contains(&def) {
+            return;
+        }
+        let pkg = self
+            .program
+            .package(self.program.module(self.file).package)
+            .name
+            .clone();
+        if pkg == "core" || pkg == "std" {
+            return;
+        }
+        let name = self.def(def).name.clone();
+        let kind = if self.foreign_fns.contains(&def) {
+            "a foreign function"
+        } else {
+            "an `unsafe fn`"
+        };
+        self.err(
+            span,
+            format!(
+                "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
+            ),
+        );
+    }
+
     pub(crate) fn fn_sig(&mut self, def: DefId) -> Option<FnSig> {
         if let Some(s) = self.fn_sigs.get(&def) {
             return Some(s.clone());
@@ -1260,6 +1344,9 @@ impl<'p> Checker<'p> {
                         "a window does not own what it covers, so it cannot be taken with `sink`; take a list, or `copy w`",
                     );
                 }
+            }
+            if c.foreign_fns.contains(&def) {
+                c.check_foreign_sig(f, &params, ret);
             }
             FnSig {
                 generics,
@@ -1825,6 +1912,8 @@ impl<'p> Checker<'p> {
         let self_ty = self.owner_self_ty(owner);
         let saved_meta = self.meta_depth;
         self.meta_depth = u32::from(self.meta_fns.contains(&def));
+        let saved_unsafe = self.unsafe_depth;
+        self.unsafe_depth = u32::from(self.unsafe_fns.contains(&def));
         let st = self.begin_unit(file, scope, self_ty);
         // `init` and `deinit` have an implicit `self`.
         if f.kind != FnKind::Fn {
@@ -1889,6 +1978,7 @@ impl<'p> Checker<'p> {
             }
             FnBody::None => {
                 self.meta_depth = saved_meta;
+                self.unsafe_depth = saved_unsafe;
                 return;
             }
         };
@@ -1901,6 +1991,7 @@ impl<'p> Checker<'p> {
             }
         }
         self.meta_depth = saved_meta;
+        self.unsafe_depth = saved_unsafe;
         self.fn_ctx.pop();
         self.end_unit(st);
     }

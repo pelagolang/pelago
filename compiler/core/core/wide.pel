@@ -163,6 +163,57 @@ pub fn rtWideMul(dst: ptr, a: ptr, b: ptr, n: int, signed: bool, wrap: bool) -> 
     return overflow
 }
 
+//~ `dst = a ** b` over `n` words, by repeated squaring. The exponent `b` is a whole number; a negative one, or one
+//~ that does not fit 63 bits, counts as an overflow unless `a` is 0 or 1. The answer is `true` when the exact
+//~ result does not fit (the caller stops the program).
+pub fn rtWidePow(dst: ptr, a: ptr, b: ptr, n: int, signed: bool) -> bool {
+    const bytes = n * 8
+    const base = rtAlloc(bytes)
+    const acc = rtAlloc(bytes)
+    const tmp = rtAlloc(bytes)
+    rtCopy(base, a, bytes)
+    wZero(acc, n)
+    rtStoreInt(acc, 1)
+    var e = wGet(b, 0)
+    var bad = false
+    var k = 1
+    while k < n {
+        if wGet(b, k) != 0 && !(signed && wGet(b, k) == -1 && e < 0) { bad = true }
+        k += 1
+    }
+    if signed && e < 0 { bad = true }
+    var overflow = false
+    if bad {
+        /// 0 and 1 stay put for any exponent; everything else cannot be computed.
+        var rest = false
+        var m = 1
+        while m < n {
+            if wGet(base, m) != 0 { rest = true }
+            m += 1
+        }
+        const low = wGet(base, 0)
+        if rest || low > 1 || low < 0 { overflow = true } else { rtCopy(acc, base, bytes) }
+        if !rest && low == 0 && !overflow { wZero(acc, n) }
+        e = 0
+    }
+    while e > 0 && !overflow {
+        if e % 2 == 1 {
+            if rtWideMul(tmp, acc, base, n, signed, false) { overflow = true }
+            rtCopy(acc, tmp, bytes)
+        }
+        e = e / 2
+        if e > 0 && !overflow {
+            if rtWideMul(tmp, base, base, n, signed, false) { overflow = true }
+            rtCopy(base, tmp, bytes)
+        }
+    }
+    rtCopy(dst, acc, bytes)
+    rtFree(base)
+    rtFree(acc)
+    rtFree(tmp)
+    return overflow
+}
+
 //~ `q = a / b` and `r = a % b` over `n` words, rounding towards zero (the remainder has the sign of `a`). The caller
 //~ has seen that `b` is not zero. The answer is `true` when the quotient does not fit (the smallest signed number
 //~ divided by -1).

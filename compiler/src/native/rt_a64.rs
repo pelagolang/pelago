@@ -27,7 +27,8 @@ use super::rt::{
     IMP_GET_STD_HANDLE, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY,
     IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_FILE_INFO,
     IMP_SET_FILE_POINTER, IMP_SLEEP, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT,
-    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_TABLE,
+    IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT,
+    SPAN_TABLE,
 };
 use super::{Os, Uses};
 
@@ -341,7 +342,7 @@ fn emit_class(a: &mut Asm, dst: Reg, big: Label, done: Label) {
 /// header. Class entries (free list, bump pointer, bump limit, block size) sit at the start of the
 /// region; the span table follows at `SPAN_TABLE`. Ends with the epilogue and `ret`; larger sizes jump to
 /// `large`. `x20` the class, `x21` its entry, `x22` the block, `x9` the region base.
-fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
+fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     let (big, classed, have_region, retry, bump, zero, done, refill) = (
         a.new_label(),
         a.new_label(),
@@ -426,6 +427,40 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.lsl_ri(X13, X13, 4);
     a.bind(have_bs);
     a.str(X13, X21, 24, 8);
+    let have_span = a.new_label();
+    if trim {
+        // A span that `std.os.trimMemory` gave back (table byte 255) is taken before a fresh one. The word at
+        // `SPAN_HINT` is 1 + the lowest index that may hold one, 0 when none does; its pages read as zero.
+        let (fresh, scan, miss, found) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.ldr(X12, X9, SPAN_HINT, 8);
+        a.cbz(X12, fresh);
+        state(a, X10, 0);
+        a.ldr(X14, X10, 16, 8);
+        a.sub_rr(X14, X14, X9);
+        a.lsr_ri(X14, X14, 16); // the spans handed out so far
+        a.sub_ri(X11, X12, 1);
+        a.bind(scan);
+        a.cmp_rr(X11, X14);
+        a.b_cond(Cond::Hs, miss);
+        a.add_rr(X15, X9, X11);
+        a.ldr(X15, X15, SPAN_TABLE, 1);
+        a.cmp_ri(X15, 255);
+        a.b_cond(Cond::Eq, found);
+        a.add_ri(X11, X11, 1);
+        a.b(scan);
+        a.bind(miss);
+        a.str(XZR, X9, SPAN_HINT, 8);
+        a.b(fresh);
+        a.bind(found);
+        a.add_ri(X12, X11, 2);
+        a.str(X12, X9, SPAN_HINT, 8);
+        a.lsl_ri(X11, X11, 16);
+        a.add_rr(X11, X11, X9);
+        a.mov_ri(X15, 65536);
+        a.b(have_span);
+        a.bind(fresh);
+    }
     state(a, X10, 0);
     a.ldr(X11, X10, 16, 8); // the next unused span
     a.ldr(X12, X10, 8, 8);
@@ -435,6 +470,7 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label) {
     a.cmp_rr(X14, X12);
     a.b_cond(Cond::Hi, oom);
     a.str(X14, X10, 16, 8);
+    a.bind(have_span);
     a.sub_rr(X12, X11, X9);
     a.lsr_ri(X12, X12, 16);
     a.add_rr(X12, X12, X9);
@@ -1148,7 +1184,7 @@ pub fn emit_for(
             a.new_label(),
         );
         if os == Os::Linux {
-            emit_region_alloc(a, large, oom);
+            emit_region_alloc(a, large, oom, uses.state);
         } else {
             a.mov_ri(X9, SMALL_MAX);
             a.cmp_rr(X19, X9);
@@ -2236,9 +2272,13 @@ fn emit_os(
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
-    // state(): the runtime's state words are not readable by the library on this target yet.
+    // state(): the address of the runtime's state words (Linux); Windows and macOS keep none the library may read.
     start(a, rt.os[23]);
-    a.mov_ri(X0, 0);
+    if win || mac {
+        a.mov_ri(X0, 0);
+    } else {
+        state(a, X0, 0);
+    }
     finish(a);
     // ---- the process calls: write(fd, ptr, len), read(fd, ptr, len), exit(status), argv(), open(path, mode),
     // close(fd). Results: a count or descriptor, or a negative error. ---------------------------------------

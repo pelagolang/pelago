@@ -20,6 +20,8 @@ const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
 const MAP_PRIVATE: i32 = 0x2;
 const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_NORESERVE: i32 = 0x4000;
+const MAP_FIXED: i32 = 0x10;
 const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
 /// One loadable segment of an image.
@@ -81,8 +83,61 @@ pub fn segments(image: &[u8]) -> Result<(u64, Vec<Segment>), String> {
     Ok((entry, out))
 }
 
+/// Address space asked from the kernel for a program: its code, constants and data must fit.
+const WINDOW: usize = 256 << 20;
+
+/// Reserves address space for a program and gives its start. The kernel chooses the place, so it never
+/// overlaps anything this process has mapped (the compiler itself, its libraries, its stacks). The
+/// image must be built for this address (`gen::Options::base`) and handed to [`run_at`].
+pub fn reserve() -> Result<u64, String> {
+    // SAFETY: an anonymous mapping with no access, which nothing else refers to.
+    unsafe {
+        // A little more than needed, so the start can be aligned to the largest page (AArch64 images).
+        let p = mmap(
+            std::ptr::null_mut(),
+            WINDOW + 0x1_0000,
+            0,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if p as isize == -1 {
+            return Err("no address space for the program".into());
+        }
+        Ok((p as u64).div_ceil(0x1_0000) * 0x1_0000)
+    }
+}
+
+/// Gives back what [`reserve`] took, when the program cannot run after all.
+pub fn release(base: u64) {
+    // SAFETY: the window was mapped by `reserve` and nothing runs in it.
+    unsafe {
+        munmap(base as *mut c_void, WINDOW);
+    }
+}
+
 /// Maps `image` at its own addresses and jumps to its entry. Only returns on failure.
 pub fn run(image: &[u8]) -> Result<std::convert::Infallible, String> {
+    run_inner(image, None)
+}
+
+/// Like [`run`] for an image built for the window [`reserve`] gave (`base`).
+pub fn run_at(image: &[u8], base: u64) -> Result<std::convert::Infallible, String> {
+    run_inner(image, Some(base))
+}
+
+fn run_inner(image: &[u8], window: Option<u64>) -> Result<std::convert::Infallible, String> {
+    let entry = map(image, window)?;
+    // SAFETY: the image is mapped and protected; its entry never returns.
+    unsafe {
+        let main: extern "C" fn() -> ! = std::mem::transmute(entry);
+        main()
+    }
+}
+
+/// Maps the segments of `image` at their addresses (inside the window [`reserve`] gave, when there is
+/// one), protects them and gives the address of the entry, without running it.
+pub fn map(image: &[u8], window: Option<u64>) -> Result<usize, String> {
     let (entry, segs) = segments(image)?;
     // The images align segments to the largest page any supported kernel uses.
     let page: u64 = if cfg!(target_arch = "aarch64") {
@@ -104,11 +159,23 @@ pub fn run(image: &[u8]) -> Result<std::convert::Infallible, String> {
     // address check below catches). The segments are copied inside it, and only then is it made
     // executable. The jump goes to the image's own entry, which never returns.
     unsafe {
+        // In a window of our own the mapping replaces the reservation; otherwise it must not replace anything.
+        if let Some(w) = window {
+            if lo < w || hi > w + WINDOW as u64 {
+                return Err("the program does not fit its window".into());
+            }
+        }
         let got = mmap(
             lo as *mut c_void,
             len,
             PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            MAP_PRIVATE
+                | MAP_ANONYMOUS
+                | if window.is_some() {
+                    MAP_FIXED
+                } else {
+                    MAP_FIXED_NOREPLACE
+                },
             -1,
             0,
         );
@@ -137,9 +204,8 @@ pub fn run(image: &[u8]) -> Result<std::convert::Infallible, String> {
                 return Err("cannot protect the program's memory".into());
             }
         }
-        let main: extern "C" fn() -> ! = std::mem::transmute(entry as usize);
-        main()
     }
+    Ok(entry as usize)
 }
 
 #[cfg(test)]
@@ -162,7 +228,7 @@ mod tests {
         ro.add(b"abc", 1);
         let mut data = Blob::default();
         data.add(b"xy", 1);
-        let img = write(&asm, &ro, &data, 16, Some(&[] as &[Symbol])).unwrap();
+        let img = write(&asm, 0x40_0000, &ro, &data, 16, Some(&[] as &[Symbol])).unwrap();
         let (entry, segs) = segments(&img).unwrap();
         assert_eq!(entry, 0x40_0100);
         assert_eq!(segs.len(), 2);
@@ -170,5 +236,30 @@ mod tests {
         assert_eq!(segs[0].flags, 5);
         assert_eq!(segs[1].flags, 6);
         assert_eq!(segs[1].memsz, segs[1].filesz + 16);
+    }
+
+    #[test]
+    fn an_image_can_be_built_for_any_base() {
+        use crate::native::elf::{write, Blob};
+        use crate::native::x86::Asm;
+        let base = 0x7f12_3450_0000u64;
+        let mut asm = Asm::new();
+        asm.ret();
+        let mut ro = Blob::default();
+        ro.add(b"abc", 1);
+        let mut data = Blob::default();
+        data.add(b"xy", 1);
+        let img = write(&asm, base, &ro, &data, 16, None).unwrap();
+        let (entry, segs) = segments(&img).unwrap();
+        assert_eq!(entry, base + 0x100);
+        assert_eq!(segs[0].vaddr, base);
+        assert!(segs[1].vaddr > base && segs[1].vaddr < base + 0x10_0000);
+    }
+
+    #[test]
+    fn a_window_is_aligned_and_can_be_released() {
+        let base = reserve().unwrap();
+        assert_eq!(base % 0x1_0000, 0);
+        release(base);
     }
 }
