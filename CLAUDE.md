@@ -22,6 +22,7 @@ cargo run -- lex-bench <file>    # time the lexer alone
 cargo run -- parse <file>        # print the syntax tree, report errors
 cargo run -- parse-bench <file>  # time lexing plus parsing
 cargo run -- check <path>        # parse, resolve names and check types of a file or a directory
+cargo run -- test <path>         # run the tests: files in `tests/` and `test` blocks (`--filter`, `--list`, `--json`)
 cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
