@@ -134,12 +134,28 @@ fn json_string(bytes: &[u8]) -> String {
 /// Runs `image`, built for the window `base` (see `load::reserve`), in a child process.
 pub fn run_captured(image: &[u8], base: u64, limits: &Limits) -> Result<Outcome, String> {
     let entry = super::load::map(image, Some(base)).inspect_err(|_| super::load::release(base))?;
-    let result = fork_and_wait(entry, limits);
+    let result = fork_and_wait(entry, limits, || {});
     super::load::release(base);
     result
 }
 
-fn fork_and_wait(entry: usize, limits: &Limits) -> Result<Outcome, String> {
+/// Runs the code at `entry` (already mapped in this process) in a child process. The caller owns the
+/// window and gives it back afterwards.
+pub fn run_entry(entry: usize, limits: &Limits) -> Result<Outcome, String> {
+    fork_and_wait(entry, limits, || {})
+}
+
+/// Like [`run_entry`]; `before` runs in the child just before the program starts (the tiered runtime
+/// starts its watching thread there: a fork keeps only the thread that forked).
+pub fn run_entry_with(
+    entry: usize,
+    limits: &Limits,
+    before: impl FnOnce(),
+) -> Result<Outcome, String> {
+    fork_and_wait(entry, limits, before)
+}
+
+fn fork_and_wait(entry: usize, limits: &Limits, before: impl FnOnce()) -> Result<Outcome, String> {
     let mut out_p = [0i32; 2];
     let mut err_p = [0i32; 2];
     // SAFETY: plain system calls on descriptors this function owns; the child touches nothing but
@@ -183,6 +199,7 @@ fn fork_and_wait(entry: usize, limits: &Limits) -> Result<Outcome, String> {
                 let l = RLimit { cur: b, max: b };
                 setrlimit(RLIMIT_AS, &l);
             }
+            before();
             let main: extern "C" fn() -> ! = std::mem::transmute(entry);
             main();
         }

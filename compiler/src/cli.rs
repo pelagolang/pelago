@@ -111,6 +111,8 @@ pub fn ir_or_run(
     // Native builds optimise unless `--no-opt`; the interpreter and `ir` only with `--opt`.
     let optimise = if native {
         !flags.contains(&"--no-opt")
+            && !flags.contains(&"--tier=1")
+            && !flags.contains(&"--tier=auto")
     } else {
         flags.contains(&"--opt")
     };
@@ -292,6 +294,49 @@ fn native_build(
     #[cfg(target_os = "linux")]
     if in_process {
         opts.base = crate::native::load::reserve().ok();
+    }
+    // `--tier=1`: the baseline tier of the tiered runtime (no IR optimisation, every value in a frame slot),
+    // compiled function by function into memory this process owns, then run from there.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if in_process
+        && (flags.contains(&"--tier=1") || flags.contains(&"--tier=auto"))
+        && opts.base.is_some()
+    {
+        let base = opts.base.unwrap_or(0);
+        let jopts = crate::native::jit::JitOptions {
+            limit: 0,
+            tiered: flags.contains(&"--tier=auto"),
+        };
+        let jit = match crate::native::jit::Jit::start(module, base, jopts) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("cannot start the tiered runtime: {e}");
+                std::process::exit(1);
+            }
+        };
+        timer.lap("native code generation (tier 1)");
+        timer.report();
+        if flags.contains(&"--outcome") {
+            let limits = crate::native::outcome::Limits::default();
+            let entry = jit.entry;
+            match crate::native::outcome::run_entry_with(entry, &limits, move || jit.watch()) {
+                Ok(o) => {
+                    println!("{}", o.to_json());
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("cannot run the program: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let entry = jit.entry;
+        jit.watch();
+        // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
+        unsafe {
+            let main: extern "C" fn() -> ! = std::mem::transmute(entry);
+            main()
+        }
     }
     let mut image = match compile(module, "main", &opts) {
         Ok(i) => i,
