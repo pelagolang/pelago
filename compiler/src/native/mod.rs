@@ -148,6 +148,15 @@ pub fn windows_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
     }
 }
 
+/// The imports of a macOS program, or none when it calls no foreign function.
+pub fn macos_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
+    if uses_foreign(m) {
+        import_list(m, Os::MacOs)
+    } else {
+        Vec::new()
+    }
+}
+
 /// The offset of each import's word in the table the loader fills (`Sect::Idata`), in the order of
 /// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
 pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {

@@ -252,6 +252,38 @@ fn main() {
     }
 }
 
+/// macOS programs (Apple Silicon): built to a file and run, as the loader (dyld) sets up the library words.
+/// The variadic call passes its arguments on the stack, as Apple's convention has it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos {
+    use super::*;
+
+    fn run_built(src: &str) -> (String, String, i32) {
+        let (_, err, code, dir) = pelago(&["build", "-o", "prog"], src);
+        assert_eq!(code, 0, "{err}");
+        let out = Command::new(dir.join("prog")).output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        )
+    }
+
+    #[test]
+    fn calls_run_through_the_loader() {
+        let (out, err, code) = run_built(NUMBERS);
+        assert_eq!(out, NUMBERS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_variadic_call_and_the_c_library_exit() {
+        let (out, err, code) = run_built(VARIADIC);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
+    }
+}
+
 #[test]
 fn the_interpreter_says_why_it_cannot_call_foreign_code() {
     let (out, err, code, _) = pelago(&["run", "--interp"], NUMBERS);

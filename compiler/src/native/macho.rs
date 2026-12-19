@@ -94,6 +94,7 @@ pub fn write_a64(
     rodata: &Blob,
     data: &Blob,
     bss: usize,
+    imports: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
     let ro_at = align_up(CODE_AT + asm.code.len() as u64, 16);
     let text_end = ro_at + rodata.bytes.len() as u64;
@@ -101,12 +102,32 @@ pub fn write_a64(
     let data_vm = text_size;
     let data_file = align_up(data.bytes.len() as u64, PAGE);
     let data_mem = align_up(data.bytes.len() as u64 + bss as u64, PAGE).max(PAGE);
-    let link_off = text_size + data_file;
+    // Foreign functions: the loader fills one word per import in a segment of its own, after `__DATA`, and
+    // the libraries are loaded by `LC_LOAD_DYLIB` (ordinals from 1, in order of first use).
+    let mut libs: Vec<&str> = Vec::new();
+    for (lib, _) in imports {
+        if !libs.contains(&lib.as_str()) {
+            libs.push(lib);
+        }
+    }
+    let got = !imports.is_empty();
+    let got_vm = data_vm + data_mem;
+    let got_size = if got { PAGE } else { 0 };
+    let dylib_cmds: u32 = libs.iter().map(|l| dylib_cmd_size(l)).sum();
+    let load_commands = LOAD_COMMANDS + if got { 1 } else { 0 } + libs.len() as u32;
+    let commands_size = COMMANDS_SIZE + if got { SEGMENT_SIZE } else { 0 } + dylib_cmds;
+    let fixups = if got {
+        fixups_with_imports(imports, &libs, got_vm)
+    } else {
+        fixups()
+    };
+    let fixups_size = fixups.len() as u64;
+    let link_off = text_size + data_file + got_size;
     let code = asm.finish(SectAddrs {
         text: IMAGE_BASE + CODE_AT,
         rodata: IMAGE_BASE + ro_at,
         data: IMAGE_BASE + data_vm,
-        idata: 0,
+        idata: IMAGE_BASE + got_vm,
     })?;
 
     // The file up to the signature.
@@ -115,8 +136,8 @@ pub fn write_a64(
     w.u32(0x0100_000C); // CPU_TYPE_ARM64
     w.u32(0); // CPU_SUBTYPE_ARM64_ALL
     w.u32(2); // MH_EXECUTE
-    w.u32(LOAD_COMMANDS);
-    w.u32(COMMANDS_SIZE);
+    w.u32(load_commands);
+    w.u32(commands_size);
     w.u32(0x0020_0085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
     w.u32(0);
     w.segment("__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0);
@@ -130,14 +151,24 @@ pub fn write_a64(
         3,
     );
     // The signature is built last (it hashes everything before it), but its size is known now.
-    let sig_off = link_off + FIXUPS_SIZE;
+    if got {
+        w.segment(
+            "__IDATA",
+            IMAGE_BASE + got_vm,
+            got_size,
+            text_size + data_file,
+            got_size,
+            3,
+        );
+    }
+    let sig_off = link_off + fixups_size;
     let sig_len = signature_len(sig_off);
     w.segment(
         "__LINKEDIT",
-        IMAGE_BASE + data_vm + data_mem,
-        align_up(FIXUPS_SIZE + sig_len, PAGE),
+        IMAGE_BASE + got_vm + got_size,
+        align_up(fixups_size + sig_len, PAGE),
         link_off,
-        FIXUPS_SIZE + sig_len,
+        fixups_size + sig_len,
         1,
     );
     // LC_DYLD_CHAINED_FIXUPS: macOS 14 starts a program through dyld, which wants this table even
@@ -145,13 +176,16 @@ pub fn write_a64(
     w.u32(0x8000_0034);
     w.u32(FIXUPS_CMD_SIZE);
     w.u32(link_off as u32);
-    w.u32(FIXUPS_SIZE as u32);
+    w.u32(fixups_size as u32);
     // LC_LOAD_DYLINKER: the program is started by /usr/lib/dyld (it loads no library).
     w.u32(0xE);
     w.u32(DYLD_CMD_SIZE);
     w.u32(12);
     w.0.extend_from_slice(b"/usr/lib/dyld\0");
     w.pad_to(w.0.len() + 6);
+    for l in &libs {
+        dylib_cmd(&mut w, l);
+    }
     // LC_BUILD_VERSION: macOS 14.0, SDK 14.5, one tool (ld).
     w.u32(0x32);
     w.u32(BUILD_CMD_SIZE);
@@ -170,20 +204,93 @@ pub fn write_a64(
     w.u32(SIGNATURE_CMD_SIZE);
     w.u32(sig_off as u32);
     w.u32(sig_len as u32);
-    debug_assert_eq!(w.0.len() as u32, 32 + COMMANDS_SIZE);
+    debug_assert_eq!(w.0.len() as u32, 32 + commands_size);
     w.pad_to(CODE_AT as usize);
     w.0.extend_from_slice(&code);
     w.pad_to(ro_at as usize);
     w.0.extend_from_slice(&rodata.bytes);
     w.pad_to(text_size as usize);
     w.0.extend_from_slice(&data.bytes);
+    if got {
+        w.pad_to((text_size + data_file) as usize);
+        // One bind entry per import, chained four bytes apart in units of the stride (2 = eight bytes).
+        for i in 0..imports.len() {
+            let next = if i + 1 < imports.len() { 2u64 } else { 0 };
+            w.u64(i as u64 | next << 51 | 1 << 63);
+        }
+    }
     w.pad_to(link_off as usize);
-    w.0.extend_from_slice(&fixups());
+    w.0.extend_from_slice(&fixups);
     debug_assert_eq!(w.0.len() as u64, sig_off);
     let sig = signature(&w.0, text_size);
     debug_assert_eq!(sig.len() as u64, sig_len);
     w.0.extend_from_slice(&sig);
     Ok(w.0)
+}
+
+/// The size of an `LC_LOAD_DYLIB` command for the library `name`.
+fn dylib_cmd_size(name: &str) -> u32 {
+    (24 + name.len() as u32 + 1).div_ceil(8) * 8
+}
+
+/// `LC_LOAD_DYLIB`: the library is loaded before the program starts (version numbers are what the loader
+/// compares with the library's own: 1.0.0 is compatible with every one).
+fn dylib_cmd(w: &mut W, name: &str) {
+    let size = dylib_cmd_size(name);
+    w.u32(0xC);
+    w.u32(size);
+    w.u32(24);
+    w.u32(2);
+    w.u32(0x0001_0000);
+    w.u32(0x0001_0000);
+    w.0.extend_from_slice(name.as_bytes());
+    w.0.push(0);
+    w.pad_to(w.0.len().div_ceil(8) * 8);
+}
+
+/// The chained-fixups table of a program with imports: five segments, the fourth (`__IDATA`) holds one bind
+/// per import, in the 64-bit pointer format. Each import names the library (by ordinal) and the symbol, which
+/// on macOS carries the C compiler's leading underscore.
+fn fixups_with_imports(imports: &[(String, String)], libs: &[&str], got_vm: u64) -> Vec<u8> {
+    let n = imports.len();
+    let starts_at = 32u32;
+    let seg_at = starts_at + 4 + 5 * 4; // after the `dyld_chained_starts_in_image`
+    let imports_at = seg_at + 24;
+    let symbols_at = imports_at + 4 * n as u32;
+    let mut names = vec![0u8];
+    let mut entries = Vec::new();
+    for (lib, sym) in imports {
+        let ordinal = libs.iter().position(|l| l == lib).unwrap_or(0) as u32 + 1;
+        entries.push(ordinal | ((names.len() as u32) << 9));
+        names.push(b'_');
+        names.extend_from_slice(sym.as_bytes());
+        names.push(0);
+    }
+    let mut b = W(Vec::new());
+    for v in [0, starts_at, imports_at, symbols_at, n as u32, 1, 0] {
+        // version, starts offset, imports offset, symbols offset, import count, format (32-bit imports), symbol format
+        b.u32(v);
+    }
+    b.pad_to(starts_at as usize);
+    b.u32(5); // segments: __PAGEZERO, __TEXT, __DATA, __IDATA, __LINKEDIT
+    for k in 0..5 {
+        b.u32(if k == 3 { seg_at - starts_at } else { 0 });
+    }
+    // `dyld_chained_starts_in_segment` of __IDATA: one page, the chain starts at its first word.
+    b.u32(24); // size
+    b.0.extend_from_slice(&(PAGE as u16).to_le_bytes());
+    b.0.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64
+    b.u64(got_vm); // offset of the segment from the start of the image
+    b.u32(0); // max valid pointer (unused by the 64-bit format)
+    b.0.extend_from_slice(&1u16.to_le_bytes()); // pages
+    b.0.extend_from_slice(&0u16.to_le_bytes()); // the first fixup in page 0 is at offset 0
+    debug_assert_eq!(b.0.len() as u32, imports_at);
+    for e in entries {
+        b.u32(e);
+    }
+    b.0.extend_from_slice(&names);
+    b.pad_to(b.0.len().div_ceil(8) * 8);
+    b.0
 }
 
 /// A chained-fixups table (`dyld_chained_fixups_header`) for the four segments with no fixups and no imports.
