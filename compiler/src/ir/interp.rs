@@ -464,9 +464,11 @@ fn run_inner(
         status = mc.os.exit.unwrap_or(0);
         result = Ok(Val::Unit);
     }
-    if mc.os.block != 0 {
-        if let Some(b) = mc.heap.get_mut(&mc.os.block) {
-            b.1 = false;
+    for own in [mc.os.block, mc.thread_word] {
+        if own != 0 {
+            if let Some(b) = mc.heap.get_mut(&own) {
+                b.1 = false;
+            }
         }
     }
     // `os_exit` ends the process at once: nothing is dropped, so nothing counts as a leak.

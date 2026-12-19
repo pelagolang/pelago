@@ -1,0 +1,122 @@
+import std.time
+
+//~ Tasks on several workers give the same answers as on one: with `workers(4)` where threads exist, and with the
+//~ one worker where they do not (the interpreter). Everything the tasks share goes through channels, locks and atomics.
+fn producer(sink tx: sender<int>, base: int) -> task<int> {
+    var b = base
+    return spawn([sink tx, sink b] () ~> {
+        var i = 0
+        while i < 500 {
+            tx.send(b + i)
+            i += 1
+        }
+        b
+    })
+}
+
+fn bump(counter: lock<int>, n: int) -> task<int> {
+    var c = copy counter
+    var k = n
+    return spawn([sink c, sink k] () ~> {
+        var i = 0
+        while i < k {
+            c.with(v ~> v += 1)
+            i += 1
+        }
+        k
+    })
+}
+
+fn meet(b: barrier, seen: atomic, out: sender<bool>) -> task<int> {
+    var bb = copy b
+    var s = copy seen
+    var o = copy out
+    return spawn([sink bb, sink s, sink o] () ~> {
+        s.add(1)
+        bb.wait()
+        o.send(s.load() == 4)
+        0
+    })
+}
+
+fn main() {
+    const w = workers(4)
+    print(w >= 1)
+
+    /// Many producers, one consumer.
+    const (tx, rx) = chan<int>()
+    var ps: [task<int>] = []
+    var p = 0
+    while p < 6 {
+        ps.push!(producer(copy tx, p * 1000))
+        p += 1
+    }
+    var sum = 0
+    var got = 0
+    while got < 6 * 500 {
+        sum += rx.recv() ?? 0
+        got += 1
+    }
+    var bases = 0
+    while ps.len() > 0 {
+        const t = ps.remove!(0)
+        bases += t.join!!()
+    }
+    print(sum)
+    print(bases)
+
+    /// A lock taken by four tasks at once.
+    const counter = lock(0)
+    var ts: [task<int>] = []
+    var q = 0
+    while q < 4 {
+        ts.push!(bump(copy counter, 300))
+        q += 1
+    }
+    var total = 0
+    while ts.len() > 0 {
+        const t = ts.remove!(0)
+        total += t.join!!()
+    }
+    const final = counter.with(v ~> v)
+    print(total)
+    print(final)
+
+    /// A barrier: nobody passes before all four arrived.
+    const bar = barrier(4)
+    const seen = atomic(0)
+    const (otx, orx) = chan<bool>()
+    var mts: [task<int>] = []
+    var r = 0
+    while r < 4 {
+        mts.push!(meet(bar, seen, otx))
+        r += 1
+    }
+    var all = true
+    var n = 0
+    while n < 4 {
+        if !(orx.recv() ?? false) { all = false }
+        n += 1
+    }
+    while mts.len() > 0 {
+        const t = mts.remove!(0)
+        t.join!!()
+    }
+    print(all)
+
+    /// Waiting with a deadline, and a value that arrives in time.
+    const (stx, srx) = chan<int>()
+    scope s {
+        const t = copy stx
+        s.spawn(() ~> { yield_now(); t.send(7) })
+        select {
+            case v = srx.recv() { print("got #(v ?? 0)") }
+            case timeout(time.millis(2000)) { print("timed out") }
+        }
+    }
+    const (etx, erx) = chan<int>()
+    select {
+        case v = erx.recv() { print("got") }
+        case timeout(time.millis(20)) { print("timed out") }
+    }
+}

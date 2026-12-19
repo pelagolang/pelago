@@ -412,6 +412,23 @@ fn threads_give_the_same_output_natively() {
     }
 }
 
+/// Tasks on several workers (`workers(4)`) answer as they do on one: producers and a consumer, a lock, a barrier,
+/// `select` with a deadline. Run natively (where threads exist the tasks really run at once), with the language heap
+/// and in the interpreter (one worker).
+#[test]
+fn tasks_on_several_workers_give_the_same_output() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/");
+    let src = std::fs::read_to_string(format!("{dir}tasks_workers.pel")).unwrap();
+    let want = std::fs::read_to_string(format!("{dir}tasks_workers.out")).unwrap();
+    for flags in [&[][..], &["--no-opt"], &["--heap=pelago"], &["--interp"]] {
+        for _ in 0..3 {
+            let (out, err, code) = run(flags, &src);
+            assert_eq!(out, want, "{flags:?} {err}");
+            assert_eq!(code, 0, "{flags:?} {err}");
+        }
+    }
+}
+
 /// Threads allocate and free at the same time on the heap written in the language: one lock around its routines (the
 /// compiler turns it on in front of every thread start), so nothing is lost or handed out twice.
 #[test]
