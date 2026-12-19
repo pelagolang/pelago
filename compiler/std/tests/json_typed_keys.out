@@ -1,0 +1,37 @@
+2 some("a") some("b")
+some(2) some(1) some(7)
+{"byId":{"10":"a","-3":"b"},"byLevel":{"high":2,"low":1},"flags":{"true":1},"small":{"7":7},"shapes":[{"round":{"radius":2}},"flat",{"square":{"side":4}}]}
+{
+ "byId": {
+  "10": "a",
+  "-3": "b"
+ },
+ "byLevel": {
+  "high": 2,
+  "low": 1
+ },
+ "flags": {
+  "true": 1
+ },
+ "small": {
+  "7": 7
+ },
+ "shapes": [
+  {
+   "round": {
+    "radius": 2
+   }
+  },
+  "flat",
+  {
+   "square": {
+    "side": 4
+   }
+  }
+ ]
+}
+error 1:16: $.byId.x: expected a whole number, found text
+error 1:33: $.byLevel.mid: unknown case "mid"
+error 1:66: $.shapes[0]: unknown case "circle"
+error 1:46: $.flags.yes: expected a boolean, found text
+error 1:59: $.small.300: 300 does not fit in uint8 (0 to 255)

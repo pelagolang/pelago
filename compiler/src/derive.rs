@@ -114,8 +114,9 @@ impl<'a> Gen<'a> {
         name.to_string()
     }
 
-    /// The value type of a `map<string, V>` (JSON object keys are text, so no other key type is read or written).
-    fn map_value<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
+    /// The key and value types of a `map<K, V>`. A JSON object's keys are text, so `K` is `string`, a whole number, `bool`, or a
+    /// type of the program that reads from and writes to text (an enum of cases without values).
+    fn map_parts<'t>(&self, ty: &'t Type) -> Option<(&'t Type, &'t Type)> {
         let TypeKind::Path { path, args } = &ty.kind else {
             return None;
         };
@@ -123,10 +124,27 @@ impl<'a> Gen<'a> {
             return None;
         }
         match (&args[0], &args[1]) {
-            (GenericArg::Type(k), GenericArg::Type(v)) if self.text(k.span).trim() == "string" => {
-                Some(v)
-            }
+            (GenericArg::Type(k), GenericArg::Type(v)) => Some((k, v)),
             _ => None,
+        }
+    }
+
+    /// How a map key of this type is read: 0 text, 1 whole number, 2 `bool`; `None` for a type with no key form.
+    fn key_kind(&self, k: &Type) -> Option<i32> {
+        let t = self.text(k.span).trim();
+        match t {
+            "string" => Some(0),
+            "int" | "uint" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16"
+            | "uint32" | "uint64" => Some(1),
+            "bool" => Some(2),
+            "float" | "float16" | "float32" | "float64" | "float128" | "float256" | "int128"
+            | "uint128" | "int256" | "uint256" => None,
+            _ => match &k.kind {
+                TypeKind::Path { path, args } if args.is_empty() && path.segments.len() <= 2 => {
+                    Some(0)
+                }
+                _ => None,
+            },
         }
     }
 
@@ -181,9 +199,19 @@ impl<'a> Gen<'a> {
                     path.segments[last].text(self.src)
                 ))
             }
-            TypeKind::Path { .. } if self.map_value(ty).is_some() => {
-                let value = self.map_value(ty)?;
+            TypeKind::Path { .. } if self.map_parts(ty).is_some() => {
+                let (kt, value) = self.map_parts(ty)?;
+                let Some(kind) = self.key_kind(kt) else {
+                    self.fail(kt.span, &format!("`fromJson` cannot read a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
+                    return None;
+                };
                 let inner = self.decoder(value, &format!("{base}_value"))?;
+                let key = if self.text(kt.span).trim() == "string" {
+                    "copy keys[i]".to_string()
+                } else {
+                    let kd = self.decoder(kt, &format!("{base}_key"))?;
+                    format!("{kd}(json.keyValue(keys[i], {kind}), inout at)?")
+                };
                 let _ = write!(
                     self.out,
                     "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
@@ -193,8 +221,9 @@ impl<'a> Gen<'a> {
             for i in 0..keys.len() {{
                 at.push!(i)
                 const x = {inner}(values[i], inout at)?
+                const k = {key}
                 at.pop!()
-                const old = out.insert!(copy keys[i], sink x)
+                const old = out.insert!(sink k, sink x)
             }}
             ok(out)
         case _: err(v.mismatch(\"an object\", at))
@@ -425,9 +454,19 @@ impl<'a> Gen<'a> {
                     path.segments[last].text(self.src)
                 ))
             }
-            TypeKind::Path { .. } if self.map_value(ty).is_some() => {
-                let value = self.map_value(ty)?;
+            TypeKind::Path { .. } if self.map_parts(ty).is_some() => {
+                let (kt, value) = self.map_parts(ty)?;
+                if self.key_kind(kt).is_none() {
+                    self.fail(kt.span, &format!("`toJson` cannot write a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
+                    return None;
+                }
                 let inner = self.encoder(value, &format!("{base}_value"))?;
+                let key = if self.text(kt.span).trim() == "string" {
+                    "copy ks[i]".to_string()
+                } else {
+                    let ke = self.encoder(kt, &format!("{base}_key"))?;
+                    format!("json.keyText({ke}(ks[i]))")
+                };
                 let _ = write!(
                     self.out,
                     "{head} {{
@@ -436,7 +475,7 @@ impl<'a> Gen<'a> {
     var keys: [string] = []
     var values: [json.value] = []
     for i in 0..ks.len() {{
-        keys.push!(copy ks[i])
+        keys.push!({key})
         values.push!({inner}(vs[i]))
     }}
     json.value.fields(keys, values)
@@ -543,6 +582,9 @@ impl<'a> Gen<'a> {
             "
 //~ Writes a `{name}` as JSON text.
 pub fn {name}Encode(x: {name}) -> string = {name}ToJson(x).encode()
+
+//~ Writes a `{name}` as JSON spread over lines, `indent` spaces per level.
+pub fn {name}EncodePretty(x: {name}, indent: int = 2) -> string = {name}ToJson(x).pretty(indent)
 "
         );
     }
@@ -587,8 +629,9 @@ pub fn {name}Encode(x: {name}) -> string = {name}ToJson(x).encode()
         let mut arms = String::new();
         for v in &d.variants {
             let vname = v.name.text(self.src).to_string();
+            let key = self.json_key(&v.attrs, &vname);
             if v.fields.is_empty() {
-                let _ = writeln!(arms, "        case .{vname}: json.value.text(\"{vname}\")");
+                let _ = writeln!(arms, "        case .{vname}: json.value.text(\"{key}\")");
                 continue;
             }
             let named = v.fields.iter().all(|f| f.label.is_some());
@@ -620,7 +663,7 @@ pub fn {name}Encode(x: {name}) -> string = {name}ToJson(x).encode()
                 };
                 let _ = writeln!(
                     arms,
-                    "        case .{vname}({}): json.value.fields([\"{vname}\"], [{obj}])",
+                    "        case .{vname}({}): json.value.fields([\"{key}\"], [{obj}])",
                     labels.join(", ")
                 );
             } else if v.fields.len() == 1 {
@@ -631,7 +674,7 @@ pub fn {name}Encode(x: {name}) -> string = {name}ToJson(x).encode()
                 };
                 let _ = writeln!(
                     arms,
-                    "        case .{vname}(x): json.value.fields([\"{vname}\"], [{enc}(x)])"
+                    "        case .{vname}(x): json.value.fields([\"{key}\"], [{enc}(x)])"
                 );
             } else {
                 self.fail(
@@ -712,10 +755,11 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
         let mut objects = String::new();
         for v in &d.variants {
             let vname = v.name.text(self.src).to_string();
+            let key = self.json_key(&v.attrs, &vname);
             if v.fields.is_empty() {
                 let _ = writeln!(
                     texts,
-                    "            if t == \"{vname}\" {{ return ok({name}.{vname}) }}"
+                    "            if t == \"{key}\" {{ return ok({name}.{vname}) }}"
                 );
                 continue;
             }
@@ -769,7 +813,7 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
             }
             let _ = write!(
                 objects,
-                "            if keys[0] == \"{vname}\" {{\n                const r = {helper}(values[0], inout at)?\n                at.pop!()\n                return ok(r)\n            }}\n"
+                "            if keys[0] == \"{key}\" {{\n                const r = {helper}(values[0], inout at)?\n                at.pop!()\n                return ok(r)\n            }}\n"
             );
         }
         let _ = write!(
@@ -822,21 +866,18 @@ mod tests {
     fn string_keyed_maps_are_read_and_written() {
         let e = expansion("@derive(fromJson, toJson)\nstruct p { m: map<string, int> }");
         assert!(e.errors.is_empty());
-        assert!(e.text.contains("out.insert!(copy keys[i], sink x)"));
+        assert!(e.text.contains("out.insert!(sink k, sink x)"));
         assert!(e.text.contains("x.keys().toList()"));
     }
 
     #[test]
     fn a_field_it_cannot_read_is_an_error_at_the_field() {
-        let src = "@derive(fromJson)\nstruct p { m: map<int, int> }";
+        let src = "@derive(fromJson)\nstruct p { m: map<float, int> }";
         let e = expansion(src);
         assert_eq!(e.errors.len(), 1);
         let (span, message) = &e.errors[0];
-        assert_eq!(
-            &src[span.start as usize..span.end as usize],
-            "map<int, int>"
-        );
-        assert!(message.contains("cannot read a field"));
+        assert_eq!(&src[span.start as usize..span.end as usize], "float");
+        assert!(message.contains("cannot read a map keyed by"));
     }
 
     #[test]
