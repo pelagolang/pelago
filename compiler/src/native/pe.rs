@@ -68,8 +68,9 @@ impl W {
     }
 }
 
-/// The `.idata` section placed at relative address `rva`.
-fn idata(rva: u32) -> Vec<u8> {
+/// The `.idata` section placed at relative address `rva`, with the program's own imports after the runtime's
+/// (`list`: library file and symbol); gives the bytes and where the import directory is (offset, size).
+fn idata(rva: u32, list: &[(String, String)]) -> (Vec<u8>, u32, u32) {
     let lookup_k = DESCRIPTORS;
     let lookup_a = lookup_k + 8 * (KERNEL as u32 + 1);
     let iat_k = iat_slot(0);
@@ -113,11 +114,88 @@ fn idata(rva: u32) -> Vec<u8> {
         }
     }
     w.0.extend_from_slice(&names);
-    w.0
+    if list.is_empty() {
+        return (w.0, 0, DESCRIPTORS);
+    }
+    // The program's own libraries: for each, the address words and the lookup words (one run each, ended
+    // by a zero), then the names, then a complete import directory (the first one is left unused).
+    let (_, groups) = foreign_groups(list);
+    while !w.0.len().is_multiple_of(8) {
+        w.0.push(0);
+    }
+    let tables_at = w.0.len() as u32;
+    let tables_len: u32 = groups
+        .iter()
+        .map(|g| 16 * (g.members.len() as u32 + 1))
+        .sum();
+    let mut extra: Vec<u8> = Vec::new();
+    let names_base = rva + tables_at + tables_len;
+    let mut hint_rvas: Vec<u32> = vec![0; list.len()];
+    for g in &groups {
+        for &i in &g.members {
+            if extra.len() % 2 == 1 {
+                extra.push(0);
+            }
+            hint_rvas[i] = names_base + extra.len() as u32;
+            extra.extend_from_slice(&[0, 0]);
+            extra.extend_from_slice(list[i].1.as_bytes());
+            extra.push(0);
+        }
+    }
+    let mut dll_rvas = Vec::new();
+    for g in &groups {
+        dll_rvas.push(names_base + extra.len() as u32);
+        extra.extend_from_slice(g.dll.as_bytes());
+        extra.push(0);
+    }
+    let mut t = W(Vec::new());
+    let mut at = tables_at;
+    let mut descs: Vec<(u32, u32, u32)> = Vec::new(); // lookup, name, address
+    for (g, &dll) in groups.iter().zip(&dll_rvas) {
+        let run = 8 * (g.members.len() as u32 + 1);
+        for _ in 0..2 {
+            for &i in &g.members {
+                t.u64(hint_rvas[i] as u64);
+            }
+            t.u64(0);
+        }
+        descs.push((rva + at + run, dll, rva + at));
+        at += 2 * run;
+    }
+    w.0.extend_from_slice(&t.0);
+    w.0.extend_from_slice(&extra);
+    while !w.0.len().is_multiple_of(4) {
+        w.0.push(0);
+    }
+    let dir_at = w.0.len() as u32;
+    let mut d = W(Vec::new());
+    for (lookup, dll, iat) in [
+        (rva + lookup_k, kernel_rva, rva + iat_k),
+        (rva + lookup_a, advapi_rva, rva + iat_a),
+    ]
+    .into_iter()
+    .chain(descs)
+    {
+        d.u32(lookup);
+        d.u32(0);
+        d.u32(0);
+        d.u32(dll);
+        d.u32(iat);
+    }
+    d.0.extend_from_slice(&[0; 20]);
+    let dir_len = d.0.len() as u32;
+    w.0.extend_from_slice(&d.0);
+    (w.0, dir_at, dir_len)
 }
 
 /// Builds the x86-64 executable.
-pub fn write(asm: &Asm, rodata: &Blob, data: &Blob, bss: usize) -> Result<Vec<u8>, String> {
+pub fn write(
+    asm: &Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    imports: &[(String, String)],
+) -> Result<Vec<u8>, String> {
     write_with(
         MACHINE_X86_64,
         asm.code.len(),
@@ -125,6 +203,7 @@ pub fn write(asm: &Asm, rodata: &Blob, data: &Blob, bss: usize) -> Result<Vec<u8
         rodata,
         data,
         bss,
+        imports,
     )
 }
 
@@ -134,6 +213,7 @@ pub fn write_a64(
     rodata: &Blob,
     data: &Blob,
     bss: usize,
+    imports: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
     write_with(
         MACHINE_ARM64,
@@ -142,6 +222,7 @@ pub fn write_a64(
         rodata,
         data,
         bss,
+        imports,
     )
 }
 
@@ -156,13 +237,14 @@ fn write_with(
     rodata: &Blob,
     data: &Blob,
     bss: usize,
+    imports: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
     let text_rva = SECT_ALIGN;
     let ro_rva = align_up(text_rva + code_len as u64, SECT_ALIGN);
     let data_rva = align_up(ro_rva + (rodata.bytes.len() as u64).max(1), SECT_ALIGN);
     let data_mem = data.bytes.len() as u64 + bss as u64;
     let id_rva = align_up(data_rva + data_mem.max(1), SECT_ALIGN);
-    let id = idata(id_rva as u32);
+    let (id, dir_at, dir_len) = idata(id_rva as u32, imports);
     // ARM64 images must be relocatable (the system moves them): the import section ends with a
     // relocation table with nothing to fix, only the padding entries of one block. The code is position
     // independent and the loader fills in the import table, so nothing needs a fix.
@@ -249,8 +331,8 @@ fn write_with(
     for i in 0..16 {
         match i {
             1 => {
-                w.u32((id_rva) as u32);
-                w.u32(DESCRIPTORS);
+                w.u32(id_rva as u32 + dir_at);
+                w.u32(dir_len);
             }
             5 if arm => {
                 w.u32(reloc.0);
@@ -328,4 +410,47 @@ fn write_with(
     w.0.extend_from_slice(&id);
     w.pad_to((id_raw + align_up(id.len() as u64, FILE_ALIGN)) as usize);
     Ok(w.0)
+}
+
+/// Where each import's address word is in `.idata`, for imports given as (library file, symbol) in the program's
+/// order. The loader fills one run of words per library, so the words are grouped by library, after the ones of
+/// the runtime's own imports; two imports of the same library name are in one run.
+pub fn foreign_slots(list: &[(String, String)]) -> Vec<u32> {
+    let (_, groups) = foreign_groups(list);
+    let mut out = vec![0; list.len()];
+    let mut at = fixed_len();
+    for g in &groups {
+        for (k, &i) in g.members.iter().enumerate() {
+            out[i] = at + 8 * k as u32;
+        }
+        at += 8 * (g.members.len() as u32 + 1) * 2;
+    }
+    out
+}
+
+struct Group {
+    dll: String,
+    /// Indexes into the import list.
+    members: Vec<usize>,
+}
+
+/// The imports grouped by library (the case of the file name does not matter to Windows, but groups are kept
+/// by exact name: a program that spells it two ways gets two runs, which is harmless).
+fn foreign_groups(list: &[(String, String)]) -> (usize, Vec<Group>) {
+    let mut groups: Vec<Group> = Vec::new();
+    for (i, (dll, _)) in list.iter().enumerate() {
+        match groups.iter_mut().find(|g| &g.dll == dll) {
+            Some(g) => g.members.push(i),
+            None => groups.push(Group {
+                dll: dll.clone(),
+                members: vec![i],
+            }),
+        }
+    }
+    (list.len(), groups)
+}
+
+/// Length of the part of `.idata` that does not depend on the program (what `idata` builds).
+fn fixed_len() -> u32 {
+    (idata(0, &[]).0.len() as u32).div_ceil(8) * 8
 }
