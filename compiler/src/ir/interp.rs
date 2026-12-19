@@ -243,6 +243,8 @@ struct Machine<'m> {
     heap_base: usize,
     /// Heap blocks by start address: size and whether still alive.
     heap: BTreeMap<usize, (usize, bool)>,
+    /// The block `OsKind::ThreadWord` gives (0 until the first call).
+    thread_word: usize,
     out: Vec<u8>,
     os: OsState,
     steps: u64,
@@ -386,6 +388,7 @@ fn run_inner(
         sp: stack_base,
         heap_base,
         heap: BTreeMap::new(),
+        thread_word: 0,
         out: Vec::new(),
         os: OsState {
             argv: os.argv,
@@ -1063,6 +1066,13 @@ impl Machine<'_> {
             }
             // Nothing is resident in the interpreter's memory to give back, and it keeps no state words.
             OsKind::State => 0,
+            // The one thread's two words: a block made on the first call.
+            OsKind::ThreadWord => {
+                if self.thread_word == 0 {
+                    self.thread_word = self.alloc(16);
+                }
+                self.thread_word as i64
+            }
             OsKind::Commit | OsKind::AdviseNoHuge | OsKind::Discard => {
                 if !sized(b) || a % PAGE != 0 || a <= 0 || !inside(self, a, b) {
                     OS_BAD

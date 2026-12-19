@@ -30,7 +30,7 @@ use super::rt::{
     IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SLEEP,
     IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME,
     IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE,
-    WAIT_ON_ADDRESS,
+    THREAD_WORD, WAIT_ON_ADDRESS,
 };
 use super::{Os, Uses};
 
@@ -205,7 +205,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 25],
+    pub os: [Label; 26],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -622,7 +622,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 25].map(|_| a.new_label()),
+        os: [(); 26].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -2197,7 +2197,13 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.ldr(X0, X20, 0, 8);
     a.ldr(X9, X20, 8, 8);
     a.add_ri(X21, X20, 24);
-    a.mov_to_sp(X20);
+    // The thread's two words of its own sit just below the block and are what the TEB points to; the stack starts
+    // under them.
+    a.sub_ri(X10, X20, 16);
+    a.str(XZR, X10, 0, 8);
+    a.str(XZR, X10, 8, 8);
+    a.str(X10, Reg(18), 0x28, 8);
+    a.mov_to_sp(X10);
     a.blr(X9);
     a.mov_to_sp(X19);
     a.str(XZR, X21, 0, 8);
@@ -3804,6 +3810,32 @@ fn emit_os(
     a.dmb_ish();
     a.mov_rr(X0, X9);
     a.ret();
+    // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`): Linux with threads, the thread's
+    // block (`tpidr_el0`) once a thread has started and the main thread's block in `.data` before; Windows, the block
+    // the thread routine put in the `ArbitraryUserPointer` of the TEB (`x18 + 0x28`); anywhere else static words.
+    a.bind(rt.os[25]);
+    if win {
+        let have = a.new_label();
+        a.ldr(X0, Reg(18), 0x28, 8);
+        a.cbnz(X0, have);
+        state(a, X0, THREAD_WORD);
+        a.bind(have);
+        a.ret();
+    } else if threads.is_some() {
+        let main = a.new_label();
+        state(a, X9, 176);
+        a.ldr(X10, X9, 0, 8);
+        a.cbz(X10, main);
+        a.word(0xD53B_D040 | 9); // mrs x9, tpidr_el0
+        a.add_ri(X0, X9, 16);
+        a.ret();
+        a.bind(main);
+        a.lea_sect(X0, Sect::Data, main_tb as u32 + 16);
+        a.ret();
+    } else {
+        state(a, X0, THREAD_WORD);
+        a.ret();
+    }
     if os == Os::Linux {
         // thread_start(code = x0, arg = x1, stack_top = x2): `clone` sharing the address space, files, handlers
         // and thread group. The top of the stack holds, from `stack_top - 8` down, the thread's word (the kernel

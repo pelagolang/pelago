@@ -22,18 +22,21 @@
 //! | 176 | 1 once an operating system thread has been started: from then on `alloc`, `free`, `realloc` and `print` run under the lock |
 //! | 184 | that lock (0 free, 1 held) |
 //! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
+//! | 232, 240 | the two words of the main thread's own (`OsKind::ThreadWord`) when the program starts no thread; Windows: of every thread that has no block of its own |
 //! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
 use super::x86::*;
 use super::{Os, Uses};
 
-pub const STATE_SIZE: usize = 232;
+pub const STATE_SIZE: usize = 248;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
 /// Windows: where the three address-wait functions are kept (see the table above).
 pub(super) const WAIT_ON_ADDRESS: u32 = 208;
+/// The main thread's two words of its own (`OsKind::ThreadWord`) where there are no thread blocks.
+pub(super) const THREAD_WORD: u32 = 232;
 /// How many chunks the table holds (16 bytes each: the chunk's base and where carving stopped; the table is 64 KiB): about 4 GiB of
 /// small blocks; chunks beyond that are never given back.
 pub(super) const CHUNK_TABLE_ENTRIES: i32 = 4095;
@@ -452,7 +455,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 25],
+    pub os: [Label; 26],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -508,7 +511,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 25].map(|_| a.new_label()),
+        os: [(); 26].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1847,7 +1850,13 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.load(RDI, mem(RAX, 0), 8);
     a.load(R12, mem(RAX, 8), 8);
     a.lea(R13, mem(RAX, 24));
-    a.mov_rr(RSP, RAX, 8);
+    // The thread's two words of its own sit just below the block and are what the TEB points to; the stack
+    // starts under them.
+    a.lea(RDX, mem(RAX, -16));
+    a.store_imm(mem(RDX, 0), 0, 8);
+    a.store_imm(mem(RDX, 8), 0, 8);
+    a.bytes(&[0x65, 0x48, 0x89, 0x14, 0x25, 0x28, 0, 0, 0]); // mov gs:[0x28], rdx
+    a.mov_rr(RSP, RDX, 8);
     a.alu_rr(Alu::Xor, RBP, RBP, 4);
     a.call_reg(R12);
     a.mov_rr(RSP, RBX, 8);
@@ -2469,6 +2478,34 @@ fn emit_os(
     a.xchg_mem(mem(RDI, 0), RSI);
     a.mov_rr(RAX, RSI, 8);
     a.ret();
+    // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`). Linux with threads: the thread's
+    // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the
+    // block the thread routine put in the `ArbitraryUserPointer` of the thread's TEB (`gs:[0x28]`), the static words
+    // for the main thread; anywhere else the static words.
+    a.bind(rt.os[25]);
+    if win {
+        let have = a.new_label();
+        a.bytes(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0]); // mov rax, gs:[0x28]
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::Ne, have);
+        state(a, RAX, THREAD_WORD);
+        a.bind(have);
+        a.ret();
+    } else if mt {
+        let tls = a.new_label();
+        state(a, R11, 176);
+        a.alu_mi(Alu::Cmp, mem(R11, 0), 0, 8);
+        a.jcc(Cc::Ne, tls);
+        a.lea_sect(RAX, Sect::Data, main_tb as u32 + 16);
+        a.ret();
+        a.bind(tls);
+        a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+        a.lea(RAX, mem(R10, 16));
+        a.ret();
+    } else {
+        state(a, RAX, THREAD_WORD);
+        a.ret();
+    }
     if !win {
         // thread_start(code = rdi, arg = rsi, stack_top = rdx): `clone` sharing the address space, files, handlers
         // and thread group. The top of the stack holds, from `stack_top - 8` down, the thread's word (the kernel

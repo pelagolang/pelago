@@ -119,7 +119,9 @@ impl<'a> Lowerer<'a> {
             | "rtOsDiscard" | "rtOsState" | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv"
             | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep" | "rtAtomicCas"
             | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait" | "rtFutexWake"
-            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" => self.intr_os(&name, args, sp),
+            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" => {
+                self.intr_os(&name, args, sp)
+            }
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.
@@ -708,6 +710,7 @@ impl<'a> Lowerer<'a> {
             "rtOsRemap" => crate::ir::OsKind::Remap,
             "rtOsDiscard" => crate::ir::OsKind::Discard,
             "rtOsState" => crate::ir::OsKind::State,
+            "rtThreadWord" => crate::ir::OsKind::ThreadWord,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };
         let mut vs = Vec::new();
