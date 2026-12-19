@@ -67,7 +67,7 @@ fn trim_give(base: int, from: int, to: int) {
 //~ Gives back the spans of the region whose blocks are all free, and the cached large block. Returns the bytes handed back.
 pub fn trim_memory() -> int {
     const v = rtOsState()
-    if v == 0 { return 0 }
+    if v == 0 { return -20 }
     const s = v & -16
     const kind = v & 15
     if kind == 2 {
@@ -76,6 +76,7 @@ pub fn trim_memory() -> int {
         trim_unlock(s)
         return given
     }
+    if kind != 1 { return -30 -% kind }
     const base = trim_ld(s)
     if base == 0 { return 0 }
     trim_lock(s)
