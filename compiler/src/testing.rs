@@ -54,6 +54,30 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
         let lex = tokenize(&src);
         let index = LineIndex::new(&src);
         let toks: Vec<_> = lex.tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
+        // Tests live in a `tests/` folder: its `test` blocks are the tests, or, in a file without
+        // blocks, its `main`. Blocks in other files are not run.
+        let has_blocks = in_tests_folder && {
+            let mut d = 0i32;
+            let mut found = false;
+            for (i, t) in toks.iter().enumerate() {
+                match t.kind {
+                    TokenKind::Punct(Punct::LBrace | Punct::LParen | Punct::LBracket) => d += 1,
+                    TokenKind::Punct(Punct::RBrace | Punct::RParen | Punct::RBracket) => d -= 1,
+                    _ => {}
+                }
+                if d == 0
+                    && t.kind == TokenKind::Ident
+                    && &src[t.span.start as usize..t.span.end as usize] == "test"
+                    && toks.get(i + 1).is_some_and(|n| {
+                        n.kind == TokenKind::Str || n.kind == TokenKind::Punct(Punct::LBrace)
+                    })
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
         // (start, end, replacement) in source order.
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut depth = 0i32;
@@ -67,7 +91,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
             let at_item = depth == 0
                 || (i > 0 && toks[i - 1].kind == TokenKind::Punct(Punct::LBrace) && depth == 1);
             // `test "name" {`, or `test {` (only at the top level).
-            if t.kind == TokenKind::Ident && text == "test" && depth == 0 {
+            if in_tests_folder && t.kind == TokenKind::Ident && text == "test" && depth == 0 {
                 let next = toks.get(i + 1);
                 let named = next.is_some_and(|n| n.kind == TokenKind::Str);
                 let braced = next.is_some_and(|n| n.kind == TokenKind::Punct(Punct::LBrace));
@@ -98,6 +122,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                 }
                 edits.push((t.span.start as usize, end, rep));
             } else if in_tests_folder
+                && !has_blocks
                 && depth == 0
                 && t.kind == TokenKind::Ident
                 && text == "main"
