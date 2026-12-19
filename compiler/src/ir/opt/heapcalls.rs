@@ -24,17 +24,24 @@ pub fn expand_heap(m: &mut Module) -> bool {
     ) else {
         return false;
     };
+    let on = find(m, "heap_threads_on");
     let mut changed = false;
     for f in &mut m.funcs {
         if f.name.starts_with("heap_") {
             continue;
         }
-        changed |= expand_func(f, alloc, free, realloc);
+        changed |= expand_func(f, alloc, free, realloc, on);
     }
     changed
 }
 
-fn expand_func(f: &mut Func, alloc: FuncId, free: FuncId, realloc: FuncId) -> bool {
+fn expand_func(
+    f: &mut Func,
+    alloc: FuncId,
+    free: FuncId,
+    realloc: FuncId,
+    threads_on: Option<FuncId>,
+) -> bool {
     let mut changed = false;
     for bi in 0..f.blocks.len() {
         let old = std::mem::take(&mut f.blocks[bi].insts);
@@ -71,6 +78,12 @@ fn expand_func(f: &mut Func, alloc: FuncId, free: FuncId, realloc: FuncId) -> bo
                     ));
                     out.push(push(f, Some(b), Op::Call(realloc, vec![a, n]), span));
                     f.insts[i].op = Op::Cast(CastKind::IntToPtr, b, IrTy::Ptr);
+                    out.push(i);
+                    changed = true;
+                }
+                // The heap is locked from the first thread start on.
+                Op::Os(OsKind::ThreadStart, ..) if threads_on.is_some() => {
+                    out.push(push(f, None, Op::Call(threads_on.unwrap(), vec![]), span));
                     out.push(i);
                     changed = true;
                 }

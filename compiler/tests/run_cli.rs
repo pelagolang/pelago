@@ -396,6 +396,42 @@ fn the_language_heap_agrees_with_the_built_in_one() {
     }
 }
 
+/// The thread tests of the library run natively too: where the target has threads they run for real (Linux, Windows),
+/// elsewhere the program's own fallback runs, and the output is the same.
+#[test]
+fn threads_give_the_same_output_natively() {
+    for name in ["os_threads", "os_threads_heap", "os_threads_cache"] {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/");
+        let src = std::fs::read_to_string(format!("{dir}{name}.pel")).unwrap();
+        let want = std::fs::read_to_string(format!("{dir}{name}.out")).unwrap();
+        for flags in [&[][..], &["--no-opt"]] {
+            let (out, err, code) = run(flags, &src);
+            assert_eq!(out, want, "{name} {flags:?} {err}");
+            assert_eq!(code, 0, "{name} {flags:?} {err}");
+        }
+    }
+}
+
+/// Threads allocate and free at the same time on the heap written in the language: one lock around its routines (the
+/// compiler turns it on in front of every thread start), so nothing is lost or handed out twice.
+#[test]
+fn the_language_heap_is_safe_with_threads() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/core/tests/os_threads_cache.pel"
+    ))
+    .unwrap();
+    for flags in [
+        &["--heap=pelago"][..],
+        &["--heap=pelago", "--no-opt"],
+        &["--heap=pelago", "--interp"],
+    ] {
+        let (out, err, code) = run(flags, &src);
+        assert_eq!(out, "0\n0\n", "{flags:?} {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
+
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
 /// lists held (it reads `VmRSS`, so Linux only).
 #[cfg(target_os = "linux")]
