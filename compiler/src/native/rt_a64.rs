@@ -602,6 +602,8 @@ pub fn emit_for(
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
     // The locked entry points exist on Linux, for a program that starts threads.
     let threads = os == Os::Linux && uses.threads;
+    // Windows has threads too, with the same lock around the shared routines but no per-thread caches.
+    let locks = os != Os::MacOs && uses.threads;
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
     let rt = Runtime {
@@ -612,10 +614,10 @@ pub fn emit_for(
         alloc: l_alloc,
         free: l_free,
         realloc: l_realloc,
-        print_x: if threads { a.new_label() } else { l_print },
-        alloc_x: if threads { a.new_label() } else { l_alloc },
-        free_x: if threads { a.new_label() } else { l_free },
-        realloc_x: if threads { a.new_label() } else { l_realloc },
+        print_x: if locks { a.new_label() } else { l_print },
+        alloc_x: if locks { a.new_label() } else { l_alloc },
+        free_x: if locks { a.new_label() } else { l_free },
+        realloc_x: if locks { a.new_label() } else { l_realloc },
         exit: a.new_label(),
         write_u64: a.new_label(),
         memcpy: a.new_label(),
@@ -1376,6 +1378,17 @@ pub fn emit_for(
             threads.then_some((main_tb as usize, flush_all)),
             uses.io,
         );
+        if locks && !threads {
+            emit_locked_entries(
+                a,
+                [
+                    (uses.print, rt.print_x, rt.print, None),
+                    (alloc_used, rt.alloc_x, rt.alloc, None),
+                    (free_used, rt.free_x, rt.free, None),
+                    (uses.realloc, rt.realloc_x, rt.realloc, None),
+                ],
+            );
+        }
         if threads {
             let (alloc_mt, free_mt) = (a.new_label(), a.new_label());
             emit_locked_entries(
