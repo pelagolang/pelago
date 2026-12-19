@@ -25,7 +25,9 @@ impl<'a> Lowerer<'a> {
         Some(t.trim_matches('"').to_string())
     }
 
-    /// The type a value has while C holds it.
+    /// The type a value has in the registers of a call: narrow integers and `bool` travel as 32-bit values,
+    /// extended by the caller (Apple's convention requires it, clang-built callees assume it, and on the other
+    /// systems it is harmless). This is not C's default argument promotion, which only variadic arguments get.
     fn wire(t: IrTy) -> IrTy {
         match t {
             IrTy::Bool => IrTy::I32,
@@ -85,8 +87,9 @@ impl<'a> Lowerer<'a> {
                 None => return self.unsupported(e.span, "a foreign result that is not a scalar"),
             },
         };
-        // Numbers narrower than 32 bits cross the boundary as 32-bit values (C promotes them), so the
-        // backends only meet 32- and 64-bit integers, floats and addresses.
+        // Numbers narrower than 32 bits cross the boundary as extended 32-bit values (see `wire`), so the
+        // backends only meet 32- and 64-bit integers, floats and addresses; the declared width is restored
+        // on the result below.
         let ret = Self::wire(own_ret);
         let mut vals = Vec::new();
         for (i, a) in args.iter().enumerate() {
