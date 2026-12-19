@@ -532,31 +532,32 @@ fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
     if crate::native::uses_process(m) {
         return;
     }
-    let base = load::reserve().unwrap();
-    let jit = match Jit::start(
-        m,
-        base,
-        JitOptions {
-            limit: 0,
-            tiered: false,
-        },
-    ) {
-        Ok(j) => j,
-        Err(e) => panic!("the tier 1 build failed: {e}\n{src}"),
-    };
-    let limits = outcome::Limits {
-        wall_ms: Some(60_000),
-        ..outcome::Limits::default()
-    };
-    let o = outcome::run_entry(jit.entry, &limits).unwrap();
-    load::release(base);
-    assert_eq!(
-        String::from_utf8_lossy(&o.stdout),
-        want,
-        "tier 1 printed something else for {src}\nstderr: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    assert_eq!(o.status, outcome::Status::Exited(0), "{src}");
+    // Tier 1 alone, and with all of tier 2 and every loop's optimised variant in use from the start.
+    for (tiered, what) in [(false, "tier 1"), (true, "tier 2 and OSR")] {
+        let base = load::reserve().unwrap();
+        let mut jit = match Jit::start(m, base, JitOptions { limit: 0, tiered }) {
+            Ok(j) => j,
+            Err(e) => panic!("the {what} build failed: {e}\n{src}"),
+        };
+        if tiered {
+            if let Err(e) = jit.force_tier2() {
+                panic!("{what}: {e}\n{src}");
+            }
+        }
+        let limits = outcome::Limits {
+            wall_ms: Some(60_000),
+            ..outcome::Limits::default()
+        };
+        let o = outcome::run_entry(jit.entry, &limits).unwrap();
+        load::release(base);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            want,
+            "{what} printed something else for {src}\nstderr: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.status, outcome::Status::Exited(0), "{what}: {src}");
+    }
 }
 
 /// The third column of the differential test: the native build prints the same, leaks nothing and

@@ -48,6 +48,8 @@ const RO_CAPACITY: u64 = 8 << 20;
 const SPARE_SLOTS: usize = 256;
 /// Calls after which a function is compiled again (`PELAGO_TIER2_AFTER` overrides it).
 const HOT_CALLS: u32 = 1000;
+/// Iterations of a loop after which its optimised variant is compiled (`PELAGO_OSR_AFTER` overrides it).
+const OSR_ITERATIONS: u64 = 50_000;
 
 fn up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -207,6 +209,10 @@ pub struct JitOptions {
 /// A program in memory.
 pub struct Jit {
     m1: Module,
+    /// The functions as they were (no counting code) with the loop variants: what the optimiser starts from.
+    base: Option<Module>,
+    /// The loops that can move to optimised code, and whether each has.
+    osr: Vec<crate::ir::opt::osr::OsrLoop>,
     sh: Shared,
     /// Tier of each table entry: 0 not compiled, 1 baseline, 2 optimised.
     tier: Vec<u8>,
@@ -226,7 +232,10 @@ pub struct Jit {
 impl Jit {
     /// Maps the runtime, the data and a first compile of every function `main` can reach. Nothing runs.
     /// `base` comes from [`super::load::reserve`].
-    pub fn start(m: &Module, base: u64, opts: JitOptions) -> Result<Jit, String> {
+    pub fn start(plain: &Module, base: u64, opts: JitOptions) -> Result<Jit, String> {
+        // With tiers, the loops get counters and optimised variants (see `ir::opt::osr`).
+        let planned = opts.tiered.then(|| crate::ir::opt::osr::plan(plain));
+        let m = planned.as_ref().map_or(plain, |p| &p.baseline);
         if super::uses_process(m) {
             return Err(super::PROCESS_REFUSED.to_string());
         }
@@ -304,6 +313,11 @@ impl Jit {
         sh.sync_ro()?;
         Ok(Jit {
             m1: m.clone(),
+            base: planned.as_ref().map(|p| p.base.clone()),
+            osr: planned
+                .as_ref()
+                .map(|p| p.loops.clone())
+                .unwrap_or_default(),
             entry: code_at as usize,
             sh,
             tier,
@@ -314,6 +328,27 @@ impl Jit {
             opts,
             verbose: std::env::var_os("PELAGO_TIER_VERBOSE").is_some(),
         })
+    }
+
+    /// Compiles every function and every loop variant as optimised code now, before the program runs (for
+    /// tests: what the thread does at some point, done at the first moment).
+    pub fn force_tier2(&mut self) -> Result<(), String> {
+        for fi in self.live.clone() {
+            self.promote(fi)?;
+        }
+        for l in self.osr.clone() {
+            if self.tier[l.variant] != 0 {
+                continue;
+            }
+            self.promote(l.variant)?;
+            let at = self.sh.data_at + u64::from(self.sh.data_off[l.target as usize]);
+            // SAFETY: the table entry holds the variant's code; the word is in the data area.
+            unsafe {
+                let entry = std::ptr::read_volatile(self.sh.slot_addr(l.variant as u32));
+                std::ptr::write_volatile(at as *mut u64, entry);
+            }
+        }
+        Ok(())
     }
 
     /// Hands the engine to a thread of its own that watches the counters and compiles what is hot. The
@@ -333,13 +368,59 @@ impl Jit {
             .spawn(move || {
                 while !jit.gave_up {
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    jit.poll(hot);
+                    // A bug in the code generator must not take the program down: the code that runs stays.
+                    let ok =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit.poll(hot)));
+                    if ok.is_err() {
+                        return;
+                    }
                 }
             });
     }
 
-    /// Looks at the counters once and compiles the functions that passed `hot` calls.
+    /// Looks at the counters once and compiles the functions that passed `hot` calls and the loops that
+    /// passed `PELAGO_OSR_AFTER` iterations.
     fn poll(&mut self, hot: u32) {
+        let after: u64 = std::env::var("PELAGO_OSR_AFTER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(OSR_ITERATIONS);
+        for k in 0..self.osr.len() {
+            let l = self.osr[k].clone();
+            let (data_at, offs) = (self.sh.data_at, self.sh.data_off.clone());
+            let at = |d: u32| data_at + u64::from(offs[d as usize]);
+            // SAFETY: both are 8-byte words in the data area; the program only adds to the counter.
+            let n = unsafe { std::ptr::read_volatile(at(l.counter) as *const u64) };
+            let done = unsafe { std::ptr::read_volatile(at(l.target) as *const u64) } != 0;
+            if n < after
+                || done
+                || self.tier[l.variant] != 0
+                || !self.allowed(&self.m1.funcs[l.func].name)
+            {
+                continue;
+            }
+            match self.promote(l.variant) {
+                Ok(()) => {
+                    // SAFETY: the table entry holds the variant's code; the word is in the data area.
+                    unsafe {
+                        let entry = std::ptr::read_volatile(self.sh.slot_addr(l.variant as u32));
+                        std::ptr::write_volatile(at(l.target) as *mut u64, entry);
+                    }
+                    if self.verbose {
+                        eprintln!(
+                            "[tier] loop of {} -> tier 2 (OSR)",
+                            self.m1.funcs[l.func].name
+                        );
+                    }
+                }
+                Err(e) => {
+                    if self.verbose {
+                        eprintln!("[tier] loop of {}: {e}", self.m1.funcs[l.func].name);
+                    }
+                    self.tier[l.variant] = 3;
+                }
+            }
+        }
         let live = self.live.clone();
         for fi in live {
             if self.tier[fi] != 1 {
@@ -371,11 +452,18 @@ impl Jit {
         if self.m2.is_some() {
             return Ok(());
         }
-        let mut m2 = self.m1.clone();
+        let mut m2 = self.base.clone().unwrap_or_else(|| self.m1.clone());
         crate::ir::opt::optimize(&mut m2, crate::ir::opt::Options::default());
-        crate::ir::opt::prune(&mut m2, &["main"]);
-        // The code of both tiers shares the static data: it must be the same data.
-        if m2.data != self.m1.data {
+        let mut roots: Vec<&str> = vec!["main"];
+        roots.extend(
+            self.osr
+                .iter()
+                .map(|l| self.m1.funcs[l.variant].name.as_str()),
+        );
+        crate::ir::opt::prune(&mut m2, &roots);
+        // The code of both tiers shares the static data: it must be the same data (the first module
+        // may have more, at the end: the loop counters).
+        if m2.data.len() > self.m1.data.len() || m2.data[..] != self.m1.data[..m2.data.len()] {
             self.gave_up = true;
             return Err("the optimiser changed the static data".into());
         }
