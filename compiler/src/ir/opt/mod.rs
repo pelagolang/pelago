@@ -36,6 +36,7 @@ pub use inline::is_cold;
 mod layout;
 mod licm;
 mod loops;
+pub mod osr;
 mod peel;
 mod promote;
 mod rangecheck;
