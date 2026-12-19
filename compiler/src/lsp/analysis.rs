@@ -1912,22 +1912,21 @@ impl Analysis {
     pub fn test_blocks(&self, m: ModuleId) -> Vec<TestBlock> {
         use crate::ast::{ItemKind, StmtKind};
         let module = self.program.module(m);
+        // Tests live in a `tests/` folder; blocks elsewhere are not run.
+        if !module.path.split('.').any(|seg| seg == "tests") {
+            return Vec::new();
+        }
         let src = module.src.as_str();
         let map = LineMap::new(src);
         let mut out = Vec::new();
+        let mut main_span = None;
         for stmt in &module.file.stmts {
             let StmtKind::Item(item) = &stmt.kind else {
                 continue;
             };
-            // A file in a `tests/` folder is one test: its `main`.
             if let ItemKind::Fn(f) = &item.kind {
-                if &src[f.name.span.start as usize..f.name.span.end as usize] == "main"
-                    && module.path.split('.').any(|seg| seg == "tests")
-                {
-                    out.push(TestBlock {
-                        span: Span::new(f.name.span.start, f.name.span.end),
-                        label: module.path.to_string(),
-                    });
+                if &src[f.name.span.start as usize..f.name.span.end as usize] == "main" {
+                    main_span = Some(Span::new(f.name.span.start, f.name.span.end));
                 }
                 continue;
             }
@@ -1947,6 +1946,15 @@ impl Analysis {
                 span: Span::new(item.span.start, item.span.start + 4),
                 label,
             });
+        }
+        // A file without blocks is one test: its `main`.
+        if out.is_empty() {
+            if let Some(span) = main_span {
+                out.push(TestBlock {
+                    span,
+                    label: module.path.to_string(),
+                });
+            }
         }
         out
     }

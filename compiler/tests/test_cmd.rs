@@ -1,5 +1,5 @@
-//! `pelago test` through the real binary: passing and failing blocks, a program's own `main`
-//! left alone, a directory of files, `--filter`, `--list` and the exit code.
+//! `pelago test` through the real binary: blocks and `main` files in `tests/`, the program's own `main` left alone,
+//! a directory of files, `--filter`, `--list` and the exit code.
 
 use std::process::Command;
 
@@ -19,29 +19,44 @@ fn pelago(args: &[&str], dir: &std::path::Path) -> (String, i32) {
 fn package(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(
         dir.join("util.pel"),
-        "pub fn twice(x: int) -> int = x * 2\n\ntest \"twice doubles\" {\n    assert(twice(4) == 8)\n}\n\ntest \"twice is wrong\" {\n    assert(twice(4) == 9)\n}\n",
+        "pub fn twice(x: int) -> int = x * 2\n",
+    )
+    .unwrap();
+    // A `test` block outside the tests folder is not a test.
+    std::fs::write(
+        dir.join("main.pel"),
+        "import { twice } = .util\nfn main() {\n    print(twice(2))\n}\ntest \"stray\" {\n    assert(twice(1) == 3)\n}\n",
     )
     .unwrap();
     std::fs::write(
-        dir.join("main.pel"),
-        "import { twice } = .util\nfn main() {\n    print(twice(2))\n}\ntest \"in main file\" {\n    assert(twice(1) == 2)\n}\n",
+        dir.join("tests/maths.pel"),
+        "import { twice } = ..util\n\ntest \"twice doubles\" {\n    assert(twice(4) == 8)\n}\n\ntest \"twice is wrong\" {\n    assert(twice(4) == 9)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tests/extra.pel"),
+        "import { twice } = ..util\ntest \"one more\" {\n    assert(twice(1) == 2)\n}\n",
     )
     .unwrap();
     dir
 }
 
 #[test]
-fn runs_each_block_and_reports_failures() {
+fn runs_each_block_in_the_tests_folder_and_reports_failures() {
     let dir = package("run");
     let (out, code) = pelago(&[], &dir);
-    assert!(out.contains("ok    util: twice doubles"), "{out}");
-    assert!(out.contains("FAIL  util: twice is wrong"), "{out}");
+    assert!(out.contains("ok    tests.maths: twice doubles"), "{out}");
+    assert!(out.contains("FAIL  tests.maths: twice is wrong"), "{out}");
     assert!(out.contains("assertion failed at"), "{out}");
     assert!(out.contains("assert(twice(4) == 9)"), "{out}");
-    assert!(out.contains("ok    main: in main file"), "{out}");
+    assert!(out.contains("ok    tests.extra: one more"), "{out}");
+    assert!(
+        !out.contains("stray"),
+        "blocks outside tests/ are not run: {out}"
+    );
     // The program's own `main` did not run.
     assert!(!out.contains("\n4\n"), "{out}");
     assert!(out.contains("3 tests: 2 passed, 1 failed"), "{out}");
@@ -64,7 +79,7 @@ fn filter_list_and_exit_code() {
 }
 
 #[test]
-fn a_tests_folder_has_one_test_per_file() {
+fn a_tests_file_without_blocks_is_one_test_through_its_main() {
     let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-folder", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("tests")).unwrap();

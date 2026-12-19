@@ -1214,37 +1214,76 @@ fn refactors_extract_and_inline_and_the_lens_commands() {
     );
 }
 
-#[test]
-fn a_test_block_gets_a_run_lens_with_the_filter_label() {
-    let mut s = Server::new();
-    let src =
-        "fn add(a: int, b: int) -> int = a + b\ntest \"adds\" {\n    assert(add(1, 2) == 3)\n}\n";
-    let uri = "file:///work/maths.pel";
-    open(&mut s, uri, src);
+fn run_lenses(s: &mut Server, uri: &str) -> Vec<(String, i64)> {
     let lens = result(s.handle(&request(
-        1,
+        9,
         "textDocument/codeLens",
         obj(vec![("textDocument", doc(uri))]),
     )));
-    let run = lens
-        .arr()
+    lens.arr()
         .unwrap()
         .iter()
-        .find(|l| {
+        .filter(|l| {
             l.get("command")
                 .and_then(|c| c.get("command"))
                 .and_then(Json::str)
                 == Some("pelago.runTest")
         })
-        .expect("a run lens");
-    let args = run
-        .get("command")
-        .unwrap()
-        .get("arguments")
-        .and_then(Json::arr)
-        .unwrap();
-    assert_eq!(args[1].str(), Some("maths: adds"));
-    // On the `test` word of line 1.
-    let start = run.get("range").unwrap().get("start").unwrap();
-    assert_eq!(start.get("line").and_then(Json::int), Some(1));
+        .map(|l| {
+            let args = l
+                .get("command")
+                .unwrap()
+                .get("arguments")
+                .and_then(Json::arr)
+                .unwrap();
+            let line = l
+                .get("range")
+                .unwrap()
+                .get("start")
+                .unwrap()
+                .get("line")
+                .and_then(Json::int)
+                .unwrap();
+            (args[1].str().unwrap().to_string(), line)
+        })
+        .collect()
+}
+
+#[test]
+fn tests_in_the_tests_folder_get_a_run_lens_and_other_files_do_not() {
+    let dir = std::env::temp_dir().join(format!("pelago-lsp-tests-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    let blocks =
+        "fn add(a: int, b: int) -> int = a + b\ntest \"adds\" {\n    assert(add(1, 2) == 3)\n}\n";
+    let plain = "fn main() {\n    assert(1 + 1 == 2)\n}\n";
+    std::fs::write(dir.join("tests/maths.pel"), blocks).unwrap();
+    std::fs::write(dir.join("tests/plain.pel"), plain).unwrap();
+    std::fs::write(dir.join("src.pel"), blocks).unwrap();
+    let root = path_to_uri(&dir);
+    let mut s = Server::new();
+    s.handle(&request(
+        1,
+        "initialize",
+        obj(vec![("rootUri", text(root.clone()))]),
+    ));
+    // Blocks in a tests file: one lens per block, on the `test` word.
+    let uri = format!("{root}/tests/maths.pel");
+    open(&mut s, &uri, blocks);
+    assert_eq!(
+        run_lenses(&mut s, &uri),
+        vec![("tests.maths: adds".to_string(), 1)]
+    );
+    // A tests file without blocks: its `main` is the test.
+    let uri = format!("{root}/tests/plain.pel");
+    open(&mut s, &uri, plain);
+    assert_eq!(
+        run_lenses(&mut s, &uri),
+        vec![("tests.plain".to_string(), 0)]
+    );
+    // Blocks in an ordinary file are not run, so no lens.
+    let uri = format!("{root}/src.pel");
+    open(&mut s, &uri, blocks);
+    assert!(run_lenses(&mut s, &uri).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
