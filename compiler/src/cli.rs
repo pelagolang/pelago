@@ -286,25 +286,31 @@ fn native_build(
     };
     // `run` on Linux loads the program into this process: ask the kernel for a place first and build
     // the image for it, so nothing the compiler has mapped can be in the way.
-    let in_process = cfg!(target_os = "linux")
+    let tier_flag = flags.contains(&"--tier=1") || flags.contains(&"--tier=auto");
+    let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag))
         && !build
         && out_name.is_none()
         && !flags.contains(&"--spawn")
         && !crate::native::uses_process(module)
         && !crate::native::uses_foreign(module);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if in_process {
         opts.base = crate::native::load::reserve().ok();
     }
     // `--tier=1`: the baseline tier of the tiered runtime (no IR optimisation, every value in a frame slot),
     // compiled function by function into memory this process owns, then run from there.
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(windows, target_arch = "x86_64")
     ))]
     if in_process
-        && (flags.contains(&"--tier=1") || flags.contains(&"--tier=auto"))
+        && tier_flag
         && opts.base.is_some()
+        // On Windows an outcome is a child process running the built program (no fork there).
+        && !(cfg!(windows) && flags.contains(&"--outcome"))
     {
         let base = opts.base.unwrap_or(0);
         let jopts = crate::native::jit::JitOptions {
@@ -320,8 +326,9 @@ fn native_build(
         };
         timer.lap("native code generation (tier 1)");
         timer.report();
+        #[cfg(target_os = "linux")]
         if flags.contains(&"--outcome") {
-            let limits = crate::native::outcome::Limits::default();
+            let limits = outcome_limits(flags);
             let entry = jit.entry;
             match crate::native::outcome::run_entry_with(entry, &limits, move || jit.watch()) {
                 Ok(o) => {
@@ -342,6 +349,7 @@ fn native_build(
             main()
         }
     }
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut image = match compile(module, "main", &opts) {
         Ok(i) => i,
         Err(e) => {
@@ -358,20 +366,8 @@ fn native_build(
     #[cfg(target_os = "linux")]
     if in_process && flags.contains(&"--outcome") {
         // The program runs in a child process; what happened is printed as one JSON object.
-        use crate::native::outcome::{run_captured, Limits};
-        let num = |name: &str| -> Option<u64> {
-            flags
-                .iter()
-                .find_map(|f| f.strip_prefix(name))
-                .and_then(|v| v.parse().ok())
-        };
-        let d = Limits::default();
-        let limits = Limits {
-            wall_ms: num("--timeout-ms=").or(d.wall_ms),
-            cpu_secs: num("--cpu-secs="),
-            address_space: num("--memory-mb=").map(|m| m << 20),
-            max_output: num("--max-output=").map_or(d.max_output, |n| n as usize),
-        };
+        use crate::native::outcome::run_captured;
+        let limits = outcome_limits(flags);
         timer.report();
         let Some(base) = opts.base else {
             eprintln!("--outcome needs address space the system would not give");
@@ -451,6 +447,26 @@ fn native_build(
         println!("wrote {} ({} bytes)", target.display(), image.len());
         return;
     }
+    if flags.contains(&"--outcome") {
+        // A built program as a child process: what happened is printed as one JSON object (the way
+        // every host without the in-process loader reports an outcome).
+        timer.report();
+        let result = crate::native::outcome::run_exe(&target, prog_args, &outcome_limits(flags));
+        let _ = std::fs::remove_file(&target);
+        match result {
+            Ok(o) => {
+                println!("{}", o.to_json());
+                std::process::exit(match o.status {
+                    crate::native::outcome::Status::Exited(c) => c,
+                    _ => 1,
+                });
+            }
+            Err(e) => {
+                eprintln!("cannot run the program: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let status = std::process::Command::new(&target).args(prog_args).status();
     let _ = std::fs::remove_file(&target);
     match status {
@@ -459,6 +475,23 @@ fn native_build(
             eprintln!("cannot run the native program: {e} (native code runs on x86-64 Linux only for now)");
             std::process::exit(1);
         }
+    }
+}
+
+/// The limits `--timeout-ms=`, `--cpu-secs=`, `--memory-mb=` and `--max-output=` ask for.
+fn outcome_limits(flags: &[&str]) -> crate::native::outcome::Limits {
+    let num = |name: &str| -> Option<u64> {
+        flags
+            .iter()
+            .find_map(|f| f.strip_prefix(name))
+            .and_then(|v| v.parse().ok())
+    };
+    let d = crate::native::outcome::Limits::default();
+    crate::native::outcome::Limits {
+        wall_ms: num("--timeout-ms=").or(d.wall_ms),
+        cpu_secs: num("--cpu-secs="),
+        address_space: num("--memory-mb=").map(|m| m << 20),
+        max_output: num("--max-output=").map_or(d.max_output, |n| n as usize),
     }
 }
 

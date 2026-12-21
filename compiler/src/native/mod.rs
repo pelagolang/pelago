@@ -265,17 +265,24 @@ pub mod elf;
 pub mod exec;
 pub mod gen;
 pub mod gen_a64;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, target_arch = "x86_64")
 ))]
 pub mod jit;
 #[cfg(target_os = "linux")]
 pub mod load;
+#[cfg(windows)]
+#[path = "load_win.rs"]
+pub mod load;
 pub mod macho;
 pub mod mir;
-#[cfg(target_os = "linux")]
 pub mod outcome;
+#[cfg(target_os = "linux")]
+pub mod outcome_fork;
 pub mod pe;
 pub mod ralloc;
 pub mod regs;
