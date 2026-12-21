@@ -1865,7 +1865,7 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.lea(RDX, mem(RAX, -16));
     a.store_imm(mem(RDX, 0), 0, 8);
     a.store_imm(mem(RDX, 8), 0, 8);
-    a.bytes(&[0x65, 0x48, 0x89, 0x14, 0x25, 0x28, 0, 0, 0]); // mov gs:[0x28], rdx
+    a.bytes(&[0x65, 0x48, 0x89, 0x14, 0x25, 0x78, 0x16, 0, 0]); // mov gs:[0x1678], rdx (TlsSlots[63])
     a.mov_rr(RSP, RDX, 8);
     a.alu_rr(Alu::Xor, RBP, RBP, 4);
     a.call_reg(R12);
@@ -2498,12 +2498,12 @@ fn emit_os(
     a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`). Linux with threads: the thread's
     // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the
-    // block the thread routine put in the `ArbitraryUserPointer` of the thread's TEB (`gs:[0x28]`), the static words
+    // block the thread routine put in the last thread-local slot of the thread's TEB (`gs:[0x1678]`, `TlsSlots[63]`; `ArbitraryUserPointer` is used by the loader), the static words
     // for the main thread; anywhere else the static words.
     a.bind(rt.os[25]);
     if win {
         let have = a.new_label();
-        a.bytes(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0]); // mov rax, gs:[0x28]
+        a.bytes(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x78, 0x16, 0, 0]); // mov rax, gs:[0x1678]
         a.test_rr(RAX, RAX, 8);
         a.jcc(Cc::Ne, have);
         state(a, RAX, THREAD_WORD);

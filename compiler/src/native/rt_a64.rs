@@ -2228,7 +2228,7 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.sub_ri(X10, X20, 16);
     a.str(XZR, X10, 0, 8);
     a.str(XZR, X10, 8, 8);
-    a.str(X10, Reg(18), 0x28, 8);
+    a.str(X10, Reg(18), 0x1678, 8);
     a.mov_to_sp(X10);
     a.blr(X9);
     a.mov_to_sp(X19);
@@ -3846,11 +3846,11 @@ fn emit_os(
     a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`): Linux with threads, the thread's
     // block (`tpidr_el0`) once a thread has started and the main thread's block in `.data` before; Windows, the block
-    // the thread routine put in the `ArbitraryUserPointer` of the TEB (`x18 + 0x28`); anywhere else static words.
+    // the thread routine put in the last thread-local slot of the TEB (`x18 + 0x1678`, `TlsSlots[63]`); anywhere else static words.
     a.bind(rt.os[25]);
     if win {
         let have = a.new_label();
-        a.ldr(X0, Reg(18), 0x28, 8);
+        a.ldr(X0, Reg(18), 0x1678, 8);
         a.cbnz(X0, have);
         state(a, X0, THREAD_WORD);
         a.bind(have);
