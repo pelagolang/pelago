@@ -60,6 +60,7 @@ pub fn ir_or_run(
     let native = build || flags.contains(&"--native") || (run && !interp && can_native);
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::package::Program::with_core();
+    set_build_target(&mut program, flags);
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
@@ -237,6 +238,23 @@ pub fn ir_or_run(
     }
 }
 
+/// What `target` means in a `meta if`: the system the program is built for (`--target=`, `--arch=`), the host's
+/// when the flags say nothing.
+fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
+    if let Some(os) = flags.iter().find_map(|f| f.strip_prefix("--target=")) {
+        if matches!(os, "linux" | "windows" | "macos") {
+            program.target.os = os.to_string();
+        }
+    }
+    if let Some(arch) = flags.iter().find_map(|f| f.strip_prefix("--arch=")) {
+        match arch {
+            "x86_64" | "x86-64" => program.target.arch = "x86_64".to_string(),
+            "aarch64" | "arm64" => program.target.arch = "aarch64".to_string(),
+            _ => {}
+        }
+    }
+}
+
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
 fn native_build(
     module: &crate::ir::Module,
@@ -290,7 +308,8 @@ fn native_build(
         && !build
         && out_name.is_none()
         && !flags.contains(&"--spawn")
-        && !crate::native::uses_process(module);
+        && !crate::native::uses_process(module)
+        && !crate::native::uses_foreign(module);
     #[cfg(target_os = "linux")]
     if in_process {
         opts.base = crate::native::load::reserve().ok();

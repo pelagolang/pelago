@@ -1,0 +1,36 @@
+/// `fs.openWith`: reading and writing one handle, no truncation, exclusive creation and the invalid combinations.
+import std.fs
+import std.io
+
+fn main() -> void ! io_error {
+    const path = "pelago_open_with_test.txt"
+    fs.writeText(path, "0123456789")?
+    {
+        var f = fs.openWith(path, fs.options().read(true).write(true))?
+        io.writeText(f!, "AB")?
+        print(f.seek!(io.seek_from.start(0))?)
+        print(io.readText(f!)?)
+    }
+    {
+        var f = fs.openWith(path, fs.options().write(true).truncate(true))?
+        io.writeText(f!, "xy")?
+    }
+    print(fs.readText(path)?)
+    {
+        var f = fs.openWith(path, fs.options().append(true))?
+        io.writeText(f!, "z")?
+    }
+    print(fs.readText(path)?)
+    print(fs.openWith(path, fs.options().write(true).createNew(true)) is err(_))
+    fs.removeFile(path)?
+    {
+        var f = fs.openWith(path, fs.options().read(true).write(true).createNew(true))?
+        io.writeText(f!, "new")?
+    }
+    print(fs.readText(path)?)
+    print(fs.openWith(path, fs.options().read(true).create(true)) is err(_))
+    print(fs.openWith(path, fs.options()) is err(_))
+    print(fs.openWith(path, fs.options().read(true).truncate(true)) is err(_))
+    print(fs.openWith("pelago_open_with_missing.txt", fs.options().read(true)) is err(_))
+    fs.removeFile(path)?
+}

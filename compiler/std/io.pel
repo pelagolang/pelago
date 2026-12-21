@@ -562,20 +562,160 @@ impl reader for repeat_reader {
 }
 pub fn repeat(value: byte) -> repeat_reader = repeat_reader { value: value }
 
-var stdin: file = file(0, sink "standard input")
+var stdinFile: file = file(0, sink "standard input")
 
 //~ Whether standard input is a terminal.
-pub fn stdinIsTerminal() -> bool = stdin.isTerminal()
+pub fn stdinIsTerminal() -> bool = stdinFile.isTerminal()
 
 //~ The next line of standard input without its line ending, `none` at the end of the input, or the error
 //~ that stopped the read.
-pub fn readLine() -> string? ! io_error = stdin.readLine!()
+pub fn readLine() -> string? ! io_error = stdinFile.readLine!()
 
 //~ Everything left on standard input, as text (checked to be UTF-8).
-pub fn readAll() -> string ! io_error = stdin.readAll!()
+pub fn readAll() -> string ! io_error = stdinFile.readAll!()
 
 //~ Everything left on standard input, as bytes.
-pub fn readBytes() -> [byte] ! io_error = stdin.readBytes!()
+pub fn readBytes() -> [byte] ! io_error = stdinFile.readBytes!()
+
+//~ A byte buffer in memory with a position, read, written and seeked like a file: for tests, and for code that is
+//~ written over `reader` and `writer`. Writing at the end grows it; writing past the end after a seek fills the gap
+//~ with zero bytes; reading at the end gives 0.
+pub struct cursor {
+    data: [byte]
+    at: int
+}
+
+//~ A cursor over a copy of the bytes, at position 0.
+pub fn cursorOf(bytes: [byte]) -> cursor = cursor { data: copy bytes, at: 0 }
+
+//~ A cursor over the bytes of the text, at position 0.
+pub fn cursorText(text: str) -> cursor = cursor { data: text.bytes().toList(), at: 0 }
+
+//~ An empty cursor.
+pub fn cursorNew() -> cursor = cursor { data: [], at: 0 }
+
+impl cursor {
+    //~ The whole content, whatever the position.
+    pub fn bytes(self) -> [byte] = copy self.data
+
+    //~ The current position.
+    pub fn position(self) -> int = self.at
+
+    //~ The content as text; an `invalidUtf8` error when it is not UTF-8.
+    pub fn text(self) -> string ! io_error {
+        var out = ""
+        const n = self.data.len()
+        if n > 0 { rtStrPush(rtAddrOf(out), rtHdrData(rtAddrOf(self.data)), n) }
+        if !textOk(out) { return err(failureOs(badUtf8, "reading", "the cursor")) }
+        ok(out)
+    }
+}
+
+impl reader for cursor {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const left = self.data.len() - self.at
+        const want = buf.len()
+        if left <= 0 || want == 0 { return ok(0) }
+        const n = if left < want { left } else { want }
+        rtCopy(rtHdrData(rtAddrOf(buf)), rtOffset(rtHdrData(rtAddrOf(self.data)), self.at), n)
+        self.at += n
+        ok(n)
+    }
+}
+
+impl writer for cursor {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        if n == 0 { return ok(0) }
+        while self.data.len() < self.at { self.data.push!(0 to byte) }
+        const end = self.at + n
+        const h = rtAddrOf(self.data)
+        if end > rtHdrLen(h) {
+            rtGrow(h, 1, end)
+            rtHdrSetLen(h, end)
+        }
+        rtCopy(rtOffset(rtHdrData(h), self.at), rtHdrData(rtAddrOf(data)), n)
+        self.at = end
+        ok(n)
+    }
+    fn flush(inout self) -> void ! io_error {}
+}
+
+impl seeker for cursor {
+    fn seek(inout self, to: seek_from) -> int ! io_error {
+        var target = 0
+        switch to {
+            case .start(o): target = o
+            case .end(o): target = self.data.len() + o
+            case .current(o): target = self.at + o
+        }
+        if target < 0 { return err(failure(22, "seeking", "the cursor")) }
+        self.at = target
+        ok(target)
+    }
+}
+
+//~ Standard input as a `reader`. It shares the buffer of `io.readLine` and `io.readAll`, so the short forms and the
+//~ handle can be mixed freely.
+pub struct stdin_handle { unused: int }
+
+impl reader for stdin_handle {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = stdinFile.read!(buf!)
+}
+
+impl stdin_handle {
+    //~ Whether standard input is a terminal.
+    pub fn isTerminal(self) -> bool = stdinFile.isTerminal()
+}
+
+//~ A handle for standard input.
+pub fn stdin() -> stdin_handle = stdin_handle { unused: 0 }
+
+//~ Standard output as a `writer`. It writes into the buffer `print` uses, so the two come out in the order the
+//~ program wrote them, and many small writes cost no system call each.
+pub struct stdout_handle { unused: int }
+
+impl writer for stdout_handle {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        if n > 0 { rtPrint(rtHdrData(rtAddrOf(data)), n) }
+        ok(n)
+    }
+    fn flush(inout self) -> void ! io_error {
+        const k = rtOsWrite(1, rtLoadPtr(rtAddrOf("")), 0)
+        if k < 0 { return err(failureOs(k, "writing", "standard output")) }
+    }
+}
+
+impl stdout_handle {
+    //~ Whether standard output is a terminal.
+    pub fn isTerminal(self) -> bool = rtOsIo(3, 1, 0) == 1
+}
+
+//~ A handle for standard output.
+pub fn stdout() -> stdout_handle = stdout_handle { unused: 0 }
+
+//~ Standard error as a `writer`. It is not buffered; standard output is flushed first.
+pub struct stderr_handle { unused: int }
+
+impl writer for stderr_handle {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        if n == 0 { return ok(0) }
+        const k = rtOsWrite(2, rtHdrData(rtAddrOf(data)), n)
+        if k < 0 { return err(failureOs(k, "writing", "standard error")) }
+        ok(k)
+    }
+    fn flush(inout self) -> void ! io_error {}
+}
+
+impl stderr_handle {
+    //~ Whether standard error is a terminal.
+    pub fn isTerminal(self) -> bool = rtOsIo(3, 2, 0) == 1
+}
+
+//~ A handle for standard error.
+pub fn stderr() -> stderr_handle = stderr_handle { unused: 0 }
 
 /// The bytes a buffer starts with: what `buf_reader` and `buf_writer` hold unless told otherwise.
 const bufSize: int = 8192

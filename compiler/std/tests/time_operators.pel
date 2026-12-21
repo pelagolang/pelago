@@ -11,5 +11,6 @@ fn clocks() -> void ! io_error {
 fn main() {
     const d = time.seconds(3)
     print(d * 2, d / 2, time.seconds(1) * 0)
+    print(d * 1.5, d / 2.0, d * 2 + d * 0.5)
     print(clocks().isOk())
 }

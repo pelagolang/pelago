@@ -163,7 +163,9 @@ pub mod op {
     pub const VBUILD: u16 = B + 54;
     /// `d = a op b` lane by lane, the kinds add 0, sub 1, and 2, or 3, xor 4: `[d Def, a Use, b Use, Imm kind]`.
     pub const VALU: u16 = B + 55;
-    pub const COUNT: u16 = B + 56;
+    /// A call through the loader's table: `[Imm foreign function, ...]`, the argument registers as uses.
+    pub const CALLGOT: u16 = B + 56;
+    pub const COUNT: u16 = B + 57;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

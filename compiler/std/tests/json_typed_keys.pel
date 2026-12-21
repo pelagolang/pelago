@@ -1,0 +1,54 @@
+import std.json
+
+@derive(fromJson, toJson)
+enum level { low, high }
+
+@derive(fromJson, toJson)
+enum shape {
+    @json("round")
+    circle(radius: int)
+    @json("flat")
+    plain
+    square(side: int)
+}
+
+@derive(fromJson, toJson)
+struct table {
+    byId: map<int, string>
+    byLevel: map<level, int>
+    flags: map<bool, int>
+    small: map<uint8, int>
+    shapes: [shape]
+}
+
+fn main() {
+    const text = "{\"byId\": {\"10\": \"a\", \"-3\": \"b\"}, \"byLevel\": {\"high\": 2, \"low\": 1}, \"flags\": {\"true\": 1}, \"small\": {\"7\": 7}, \"shapes\": [{\"round\": {\"radius\": 2}}, \"flat\", {\"square\": {\"side\": 4}}]}"
+    switch tableDecode(text) {
+        case ok(t):
+            print(t.byId.len(), t.byId.get(10), t.byId.get(-3))
+            print(t.byLevel.get(level.high), t.flags.get(true), t.small.get(7))
+            print(tableEncode(t))
+            print(tableEncodePretty(t, 1))
+        case err(e): print("error #e")
+    }
+    switch tableDecode("{\"byId\": {\"x\": \"a\"}, \"byLevel\": {}, \"flags\": {}, \"small\": {}, \"shapes\": []}") {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    switch tableDecode("{\"byId\": {}, \"byLevel\": {\"mid\": 1}, \"flags\": {}, \"small\": {\"300\": 1}, \"shapes\": []}") {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    switch tableDecode("{\"byId\": {}, \"byLevel\": {}, \"flags\": {}, \"small\": {}, \"shapes\": [\"circle\"]}") {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    switch tableDecode("{\"byId\": {}, \"byLevel\": {}, \"flags\": {\"yes\": 1}, \"small\": {}, \"shapes\": []}") {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    switch tableDecode("{\"byId\": {}, \"byLevel\": {}, \"flags\": {}, \"small\": {\"300\": 1}, \"shapes\": []}") {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+}
