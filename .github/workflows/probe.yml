@@ -1,0 +1,21 @@
+name: probe
+on:
+  pull_request:
+    paths: ['.probe/**']
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build
+      - shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem .probe/*.pel) {
+            foreach ($flags in @(@(), @('--heap=pelago'))) {
+              for ($i = 0; $i -lt 3; $i++) {
+                $out = & target\debug\pelago.exe run @flags $f.FullName 2>&1 | Out-String
+                Write-Host "== $($f.Name) $flags run $i exit $LASTEXITCODE : $($out -replace "`n",' ')"
+              }
+            }
+          }
