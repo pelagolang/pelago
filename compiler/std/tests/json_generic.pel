@@ -1,0 +1,58 @@
+import std.json
+
+@derive(fromJson, toJson)
+struct pair<T> { a: T, b: T }
+
+@derive(fromJson, toJson)
+struct page<T, K> {
+    title: string
+    items: [T]
+    last: T?
+    index: map<string, K>
+    both: pair<T>
+    fixed: pair<int>
+}
+
+@derive(fromJson, toJson)
+enum answer<T> {
+    nothing
+    value(T)
+    failed(code: int, detail: T)
+}
+
+fn main() {
+    switch pairDecode<int>("{\"a\": 1, \"b\": 2}", json.readInt) {
+        case ok(p):
+            print(p.a, p.b)
+            print(pairEncode(p, json.writeInt))
+            print(pairEncodePretty(p, json.writeInt, 4))
+        case err(e): print("error #e")
+    }
+    switch pairDecode<string>("{\"a\": \"x\", \"b\": 2}", json.readText) {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    const text = "{\"title\": \"t\", \"items\": [1.5, 2.5], \"index\": {\"k\": true}, \"both\": {\"a\": 0.5, \"b\": 1.0}, \"fixed\": {\"a\": 3, \"b\": 4}}"
+    switch pageDecode<float, bool>(text, json.readFloat, json.readBool) {
+        case ok(g):
+            print(g.title, g.items.len(), g.last, g.index.get("k"), g.both.b, g.fixed.a)
+            print(pageEncode(g, json.writeFloat, json.writeBool))
+        case err(e): print("error #e")
+    }
+    switch pageDecode<float, bool>("{\"title\": \"t\", \"items\": [1.5], \"index\": {\"k\": 1}, \"both\": {\"a\": 0.5, \"b\": 1.0}, \"fixed\": {\"a\": 3, \"b\": 4}}", json.readFloat, json.readBool) {
+        case ok(_): print("unexpected")
+        case err(e): print("error #e")
+    }
+    switch answerDecode<int>("{\"failed\": {\"code\": 7, \"detail\": 9}}", json.readInt) {
+        case ok(a): print(answerEncode(a, json.writeInt))
+        case err(e): print("error #e")
+    }
+    switch answerDecode<string>("\"nothing\"", json.readText) {
+        case ok(a): print(answerEncode(a, json.writeText))
+        case err(e): print("error #e")
+    }
+    switch answerDecode<string>("{\"value\": \"v\"}", json.readText) {
+        case ok(a): print(answerEncode(a, json.writeText))
+        case err(e): print("error #e")
+    }
+}
