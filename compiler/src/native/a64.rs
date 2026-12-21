@@ -138,6 +138,8 @@ pub struct Asm {
     pub code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    /// Labels that name code outside this assembler, at an absolute address (see [`Asm::chunk_after`]).
+    externs: std::collections::HashMap<u32, u64>,
 }
 
 impl Asm {
@@ -147,6 +149,29 @@ impl Asm {
 
     pub fn here(&self) -> usize {
         self.code.len()
+    }
+
+    /// An assembler for more code that sits after `base` in memory and calls into it: it starts with the
+    /// same labels, and every label `base` bound names its absolute address (`text` is where `base`'s code
+    /// starts). Used to compile one function at a time against a runtime emitted once.
+    pub fn chunk_after(base: &Asm, text: u64) -> Asm {
+        let mut a = Asm::new();
+        a.labels = vec![None; base.labels.len()];
+        for (i, l) in base.labels.iter().enumerate() {
+            if let Some(off) = l {
+                a.externs.insert(i as u32, text + *off as u64);
+            }
+        }
+        for (l, addr) in &base.externs {
+            a.externs.insert(*l, *addr);
+        }
+        a
+    }
+
+    /// `rd = the 8 bytes at section + offset` (`adrp` and `ldr`): a function's entry in a table.
+    pub fn load_sect(&mut self, rd: Reg, s: Sect, off: u32) {
+        self.lea_sect(rd, s, off);
+        self.ldr(rd, rd, 0, 8);
     }
 
     pub fn new_label(&mut self) -> Label {
@@ -974,11 +999,14 @@ impl Asm {
         for f in &self.fixups {
             let pc = addrs.text as i64 + f.at as i64;
             let target = match f.target {
-                Target::Label(l) => {
-                    let off = self.labels[l.0 as usize]
-                        .ok_or_else(|| format!("label {} was never bound", l.0))?;
-                    addrs.text as i64 + off as i64
-                }
+                Target::Label(l) => match self.labels[l.0 as usize] {
+                    Some(off) => addrs.text as i64 + off as i64,
+                    None => *self
+                        .externs
+                        .get(&l.0)
+                        .ok_or_else(|| format!("label {} was never bound", l.0))?
+                        as i64,
+                },
                 Target::Sect(s, off) => {
                     let base = match s {
                         Sect::Text => addrs.text,

@@ -30,11 +30,22 @@
 //! does not keep.
 
 use super::elf::Blob;
-use super::gen::{used_files, Gen};
+use super::gen::used_files;
 use super::load::{protect, WINDOW_SIZE};
-use super::rt::Runtime;
-use super::x86::{Asm, Sect, SectAddrs};
+// The engine runs the host's own code: one code generator per architecture.
 use super::Os;
+#[cfg(target_arch = "aarch64")]
+use super::{
+    a64::{Asm, Sect, SectAddrs},
+    gen_a64::Gen,
+    rt_a64::{self as rt_arch, Runtime},
+};
+#[cfg(target_arch = "x86_64")]
+use super::{
+    gen::Gen,
+    rt::{self as rt_arch, Runtime},
+    x86::{Asm, Sect, SectAddrs},
+};
 use crate::ir::Module;
 use std::collections::HashMap;
 
@@ -149,7 +160,10 @@ impl Shared {
         count: bool,
     ) -> Result<u64, String> {
         let mut g = Gen::new_in(m, Asm::chunk_after(&self.rt_asm, self.code_at));
-        g.a.pad_jumps = true;
+        #[cfg(target_arch = "x86_64")]
+        {
+            g.a.pad_jumps = true;
+        }
         g.rt = Some(self.rt.clone());
         g.data_off = self.data_off.clone();
         g.slots = Some(self.slots);
@@ -164,6 +178,8 @@ impl Shared {
             return Err(prepared.err().unwrap_or_default());
         };
         g.function(fi, mf);
+        // x86-64 shares the stop routines of the module; AArch64 puts each function's own after it.
+        #[cfg(target_arch = "x86_64")]
         g.stop_stubs();
         self.ro = std::mem::take(&mut g.ro);
         let chunk = std::mem::take(&mut g.a);
@@ -246,7 +262,7 @@ impl Jit {
             .ok_or("no function `main`")?;
         let mut g = Gen::new(m);
         let main_label = g.funcs[main_fn];
-        let rt = super::rt::emit_for(
+        let rt = rt_arch::emit_for(
             &mut g.a,
             &mut g.ro,
             &mut g.data,
@@ -262,9 +278,19 @@ impl Jit {
         let counters = g.data.add_zero(4 * nslots, 8);
         let bss = g.place_data(true);
         // `_start` calls `main` straight; here that call lands on a jump through the table.
-        g.a.align(16, 15);
-        g.a.bind(main_label);
-        g.a.jmp_mem_sect(Sect::Data, slots + 8 * main_fn as u32);
+        #[cfg(target_arch = "x86_64")]
+        {
+            g.a.align(16, 15);
+            g.a.bind(main_label);
+            g.a.jmp_mem_sect(Sect::Data, slots + 8 * main_fn as u32);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            g.a.align(16);
+            g.a.bind(main_label);
+            g.a.load_sect(super::a64::X16, Sect::Data, slots + 8 * main_fn as u32);
+            g.a.br(super::a64::X16);
+        }
 
         let ro_at = base;
         let data_at = base + RO_CAPACITY;

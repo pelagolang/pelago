@@ -112,21 +112,31 @@ pub(super) fn classify(tys: &[IrTy]) -> Vec<Loc> {
         .collect()
 }
 
-struct Gen<'m> {
-    m: &'m Module,
-    a: Asm,
-    ro: Blob,
-    data: Blob,
-    funcs: Vec<Label>,
-    data_off: Vec<u32>,
-    foreign_slots: Vec<u32>,
-    os: Os,
-    rt: Option<Runtime>,
+pub(super) struct Gen<'m> {
+    pub(super) m: &'m Module,
+    pub(super) a: Asm,
+    pub(super) ro: Blob,
+    pub(super) data: Blob,
+    pub(super) funcs: Vec<Label>,
+    pub(super) data_off: Vec<u32>,
+    pub(super) foreign_slots: Vec<u32>,
+    pub(super) os: Os,
+    pub(super) rt: Option<Runtime>,
+    /// The tiered runtime (see `jit`): the function table's offset in `Sect::Data`, the entry of each
+    /// function, the registers per class the allocator may use, and the entry counter's offset.
+    pub(super) slots: Option<u32>,
+    pub(super) slot_map: Vec<u32>,
+    pub(super) limit: Option<usize>,
+    pub(super) counter: Option<u32>,
 }
 
 impl<'m> Gen<'m> {
-    fn new(m: &'m Module) -> Gen<'m> {
-        let mut a = Asm::new();
+    pub(super) fn new(m: &'m Module) -> Gen<'m> {
+        Gen::new_in(m, Asm::new())
+    }
+
+    /// A generator that adds to `a`, which may have labels already (see `Asm::chunk_after`).
+    pub(super) fn new_in(m: &'m Module, mut a: Asm) -> Gen<'m> {
         let funcs = m.funcs.iter().map(|_| a.new_label()).collect();
         Gen {
             m,
@@ -138,11 +148,23 @@ impl<'m> Gen<'m> {
             foreign_slots: Vec::new(),
             os: Os::Linux,
             rt: None,
+            slots: None,
+            slot_map: Vec::new(),
+            limit: None,
+            counter: None,
         }
     }
 
+    /// All static data goes into `.data` (the lowering writes to some tables at run time).
+    #[allow(dead_code)]
+    pub(super) fn place_data(&mut self, bss: bool) -> usize {
+        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
+        self.data_off = offs;
+        zeroed
+    }
+
     /// Selects and allocates `f`; also gives the registers a call of it destroys.
-    fn prepare(
+    pub(super) fn prepare(
         &mut self,
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
@@ -172,7 +194,11 @@ impl<'m> Gen<'m> {
         if dump {
             eprintln!("{}", mf.print(&target));
         }
-        super::ralloc::allocate(&mut mf, &target, super::gen::reg_limit());
+        super::ralloc::allocate(
+            &mut mf,
+            &target,
+            self.limit.unwrap_or_else(super::gen::reg_limit),
+        );
         if dump {
             eprintln!("after allocation:\n{}", mf.print(&target));
         }
@@ -181,7 +207,7 @@ impl<'m> Gen<'m> {
         Ok((mf, w))
     }
 
-    fn function(&mut self, fi: usize, mf: super::mir::MFunc) {
+    pub(super) fn function(&mut self, fi: usize, mf: super::mir::MFunc) {
         let label = self.funcs[fi];
         let stops = [
             self.a.new_label(),
@@ -197,6 +223,9 @@ impl<'m> Gen<'m> {
             foreign_slots: &self.foreign_slots,
             stops,
             rt: self.rt.as_ref().expect("the runtime is emitted first"),
+            slots: self.slots,
+            slot_map: &self.slot_map,
+            counter: self.counter,
         };
         super::a64_emit::emit(&mut env, &mf, label);
     }
