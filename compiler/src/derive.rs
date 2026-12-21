@@ -36,6 +36,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         src,
         out: String::new(),
         errors: Vec::new(),
+        tparams: Vec::new(),
     };
     for stmt in &file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
@@ -46,15 +47,25 @@ pub fn expand(src: &str, file: &File) -> Expansion {
                 continue;
             }
             match &item.kind {
-                ItemKind::Struct(d) if to => g.encode_structure(d, item.span),
-                ItemKind::Enum(d) if to => g.encode_enumeration(d, item.span),
-                ItemKind::Struct(d) => g.structure(d, item.span, &item.attrs),
-                ItemKind::Enum(d) => g.enumeration(d, item.span, &item.attrs),
+                ItemKind::Struct(d) if to && g.enter(&d.generics, item.span, "toJson") => {
+                    g.encode_structure(d)
+                }
+                ItemKind::Enum(d) if to && g.enter(&d.generics, item.span, "toJson") => {
+                    g.encode_enumeration(d)
+                }
+                ItemKind::Struct(d) if !to && g.enter(&d.generics, item.span, "fromJson") => {
+                    g.structure(d, &item.attrs)
+                }
+                ItemKind::Enum(d) if !to && g.enter(&d.generics, item.span, "fromJson") => {
+                    g.enumeration(d, &item.attrs)
+                }
+                ItemKind::Struct(_) | ItemKind::Enum(_) => {}
                 _ => g.errors.push((
                     item.span,
                     format!("`{word}` can be derived for a struct or an enum"),
                 )),
             }
+            g.tparams.clear();
         }
     }
     Expansion {
@@ -76,6 +87,8 @@ struct Gen<'a> {
     src: &'a str,
     out: String,
     errors: Vec<(Span, String)>,
+    /// The type parameters of the generic type being expanded (empty for an ordinary type).
+    tparams: Vec<String>,
 }
 
 /// One field of an object being read.
@@ -148,6 +161,55 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Starts a type: remembers its type parameters. False (with an error) for a parameter that is not a type.
+    fn enter(&mut self, g: &Generics, span: Span, word: &str) -> bool {
+        self.tparams.clear();
+        for p in &g.params {
+            if p.is_meta {
+                self.fail(
+                    span,
+                    &format!("`{word}` cannot be derived for a type with a `meta` parameter"),
+                );
+                self.tparams.clear();
+                return false;
+            }
+            self.tparams.push(p.name.text(self.src).to_string());
+        }
+        true
+    }
+
+    /// `<T, U>` for a generic type being expanded, else nothing.
+    fn tgp(&self) -> String {
+        if self.tparams.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", self.tparams.join(", "))
+        }
+    }
+
+    /// The reader parameters of a generic type's functions: `, dec_T: fn(...) -> T ! json.json_error`.
+    fn tdec(&self) -> String {
+        self.tparams
+            .iter()
+            .map(|p| format!(", dec_{p}: fn(json.value, inout [int]) -> {p} ! {ERR}"))
+            .collect()
+    }
+
+    fn tenc(&self) -> String {
+        self.tparams
+            .iter()
+            .map(|p| format!(", enc_{p}: fn({p}) -> json.value"))
+            .collect()
+    }
+
+    fn dargs(&self) -> String {
+        self.tparams.iter().map(|p| format!(", dec_{p}")).collect()
+    }
+
+    fn eargs(&self) -> String {
+        self.tparams.iter().map(|p| format!(", enc_{p}")).collect()
+    }
+
     fn fail(&mut self, at: Span, message: &str) {
         self.errors.push((at, message.to_string()));
     }
@@ -156,7 +218,66 @@ impl<'a> Gen<'a> {
     /// container types get a small function of their own named `base`; a type of the program is
     /// decoded by its own `fromJson`.
     fn decoder(&mut self, ty: &Type, base: &str) -> Option<String> {
+        if let Some(p) = self.tparam_of(ty) {
+            return Some(format!("dec_{p}"));
+        }
+        let r = self.decoder_inner(ty, base)?;
+        if r == base && self.mentions(ty) {
+            let ps = self.tparams.join(", ");
+            let ds: Vec<String> = self.tparams.iter().map(|p| format!("dec_{p}")).collect();
+            return Some(format!(
+                "((x: json.value, inout a: [int]) ~> {base}<{ps}>(x, inout a, {}))",
+                ds.join(", ")
+            ));
+        }
+        Some(r)
+    }
+
+    /// The type parameter a type is, if it is one.
+    fn tparam_of(&self, ty: &Type) -> Option<String> {
+        let t = self.text(ty.span).trim();
+        self.tparams.iter().find(|p| p.as_str() == t).cloned()
+    }
+
+    /// Whether a type mentions a type parameter of the type being expanded.
+    fn mentions(&self, ty: &Type) -> bool {
+        let t = self.text(ty.span);
+        self.tparams.iter().any(|p| {
+            t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|w| w == p)
+        })
+    }
+
+    /// The generic parameters and the reader arguments a helper for `ty` takes (empty when it mentions no type parameter).
+    fn gsig_dec(&self, ty: &Type) -> (String, String) {
+        if !self.mentions(ty) {
+            return (String::new(), String::new());
+        }
+        let gp = format!("<{}>", self.tparams.join(", "));
+        let gx: String = self
+            .tparams
+            .iter()
+            .map(|p| format!(", dec_{p}: fn(json.value, inout [int]) -> {p} ! {ERR}"))
+            .collect();
+        (gp, gx)
+    }
+
+    fn gsig_enc(&self, ty: &Type) -> (String, String) {
+        if !self.mentions(ty) {
+            return (String::new(), String::new());
+        }
+        let gp = format!("<{}>", self.tparams.join(", "));
+        let gx: String = self
+            .tparams
+            .iter()
+            .map(|p| format!(", enc_{p}: fn({p}) -> json.value"))
+            .collect();
+        (gp, gx)
+    }
+
+    fn decoder_inner(&mut self, ty: &Type, base: &str) -> Option<String> {
         let ret = self.text(ty.span).to_string();
+        let (gp, gx) = self.gsig_dec(ty);
         match &ty.kind {
             TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
                 let name = path.segments[0].text(self.src);
@@ -185,7 +306,7 @@ impl<'a> Gen<'a> {
                 let sep = if body.starts_with('{') { " " } else { " = " };
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR}{sep}{body}\n"
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR}{sep}{body}\n"
                 );
                 Some(base.to_string())
             }
@@ -214,7 +335,7 @@ impl<'a> Gen<'a> {
                 };
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     switch v {{
         case .fields(keys, values):
             var out: {ret} = {{:}}
@@ -232,11 +353,39 @@ impl<'a> Gen<'a> {
                 );
                 Some(base.to_string())
             }
+            // `pair<int>`: a generic type of the program, read with the readers of its arguments.
+            TypeKind::Path { path, args } if !args.is_empty() => {
+                let last = path.segments.len() - 1;
+                let module = self.src
+                    [path.span.start as usize..path.segments[last].span.start as usize]
+                    .to_string();
+                let name = path.segments[last].text(self.src).to_string();
+                let mut texts = Vec::new();
+                let mut decs = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let GenericArg::Type(t) = a else {
+                        self.fail(
+                            ty.span,
+                            "`fromJson` reads a generic type only with type arguments",
+                        );
+                        return None;
+                    };
+                    texts.push(self.text(t.span).to_string());
+                    decs.push(self.decoder(t, &format!("{base}_arg{i}"))?);
+                }
+                let _ = write!(
+                    self.out,
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} = {module}{name}FromJson<{}>(v, inout at, {})\n",
+                    texts.join(", "),
+                    decs.join(", ")
+                );
+                Some(base.to_string())
+            }
             TypeKind::List(elem) => {
                 let inner = self.decoder(elem, &format!("{base}_item"))?;
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     var out: {ret} = []
     switch v {{
         case .items(values):
@@ -258,7 +407,7 @@ impl<'a> Gen<'a> {
                 let n = self.text(n.span).trim().to_string();
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     switch v {{
         case .items(values):
             if values.len() != {n} {{ return err(v.wrongLength({n}, at)) }}
@@ -302,7 +451,7 @@ impl<'a> Gen<'a> {
                 let slots: Vec<String> = (0..count).map(|i| format!("s{i}")).collect();
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     switch v {{
         case .items(values):
             if values.len() != {n} {{ return err(v.wrongLength({n}, at)) }}
@@ -332,7 +481,7 @@ impl<'a> Gen<'a> {
                 let slots: Vec<String> = (0..count).map(|i| format!("s{i}")).collect();
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     switch v {{
         case .items(values):
             if values.len() != {count} {{ return err(v.wrongLength({count}, at)) }}
@@ -348,7 +497,7 @@ impl<'a> Gen<'a> {
                 let inner = self.decoder(inner_ty, &format!("{base}_some"))?;
                 let _ = write!(
                     self.out,
-                    "\nfn {base}(v: json.value, inout at: [int]) -> {ret} ! {ERR} {{
+                    "\nfn {base}{gp}(v: json.value, inout at: [int]{gx}) -> {ret} ! {ERR} {{
     switch v {{
         case .nothing: ok(none)
         case _:
@@ -424,8 +573,26 @@ impl<'a> Gen<'a> {
     /// It mirrors `decoder`: numbers, `bool`, `string`, lists, `[T; N]`, tuples, braids (one flat array), options
     /// (`none` is `null`), and types of the program that derive `toJson`.
     fn encoder(&mut self, ty: &Type, base: &str) -> Option<String> {
+        if let Some(p) = self.tparam_of(ty) {
+            return Some(format!("enc_{p}"));
+        }
+        let r = self.encoder_inner(ty, base)?;
+        if r == base && self.mentions(ty) {
+            let ps = self.tparams.join(", ");
+            let es: Vec<String> = self.tparams.iter().map(|p| format!("enc_{p}")).collect();
+            return Some(format!(
+                "((x: {}) ~> {base}<{ps}>(x, {}))",
+                self.text(ty.span),
+                es.join(", ")
+            ));
+        }
+        Some(r)
+    }
+
+    fn encoder_inner(&mut self, ty: &Type, base: &str) -> Option<String> {
         let ret = self.text(ty.span).to_string();
-        let head = format!("\nfn {base}(x: {ret}) -> json.value");
+        let (gp, gx) = self.gsig_enc(ty);
+        let head = format!("\nfn {base}{gp}(x: {ret}{gx}) -> json.value");
         match &ty.kind {
             TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
                 let name = path.segments[0].text(self.src);
@@ -480,6 +647,34 @@ impl<'a> Gen<'a> {
     }}
     json.value.fields(keys, values)
 }}\n"
+                );
+                Some(base.to_string())
+            }
+            // `pair<int>`: a generic type of the program, written with the writers of its arguments.
+            TypeKind::Path { path, args } if !args.is_empty() => {
+                let last = path.segments.len() - 1;
+                let module = self.src
+                    [path.span.start as usize..path.segments[last].span.start as usize]
+                    .to_string();
+                let name = path.segments[last].text(self.src).to_string();
+                let mut texts = Vec::new();
+                let mut encs = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let GenericArg::Type(t) = a else {
+                        self.fail(
+                            ty.span,
+                            "`toJson` writes a generic type only with type arguments",
+                        );
+                        return None;
+                    };
+                    texts.push(self.text(t.span).to_string());
+                    encs.push(self.encoder(t, &format!("{base}_arg{i}"))?);
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{head} = {module}{name}ToJson<{}>(x, {})",
+                    texts.join(", "),
+                    encs.join(", ")
                 );
                 Some(base.to_string())
             }
@@ -577,24 +772,24 @@ impl<'a> Gen<'a> {
     }
 
     fn encode_entry(&mut self, name: &str) {
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, genc, ea) = (self.tgp(), self.tenc(), self.eargs());
         let _ = write!(
             self.out,
             "
 //~ Writes a `{name}` as JSON text.
-pub fn {name}Encode(x: {name}) -> string = {name}ToJson(x).encode()
+pub fn {name}Encode{gp}(x: {tn}{genc}) -> string = {name}ToJson{gp}(x{ea}).encode()
 
 //~ Writes a `{name}` as JSON spread over lines, `indent` spaces per level.
-pub fn {name}EncodePretty(x: {name}, indent: int = 2) -> string = {name}ToJson(x).pretty(indent)
+pub fn {name}EncodePretty{gp}(x: {tn}{genc}, indent: int = 2) -> string = {name}ToJson{gp}(x{ea}).pretty(indent)
 "
         );
     }
 
-    fn encode_structure(&mut self, d: &TypeDecl, span: Span) {
-        if !d.generics.params.is_empty() {
-            self.fail(span, "`toJson` cannot be derived for a generic type yet");
-            return;
-        }
+    fn encode_structure(&mut self, d: &TypeDecl) {
         let name = d.name.text(self.src).to_string();
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, genc) = (self.tgp(), self.tenc());
         let slots: Vec<Slot> = d
             .members
             .iter()
@@ -615,17 +810,15 @@ pub fn {name}EncodePretty(x: {name}, indent: int = 2) -> string = {name}ToJson(x
         };
         let _ = write!(
             self.out,
-            "\n//~ Makes the JSON value of a `{name}`: an object with a member per field.\npub fn {name}ToJson(x: {name}) -> json.value = {body}\n"
+            "\n//~ Makes the JSON value of a `{name}`: an object with a member per field.\npub fn {name}ToJson{gp}(x: {tn}{genc}) -> json.value = {body}\n"
         );
         self.encode_entry(&name);
     }
 
-    fn encode_enumeration(&mut self, d: &EnumDecl, span: Span) {
-        if !d.generics.params.is_empty() {
-            self.fail(span, "`toJson` cannot be derived for a generic type yet");
-            return;
-        }
+    fn encode_enumeration(&mut self, d: &EnumDecl) {
         let name = d.name.text(self.src).to_string();
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, genc) = (self.tgp(), self.tenc());
         let mut arms = String::new();
         for v in &d.variants {
             let vname = v.name.text(self.src).to_string();
@@ -685,21 +878,23 @@ pub fn {name}EncodePretty(x: {name}, indent: int = 2) -> string = {name}ToJson(x
         }
         let _ = write!(
             self.out,
-            "\n//~ Makes the JSON value of a `{name}`: the case name as text, or an object with one member.\npub fn {name}ToJson(x: {name}) -> json.value {{\n    switch x {{\n{arms}    }}\n}}\n"
+            "\n//~ Makes the JSON value of a `{name}`: the case name as text, or an object with one member.\npub fn {name}ToJson{gp}(x: {tn}{genc}) -> json.value {{\n    switch x {{\n{arms}    }}\n}}\n"
         );
         self.encode_entry(&name);
     }
 
     fn decode_entry(&mut self, name: &str, strict: bool) {
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, gdx, da) = (self.tgp(), self.tdec(), self.dargs());
         let read = if strict { "documentStrict" } else { "document" };
         let _ = write!(
             self.out,
             "
 //~ Reads a `{name}` from JSON text; an error has a path, a line and a column.
-pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
+pub fn {name}Decode{gp}(text: str{gdx}) -> {tn} ! {ERR} {{
     const root = json.{read}(text)?
     var at: [int] = []
-    const r = {name}FromJson(root, inout at)
+    const r = {name}FromJson{gp}(root, inout at{da})
     if r.isErr() {{
         switch r {{
             case err(e): return err(json.located(text, root, e))
@@ -712,12 +907,10 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
         );
     }
 
-    fn structure(&mut self, d: &TypeDecl, span: Span, attrs: &[Attr]) {
-        if !d.generics.params.is_empty() {
-            self.fail(span, "`fromJson` cannot be derived for a generic type yet");
-            return;
-        }
+    fn structure(&mut self, d: &TypeDecl, attrs: &[Attr]) {
         let name = d.name.text(self.src).to_string();
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, gdx) = (self.tgp(), self.tdec());
         let slots: Vec<Slot> = d
             .members
             .iter()
@@ -733,24 +926,22 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
             .collect();
         let mark = self.out.len();
         let strict = self.strict(attrs);
-        let Some(body) = self.object_body(&name, &slots, &format!("{name} {{ $ }}"), strict) else {
+        let Some(body) = self.object_body(&name, &slots, &format!("{tn} {{ $ }}"), strict) else {
             self.out.truncate(mark);
             return;
         };
         let _ = write!(
             self.out,
-            "\n//~ Reads a `{name}` from a parsed document; `at` is the place being read.\npub fn {name}FromJson(v: json.value, inout at: [int]) -> {name} ! {ERR} {{\n{body}}}\n"
+            "\n//~ Reads a `{name}` from a parsed document; `at` is the place being read.\npub fn {name}FromJson{gp}(v: json.value, inout at: [int]{gdx}) -> {tn} ! {ERR} {{\n{body}}}\n"
         );
         self.decode_entry(&name, strict);
     }
 
-    fn enumeration(&mut self, d: &EnumDecl, span: Span, attrs: &[Attr]) {
+    fn enumeration(&mut self, d: &EnumDecl, attrs: &[Attr]) {
         let strict = self.strict(attrs);
-        if !d.generics.params.is_empty() {
-            self.fail(span, "`fromJson` cannot be derived for a generic type yet");
-            return;
-        }
         let name = d.name.text(self.src).to_string();
+        let tn = format!("{name}{}", self.tgp());
+        let (gp, gdx, da) = (self.tgp(), self.tdec(), self.dargs());
         let mut texts = String::new();
         let mut objects = String::new();
         for v in &d.variants {
@@ -759,7 +950,7 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
             if v.fields.is_empty() {
                 let _ = writeln!(
                     texts,
-                    "            if t == \"{key}\" {{ return ok({name}.{vname}) }}"
+                    "            if t == \"{key}\" {{ return ok({tn}.{vname}) }}"
                 );
                 continue;
             }
@@ -787,14 +978,14 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
                 let Some(body) = self.object_body(
                     &format!("{name}_{vname}"),
                     &slots,
-                    &format!("{name}.{vname}($)"),
+                    &format!("{tn}.{vname}($)"),
                     strict,
                 ) else {
                     continue;
                 };
                 let _ = write!(
                     self.out,
-                    "\nfn {helper}(v: json.value, inout at: [int]) -> {name} ! {ERR} {{\n{body}}}\n"
+                    "\nfn {helper}{gp}(v: json.value, inout at: [int]{gdx}) -> {tn} ! {ERR} {{\n{body}}}\n"
                 );
             } else if v.fields.len() == 1 {
                 let Some(dec) = self.decoder(&v.fields[0].ty, &format!("{helper}_value")) else {
@@ -802,7 +993,7 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
                 };
                 let _ = write!(
                     self.out,
-                    "\nfn {helper}(v: json.value, inout at: [int]) -> {name} ! {ERR} {{\n    const x = {dec}(v, inout at)?\n    ok({name}.{vname}(x))\n}}\n"
+                    "\nfn {helper}{gp}(v: json.value, inout at: [int]{gdx}) -> {tn} ! {ERR} {{\n    const x = {dec}(v, inout at)?\n    ok({tn}.{vname}(x))\n}}\n"
                 );
             } else {
                 self.fail(
@@ -813,13 +1004,13 @@ pub fn {name}Decode(text: str) -> {name} ! {ERR} {{
             }
             let _ = write!(
                 objects,
-                "            if keys[0] == \"{key}\" {{\n                const r = {helper}(values[0], inout at)?\n                at.pop!()\n                return ok(r)\n            }}\n"
+                "            if keys[0] == \"{key}\" {{\n                const r = {helper}{gp}(values[0], inout at{da})?\n                at.pop!()\n                return ok(r)\n            }}\n"
             );
         }
         let _ = write!(
             self.out,
             "\n//~ Reads a `{name}` from a parsed document; `at` is the place being read.
-pub fn {name}FromJson(v: json.value, inout at: [int]) -> {name} ! {ERR} {{
+pub fn {name}FromJson{gp}(v: json.value, inout at: [int]{gdx}) -> {tn} ! {ERR} {{
     switch v {{
         case .text(t):
 {texts}            err(json.failure(\"unknown case \\\"#t\\\"\", at))
@@ -878,6 +1069,22 @@ mod tests {
         let (span, message) = &e.errors[0];
         assert_eq!(&src[span.start as usize..span.end as usize], "float");
         assert!(message.contains("cannot read a map keyed by"));
+    }
+
+    #[test]
+    fn a_generic_type_takes_the_readers_and_writers_of_its_parameters() {
+        let e = expansion("@derive(fromJson, toJson)\nstruct p<T> { a: T, xs: [T] }");
+        assert!(e.errors.is_empty(), "{:?}", e.errors);
+        assert!(e
+            .text
+            .contains("pub fn pFromJson<T>(v: json.value, inout at: [int], dec_T: fn("));
+        assert!(e.text.contains("pub fn pDecode<T>(text: str, dec_T"));
+        assert!(e
+            .text
+            .contains("pub fn pToJson<T>(x: p<T>, enc_T: fn(T) -> json.value)"));
+        assert!(e.text.contains("pub fn pEncodePretty<T>("));
+        let m = expansion("@derive(fromJson)\nstruct q<meta N: int> { a: int }");
+        assert_eq!(m.errors.len(), 1);
     }
 
     #[test]

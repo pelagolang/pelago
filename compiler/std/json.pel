@@ -522,6 +522,30 @@ pub fn keyText(v: value) -> string {
     }
 }
 
+//~ The reader of an `int`, for the extra arguments of a generic type's derived `Decode`: `pairDecode<int>(text, json.readInt)`.
+pub fn readInt(v: value, inout at: [int]) -> int ! json_error = v.toInt(at)
+
+//~ The reader of a `float`.
+pub fn readFloat(v: value, inout at: [int]) -> float ! json_error = v.toFloat(at)
+
+//~ The reader of a `string`.
+pub fn readText(v: value, inout at: [int]) -> string ! json_error = v.toText(at)
+
+//~ The reader of a `bool`.
+pub fn readBool(v: value, inout at: [int]) -> bool ! json_error = v.toBool(at)
+
+//~ The writer of an `int`, for the extra arguments of a generic type's derived `Encode`: `pairEncode(p, json.writeInt)`.
+pub fn writeInt(x: int) -> value = value.integer(x)
+
+//~ The writer of a `float`.
+pub fn writeFloat(x: float) -> value = value.number(x)
+
+//~ The writer of a `string`.
+pub fn writeText(x: string) -> value = value.text(copy x)
+
+//~ The writer of a `bool`.
+pub fn writeBool(x: bool) -> value = value.flag(x)
+
 /// The place `trail` names in `root`, written `$.servers[2].port`.
 fn pathOf(root: value, trail: [int]) -> string {
     var out = "$"
