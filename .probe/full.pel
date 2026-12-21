@@ -41,6 +41,47 @@ fn meet(b: barrier, seen: atomic, out: sender<bool>) -> task<int> {
 
 fn main() {
     const w = workers(4)
+    print(w >= 1)
+
+    /// Many producers, one consumer.
+    const (tx, rx) = chan<int>()
+    var ps: [task<int>] = []
+    var p = 0
+    while p < 6 {
+        ps.push!(producer(copy tx, p * 1000))
+        p += 1
+    }
+    var sum = 0
+    var got = 0
+    while got < 6 * 500 {
+        sum += rx.recv() ?? 0
+        got += 1
+    }
+    var bases = 0
+    while ps.len() > 0 {
+        const t = ps.remove!(0)
+        bases += t.join!!()
+    }
+    print(sum)
+    print(bases)
+
+    /// A lock taken by four tasks at once.
+    const counter = lock(0)
+    var ts: [task<int>] = []
+    var q = 0
+    while q < 4 {
+        ts.push!(bump(copy counter, 300))
+        q += 1
+    }
+    var total = 0
+    while ts.len() > 0 {
+        const t = ts.remove!(0)
+        total += t.join!!()
+    }
+    const final = counter.with(v ~> v)
+    print(total)
+    print(final)
+
     /// A barrier: nobody passes before all four arrived.
     const bar = barrier(4)
     const seen = atomic(0)
@@ -62,4 +103,20 @@ fn main() {
         t.join!!()
     }
     print(all)
+
+    /// Waiting with a deadline, and a value that arrives in time.
+    const (stx, srx) = chan<int>()
+    scope s {
+        const t = copy stx
+        s.spawn(() ~> { yield_now(); t.send(7) })
+        select {
+            case v = srx.recv() { print("got #(v ?? 0)") }
+            case timeout(time.millis(2000)) { print("timed out") }
+        }
+    }
+    const (etx, erx) = chan<int>()
+    select {
+        case v = erx.recv() { print("got") }
+        case timeout(time.millis(20)) { print("timed out") }
+    }
 }

@@ -12,10 +12,10 @@ jobs:
       - shell: pwsh
         run: |
           foreach ($f in Get-ChildItem .probe/*.pel) {
-            foreach ($flags in @(@(), @('--heap=pelago'))) {
-              for ($i = 0; $i -lt 3; $i++) {
-                $out = & target\debug\pelago.exe run @flags $f.FullName 2>&1 | Out-String
-                Write-Host "== $($f.Name) $flags run $i exit $LASTEXITCODE : $($out -replace "`n",' ')"
-              }
+            $bad = 0
+            for ($i = 0; $i -lt 12; $i++) {
+              $out = & target\debug\pelago.exe run --heap=pelago $f.FullName 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0 -or $out -match 'stopped') { $bad++; Write-Host "== $($f.Name) run $i exit $LASTEXITCODE : $($out -replace "[\r\n]+",' | ')" }
             }
+            Write-Host "== $($f.Name) heap=pelago bad=$bad of 12"
           }

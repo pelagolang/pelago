@@ -1,5 +1,0 @@
-fn main() {
-    print(workers(2))
-    const t = spawn(() ~> 41 + 1)
-    print(t.join!!())
-}

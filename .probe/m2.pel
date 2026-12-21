@@ -1,9 +1,0 @@
-fn main() {
-    print(workers(3))
-    const a = spawn(() ~> 41 + 1)
-    const b = spawn(() ~> 100 + 1)
-    const c = spawn(() ~> 7)
-    print(a.join!!())
-    print(b.join!!())
-    print(c.join!!())
-}
