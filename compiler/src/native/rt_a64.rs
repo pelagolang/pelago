@@ -2275,7 +2275,8 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     win_call(a, IMP_LOAD_LIBRARY);
     a.cbz(X0, rfail);
     a.mov_rr(X19, X0);
-    for (i, l) in name_labels.iter().enumerate().skip(1) {
+    // The wake functions first and `WaitOnAddress` last: the first word is what the other threads test.
+    for (i, l) in name_labels.iter().enumerate().skip(1).rev() {
         a.mov_rr(X0, X19);
         a.lea_label(X1, *l);
         win_call(a, IMP_GET_PROC_ADDRESS);

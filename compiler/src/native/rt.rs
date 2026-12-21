@@ -1915,7 +1915,9 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.test_rr(RAX, RAX, 8);
     a.jcc(Cc::E, rfail);
     a.mov_rr(RBX, RAX, 8);
-    for (i, l) in name_labels.iter().enumerate().skip(1) {
+    // The wake functions first and `WaitOnAddress` last: the first word is what the other threads test, and a thread
+    // that sees it set must find the others set too.
+    for (i, l) in name_labels.iter().enumerate().skip(1).rev() {
         a.mov_rr(RCX, RBX, 8);
         a.lea_label(RDX, *l);
         a.call_mem_sect(Sect::Idata, super::pe::iat_slot(IMP_GET_PROC_ADDRESS));
