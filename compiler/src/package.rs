@@ -96,6 +96,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("secret", include_str!("../std/secret.pel")),
     ("base64", include_str!("../std/base64.pel")),
     ("pem", include_str!("../std/pem.pel")),
+    ("mlkem", include_str!("../std/mlkem.pel")),
     ("der", include_str!("../std/der.pel")),
     ("x509", include_str!("../std/x509.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
@@ -143,7 +144,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "public-key",
         "Public-key cryptography",
         "key agreement and signatures",
-        &["x25519", "ed25519", "field25519"],
+        &["x25519", "ed25519", "field25519", "mlkem"],
     ),
     (
         "certificates",

@@ -349,7 +349,7 @@ fn x509_chains_are_judged_as_expected() {
 
 #[test]
 fn the_system_root_certificates_load() {
-    let src = "import std.x509\nfn main() -> void ! io_error {\n    print(x509.roots.system()?.len() > 20)\n}\n";
+    let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
     let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
     assert_eq!(out.trim_end(), "true", "{err}");
     assert_eq!(code, 0);
