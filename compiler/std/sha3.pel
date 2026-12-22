@@ -46,8 +46,8 @@ fn rotl(x: uint64, n: int) -> uint64 {
     (x << n) | (x >> (64 - n))
 }
 
-fn keccakF(inout a: [uint64]) {
-    for round of 0..24 {
+fn keccakF(inout a: [uint64], first: int) {
+    for round of first..24 {
         var c: [uint64] = [0, 0, 0, 0, 0]
         for x of 0..5 { c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] }
         for x of 0..5 {
@@ -104,6 +104,7 @@ pub struct keccak {
     rate: int
     size: int
     suffix: int
+    first: int
     prefix: [byte]
     tail: [byte]
 
@@ -157,7 +158,7 @@ pub struct keccak {
         return keccak.build(rate, size, 4, prefix, rightEncode(0))
     }
     fn build(rate: int, size: int, suffix: int, prefix: [byte], tail: [byte]) -> keccak {
-        var k = keccak { state: zeros(), buf: [], rate: rate, size: size, suffix: suffix, prefix: copy prefix, tail: copy tail }
+        var k = keccak { state: zeros(), buf: [], rate: rate, size: size, suffix: suffix, first: 0, prefix: copy prefix, tail: copy tail }
         if prefix.len() > 0 { absorb(k!, prefix) }
         k
     }
@@ -215,7 +216,7 @@ fn absorbBlock(inout h: keccak, block: [byte], at: int) {
         h.state[lane] = h.state[lane] ^ w
         lane += 1
     }
-    keccakF(h.state!)
+    keccakF(h.state!, h.first)
 }
 
 fn absorb(inout h: keccak, data: [byte]) {
@@ -248,13 +249,11 @@ impl hasher for keccak {
         self.buf = []
         if self.prefix.len() > 0 { absorb(self!, copy self.prefix) }
     }
-    fn fresh(self) -> keccak = keccak.build(
-        self.rate,
-        self.size,
-        self.suffix,
-        copy self.prefix,
-        copy self.tail,
-    )
+    fn fresh(self) -> keccak {
+        var k = keccak.build(self.rate, self.size, self.suffix, copy self.prefix, copy self.tail)
+        k.first = self.first
+        k
+    }
     fn outputSize(self) -> int = self.size
     fn blockSize(self) -> int = self.rate
 }
@@ -281,8 +280,96 @@ impl keccak {
                 lane += 1
             }
             if out.len() >= n { return out }
-            keccakF(c.state!)
+            keccakF(c.state!, c.first)
         }
         out
     }
+}
+
+/// TupleHash, ParallelHash (NIST SP 800-185) and KangarooTwelve (RFC 9861).
+
+fn tupleSponge(strength: int, size: int, parts: [[byte]], custom: [byte], bits: int) -> keccak {
+    var k = keccak.cshake(strength, size, "TupleHash".bytes().toList(), custom)
+    for p of parts { k.update!(encodeString(p)) }
+    k.update!(rightEncode(bits))
+    k
+}
+
+//~ TupleHash: a hash of a list of byte strings in which the borders between them count, so `["ab", "c"]` and
+//~ `["a", "bc"]` differ. `strength` is 128 or 256, `size` the output length in bytes.
+pub fn tupleHash(strength: int, size: int, parts: [[byte]], custom: [byte]) -> [byte] =
+    tupleSponge(strength, size, parts, custom, size * 8).finish()
+
+//~ TupleHashXOF: like `tupleHash`, but a longer output starts with the shorter one.
+pub fn tupleHashXof(strength: int, size: int, parts: [[byte]], custom: [byte]) -> [byte] =
+    tupleSponge(strength, size, parts, custom, 0).finish()
+
+fn parallelSponge(strength: int, size: int, data: [byte], blockSize: int, custom: [byte], bits: int) -> keccak {
+    assert(blockSize > 0)
+    var k = keccak.cshake(strength, size, "ParallelHash".bytes().toList(), custom)
+    k.update!(leftEncode(blockSize))
+    var count = 0
+    var at = 0
+    while at < data.len() {
+        const end = at + blockSize < data.len() ? at + blockSize : data.len()
+        var block = keccak.shake(strength, strength / 4)
+        block.update!(data[at..end].toList())
+        k.update!(block.finish())
+        at = end
+        count += 1
+    }
+    k.update!(rightEncode(count))
+    k.update!(rightEncode(bits))
+    k
+}
+
+//~ ParallelHash: the data is hashed in blocks of `blockSize` bytes and the block digests are hashed together.
+//~ The block size is part of the result. This version computes the blocks one after another.
+pub fn parallelHash(strength: int, size: int, data: [byte], blockSize: int, custom: [byte]) -> [byte] =
+    parallelSponge(strength, size, data, blockSize, custom, size * 8).finish()
+
+//~ ParallelHashXOF: like `parallelHash`, but a longer output starts with the shorter one.
+pub fn parallelHashXof(strength: int, size: int, data: [byte], blockSize: int, custom: [byte]) -> [byte] =
+    parallelSponge(strength, size, data, blockSize, custom, 0).finish()
+
+/// A TurboSHAKE128 sponge (12 rounds) with the given domain byte.
+fn turbo(suffix: int, size: int) -> keccak {
+    var k = keccak.build(168, size, suffix, [], [])
+    k.first = 12
+    k
+}
+
+/// RFC 9861 `length_encode`: the shortest big-endian bytes of `x`, then how many there are.
+fn lengthEncode(x: int) -> [byte] {
+    if x == 0 { return [0] }
+    rightEncode(x)
+}
+
+//~ KangarooTwelve (KT128, RFC 9861): a fast 128-bit-secure hash with any output length and an optional
+//~ customisation string. Large inputs are hashed as a tree of 8192-byte chunks.
+pub fn kangarooTwelve(data: [byte], custom: [byte], size: int) -> [byte] {
+    var all = copy data
+    for b of custom { all.push!(b) }
+    for b of lengthEncode(custom.len()) { all.push!(b) }
+    if all.len() <= 8192 {
+        var one = turbo(7, size)
+        one.update!(all)
+        return one.finish()
+    }
+    var last = turbo(6, size)
+    last.update!(all[0..8192].toList())
+    last.update!([3, 0, 0, 0, 0, 0, 0, 0])
+    var count = 0
+    var at = 8192
+    while at < all.len() {
+        const end = at + 8192 < all.len() ? at + 8192 : all.len()
+        var leaf = turbo(11, 32)
+        leaf.update!(all[at..end].toList())
+        last.update!(leaf.finish())
+        at = end
+        count += 1
+    }
+    last.update!(lengthEncode(count))
+    last.update!([255, 255])
+    last.finish()
 }
