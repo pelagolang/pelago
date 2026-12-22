@@ -50,6 +50,7 @@ pub ext fn rtLoadPtr(p: ptr) -> ptr
 pub ext fn rtStorePtr(p: ptr, v: ptr)
 pub ext fn rtLoadFloat(p: ptr) -> float
 pub ext fn rtStoreFloat(p: ptr, v: float)
+pub ext fn rtToF32(x: float) -> float32
 pub ext fn rtLoadChar(p: ptr) -> char
 pub ext fn rtStoreChar(p: ptr, v: char)
 pub ext fn rtLoadBool(p: ptr) -> bool
@@ -120,6 +121,9 @@ pub ext fn rtToChar(n: int) -> char
 pub ext fn rtShowTo<T>(src: ptr, out: ptr)
 pub ext fn rtShowItemTo<T>(src: ptr, out: ptr)
 pub ext fn rtSizeOf<T>() -> int
+
+/// The alignment of a `T` in bytes.
+pub ext fn rtAlignOf<T>() -> int
 //~ The byte offset of slot `i` (a number written in the source) in a tuple, braid or struct type `T`.
 pub ext fn rtSlotOff<T>(i: int) -> int
 pub ext fn rtIsInt<T>() -> bool

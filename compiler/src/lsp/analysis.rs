@@ -4,7 +4,9 @@
 //! Positions in the protocol are a line and a column counted in UTF-16 units; the compiler uses
 //! byte offsets. [`LineMap`] converts between them.
 
+use super::docs;
 use crate::highlight::{classify, Class};
+use crate::keyword::Keyword;
 use crate::lexer::tokenize;
 use crate::package::{Diagnostic, ModuleId, Program};
 use crate::resolve::{resolve, DefId, DefKind, Resolved};
@@ -13,6 +15,14 @@ use crate::token::{Punct, TokenKind};
 use crate::typecheck::{check, Typed};
 use crate::types::TyKind;
 use std::collections::HashMap;
+
+/// One entry of a completion list: the name, its protocol kind, its signature and its description.
+pub struct Completion {
+    pub label: String,
+    pub kind: u32,
+    pub detail: String,
+    pub doc: String,
+}
 
 /// One source file of the package being analysed.
 pub struct SourceFile {
@@ -222,8 +232,49 @@ pub const TOKEN_TYPES: &[&str] = &[
     "enum",
     "interface",
 ];
-pub const TOKEN_MODIFIERS: &[&str] =
-    &["declaration", "documentation", "defaultLibrary", "readonly"];
+/// The modifiers, in legend order. The first four are the protocol's own; the rest say which of the
+/// highlighter's classes a token is, so that an editor can colour a `keyword`, `string` or
+/// `operator` as `pelago highlight` does.
+pub const TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",
+    "documentation",
+    "defaultLibrary",
+    "readonly",
+    "control",
+    "binding",
+    "mode",
+    "constant",
+    "self",
+    "soft",
+    "escape",
+    "interpolation",
+    "mark",
+    "arrow",
+    "optional",
+];
+
+/// The bit of the modifier that names a class, or 0.
+fn class_modifier(class: Class) -> u32 {
+    let name = match class {
+        Class::DocComment => "documentation",
+        Class::Control | Class::OtherKeyword => "control",
+        Class::Binding => "binding",
+        Class::Mode => "mode",
+        Class::Constant => "constant",
+        Class::SelfName => "self",
+        Class::SoftKeyword => "soft",
+        Class::Escape => "escape",
+        Class::Interpolation => "interpolation",
+        Class::Mark => "mark",
+        Class::Arrow => "arrow",
+        Class::Optional => "optional",
+        _ => return 0,
+    };
+    TOKEN_MODIFIERS
+        .iter()
+        .position(|m| *m == name)
+        .map_or(0, |i| 1 << i)
+}
 
 fn tt(name: &str) -> u32 {
     TOKEN_TYPES.iter().position(|t| *t == name).unwrap_or(0) as u32
@@ -420,11 +471,23 @@ impl Analysis {
         Some((label, ranges, active))
     }
 
-    /// The text shown on hover and the range it applies to.
+    /// The markdown shown on hover and the range it applies to.
     pub fn hover(&self, m: ModuleId, off: usize) -> Option<(String, Span)> {
+        let code = |sig: &str| format!("```pelago\n{sig}\n```");
+        if let Some(found) = self.hover_keyword(m, off) {
+            return Some(found);
+        }
         if let Some(id) = self.ident_at(m, off) {
+            let word = &self.text(m)[id.start as usize..id.end as usize];
             if let Some(def) = self.def_of_name(m, id.start) {
-                return Some((self.describe(def), id));
+                return Some((self.explain(def), id));
+            }
+            // A built-in name the resolver does not record, such as a type in an annotation.
+            if let Some((sig, d)) = docs::builtin_fn(word) {
+                return Some((format!("{}\n\n{}", code(sig), d.markdown()), id));
+            }
+            if let Some(d) = docs::builtin_type(word) {
+                return Some((self.explain_builtin_type(word, &d), id));
             }
         }
         // No name here: the type of the smallest expression around the offset.
@@ -442,7 +505,163 @@ impl Analysis {
             }
         }
         let (s, e, t) = best?;
-        Some((self.typed.show(t), Span::new(s, e)))
+        Some((code(&self.typed.show(t)), Span::new(s, e)))
+    }
+
+    /// Hover on a keyword.
+    fn hover_keyword(&self, m: ModuleId, off: usize) -> Option<(String, Span)> {
+        let src = self.text(m);
+        let piece = classify(src).into_iter().find(|p| {
+            p.start <= off
+                && off < p.end
+                && matches!(
+                    p.class,
+                    Class::Control
+                        | Class::Declaration
+                        | Class::Binding
+                        | Class::Mode
+                        | Class::Constant
+                        | Class::SelfName
+                        | Class::OtherKeyword
+                        | Class::SoftKeyword
+                )
+        })?;
+        let word = &src[piece.start..piece.end];
+        let d = docs::keyword(Keyword::from_ident(word)?)?;
+        Some((
+            format!("```pelago\n{word}\n```\n\n{}", d.markdown()),
+            Span::new(piece.start as u32, piece.end as u32),
+        ))
+    }
+
+    /// The signature of a definition followed by everything known about it.
+    fn explain(&self, def: DefId) -> String {
+        let d = self.resolved.def(def);
+        if d.kind == DefKind::BuiltinType {
+            if let Some(doc) = docs::builtin_type(&d.name) {
+                return self.explain_builtin_type(&d.name, &doc);
+            }
+        }
+        if matches!(d.kind, DefKind::BuiltinFn | DefKind::BuiltinCase) {
+            if let Some((sig, doc)) = docs::builtin_fn(&d.name) {
+                return format!("```pelago\n{sig}\n```\n\n{}", doc.markdown());
+            }
+        }
+        let mut out = format!("```pelago\n{}\n```", self.describe_long(def));
+        if let Some(owner) = self.owner_of(def) {
+            out.push_str(&format!("\n\n*in `{owner}`*"));
+        }
+        let text = self.doc_of(def);
+        if !text.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&text);
+        }
+        out
+    }
+
+    /// A built-in type: what it is, and the methods it has.
+    fn explain_builtin_type(&self, name: &str, doc: &docs::Doc) -> String {
+        let mut out = format!("```pelago\ntype {name}\n```\n\n{}", doc.markdown());
+        let canonical = match name {
+            "int64" => "int",
+            "uint64" => "uint",
+            "float64" => "float",
+            "byte" => "uint8",
+            other => other,
+        };
+        let mut methods: Vec<&str> = self
+            .typed
+            .impls
+            .iter()
+            .filter(|i| {
+                let shown = self.typed.show(i.self_ty);
+                let head = shown.split('<').next().unwrap_or("");
+                match canonical {
+                    "list" => shown.starts_with('[') || head == "list",
+                    "option" => shown.ends_with('?'),
+                    "result" => shown.contains(" ! "),
+                    // A `string` also has the methods of the view `str`.
+                    "string" => head == "string" || head == "str",
+                    _ => head == canonical,
+                }
+            })
+            .flat_map(|i| i.methods.keys().map(|n| n.as_str()))
+            .filter(|n| !n.starts_with("rt"))
+            .collect();
+        methods.sort_unstable();
+        methods.dedup();
+        if !methods.is_empty() {
+            out.push_str(&format!("\n\n**Methods:** `{}`", methods.join("`, `")));
+        }
+        out
+    }
+
+    /// The type a method, field or case belongs to.
+    fn owner_of(&self, def: DefId) -> Option<String> {
+        if let Some(p) = self.resolved.def(def).parent {
+            return Some(self.resolved.def(p).name.clone());
+        }
+        self.typed
+            .impls
+            .iter()
+            .find(|i| i.methods.iter().any(|(_, f)| *f == def))
+            .map(|i| self.typed.show(i.self_ty))
+    }
+
+    /// The doc comment of a definition.
+    fn doc_of(&self, def: DefId) -> String {
+        let d = self.resolved.def(def);
+        if d.kind == DefKind::Module {
+            return d
+                .scope
+                .and_then(|i| self.program.modules.get(i))
+                .map(|m| docs::module_comment(&m.src))
+                .unwrap_or_default();
+        }
+        if matches!(d.kind, DefKind::Local | DefKind::Param) {
+            return String::new();
+        }
+        match d.file {
+            Some(f) => docs::comment_above(&self.program.module(f).src, d.span.start as usize),
+            None => String::new(),
+        }
+    }
+
+    /// Like `describe`, with one field or case to a line for a type.
+    fn describe_long(&self, def: DefId) -> String {
+        let short = self.describe(def);
+        let d = self.resolved.def(def);
+        if !matches!(d.kind, DefKind::Struct | DefKind::Obj | DefKind::Enum) {
+            return short;
+        }
+        let Some(a) = self.typed.adts.get(&def) else {
+            return short;
+        };
+        let mut lines: Vec<String> = a
+            .fields
+            .iter()
+            .map(|(f, t)| {
+                format!(
+                    "    {}: {}",
+                    self.resolved.def(*f).name,
+                    self.typed.show(*t)
+                )
+            })
+            .collect();
+        for (v, ps) in &a.variants {
+            let name = &self.resolved.def(*v).name;
+            let ts: Vec<String> = ps.iter().map(|(_, t)| self.typed.show(*t)).collect();
+            lines.push(if ts.is_empty() {
+                format!("    {name}")
+            } else {
+                format!("    {name}({})", ts.join(", "))
+            });
+        }
+        if lines.is_empty() {
+            return short;
+        }
+        let head = short.split(" {").next().unwrap_or(&short);
+        format!("{head} {{\n{}\n}}", lines.join("\n"))
     }
 
     fn describe(&self, def: DefId) -> String {
@@ -541,7 +760,7 @@ impl Analysis {
     /// Names that could be written at `off`. Not exact: after a dot, the members of the expression's
     /// type when it is a struct, enum or obj (otherwise every member); elsewhere the keywords, the
     /// declarations of the package and the library, and the locals of the enclosing item.
-    pub fn completions(&self, m: ModuleId, off: usize) -> Vec<(String, u32)> {
+    pub fn completions(&self, m: ModuleId, off: usize) -> Vec<Completion> {
         let src = self.text(m);
         let off = off.min(src.len());
         // The prefix being typed, and what comes before it.
@@ -567,7 +786,13 @@ impl Analysis {
             DefKind::Const => 21,
             _ => 6,
         };
-        let mut out: Vec<(String, u32)> = Vec::new();
+        let mut out: Vec<Completion> = Vec::new();
+        let of_def = |label: &str, f: DefId| Completion {
+            label: label.to_string(),
+            kind: kind_num(self.resolved.def(f).kind),
+            detail: self.describe(f),
+            doc: self.doc_of(f),
+        };
         if after_dot {
             let dot = start - 1;
             // `int.` offers the constants of the type (`MIN`, `MAX`, `BITS`).
@@ -575,8 +800,34 @@ impl Analysis {
             let word_start = before
                 .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .map_or(0, |i| i + 1);
-            for n in crate::typeconst::names(&before[word_start..]) {
-                out.push((n.to_string(), 21));
+            let word = &before[word_start..];
+            for n in crate::typeconst::names(word) {
+                out.push(Completion {
+                    label: n.to_string(),
+                    kind: 21,
+                    detail: format!("const {word}.{n}"),
+                    doc: String::new(),
+                });
+            }
+            // `math.`: the public items of a module.
+            let module_scope = self
+                .def_of_name(m, word_start as u32)
+                .map(|d| self.resolved.def(d))
+                .filter(|d| d.kind == DefKind::Module)
+                .and_then(|d| d.scope);
+            if let Some(scope) = module_scope.and_then(|i| self.program.modules.get(i)) {
+                for (i, d) in self.resolved.defs.iter().enumerate() {
+                    if d.file == Some(scope.id)
+                        && d.parent.is_none()
+                        && d.vis == crate::ast::Vis::Pub
+                        && !matches!(d.kind, DefKind::Local | DefKind::Param)
+                    {
+                        out.push(of_def(&d.name, DefId(i as u32)));
+                    }
+                }
+                out.sort_by(|a, b| a.label.cmp(&b.label));
+                out.dedup_by(|a, b| a.label == b.label);
+                return out;
             }
             // The type of the expression just before the dot.
             let owner_ty = self
@@ -597,8 +848,7 @@ impl Analysis {
                     for i in &self.typed.impls {
                         if self.same_head(i.self_ty, t) {
                             for (name, f) in &i.methods {
-                                let kind = self.resolved.def(*f).kind;
-                                out.push((name.clone(), kind_num(kind)));
+                                out.push(of_def(name, *f));
                             }
                         }
                     }
@@ -614,7 +864,7 @@ impl Analysis {
                             None => true,
                         };
                         if member && wanted {
-                            out.push((d.name.clone(), kind_num(d.kind)));
+                            out.push(of_def(&d.name, DefId(i as u32)));
                         }
                     }
                 }
@@ -622,7 +872,12 @@ impl Analysis {
         } else {
             for k in crate::keyword::Keyword::ALL {
                 if k.is_hard() {
-                    out.push((k.as_str().to_string(), 14));
+                    out.push(Completion {
+                        label: k.as_str().to_string(),
+                        kind: 14,
+                        detail: "keyword".to_string(),
+                        doc: docs::keyword(*k).map(|d| d.markdown()).unwrap_or_default(),
+                    });
                 }
             }
             let module = self.program.module(m);
@@ -632,7 +887,7 @@ impl Analysis {
                 .iter()
                 .find(|s| (s.span.start as usize) <= off && off <= s.span.end as usize)
                 .map(|s| s.span);
-            for d in &self.resolved.defs {
+            for (i, d) in self.resolved.defs.iter().enumerate() {
                 let in_package = d.file.is_some_and(|f| {
                     self.program.module(f).package == module.package
                         || d.vis == crate::ast::Vis::Pub
@@ -646,12 +901,29 @@ impl Analysis {
                     && !matches!(d.kind, DefKind::Local | DefKind::Param | DefKind::Variant)
                     && (d.file.is_none() || in_package);
                 if global || local {
-                    out.push((d.name.clone(), kind_num(d.kind)));
+                    let def = DefId(i as u32);
+                    let mut item = of_def(&d.name, def);
+                    match d.kind {
+                        DefKind::BuiltinType => {
+                            if let Some(doc) = docs::builtin_type(&d.name) {
+                                item.doc = doc.markdown();
+                            }
+                        }
+                        DefKind::BuiltinFn | DefKind::BuiltinCase => {
+                            if let Some((sig, doc)) = docs::builtin_fn(&d.name) {
+                                item.detail = sig.to_string();
+                                item.doc = doc.markdown();
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.push(item);
                 }
             }
         }
-        out.sort();
-        out.dedup();
+        // A keyword and a definition may share a name: the first of them stays.
+        out.sort_by(|a, b| a.label.cmp(&b.label));
+        out.dedup_by(|a, b| a.label == b.label);
         out
     }
 
@@ -834,8 +1106,7 @@ impl Analysis {
             Class::Attribute => "decorator",
             Class::Operator | Class::Mark | Class::Arrow | Class::Optional => "operator",
         };
-        let mods = if class == Class::DocComment { 2 } else { 0 };
-        Some((tt(name), mods))
+        Some((tt(name), class_modifier(class)))
     }
 }
 

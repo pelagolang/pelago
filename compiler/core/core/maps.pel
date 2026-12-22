@@ -373,9 +373,12 @@ pub fn rtSetShow<T>(h: ptr, out: ptr) {
 }
 
 impl<K, V> map<K, V> {
+    //~ The number of entries.
     fn len(self) -> int = rtHdrLen(rtAddrOf(self))
+    //~ Does the map have no entries?
     fn isEmpty(self) -> bool = rtHdrLen(rtAddrOf(self)) == 0
 
+    //~ The value stored under `key`, or `none`.
     fn get(self, key: K) -> V? {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -384,6 +387,7 @@ impl<K, V> map<K, V> {
         return rtClone<V>(rtMapValAt(h, i, ks, rtSizeOf<V>()))
     }
 
+    //~ Is there an entry for `key`?
     fn containsKey(self, key: K) -> bool {
         rtMapFind(
             rtAddrOf(self),
@@ -394,6 +398,7 @@ impl<K, V> map<K, V> {
         ) >= 0
     }
 
+    //~ Stores `value` under `key` and returns the value it replaced, or `none`.
     fn insert(inout self, sink key: K, sink value: V) -> V? {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -414,6 +419,7 @@ impl<K, V> map<K, V> {
         none
     }
 
+    //~ Removes the entry for `key` and returns its value, or `none`.
     fn remove(inout self, key: K) -> V? {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -428,6 +434,7 @@ impl<K, V> map<K, V> {
         return old
     }
 
+    //~ Removes every entry.
     fn clear(inout self) {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -443,6 +450,7 @@ impl<K, V> map<K, V> {
         rtMapReindex(h, ks, rtHashFn<K>())
     }
 
+    //~ The keys, in the order they were inserted.
     fn keys(self) -> iter<K> {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -456,6 +464,7 @@ impl<K, V> map<K, V> {
         rtCast<list<K>, iter<K>>(sink out)
     }
 
+    //~ The values, in the order their keys were inserted.
     fn values(self) -> iter<V> {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<K>()
@@ -472,9 +481,12 @@ impl<K, V> map<K, V> {
 }
 
 impl<T> set<T> {
+    //~ The number of items.
     fn len(self) -> int = rtHdrLen(rtAddrOf(self))
+    //~ Does the set have no items?
     fn isEmpty(self) -> bool = rtHdrLen(rtAddrOf(self)) == 0
 
+    //~ Is `item` in the set?
     fn contains(self, item: T) -> bool {
         rtMapFind(
             rtAddrOf(self),
@@ -485,6 +497,7 @@ impl<T> set<T> {
         ) >= 0
     }
 
+    //~ Adds `item`; `true` when it was not there yet.
     fn insert(inout self, sink item: T) -> bool {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<T>()
@@ -497,6 +510,7 @@ impl<T> set<T> {
         true
     }
 
+    //~ Removes `item`; `true` when it was there.
     fn remove(inout self, item: T) -> bool {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<T>()
@@ -509,6 +523,7 @@ impl<T> set<T> {
         true
     }
 
+    //~ Removes every item.
     fn clear(inout self) {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<T>()
@@ -522,6 +537,7 @@ impl<T> set<T> {
         rtMapReindex(h, ks, rtHashFn<T>())
     }
 
+    //~ The items, in the order they were inserted.
     fn iter(self) -> iter<T> {
         const h = rtAddrOf(self)
         const ks = rtSizeOf<T>()

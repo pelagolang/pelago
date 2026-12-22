@@ -89,25 +89,30 @@ pub fn rtPushChar(out: ptr, c: char) {
 }
 
 pub fn rtShowInt(out: ptr, n: int) {
-    if n == 0 {
-        rtPushByte(out, 48)
-        return
-    }
-    /// Digits are produced from the end, using negative numbers so the smallest int works.
+    /// Digits are produced from the end, two for each division, using negative numbers so the smallest int works.
     var digits = rtAlloc(24)
-    var count = 0
+    var at = 24
     var m = n > 0 ? 0 - n : n
-    while m != 0 {
-        const d = 0 - (m % 10)
-        rtStoreByte(rtOffset(digits, count), rtToByte(48 + d))
-        count += 1
-        m = m / 10
+    while m <= -100 {
+        const two = 0 - (m % 100)
+        m = m / 100
+        at -= 2
+        rtStoreByte(rtOffset(digits, at), rtToByte(48 + two / 10))
+        rtStoreByte(rtOffset(digits, at + 1), rtToByte(48 + two % 10))
     }
-    if n < 0 { rtPushByte(out, 45) }
-    while count > 0 {
-        count -= 1
-        rtPushByte(out, rtLoadByte(rtOffset(digits, count)) to int)
+    const last = 0 - m
+    at -= 1
+    rtStoreByte(rtOffset(digits, at), rtToByte(48 + last % 10))
+    if last >= 10 {
+        at -= 1
+        rtStoreByte(rtOffset(digits, at), rtToByte(48 + last / 10))
     }
+    if n < 0 {
+        at -= 1
+        rtStoreByte(rtOffset(digits, at), rtToByte(45))
+    }
+    /// The string grows once for the whole number.
+    rtStrPush(out, rtOffset(digits, at), 24 - at)
     rtFree(digits)
 }
 
@@ -182,6 +187,7 @@ pub fn rtShowBool(out: ptr, b: bool) {
 }
 
 impl list<string> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string {
         var out = ""
         const h = rtAddrOf(self)

@@ -1,15 +1,19 @@
 /// `iter` and its adapters.
 
 impl<T> iter<T> {
+    //~ The number of items.
     fn count(self) -> int = rtHdrLen(rtAddrOf(self))
 
+    //~ The first item, or `none`.
     fn first(self) -> T? {
         const h = rtAddrOf(self)
         if rtHdrLen(h) == 0 { return none }
         return rtClone<T>(rtHdrData(h))
     }
 
+    //~ The items as a list.
     fn toList(self) -> list<T> = rtCast<iter<T>, list<T>>(rtClone<iter<T>>(rtAddrOf(self)))
+    //~ The results of `f` for each item: `it.map(x ~> x * 2)`.
     fn map<U>(self, f: fn(T) -> U) -> iter<U> {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -23,6 +27,7 @@ impl<T> iter<T> {
         rtCast<list<U>, iter<U>>(sink out)
     }
 
+    //~ The items for which `f` is true.
     fn filter(self, f: fn(T) -> bool) -> iter<T> {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -38,6 +43,7 @@ impl<T> iter<T> {
         rtCast<list<T>, iter<T>>(sink out)
     }
 
+    //~ Calls `f` with each item, in order.
     fn each(self, f: fn(T)) {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -48,6 +54,7 @@ impl<T> iter<T> {
             i += 1
         }
     }
+    //~ The items as a set, without duplicates.
     fn toSet(self) -> set<T> {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -140,6 +147,7 @@ impl<T> iter<T> {
         return rtClone<T>(rtOffset(rtHdrData(h), index * rtSizeOf<T>()))
     }
 
+    //~ The last item, or `none`.
     fn last(self) -> T? {
         const n = rtHdrLen(rtAddrOf(self))
         return self.nth(n - 1)
@@ -281,6 +289,7 @@ impl<T> iter<T> {
         rtCast<list<U>, iter<U>>(sink out)
     }
 
+    //~ The items in the opposite order.
     fn reversed(self) -> iter<T> {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -337,6 +346,7 @@ impl<T: order> iter<T> {
 }
 
 impl iter<int> {
+    //~ The total of all items (0 when there are none).
     fn sum(self) -> int {
         const h = rtAddrOf(self)
         var total = 0
@@ -351,6 +361,7 @@ impl iter<int> {
 }
 
 impl iter<float> {
+    //~ The total of all items (0.0 when there are none).
     fn sum(self) -> float {
         const h = rtAddrOf(self)
         var total = 0.0
