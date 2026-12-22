@@ -1,35 +1,68 @@
-fn work(seed: int) -> int {
-    var names: [string] = []
-    for i in 0..20 {
-        var line = "header-"
-        line.pushStr!("x")
-        names.push!("#line#i: value #seed")
-    }
-    var total = 0
-    for n of names { total += n.len() }
-    total
+import std.fs
+import std.io
+
+fn text(i: int) -> string {
+    var out = ""
+    var parts: [string] = []
+    for k in 0..30 { parts.push!("#k-#i ") }
+    for p of parts { out.pushStr!(p) }
+    out
 }
-fn bad(i: int) -> int {
-    var xs = [1, 2, 3]
-    xs.push!(4)
+fn openThenFail(i: int) -> int {
+    const f = fs.create("/tmp/probe/dom.txt")
+    var xs = [1]
     xs[i]
 }
+fn failHolding(l: lock<[string]>, i: int) -> int {
+    l.with(v ~> {
+        v.push!("kept-#i")
+        var xs = [1]
+        print(xs[i])
+    })
+    0
+}
+fn addShared(l: lock<[string]>, i: int) -> int {
+    l.with(v ~> v.push!("kept-#i"))
+    i
+}
 fn main() {
-    switch isolate(() ~> work(7)) {
-        case some(v): print("ok #v")
+    switch isolate(() ~> text(3)) {
+        case some(s): print("copied out #(s.len()) #(s[..8])")
         case none: print("fault")
     }
-    switch isolate(() ~> bad(10)) {
-        case some(v): print("ok #v")
-        case none: print("fault contained")
-    }
-    var faults = 0
-    var sum = 0
-    for i in 0..1000000 {
-        switch isolate(() ~> bad(i % 8)) {
-            case some(v): sum += v
-            case none: faults += 1
+    var fails = 0
+    for i in 0..100000 {
+        switch isolate(() ~> openThenFail(5)) {
+            case some(v): print(v)
+            case none: fails += 1
         }
     }
-    print("#faults #sum #(work(7))")
+    print("file faults #fails")
+    var good = lock([""])
+    for i in 0..1000 { const h = copy good
+        const r = isolate([sink h, sink i] () ~> addShared(h, i)) }
+    good.with(v ~> print("shared #(v.len()) #(v[1000])"))
+    var bad = lock([""])
+    const h1 = copy bad
+    const h2 = copy bad
+    switch isolate([sink h1] () ~> failHolding(h1, 9)) { case some(v): print(v) case none: print("holder faulted") }
+    switch isolate([sink h2] () ~> addShared(h2, 1)) { case some(v): print(v) case none: print("poisoned seen") }
+    workers(4)
+    const total = atomic(0)
+    scope s {
+        for t of 0..8 {
+            s.spawn(() ~> {
+                for i in 0..20000 {
+                    switch isolate([sink i] () ~> if i % 7 == 0 { openThenFail(5) } else { text(i).len() }) {
+                        case some(n): total.add(n)
+                        case none: total.add(1)
+                    }
+                }
+            })
+        }
+    }
+    print("threads #(total.load())")
+    var want = 0
+    for i in 0..20000 { want += if i % 7 == 0 { 1 } else { text(i).len() } }
+    print("want #(want * 8)")
 }

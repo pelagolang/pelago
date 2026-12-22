@@ -203,7 +203,10 @@ pub struct file {
     }
 
     deinit {
-        if self.fd >= 3 { rtOsClose(self.fd) }
+        if self.fd >= 3 {
+            rtDomClosed(self.fd)
+            rtOsClose(self.fd)
+        }
     }
 }
 

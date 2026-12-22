@@ -1,0 +1,21 @@
+import std.time
+
+fn churn(seed: int) -> int {
+    var total = 0
+    for k in 0..2000 {
+        var one: [int] = []
+        for j in 0..(k % 40) { one.push!(j + seed) }
+        total += one.len()
+        const label = "item-#k"
+        total += label.len()
+    }
+    total
+}
+
+fn main() -> void ! error {
+    var sum = 0
+    const t = time.now()?
+    for i in 0..2000 { sum += churn(i) }
+    const u = time.now()?
+    print("churn ns_per_request=#(u.since(t).asNanos() / 2000) check=#sum")
+}

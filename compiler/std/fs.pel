@@ -40,6 +40,7 @@ fn openMode(path: str, mode: int) -> io.file ! io_error {
     if n > 0 { rtCopy(p, rtHdrData(rtAddrOf(path)), n) }
     rtStoreByte(rtOffset(p, n), 0)
     const fd = rtOsOpen(p, mode)
+    rtDomOpened(fd)
     rtFree(p)
     if fd < 0 { return err(io.failure(fd, "opening", path)) }
     var name = ""
