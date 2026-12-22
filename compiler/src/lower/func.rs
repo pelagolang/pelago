@@ -72,6 +72,9 @@ pub(crate) struct FnState<'a> {
     pub joins: HashMap<(BlockId, usize), (Vec<Value>, Ty)>,
     /// The function being lowered, and the block a tail call to it jumps to (when it can).
     pub cur_def: Option<DefId>,
+    /// In a struct's `init`: `self`, and for each field that owns something the flag that says whether
+    /// it holds a value yet, so that the first assignment drops nothing.
+    pub init_fields: Option<(DefId, HashMap<String, Value>)>,
     pub tail_head: Option<BlockId>,
     pub func: Func,
     pub file: ModuleId,
@@ -123,6 +126,7 @@ impl<'a> FnState<'a> {
             owed: HashMap::new(),
             joins: HashMap::new(),
             cur_def: None,
+            init_fields: None,
             tail_head: None,
             func: Func::new("", &[], IrTy::Void),
             file: ModuleId(0),
