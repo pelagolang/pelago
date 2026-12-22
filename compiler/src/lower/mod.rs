@@ -32,6 +32,7 @@ mod meta;
 mod obj;
 mod ops;
 mod pat;
+mod pow5;
 mod select;
 mod seq;
 mod soa;

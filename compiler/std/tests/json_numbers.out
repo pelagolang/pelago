@@ -1,0 +1,27 @@
+0 => 0
+-0 => 0
+-0.0 => -0
+123456789012345678 => 123456789012345678
+-123456789012345678 => -123456789012345678
+9223372036854775807 => 9223372036854775807
+-9223372036854775808 => -9223372036854775808
+18446744073709551616 => 18446744073709552000
+1.5 => 1.5
+-2.5e-3 => -0.0025
+1E+2 => 100
+0.000000000000000000000001234 => 1.234e-24
+1234567890123456789012.5 => 1.2345678901234568e+21
+65.613616999999977 => 65.61361699999998
+2.2250738585072011e-308 => 2.225073858507201e-308
+1e400 => inf
+-1e-400 => -0
+0.3000000000000000166533453693773481063544750213623046875 => 0.30000000000000004
+a number needs digits (line 1, column 2)
+a number needs digits after the point (line 1, column 3)
+unexpected character (line 1, column 1)
+a number needs digits in the exponent (line 1, column 3)
+a number needs digits in the exponent (line 1, column 4)
+text after the end of the document (line 1, column 3)
+ok "abcdefghijklmnop\nqrstuvwx"
+a control character in a string must be escaped (line 1, column 10)
+ok [1,2]

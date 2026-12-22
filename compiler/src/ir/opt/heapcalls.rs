@@ -25,6 +25,24 @@ pub fn expand_heap(m: &mut Module) -> bool {
         return false;
     };
     let on = find(m, "heap_threads_on");
+    // A program that starts no thread needs no lock: it calls the routines under the three entry points, and the
+    // entry points and their lock are pruned.
+    let threaded = m.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|&i| matches!(f.insts[i].op, Op::Os(OsKind::ThreadStart, ..)))
+        })
+    });
+    let (alloc, free, realloc) = match (
+        threaded,
+        find(m, "heap_alloc_raw"),
+        find(m, "heap_free_raw"),
+        find(m, "heap_realloc_raw"),
+    ) {
+        (false, Some(a), Some(f), Some(r)) => (a, f, r),
+        _ => (alloc, free, realloc),
+    };
     let mut changed = false;
     for f in &mut m.funcs {
         if f.name.starts_with("heap_") {

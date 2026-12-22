@@ -415,10 +415,13 @@ pub enum OsKind {
     /// a different one in each thread. In the interpreter, which has one thread, it is a block it makes on the
     /// first call.
     ThreadWord,
+    /// `(address, size)`: ask the system to use huge pages for a range that is being filled (only a hint; gives 0 and
+    /// does nothing where there is no such call).
+    AdviseHuge,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 26] = [
+    pub const ALL: [OsKind; 27] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -445,6 +448,7 @@ impl OsKind {
         OsKind::State,
         OsKind::Io,
         OsKind::ThreadWord,
+        OsKind::AdviseHuge,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -494,6 +498,7 @@ impl OsKind {
             OsKind::State => "os_state",
             OsKind::Io => "os_io",
             OsKind::ThreadWord => "os_thread_word",
+            OsKind::AdviseHuge => "os_advise_huge",
         }
     }
 
@@ -505,6 +510,7 @@ impl OsKind {
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge
+            | OsKind::AdviseHuge
             | OsKind::Discard
             | OsKind::Open
             | OsKind::Clock
@@ -654,6 +660,9 @@ pub struct Func {
     /// Set for a function written `@leaf`: a promise that, once optimised, it makes no calls and keeps
     /// no stack slot, so the code generator needs no frame for it; the build fails otherwise.
     pub leaf: Option<(u32, Span)>,
+    /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
+    /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
+    pub c_callback: bool,
     /// The pointer parameters that are `let` parameters passed in memory: what they reach is not written during
     /// the call. Set by lowering.
     pub let_ptrs: Vec<Value>,
@@ -758,7 +767,7 @@ pub struct Module {
 }
 
 /// The words `rtDataWord` can name: the library keeps its own state there (the heap's chunk lists).
-pub const DATA_WORDS: usize = 64;
+pub const DATA_WORDS: usize = 128;
 
 impl Module {
     /// Adds a foreign function and gives its number (an equal declaration is shared).
@@ -814,6 +823,7 @@ impl Func {
             checkfree: None,
             inline_always: None,
             leaf: None,
+            c_callback: false,
             let_ptrs: Vec::new(),
             frozen: std::collections::HashSet::new(),
             vars: Vec::new(),
