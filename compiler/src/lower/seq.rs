@@ -135,7 +135,7 @@ impl<'a> Lowerer<'a> {
         dst: Value,
         t: Ty,
     ) -> Res {
-        let interpolated = parts.iter().any(|p| matches!(p, StrPart::Interp(_)));
+        let interpolated = parts.iter().any(|p| matches!(p, StrPart::Interp(..)));
         if !interpolated {
             let mut bytes = Vec::new();
             for p in parts {
@@ -173,14 +173,77 @@ impl<'a> Lowerer<'a> {
                     let bytes = self.unescape(self.src_text(*sp));
                     self.push_static(dst, &bytes);
                 }
-                StrPart::Interp(x) => {
-                    if !self.show_expr(x, dst) {
+                StrPart::Interp(x, spec) => {
+                    if !self.format_expr(x, *spec, dst) {
                         return Res::Never;
                     }
                 }
             }
         }
         Res::Unit
+    }
+
+    /// `show_expr`, then what the format after the `:` asks for.
+    pub(crate) fn format_expr(&mut self, x: &'a Expr, spec: Option<FmtSpec>, out: Value) -> bool {
+        let Some(spec) = spec else {
+            return self.show_expr(x, out);
+        };
+        let Some(t) = self.ty_of(x) else {
+            return self.show_expr(x, out);
+        };
+        let number = matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_));
+        let start = self.load_at(out, 8, IrTy::I64);
+        match (self.kind(t), spec.radix, spec.precision) {
+            (TyKind::Int(k), Some((base, upper)), _) => {
+                let Some(v) = self.scalar(x) else {
+                    return false;
+                };
+                let signed = k.signed();
+                let w = self.resize(v, IrTy::I64, signed, Span::new(0, 0));
+                let signed = self.i64c(i64::from(signed));
+                let base = self.i64c(i64::from(base));
+                let upper = self.i64c(i64::from(upper));
+                self.call_core("rtFmtRadix", vec![out, w, signed, base, upper]);
+            }
+            (TyKind::Float(k), _, Some(digits)) => {
+                let Some(v) = self.scalar(x) else {
+                    return false;
+                };
+                let slot = self.slot_bytes(8, 8);
+                let z = self.i64c(0);
+                self.store_at(slot, 0, z);
+                self.store_at(slot, 0, v);
+                let (eb, mb) = k.format();
+                let eb = self.i64c(eb as i64);
+                let mb = self.i64c(mb as i64);
+                let digits = self.i64c(i64::from(digits));
+                self.call_core("rtFmtFixed", vec![out, slot, eb, mb, digits]);
+            }
+            _ => {
+                if !self.show_expr(x, out) {
+                    return false;
+                }
+                if let Some(most) = spec.precision {
+                    let most = self.i64c(i64::from(most));
+                    self.call_core("rtFmtTruncate", vec![out, start, most]);
+                }
+            }
+        }
+        if spec.width > 0 || spec.plus {
+            let width = self.i64c(i64::from(spec.width));
+            let fill = self.i64c(i64::from(u32::from(spec.fill)));
+            let align = match spec.align {
+                Some(Align::Left) => 0,
+                Some(Align::Center) => 1,
+                Some(Align::Right) => 2,
+                None if number => 2,
+                None => 0,
+            };
+            let align = self.i64c(align);
+            let flags = self.i64c(i64::from(spec.plus) + 2 * i64::from(spec.zero));
+            self.call_core("rtFmtPad", vec![out, start, width, fill, align, flags]);
+        }
+        true
     }
 
     /// Appends the text of an expression's value to the string at `out`.
@@ -499,7 +562,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Int | ExprKind::Float | ExprKind::Char | ExprKind::Bool(_) => true,
             ExprKind::Str(parts) => parts.iter().all(|part| match part {
                 StrPart::Text(_) => true,
-                StrPart::Interp(x) => self.simple_operand(x, def, path),
+                StrPart::Interp(x, _) => self.simple_operand(x, def, path),
             }),
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.simple_operand(base, def, path)

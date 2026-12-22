@@ -444,6 +444,7 @@ pub(crate) struct Checker<'p> {
     core_ifaces: HashMap<String, DefId>,
     pat_ctors: HashMap<(ModuleId, u32, u32), exhaust::PatCtor>,
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
+    formats: Vec<(ModuleId, Ty, FmtSpec)>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
     given: std::collections::HashSet<(ModuleId, u32, u32)>,
@@ -545,6 +546,7 @@ impl<'p> Checker<'p> {
             param_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
+            formats: Vec::new(),
             core_ifaces: HashMap::new(),
             pat_ctors: HashMap::new(),
             pending_matches: Vec::new(),
@@ -563,6 +565,7 @@ impl<'p> Checker<'p> {
         self.flush_bounds();
         self.flush_matches();
         self.flush_sinks();
+        self.flush_formats();
         let mut tys = HashMap::new();
         let entries = std::mem::take(&mut self.expr_tys);
         for (f, s, e, t) in entries {
