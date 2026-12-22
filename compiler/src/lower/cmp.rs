@@ -727,6 +727,10 @@ impl<'a> Lowerer<'a> {
                     let p = self.addr(v, f.off);
                     self.show_at(p, f.ty, out, true);
                 }
+                // `(2,)`: without the comma a one-element tuple would read as a parenthesised value.
+                if matches!(self.types.kind(ty), TyKind::Tuple(ts) if ts.len() == 1) {
+                    self.push_static(out, b",");
+                }
                 self.push_static(out, b")");
             }
             // `a..b`, `a..=b`, `..b`, `a..`: an end that is not there is left out.
