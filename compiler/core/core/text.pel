@@ -182,6 +182,7 @@ pub fn rtShowBool(out: ptr, b: bool) {
 }
 
 impl list<string> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string {
         var out = ""
         const h = rtAddrOf(self)
