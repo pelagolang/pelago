@@ -54,12 +54,10 @@ pub fn written_before_read(f: &Func, defs: &[Option<usize>], block: &[usize], po
                 };
                 written[range].fill(true);
             }
-            Op::Load(ty, a) if derived.contains_key(a) => {
-                match range(*a, ty.size() as i128) {
-                    Some(range) if written[range.clone()].iter().all(|w| *w) => {}
-                    _ => return false,
-                }
-            }
+            Op::Load(ty, a) if derived.contains_key(a) => match range(*a, ty.size() as i128) {
+                Some(range) if written[range.clone()].iter().all(|w| *w) => {}
+                _ => return false,
+            },
             // Anything else that is given the address may read it.
             op => {
                 let mut hit = false;
