@@ -515,6 +515,8 @@ fn slots_read_as_zero_unless_overwritten() {
             target: super::Os::Linux,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
@@ -654,7 +656,7 @@ mod a64_run {
         match os() {
             Os::Linux => elf::write_a64(&a, elf::BASE, &ro, &data, 0, Some(&[])).unwrap(),
             Os::Windows => pe::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
-            Os::MacOs => macho::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
+            Os::MacOs => macho::write_a64(&a, &ro, &data, 0, &[], &[]).unwrap(),
         }
     }
 
@@ -1125,7 +1127,7 @@ fn removed_instructions_do_not_count_as_uses() {
     let mut main = Func::new("main", &[], IrTy::Void);
     let b = main.entry();
     let s = main.emit(b, Op::Slot(8, 8), Some(IrTy::Ptr)).unwrap();
-    main.emit(b, Op::Free(s), None);
+    main.emit(b, Op::Free(s, 0), None);
     main.terminate(b, Term::Return(None));
     m.add(main);
     assert!(Uses::of(&m).free);

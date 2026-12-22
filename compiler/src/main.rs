@@ -83,23 +83,26 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
-        Some("check") => match args.next() {
-            Some(path) => {
-                if let Some(extra) = args.next() {
-                    eprintln!("pelago: `check` takes one path and no options, found `{extra}`");
-                    std::process::exit(2);
-                }
-                if path.len() > 1 && path.starts_with('-') {
-                    eprintln!("pelago: unknown option `{path}`");
-                    std::process::exit(2);
-                }
-                pelago::cli::check_path(&path)
-            }
-            None => {
-                eprintln!("usage: pelago check <file or directory>");
+        Some("check") => {
+            let paths: Vec<String> = args.collect();
+            if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
+                eprintln!("pelago: unknown option `{bad}`");
                 std::process::exit(2);
             }
-        },
+            match paths.as_slice() {
+                [] => {
+                    eprintln!("usage: pelago check <file or directory>...");
+                    std::process::exit(2);
+                }
+                [one] => {
+                    if let Some(code) = pelago::driver::hand_off(&["--check", one]) {
+                        std::process::exit(code);
+                    }
+                    pelago::cli::check_path(one)
+                }
+                many => pelago::cli::check_paths(many),
+            }
+        }
         Some(cmd @ ("ir" | "run" | "build")) => {
             let mut rest: Vec<String> = args.collect();
             // What follows `--` belongs to the program that `run` starts.
@@ -135,14 +138,35 @@ fn real_main() {
                 std::process::exit(2);
             }
             match inputs.first() {
-                Some(path) => pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args),
+                Some(path) => {
+                    // `run` executes the program, so it stays here.
+                    if cmd != "run" {
+                        let mut pass: Vec<&str> = Vec::new();
+                        if cmd == "ir" {
+                            pass.push("--emit=ir");
+                        }
+                        pass.extend(&flags);
+                        if let Some(out) = &out_name {
+                            pass.extend(["-o", out]);
+                        }
+                        pass.push(path);
+                        if let Some(code) = pelago::driver::hand_off(&pass) {
+                            std::process::exit(code);
+                        }
+                    }
+                    pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args)
+                }
                 None => {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");
                     eprintln!("       pelago run [--no-opt] <path>    build natively and run (the default where supported)");
                     eprintln!("       pelago run --cache <path>       keep the executable and run it again while nothing changed");
                     eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
+                    eprintln!("       --lib-path=<dir>                also look for the libraries of `ext \"C\"` functions here");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--heap=pelago|asm] [--symbols] [--target=linux|windows] [-o out] <path>");
+                    eprintln!(
+                        "       --heap=pelago is experimental on Linux, where the default is asm"
+                    );
                     std::process::exit(2);
                 }
             }
@@ -197,8 +221,8 @@ fn usage() {
     eprintln!("  run <path>  build machine code and run `main` (`--interp` uses the IR interpreter instead, `--stats` counts steps)");
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
-    eprintln!("  test [--filter text] [--list] [--json] <path>  run the test blocks of a file or directory");
-    eprintln!("  check <path>  parse and resolve names of a file or a directory of `.pel` files");
+    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
+    eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");
 }

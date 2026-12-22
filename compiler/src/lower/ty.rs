@@ -361,6 +361,83 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Does a value of this type need to be destroyed when it goes away?
+    /// Is a value of this type copied by running code (`clone`) wherever it is taken from a place that keeps it?
+    /// Such a type has a `deinit` and `impl clone` (or holds one), and owns nothing that would make it move.
+    pub(crate) fn copies_by_clone(&self, t: Ty) -> bool {
+        self.holds_counted(t) && !self.moves(t)
+    }
+
+    /// Has a value of this type one owner for good (a `deinit` without `clone`, a `linear` type, an `obj`)?
+    pub(crate) fn one_owner(&mut self, t: Ty, depth: u32) -> bool {
+        if depth > 5 {
+            return false;
+        }
+        if self.typed.is_linear(t) {
+            return true;
+        }
+        match self.kind(t) {
+            TyKind::Adt(d, args) => {
+                if self.res.def(d).kind == DefKind::Obj
+                    || (self.res.member(d, "deinit").is_some() && !self.typed.hooked.contains(&d))
+                {
+                    return true;
+                }
+                let inner: Vec<Ty> = if self.res.def(d).kind == DefKind::Enum {
+                    let info = self.enum_info(t);
+                    info.map(|e| e.variants.iter().flatten().map(|f| f.ty).collect())
+                        .unwrap_or_default()
+                } else {
+                    self.struct_fields(t).into_iter().map(|f| f.ty).collect()
+                };
+                args.into_iter()
+                    .chain(inner)
+                    .any(|x| self.one_owner(x, depth + 1))
+            }
+            TyKind::List(x) | TyKind::Array(x, _) | TyKind::Option(x) | TyKind::Box(x) => {
+                self.one_owner(x, depth + 1)
+            }
+            TyKind::Tuple(ts) => ts.into_iter().any(|x| self.one_owner(x, depth + 1)),
+            TyKind::Result(a, b) => self.one_owner(a, depth + 1) || self.one_owner(b, depth + 1),
+            _ => false,
+        }
+    }
+
+    fn holds_counted(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            TyKind::Adt(d, args) => {
+                self.typed.hooked.contains(&d) || args.into_iter().any(|x| self.holds_counted(x))
+            }
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.holds_counted(e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => {
+                ts.into_iter().any(|x| self.holds_counted(x))
+            }
+            TyKind::Result(a, b) => self.holds_counted(a) || self.holds_counted(b),
+            _ => false,
+        }
+    }
+
+    fn moves(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            TyKind::String
+            | TyKind::List(_)
+            | TyKind::Soa(..)
+            | TyKind::Map(..)
+            | TyKind::Set(_)
+            | TyKind::Box(_)
+            | TyKind::Iter(_)
+            | TyKind::Any(_)
+            | TyKind::Fn(_, _, true) => true,
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.moves(e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.into_iter().any(|x| self.moves(x)),
+            TyKind::Result(a, b) => self.moves(a) || self.moves(b),
+            TyKind::Adt(d, args) => {
+                self.typed.owning.contains(&d)
+                    || (!self.typed.hooked.contains(&d) && args.into_iter().any(|x| self.moves(x)))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn needs_drop(&mut self, t: Ty) -> bool {
         let t = self.types.shallow(t);
         if let Some(b) = self.drop_cache.get(&t) {

@@ -1,0 +1,50 @@
+//~ Leaving a generator early runs its drops and `defer`s.
+struct tracer {
+    name: string,
+    deinit() { print("drop #(self.name)") }
+}
+fn words(prefix: string, sink extra: list<string>) -> iter<string> {
+    const t = tracer { name: "g1" }
+    defer print("defer sees #prefix")
+    for w of extra {
+        const inner = tracer { name: "g2 #w" }
+        yield prefix + w
+    }
+    yield copy prefix
+}
+fn gen<T: clone + show>(x: T, n: int) -> iter<T> {
+    for _ of 0..n { yield x.clone() }
+}
+fn outer() -> iter<int> {
+    for w of words("o-", ["a", "b"]) { yield w.len() }
+}
+fn find(want: string) -> bool {
+    for w of words("p-", ["x", "y"]) {
+        const b = tracer { name: "body" }
+        if w == want { return true }
+    }
+    false
+}
+fn parse(s: str) -> int ! error {
+    for w of words("q", ["#s"]) {
+        const n = w.len()
+        return ok(n)
+    }
+    ok(0)
+}
+fn main() {
+    print(find("p-x"))
+    print(find("zz"))
+    for n of outer() { print(n); break }
+    for v of gen("hey", 2) { print(v) }
+    for v of gen(7, 2) { print(v) }
+    for w of words("k", ["1"]) {
+        var f = () ~> w + "!"
+        print(f())
+    }
+    switch parse("zz") { case ok(n): print(n)
+        case err(e): print("err") }
+    for x of gen(1, 3) {
+        for y of gen(x, 2) { print(y) }
+    }
+}

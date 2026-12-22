@@ -4,7 +4,8 @@
 
 //~ `box(value)`: one value on the heap with a single owner. The block holds the bare value.
 pub fn rtBoxNew<T>(sink value: T) -> box<T> {
-    const p = rtAlloc(rtSizeOf<T>() + 1)
+    /// Exactly the value's size (1 for a value of no size), so the compiler can see that the whole block is written.
+    const p = rtAlloc(if rtSizeOf<T>() == 0 { 1 } else { rtSizeOf<T>() })
     rtWrite<T>(p, sink value)
     rtCast<ptr, box<T>>(p)
 }

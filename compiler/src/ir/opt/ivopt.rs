@@ -61,8 +61,11 @@ impl Aff {
 
 pub fn run(f: &mut Func) -> bool {
     let mut changed = false;
+    // Loops already found not worth rewriting. Rewriting another loop does not change the answer,
+    // and asking again means copying the whole function again.
+    let mut rejected: HashSet<BlockId> = HashSet::default();
     for _ in 0..16 {
-        if !once(f) {
+        if !once(f, &mut rejected) {
             break;
         }
         changed = true;
@@ -70,15 +73,19 @@ pub fn run(f: &mut Func) -> bool {
     changed
 }
 
-fn once(f: &mut Func) -> bool {
+fn once(f: &mut Func, rejected: &mut HashSet<BlockId>) -> bool {
     let dom = Dom::new(f);
     // Nothing changes until a loop is rewritten, so every loop shares these.
     let preds = f.predecessors();
     let defs = f.defs();
     for lp in loops::find(f, &dom) {
-        if lp.header.0 != 0 && try_loop(f, &lp, &dom, &preds, &defs) {
+        if lp.header.0 == 0 || rejected.contains(&lp.header) {
+            continue;
+        }
+        if try_loop(f, &lp, &dom, &preds, &defs) {
             return true;
         }
+        rejected.insert(lp.header);
     }
     false
 }

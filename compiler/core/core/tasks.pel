@@ -1040,6 +1040,34 @@ pub fn rtAsyncSpawn<T>(sink f: once fn() -> T) -> ptr {
     rtCast<task<T>, ptr>(sink t)
 }
 
+//~ Runs `body(i)` for every `i` from 0 up to `n` (not included), shared among the workers the program asked for
+//~ (`workers`), and returns once all of them have run. With one worker it is a plain loop, in order; with several
+//~ the order is not fixed, so the body shares results through atomics, locks or channels.
+pub fn par_for(n: int, body: fn(int)) {
+    if rtWorkers == 1 || n <= 1 {
+        for i in 0..n { body(i) }
+        return
+    }
+    /// A few blocks for each worker, so one that gets slow blocks does not hold back the rest.
+    const blocks = rtWorkers * 8
+    const step = if n > blocks { n / blocks } else { 1 }
+    const next = atomic(0)
+    const tasks = if n < rtWorkers { n } else { rtWorkers }
+    /// The scope ends after its tasks, so they may use `body` and `next` where they are.
+    scope s {
+        for k in 0..tasks {
+            s.spawn(() ~> {
+                var from = next.add(step)
+                while from < n {
+                    const to = if n - from > step { from + step } else { n }
+                    for i in from..to { body(i) }
+                    from = next.add(step)
+                }
+            })
+        }
+    }
+}
+
 //~ The handle of `scope s { ... }`. `s.spawn(task)` starts a task that is finished when the scope ends.
 pub struct scope_handle {
     id: int
@@ -1166,24 +1194,25 @@ impl<T> sender<T> {
     fn send(self, sink value: T) -> void ! closed {
         rtLock()
         const ch = self.ch
-        var sent = false
-        while !sent && rtLoadInt(rtOffset(ch, 40)) != 0 {
+        var room = false
+        while !room && rtLoadInt(rtOffset(ch, 40)) != 0 {
             const bound = rtLoadInt(rtOffset(ch, 48))
             if bound == 0 || rtLoadInt(rtOffset(ch, 24)) < bound {
-                if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
-                const len = rtLoadInt(rtOffset(ch, 24))
-                rtWrite<T>(rtChanSlot(ch, len), sink value)
-                rtStoreInt(rtOffset(ch, 24), len + 1)
-                rtNotify(rtAddrInt(ch))
-                sent = true
+                room = true
             } else {
                 rtWait(rtAddrInt(ch), "room in a channel")
             }
         }
-        rtUnlock()
-        if !sent {
+        if !room {
+            rtUnlock()
             return err(closed {})
         }
+        if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
+        const len = rtLoadInt(rtOffset(ch, 24))
+        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtStoreInt(rtOffset(ch, 24), len + 1)
+        rtNotify(rtAddrInt(ch))
+        rtUnlock()
     }
 }
 
@@ -1236,8 +1265,8 @@ impl<T> receiver<T> {
         var more = true
         while more {
             const v = self.recv()
-            switch v {
-                case some(x): out.push!(x)
+            switch sink v {
+                case some(x): out.push!(sink x)
                 case none: more = false
             }
         }
@@ -1590,11 +1619,130 @@ impl<T> coroutine<T> {
         var more = true
         while more {
             const v = self.next()
-            switch v {
-                case some(x): out.push!(x)
+            switch sink v {
+                case some(x): out.push!(sink x)
                 case none: more = false
             }
         }
         rtCast<list<T>, iter<T>>(sink out)
+    }
+}
+
+//~ Data that many tasks read at once and one at a time changes: `rwLock(value)`. A waiting writer goes before
+//~ new readers, so it cannot be starved; do not take `read` again inside `read`. `copy handle` shares it.
+pub struct rwLock<T> {
+    p: ptr
+
+    init(sink value: T) {
+        /// The block: [readers, or -1 with a writer][writers waiting][handles][value].
+        const p = rtAlloc(24 + rtSizeOf<T>())
+        rtStoreInt(p, 0)
+        rtStoreInt(rtOffset(p, 8), 0)
+        rtStoreInt(rtOffset(p, 16), 1)
+        rtWrite<T>(rtOffset(p, 24), sink value)
+        self.p = p
+    }
+
+    deinit {
+        if rtAtomicAdd(rtOffset(self.p, 16), -1) == 1 {
+            rtDropAt<T>(rtOffset(self.p, 24))
+            rtFree(self.p)
+        }
+    }
+}
+
+impl<T> rwLock<T> {
+    //~ Runs `f` with the value, alongside other readers.
+    fn read<R>(self, f: fn(T) -> R) -> R {
+        rtLock()
+        while rtLoadInt(self.p) < 0 || rtLoadInt(rtOffset(self.p, 8)) > 0 {
+            rtWait(rtAddrInt(self.p), "a read lock")
+        }
+        rtStoreInt(self.p, rtLoadInt(self.p) + 1)
+        var v = rtRead<T>(rtOffset(self.p, 24))
+        rtUnlock()
+        const r = f(v)
+        rtLock()
+        /// Puts back the same bits, so that `v` is not dropped here.
+        rtWrite<T>(rtOffset(self.p, 24), sink v)
+        rtStoreInt(self.p, rtLoadInt(self.p) - 1)
+        if rtLoadInt(self.p) == 0 { rtNotify(rtAddrInt(self.p)) }
+        rtUnlock()
+        r
+    }
+
+    //~ Runs `f` with the value to change it, with no reader or other writer inside.
+    fn write<R>(self, f: fn(inout T) -> R) -> R {
+        rtLock()
+        rtStoreInt(rtOffset(self.p, 8), rtLoadInt(rtOffset(self.p, 8)) + 1)
+        while rtLoadInt(self.p) != 0 {
+            rtWait(rtAddrInt(self.p), "a write lock")
+        }
+        rtStoreInt(rtOffset(self.p, 8), rtLoadInt(rtOffset(self.p, 8)) - 1)
+        rtStoreInt(self.p, -1)
+        var v = rtRead<T>(rtOffset(self.p, 24))
+        rtUnlock()
+        const r = f(inout v)
+        rtLock()
+        rtWrite<T>(rtOffset(self.p, 24), sink v)
+        rtStoreInt(self.p, 0)
+        rtNotify(rtAddrInt(self.p))
+        rtUnlock()
+        r
+    }
+}
+
+impl<T> clone for rwLock<T> {
+    fn clone(self) -> rwLock<T> {
+        rtAtomicAdd(rtOffset(self.p, 16), 1)
+        rwLock<T> { p: self.p }
+    }
+}
+
+//~ A value made the first time it is asked for, and only then: `once<T>()`. `copy handle` shares it.
+pub struct once<T> {
+    p: ptr
+
+    init() {
+        /// The block: [0 empty, 1 being made, 2 there][handles][value].
+        const p = rtAlloc(16 + rtSizeOf<T>())
+        rtStoreInt(p, 0)
+        rtStoreInt(rtOffset(p, 8), 1)
+        self.p = p
+    }
+
+    deinit {
+        if rtAtomicAdd(rtOffset(self.p, 8), -1) == 1 {
+            if rtLoadInt(self.p) == 2 { rtDropAt<T>(rtOffset(self.p, 16)) }
+            rtFree(self.p)
+        }
+    }
+}
+
+impl<T: clone> once<T> {
+    //~ A copy of the value. The first task to ask runs `make`; the others wait for it.
+    fn get(self, make: fn() -> T) -> T {
+        rtLock()
+        while rtLoadInt(self.p) == 1 {
+            rtWait(rtAddrInt(self.p), "a value being made")
+        }
+        if rtLoadInt(self.p) == 0 {
+            rtStoreInt(self.p, 1)
+            rtUnlock()
+            const value = make()
+            rtLock()
+            rtWrite<T>(rtOffset(self.p, 16), sink value)
+            rtStoreInt(self.p, 2)
+            rtNotify(rtAddrInt(self.p))
+        }
+        rtUnlock()
+        rtClone<T>(rtOffset(self.p, 16))
+    }
+}
+
+impl<T> clone for once<T> {
+    fn clone(self) -> once<T> {
+        rtAtomicAdd(rtOffset(self.p, 8), 1)
+        once<T> { p: self.p }
     }
 }

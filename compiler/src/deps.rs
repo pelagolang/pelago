@@ -149,6 +149,17 @@ impl Program {
     /// Adds the packages the project at `project` (already added as `pid`) imports, if a `deps/map.yaml` is found
     /// above it, and fills each package's import table. Without a map nothing changes.
     pub fn add_dependencies(&mut self, project: &Path, pid: PackageId) -> Result<(), String> {
+        self.add_dependencies_shared(project, pid, &mut BTreeMap::new())
+    }
+
+    /// Like `add_dependencies`, for several projects in one program: a folder already in `loaded` (by its
+    /// canonical path) is that package, so what two projects share is read and checked once.
+    pub(crate) fn add_dependencies_shared(
+        &mut self,
+        project: &Path,
+        pid: PackageId,
+        shared: &mut BTreeMap<PathBuf, PackageId>,
+    ) -> Result<(), String> {
         let abs =
             std::fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
         let start = if abs.is_dir() {
@@ -205,14 +216,22 @@ impl Program {
                 Some(m) => root.join(m),
                 None => deps_dir.join(&map.packages[&target].0),
             };
-            let mut files = Vec::new();
-            collect_files(&dir, &dir, &mut files)?;
-            files.sort();
-            let refs: Vec<(&str, &str)> = files
-                .iter()
-                .map(|(p, s)| (p.as_str(), s.as_str()))
-                .collect();
-            let id = self.add_package(&target, &refs);
+            let same = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let id = match shared.get(&same) {
+                Some(id) => *id,
+                None => {
+                    let mut files = Vec::new();
+                    collect_files(&dir, &dir, &mut files)?;
+                    files.sort();
+                    let refs: Vec<(&str, &str)> = files
+                        .iter()
+                        .map(|(p, s)| (p.as_str(), s.as_str()))
+                        .collect();
+                    let id = self.add_package(&target, &refs);
+                    shared.insert(same, id);
+                    id
+                }
+            };
             loaded.insert(target, id);
             queue.extend(next.into_values());
         }

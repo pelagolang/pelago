@@ -26,6 +26,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--lib-path=",
         ],
     ),
     (
@@ -39,6 +40,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--lib-path=",
             "--interp",
             "--stats",
             "--native",
@@ -87,6 +89,8 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
+            // Checked where it is used: it has to be a directory.
+            "--lib-path=" => continue,
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -142,6 +146,79 @@ pub fn check_path(path: &str) {
     }
 }
 
+/// `check` of several projects in one program: what they share is parsed and checked once. After the
+/// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
+/// fails on an error in its own code or in anything it imports.
+pub fn check_paths(paths: &[String]) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut program = crate::package::Program::with_core();
+    let mut shared = BTreeMap::new();
+    let mut roots = Vec::new();
+    // Every project is added before any dependency, so one that another depends on is loaded once.
+    for path in paths {
+        let dir = std::path::Path::new(path);
+        let added = std::fs::canonicalize(dir)
+            .map_err(|e| format!("{path}: {e}"))
+            .and_then(|abs| match shared.get(&abs) {
+                Some(id) => Ok(*id),
+                None => {
+                    let id = program.add_package_alone(dir)?;
+                    shared.insert(abs, id);
+                    Ok(id)
+                }
+            });
+        roots.push(added.map_err(|e| eprintln!("{e}")).ok());
+    }
+    for (path, root) in paths.iter().zip(&mut roots) {
+        if let Some(id) = *root {
+            let dir = std::path::Path::new(path);
+            if let Err(e) = program.add_dependencies_shared(dir, id, &mut shared) {
+                eprintln!("{e}");
+                *root = None;
+            }
+        }
+    }
+    let resolved = crate::resolve::resolve(&program);
+    let typed = crate::typecheck::check(&program, &resolved);
+    let mut diags = typed.diagnostics.clone();
+    diags.extend(crate::values::check(&program, &resolved, &typed));
+    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.dedup();
+    let mut broken = BTreeSet::new();
+    for d in &diags {
+        let module = program.module(d.module);
+        let index = LineIndex::new(&module.src);
+        let (line, col) = index.line_col(&module.src, d.span.start);
+        let kind = if d.warning { "warning" } else { "error" };
+        let package = &program.package(module.package).name;
+        eprintln!(
+            "{package}: {}:{line}:{col}: {kind}: {}",
+            module.path, d.message
+        );
+        if !d.warning {
+            broken.insert(module.package.0);
+        }
+    }
+    let mut failed = false;
+    for (path, root) in paths.iter().zip(&roots) {
+        let ok = root.is_some_and(|id| {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![id]);
+            while let Some(p) = todo.pop() {
+                if seen.insert(p.0) {
+                    let p = program.package(p);
+                    todo.extend(p.imports.values().chain(p.majors.values()).copied());
+                }
+            }
+            seen.is_disjoint(&broken)
+        });
+        failed |= !ok;
+        println!("checked {path}: {}", if ok { "ok" } else { "failed" });
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
 /// Checks the program, lowers it to the IR, verifies it and prints it.
 pub fn ir_or_run(
     path: &str,
@@ -167,6 +244,9 @@ pub fn ir_or_run(
     }
     let run = cmd == "run";
     let build = cmd == "build";
+    if run {
+        add_to_windows_path(&lib_path(flags));
+    }
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
     // step count only the interpreter has) ask for the interpreter.
     let interp = sandboxed || flags.contains(&"--interp") || flags.contains(&"--stats");
@@ -395,9 +475,47 @@ pub fn ir_or_run(
     }
 }
 
+/// The directories of `--lib-path=<dir>`, made absolute. A directory that is not there stops the command.
+fn lib_path(flags: &[&str]) -> Vec<String> {
+    flags
+        .iter()
+        .filter_map(|f| f.strip_prefix("--lib-path="))
+        .map(|dir| {
+            let full = std::path::absolute(dir)
+                .ok()
+                .filter(|p| p.is_dir())
+                .and_then(|p| p.into_os_string().into_string().ok());
+            match full {
+                // `:` separates the entries of a search path on Linux.
+                Some(d) if cfg!(windows) || !d.contains(':') => d,
+                _ => {
+                    eprintln!("`--lib-path={dir}`: not a directory that can be searched");
+                    std::process::exit(2);
+                }
+            }
+        })
+        .collect()
+}
+
+/// Windows has no search path in the program: a program that `run` starts finds its libraries through `PATH`,
+/// which it takes over from this process.
+fn add_to_windows_path(dirs: &[String]) {
+    if !cfg!(windows) || dirs.is_empty() {
+        return;
+    }
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let all = dirs
+        .iter()
+        .map(std::path::PathBuf::from)
+        .chain(std::env::split_paths(&old));
+    if let Ok(path) = std::env::join_paths(all) {
+        std::env::set_var("PATH", path);
+    }
+}
+
 /// Which heap a program gets: the one written in Pelago (`core/heap.pel`) or the one written in assembly.
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
-/// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
+/// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
         // `check_flags` has already refused any other name.
@@ -470,6 +588,10 @@ fn native_build(
         target: os,
         symbols: flags.contains(&"--symbols"),
         base: None,
+        lib_path: lib_path(flags),
+        // A program run from a temporary file has nothing of its own beside it (and the temporary
+        // directory is shared).
+        beside: build,
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
@@ -505,7 +627,7 @@ fn native_build(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
-        all(windows, target_arch = "x86_64"),
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     if in_process

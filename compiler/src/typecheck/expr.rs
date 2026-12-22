@@ -210,6 +210,43 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// What a format after `:` asks must make sense for the value's type.
+    /// Runs when every type is known: a literal's type may be settled only later.
+    pub(crate) fn flush_formats(&mut self) {
+        for (file, t, spec) in std::mem::take(&mut self.formats) {
+            self.file = file;
+            self.check_format(t, spec);
+        }
+    }
+
+    fn check_format(&mut self, t: Ty, spec: FmtSpec) {
+        let t = self.tt.shallow(t);
+        let (int, float, text, open) = match self.tt.kind(t) {
+            TyKind::Int(_) => (true, false, false, false),
+            TyKind::Float(_) => (false, true, false, false),
+            TyKind::String | TyKind::Str => (false, false, true, false),
+            TyKind::Var(_) => match self.tt.var_info(t) {
+                Some((VarKind::Int, _)) => (true, false, false, false),
+                Some((VarKind::Float, _)) => (false, true, false, false),
+                _ => (false, false, false, true),
+            },
+            TyKind::Unknown | TyKind::Error => (false, false, false, true),
+            _ => (false, false, false, false),
+        };
+        if open {
+            return;
+        }
+        if spec.radix.is_some() && !int {
+            self.err(spec.span, "`x`, `X`, `o` and `b` are for whole numbers");
+        }
+        if spec.precision.is_some() && !(float || text) {
+            self.err(spec.span, "`.precision` is for floats and text");
+        }
+        if (spec.plus || spec.zero) && !(int || float) {
+            self.err(spec.span, "`+` and `0` are for numbers");
+        }
+    }
+
     fn check_expr_inner(&mut self, e: &'p Expr, exp: Exp) -> Ty {
         match &e.kind {
             ExprKind::Int => self.int_literal(e, exp, false),
@@ -225,8 +262,11 @@ impl<'p> Checker<'p> {
             },
             ExprKind::Str(parts) => {
                 for p in parts {
-                    if let StrPart::Interp(inner) = p {
-                        self.check_expr(inner, Exp::Any);
+                    if let StrPart::Interp(inner, spec) = p {
+                        let t = self.check_expr(inner, Exp::Any);
+                        if let Some(spec) = spec {
+                            self.formats.push((self.file, t, *spec));
+                        }
                     }
                 }
                 self.tt.string
@@ -291,8 +331,11 @@ impl<'p> Checker<'p> {
                 if let TyKind::Slice(el) = self.kind_of(t) {
                     return self.tt.list(el);
                 }
+                // A type parameter may always be copied: each instance knows its type and copies the right way.
+                let generic =
+                    matches!(self.kind_of(t), TyKind::Param(g) if !self.linear.contains(&g));
                 if let Some(i) = self.core_iface("clone") {
-                    if !self.provides(t, i) {
+                    if !generic && !self.provides(t, i) {
                         let s = self.show(t);
                         self.err(
                             e.span,
@@ -404,12 +447,7 @@ impl<'p> Checker<'p> {
                 self.tt.void
             }
             ExprKind::Return(v) => self.return_expr(e, v),
-            ExprKind::Yield(v) => {
-                if let Some(x) = v {
-                    self.check_expr(x, Exp::Any);
-                }
-                self.tt.void
-            }
+            ExprKind::Yield(v) => self.yield_expr(e, v),
             ExprKind::Break { label, value } => {
                 self.break_expr(e, label.as_ref(), value.as_deref())
             }
@@ -1091,6 +1129,9 @@ impl<'p> Checker<'p> {
                     return self.tt.list(elem);
                 }
                 self.check_coerce(index, self.tt.int);
+                if let TyKind::Array(_, ArrayLen::Known(len)) = k {
+                    self.check_constant_index(e, index, len);
+                }
                 elem
             }
             TyKind::Soa(elem, _) => {
@@ -1125,6 +1166,29 @@ impl<'p> Checker<'p> {
                 self.err(e.span, format!("`{s}` cannot be indexed"));
                 self.tt.unknown
             }
+        }
+    }
+
+    /// An array's length is part of its type, so a constant position outside it is known to be wrong here.
+    fn check_constant_index(&mut self, e: &'p Expr, index: &'p Expr, len: u64) {
+        let (number, negative) = match &index.kind {
+            ExprKind::Unary { op, operand } if *op == Punct::Minus => (operand.as_ref(), true),
+            _ => (index, false),
+        };
+        if !matches!(number.kind, ExprKind::Int) {
+            return;
+        }
+        let src = &self.program.module(self.file).src;
+        let Some(value) = literal_value(&src[number.span.start as usize..number.span.end as usize])
+        else {
+            return;
+        };
+        if value >= u128::from(len) || (negative && value > 0) {
+            let sign = if negative { "-" } else { "" };
+            self.err(
+                e.span,
+                format!("this array has {len} elements; there is no element {sign}{value}"),
+            );
         }
     }
 

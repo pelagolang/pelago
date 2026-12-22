@@ -262,6 +262,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         self.copy_bytes(iv, cur, self.mem_bytes(m));

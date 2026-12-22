@@ -110,10 +110,13 @@ pub fn uses_foreign(m: &crate::ir::Module) -> bool {
 }
 
 /// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
-/// library): a bare name gets the system's usual spelling, a name with a `.` or `/` is used as written.
+/// library): a bare name gets the system's usual spelling, a name with a `.` or `/` is used as written. On
+/// macOS a library that is not the system's is looked for in the program's search path (`@rpath`, see
+/// [`search_dirs`]), which ends with `/usr/lib`.
 pub fn library_file(lib: Option<&str>, os: Os) -> String {
     let named = |n: &str| n.contains('.') || n.contains('/');
     match (os, lib) {
+        (Os::MacOs, Some(n)) if named(n) && !n.contains('/') => format!("@rpath/{n}"),
         (_, Some(n)) if named(n) => n.to_string(),
         (Os::Linux, None | Some("c")) => "libc.so.6".to_string(),
         (Os::Linux, Some("m")) => "libm.so.6".to_string(),
@@ -123,10 +126,53 @@ pub fn library_file(lib: Option<&str>, os: Os) -> String {
         (Os::MacOs, None | Some("c" | "m" | "dl" | "pthread" | "System")) => {
             "/usr/lib/libSystem.B.dylib".to_string()
         }
-        (Os::MacOs, Some(n)) => format!("/usr/lib/lib{n}.dylib"),
+        (Os::MacOs, Some(n)) => format!("@rpath/lib{n}.dylib"),
         (Os::Windows, None | Some("c" | "m")) => "ucrtbase.dll".to_string(),
         (Os::Windows, Some(n)) => format!("{n}.dll"),
     }
+}
+
+/// Where the loader looks for libraries before the system's own places, on Linux and macOS: the program's own
+/// directory (`beside`, for a program that is kept, when it names a library that is not the system's), then the
+/// directories given with `--lib-path`. Windows always looks beside the program, and takes no list.
+pub fn search_dirs(
+    m: &crate::ir::Module,
+    os: Os,
+    lib_path: &[String],
+    beside: bool,
+) -> Vec<String> {
+    if os == Os::Windows || !uses_foreign(m) {
+        return Vec::new();
+    }
+    let libs: Vec<String> = m
+        .foreign
+        .iter()
+        .map(|g| library_file(g.lib.as_deref(), os))
+        .collect();
+    let own = libs.iter().any(|l| match os {
+        Os::MacOs => l.starts_with("@rpath/"),
+        _ => {
+            !l.contains('/')
+                && !matches!(
+                    l.as_str(),
+                    "libc.so.6" | "libm.so.6" | "libdl.so.2" | "libpthread.so.0"
+                )
+        }
+    });
+    let mut dirs = Vec::new();
+    if beside && own {
+        let here = if os == Os::MacOs {
+            "@loader_path"
+        } else {
+            "$ORIGIN"
+        };
+        dirs.push(here.to_string());
+    }
+    dirs.extend_from_slice(lib_path);
+    if os == Os::MacOs && libs.iter().any(|l| l.starts_with("@rpath/")) {
+        dirs.push("/usr/lib".to_string());
+    }
+    dirs
 }
 
 /// What the loader is asked for, one entry per foreign function of the module and one more at the end: the
@@ -230,7 +276,7 @@ pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
 
 /// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
 /// use) and one symbol per import.
-pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
+pub fn dynamic_imports(m: &crate::ir::Module, os: Os, search: &[String]) -> elf::Dynamic {
     let list = import_list(m, os);
     let mut libs: Vec<String> = Vec::new();
     for (f, _) in &list {
@@ -245,6 +291,7 @@ pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
     };
     elf::Dynamic {
         tls,
+        runpath: search.join(":"),
         libs,
         syms: list.into_iter().map(|(_, s)| s).collect(),
     }
@@ -304,7 +351,7 @@ impl Uses {
                 match &i.op {
                     Op::Print(..) => u.print = true,
                     Op::Alloc(_) => u.alloc = true,
-                    Op::Free(_) => u.free = true,
+                    Op::Free(..) => u.free = true,
                     Op::Realloc(..) => u.realloc = true,
                     Op::MemCopy(..) => u.memcpy = true,
                     Op::CtxInit(..) | Op::CtxSwitch(..) => u.ctx = true,
@@ -348,7 +395,7 @@ pub mod gen_a64;
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64"),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub mod jit;

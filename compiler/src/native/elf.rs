@@ -119,6 +119,9 @@ pub struct Dynamic {
     pub syms: Vec<String>,
     /// The bytes of zeroed thread-local storage the program has (0: none).
     pub tls: usize,
+    /// The directories searched for the libraries before the system's, joined with `:` (`DT_RUNPATH`; empty:
+    /// none).
+    pub runpath: String,
 }
 
 /// The program headers of a dynamic program: interpreter, three loads, dynamic, stack (and, with thread-local
@@ -153,6 +156,7 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     };
     let lib_names: Vec<u32> = d.libs.iter().map(|l| add(l, &mut strtab)).collect();
     let sym_names: Vec<u32> = d.syms.iter().map(|l| add(l, &mut strtab)).collect();
+    let runpath = (!d.runpath.is_empty()).then(|| add(&d.runpath, &mut strtab));
     let n = d.syms.len();
     // The hash table has one bucket and no symbol the program defines: lookups from other objects
     // find nothing, as they should.
@@ -188,7 +192,7 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     align8(&mut ro);
     let rela_at = ro_at + ro.len() as u64;
     // The dynamic array: needed libraries, the tables, and the flags that ask for immediate binding.
-    let dyn_entries = d.libs.len() + 12;
+    let dyn_entries = d.libs.len() + 12 + usize::from(runpath.is_some());
     let got_off = dyn_entries * 16;
     let glob_dat: u64 = match arch {
         Arch::X86_64 => 6,
@@ -208,6 +212,9 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     };
     for &nm in &lib_names {
         tag(1, u64::from(nm));
+    }
+    if let Some(at) = runpath {
+        tag(29, u64::from(at));
     }
     tag(4, hash_at);
     tag(5, strtab_at);
