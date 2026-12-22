@@ -434,6 +434,14 @@ fn tasks_on_several_workers_give_the_same_output() {
     }
 }
 
+/// Where the target has threads, `workers(4)` really gets four of them.
+#[test]
+fn workers_start_real_threads() {
+    let src = "fn main() {\n    print(workers(4))\n}\n";
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!((out.as_str(), code), ("4\n", 0), "{err}");
+}
+
 /// Threads allocate and free at the same time on the heap written in the language: one lock around its routines (the
 /// compiler turns it on in front of every thread start), so nothing is lost or handed out twice.
 #[test]
