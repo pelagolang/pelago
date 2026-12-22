@@ -3,7 +3,9 @@ import std.fs
 import std.path
 
 fn make(inout gone: [string]) -> void ! io_error {
+    print("in make")
     var d = fs.tempDir("pelago-trees")?
+    print("tempdir")
     const root = copy d.path
     fs.createDirs(path.join(root, "b/inner"))?
     fs.writeText(path.join(root, "b/inner/deep.txt"), "d")?
@@ -35,6 +37,7 @@ fn make(inout gone: [string]) -> void ! io_error {
 }
 
 fn main() -> void ! io_error {
+    print("start")
     var gone: [string] = []
     make(gone!)?
     print(fs.exists(gone[0]), fs.exists(gone[1]), fs.exists(gone[2]))

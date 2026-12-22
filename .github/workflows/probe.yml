@@ -7,13 +7,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release
       - shell: pwsh
         run: |
-          foreach ($n in "b","a") {
-            ./target/release/pelago build -o "$n.exe" ".probe/$n.pel"
-            & "./$n.exe"; "exit $LASTEXITCODE"
-            ./target/release/pelago build --no-opt --leak-check -o "$n-n.exe" ".probe/$n.pel"
-            & "./$n-n.exe"; "exit $LASTEXITCODE"
-          }
+          cargo test --release --lib library_test_suites -- --nocapture 2>&1 | Select-String -Pattern "PROBE|panicked|left|right|result" | % { $_.Line }
+          Get-ChildItem probe-*.exe
+          foreach ($e in Get-ChildItem probe-*.exe) { & $e.FullName; "exit $LASTEXITCODE"; cmd /c "`"$($e.FullName)`" < NUL > out.txt 2> err.txt"; "exit $LASTEXITCODE"; Get-Content out.txt; Get-Content err.txt }
           exit 0

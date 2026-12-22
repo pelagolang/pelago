@@ -597,6 +597,8 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             };
             gen::REG_LIMIT.with(|l| l.set(usize::MAX));
             let r = exec::run_image(os, &image).unwrap();
+            eprintln!("PROBE {what} {os:?} code={} out={:?} err={:?} len={}", r.code, r.out, r.err, image.len());
+            std::fs::write(format!("../probe-{what}.exe"), &image).unwrap();
             let how = format!("{what}, {os:?}, {limit} registers");
             assert_eq!(
                 r.out, want,
@@ -3504,6 +3506,7 @@ fn library_test_suites() {
         let mut files: Vec<_> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "pel"))
+            .filter(|p| p.to_string_lossy().contains("fs_trees"))
             .collect();
         files.sort();
         for f in files {
