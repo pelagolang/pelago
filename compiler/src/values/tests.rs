@@ -369,7 +369,7 @@ fn linear_type_parameters() {
     );
     clean(&format!("{TXN}fn keep<T: linear>(sink x: T) -> T = x\nfn t() {{ const a = keep(sink begin())\n a.commit!!() }}"));
     clean(&format!(
-        "{TXN}fn keep<T>(x: T) -> T = x\nfn t() {{ const a = keep(1)\n print(a) }}"
+        "{TXN}fn keep<T>(x: T) -> T = copy x\nfn t() {{ const a = keep(1)\n print(a) }}"
     ));
     // Inside, a `T: linear` value must be consumed.
     flagged("fn drop_it<T: linear>(sink x: T) { }", "must be consumed");
@@ -575,4 +575,31 @@ fn an_element_of_a_loop_stays_where_it_is() {
     );
     clean("fn t(xs: [string]) { var z = \"\"\n for s of xs { z = copy s }\n print(z) }");
     clean("fn t(xs: [int]) { var z = 0\n for x of xs { z = x }\n print(z) }");
+}
+
+#[test]
+fn a_type_parameter_is_copied_only_when_the_code_says_so() {
+    flagged("fn first<T>(xs: [T]) -> T = xs[0]", "cannot be taken out");
+    flagged("fn pick<T>(a: T) -> T = a", "read-only here");
+    clean("fn first<T>(xs: [T]) -> T = copy xs[0]");
+    clean("fn keep<T>(sink a: T) -> T = a");
+    clean("fn same<T: eq>(a: T, b: T) -> bool = a == b");
+}
+
+#[test]
+fn par_for_bodies_change_nothing_from_outside() {
+    flagged(
+        "fn t() { var xs: [int] = []\n par_for(3, [inout xs] i ~> { xs.push!(i) }) }",
+        "several threads",
+    );
+    flagged(
+        "fn t() { var a = 0\n const f = [inout a] (i: int) ~> { a += i }\n par_for(3, f) }",
+        "write the closure in the call",
+    );
+    flagged(
+        "fn t() { var a = 0\n const f = [inout a] (i: int) ~> { a += i }\n par_for(3, i ~> f(i)) }",
+        "`f` is a closure",
+    );
+    clean("fn t() { const s = atomic(0)\n par_for(3, i ~> { s.add(i) }) }");
+    clean("fn t() { const xs = [1, 2]\n const s = atomic(0)\n par_for(2, i ~> { s.add(xs[i]) }) }");
 }

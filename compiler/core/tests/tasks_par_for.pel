@@ -1,0 +1,17 @@
+//~ `par_for` runs every index once, with several workers or one.
+fn main() {
+    const w = workers(4)
+    const seen = atomic(0)
+    for n of [0, 1, 3, 100, 100000] {
+        const sum = atomic(0)
+        par_for(n, i ~> { sum.add(i) })
+        print(sum.load())
+    }
+    const squares = [1, 4, 9, 16]
+    par_for(squares.len(), i ~> { seen.add(squares[i]) })
+    print(seen.load())
+    /// One inside another.
+    const total = atomic(0)
+    par_for(20, a ~> { par_for(20, b ~> { total.add(a * b) }) })
+    print(total.load())
+}

@@ -1,0 +1,115 @@
+/// A double-ended queue: add and take at both ends in constant time (amortised), read any position.
+///
+/// ```
+/// import std.collections.deque
+///
+/// fn main() {
+///     var q = deque.deque<int>()
+///     q.pushBack!(2)
+///     q.pushFront!(1)
+///     print(q, q.popFront!(), q.len())      /// [1, 2] some(1) 1
+/// }
+/// ```
+///
+/// It is two lists back to back. `head` holds the front part in reverse, so both ends of the queue are the
+/// ends of a list. When one side runs out, half of the other moves over.
+
+//~ A queue with two ends.
+pub struct deque<T> {
+    head: [T]
+    tail: [T]
+
+    init() {
+        self.head = []
+        self.tail = []
+    }
+}
+
+impl<T> deque<T> {
+    //~ The number of values.
+    fn len(self) -> int = self.head.len() + self.tail.len()
+    //~ Does it hold nothing?
+    fn isEmpty(self) -> bool = self.head.isEmpty() && self.tail.isEmpty()
+
+    //~ Adds `value` before the first one.
+    fn pushFront(inout self, sink value: T) { self.head.push!(value) }
+    //~ Adds `value` after the last one.
+    fn pushBack(inout self, sink value: T) { self.tail.push!(value) }
+
+    //~ Takes the first value, or `none` when the queue is empty.
+    fn popFront(inout self) -> T? {
+        if self.head.isEmpty() { self.fillHead!() }
+        return self.head.pop!()
+    }
+
+    //~ Takes the last value, or `none` when the queue is empty.
+    fn popBack(inout self) -> T? {
+        if self.tail.isEmpty() { self.fillTail!() }
+        return self.tail.pop!()
+    }
+
+    //~ Removes every value.
+    fn clear(inout self) {
+        self.head.clear!()
+        self.tail.clear!()
+    }
+
+    /// Moves the front half of `tail` (rounded up) into the empty `head`.
+    fn fillHead(inout self) {
+        var rest = self.tail.len() / 2
+        self.tail.reverse!()
+        while self.tail.len() > rest { self.head.push!(self.tail.remove!(self.tail.len() - 1)) }
+        /// `head` now runs front to back and `tail` back to front: turn both round.
+        self.head.reverse!()
+        self.tail.reverse!()
+    }
+
+    /// Moves the back half of `head` (rounded up) into the empty `tail`.
+    fn fillTail(inout self) {
+        var rest = self.head.len() / 2
+        self.head.reverse!()
+        while self.head.len() > rest { self.tail.push!(self.head.remove!(self.head.len() - 1)) }
+        self.tail.reverse!()
+        self.head.reverse!()
+    }
+}
+
+impl<T: clone> deque<T> {
+    //~ The value at position `i` counted from the front, or `none` when there is none.
+    fn get(self, i: int) -> T? {
+        const h = self.head.len()
+        if i < 0 || i >= h + self.tail.len() { return none }
+        if i < h { return copy self.head[h - 1 - i] }
+        return copy self.tail[i - h] }
+
+    //~ The first value, left in place.
+    fn front(self) -> T? = self.get(0)
+    //~ The last value, left in place.
+    fn back(self) -> T? = self.get(self.len() - 1)
+
+    //~ The values from front to back, in a new list.
+    fn toList(self) -> [T] {
+        var out: [T] = []
+        out.reserve!(self.len())
+        var i = self.head.len() - 1
+        while i >= 0 {
+            out.push!(copy self.head[i])
+            i -= 1
+        }
+        out.extend!(self.tail)
+        out
+    }
+}
+
+impl<T: clone> clone for deque<T> {
+    fn clone(self) -> deque<T> {
+        var out = deque<T>()
+        out.head = copy self.head
+        out.tail = copy self.tail
+        out
+    }
+}
+
+impl<T: show + clone> show for deque<T> {
+    fn show(self) -> string = "#(self.toList())"
+}

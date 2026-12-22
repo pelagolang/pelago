@@ -46,9 +46,24 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
 /// Unlike `core`, the package is added only when a program imports `std.<module>`.
 pub const STD_MODULES: &[(&str, &str)] = &[
     ("big", include_str!("../std/big.pel")),
+    (
+        "collections.btree",
+        include_str!("../std/collections/btree.pel"),
+    ),
+    (
+        "collections.deque",
+        include_str!("../std/collections/deque.pel"),
+    ),
+    (
+        "collections.heap",
+        include_str!("../std/collections/heap.pel"),
+    ),
     ("io", include_str!("../std/io.pel")),
     ("fs", include_str!("../std/fs.pel")),
     ("os", include_str!("../std/os.pel")),
+    ("os.linux", include_str!("../std/os/linux.pel")),
+    ("os.macos", include_str!("../std/os/macos.pel")),
+    ("os.windows", include_str!("../std/os/windows.pel")),
     ("env", include_str!("../std/env.pel")),
     ("time", include_str!("../std/time.pel")),
     ("calendar", include_str!("../std/calendar.pel")),
@@ -109,6 +124,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         &["chacha", "aead"],
     ),
     (
+        "collections",
+        "Collections",
+        "queues with two ends, priority queues, sorted maps and sets",
+        &["collections.deque", "collections.heap", "collections.btree"],
+    ),
+    (
         "io",
         "Input, output and files",
         "standard streams, files, paths",
@@ -130,7 +151,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "system",
         "System",
         "the process and its environment",
-        &["os", "env", "ffi"],
+        &["os", "os.linux", "os.macos", "os.windows", "env", "ffi"],
     ),
     (
         "data",
@@ -434,6 +455,20 @@ impl Program {
         root: &Path,
         map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
     ) -> Result<PackageId, String> {
+        self.read_package(root, map, true)
+    }
+
+    /// Like `add_package_from_path`, leaving `deps/map.yaml` unread.
+    pub(crate) fn add_package_alone(&mut self, root: &Path) -> Result<PackageId, String> {
+        self.read_package(root, |files| files, false)
+    }
+
+    fn read_package(
+        &mut self,
+        root: &Path,
+        map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
+        with_dependencies: bool,
+    ) -> Result<PackageId, String> {
         let mut files: Vec<(String, String)> = Vec::new();
         let name;
         if root.is_dir() {
@@ -463,7 +498,9 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
-        self.add_dependencies(root, pid)?;
+        if with_dependencies {
+            self.add_dependencies(root, pid)?;
+        }
         Ok(pid)
     }
 }

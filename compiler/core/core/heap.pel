@@ -158,6 +158,14 @@ fn heap_free_raw(p: int) {
     heap_st(e, p)
 }
 
+//~ `heap_free_raw` for a block whose lane the compiler knows: `at` is the lane's place in the heap's words.
+fn heap_free_lane_raw(p: int, at: int) {
+    if p == 0 { return }
+    const e = heap_words() +% at
+    heap_st(p, heap_ld(e))
+    heap_st(e, p)
+}
+
 fn heap_realloc_raw(p: int, n: int) -> int {
     if p == 0 { return heap_alloc_raw(n) }
     const size = heap_usable(p)

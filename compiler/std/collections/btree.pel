@@ -1,0 +1,435 @@
+/// Sorted maps and sets (B-trees): keys stay in `cmp` order, unlike `map` and `set`, which keep insertion
+/// order. Lookup, insert and remove take `O(log n)`.
+///
+/// ```
+/// import std.collections.btree
+///
+/// fn main() {
+///     var m = btree.btreeMap<string, int>()
+///     m.insert!("pear", 2)
+///     m.insert!("apple", 1)
+///     print(m.keys(), m.get("pear"), m.first())      /// ["apple", "pear"] some(2) some(("apple", 1))
+/// }
+/// ```
+///
+/// Nodes live in one list and name their children by position, so the tree is a plain value: `copy` copies all
+/// of it. A node holds up to `2 * half - 1` keys; insert splits full nodes on the way down and remove fills
+/// thin ones on the way down, so neither has to walk back up.
+
+/// Every node but the root holds at least `half - 1` keys.
+const half = 8
+
+struct node<K, V> {
+    keys: [K]
+    vals: [V]
+    /// Empty in a leaf, otherwise one more than `keys`.
+    kids: [int]
+}
+
+//~ A map whose keys stay sorted.
+pub struct btreeMap<K, V> {
+    nodes: [node<K, V>]
+    spare: [int]
+    root: int
+    count: int
+
+    init() {
+        self.nodes = [node<K, V> { keys: [], vals: [], kids: [] }]
+        self.spare = []
+        self.root = 0
+        self.count = 0
+    }
+}
+
+impl<K: order, V> btreeMap<K, V> {
+    //~ The number of entries.
+    fn len(self) -> int = self.count
+    //~ Does it hold nothing?
+    fn isEmpty(self) -> bool = self.count == 0
+
+    //~ Removes every entry.
+    fn clear(inout self) {
+        self.nodes = [node<K, V> { keys: [], vals: [], kids: [] }]
+        self.spare = []
+        self.root = 0
+        self.count = 0
+    }
+
+    /// The position of the first key of node `n` that is not below `key`.
+    fn lower(self, n: int, key: K) -> int {
+        var lo = 0
+        var hi = self.nodes[n].keys.len()
+        while lo < hi {
+            const mid = (lo + hi) / 2
+            if self.nodes[n].keys[mid].cmp(key) < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+
+    /// Is the key at position `i` of node `n` equal to `key`?
+    fn matches(self, n: int, i: int, key: K) -> bool =
+        i < self.nodes[n].keys.len() && self.nodes[n].keys[i].cmp(key) == 0
+
+    //~ Is there an entry for `key`?
+    fn contains(self, key: K) -> bool {
+        var n = self.root
+        while true {
+            const i = self.lower(n, key)
+            if self.matches(n, i, key) { return true }
+            if self.nodes[n].kids.isEmpty() { return false }
+            n = self.nodes[n].kids[i]
+        }
+        false
+    }
+
+    fn newNode(inout self) -> int {
+        if !self.spare.isEmpty() { return self.spare.remove!(self.spare.len() - 1) }
+        self.nodes.push!(node<K, V> { keys: [], vals: [], kids: [] })
+        self.nodes.len() - 1
+    }
+
+    /// Splits the full child `i` of `p` around its middle key, which moves up into `p`.
+    fn split(inout self, p: int, i: int) {
+        const left = self.nodes[p].kids[i]
+        const right = self.newNode!()
+        var keys: [K] = []
+        var vals: [V] = []
+        var kids: [int] = []
+        while self.nodes[left].keys.len() > half {
+            keys.push!(self.nodes[left].keys.remove!(half))
+            vals.push!(self.nodes[left].vals.remove!(half))
+        }
+        while self.nodes[left].kids.len() > half { kids.push!(self.nodes[left].kids.remove!(half)) }
+        self.nodes[right] = node<K, V> { keys: keys, vals: vals, kids: kids }
+        const key = self.nodes[left].keys.remove!(half - 1)
+        const val = self.nodes[left].vals.remove!(half - 1)
+        self.nodes[p].keys.insert!(i, key)
+        self.nodes[p].vals.insert!(i, val)
+        self.nodes[p].kids.insert!(i + 1, right)
+    }
+
+    //~ Sets the value for `key`. Says whether the key is new.
+    fn insert(inout self, sink key: K, sink value: V) -> bool {
+        if self.nodes[self.root].keys.len() == 2 * half - 1 {
+            const top = self.newNode!()
+            self.nodes[top] = node<K, V> { keys: [], vals: [], kids: [self.root] }
+            self.root = top
+            self.split!(top, 0)
+        }
+        var n = self.root
+        while true {
+            var i = self.lower(n, key)
+            if self.matches(n, i, key) {
+                self.nodes[n].vals[i] = value
+                return false
+            }
+            if self.nodes[n].kids.isEmpty() {
+                self.nodes[n].keys.insert!(i, key)
+                self.nodes[n].vals.insert!(i, value)
+                break
+            }
+            if self.nodes[self.nodes[n].kids[i]].keys.len() == 2 * half - 1 {
+                self.split!(n, i)
+                /// The key that came up may be the one, or lie below the one sought.
+                const c = self.nodes[n].keys[i].cmp(key)
+                if c == 0 {
+                    self.nodes[n].vals[i] = value
+                    return false
+                }
+                if c < 0 { i += 1 }
+            }
+            n = self.nodes[n].kids[i]
+        }
+        self.count += 1
+        true
+    }
+
+    /// Joins children `i` and `i + 1` of `p` with the key between them; the right one is freed.
+    fn merge(inout self, p: int, i: int) {
+        const left = self.nodes[p].kids[i]
+        const right = self.nodes[p].kids.remove!(i + 1)
+        const key = self.nodes[p].keys.remove!(i)
+        const val = self.nodes[p].vals.remove!(i)
+        self.nodes[left].keys.push!(key)
+        self.nodes[left].vals.push!(val)
+        while !self.nodes[right].keys.isEmpty() {
+            const k = self.nodes[right].keys.remove!(0)
+            const v = self.nodes[right].vals.remove!(0)
+            self.nodes[left].keys.push!(k)
+            self.nodes[left].vals.push!(v)
+        }
+        while !self.nodes[right].kids.isEmpty() {
+            const c = self.nodes[right].kids.remove!(0)
+            self.nodes[left].kids.push!(c)
+        }
+        self.spare.push!(right)
+    }
+
+    /// Makes sure child `i` of `p` has at least `half` keys, borrowing from a neighbour or joining one.
+    /// Returns the child to go down into.
+    fn thicken(inout self, p: int, i: int) -> int {
+        const c = self.nodes[p].kids[i]
+        if self.nodes[c].keys.len() >= half { return c }
+        if i > 0 && self.nodes[self.nodes[p].kids[i - 1]].keys.len() >= half {
+            const l = self.nodes[p].kids[i - 1]
+            const downKey = self.nodes[p].keys.remove!(i - 1)
+            const downVal = self.nodes[p].vals.remove!(i - 1)
+            const upKey = self.nodes[l].keys.remove!(self.nodes[l].keys.len() - 1)
+            const upVal = self.nodes[l].vals.remove!(self.nodes[l].vals.len() - 1)
+            self.nodes[c].keys.insert!(0, downKey)
+            self.nodes[c].vals.insert!(0, downVal)
+            self.nodes[p].keys.insert!(i - 1, upKey)
+            self.nodes[p].vals.insert!(i - 1, upVal)
+            if !self.nodes[l].kids.isEmpty() {
+                const moved = self.nodes[l].kids.remove!(self.nodes[l].kids.len() - 1)
+                self.nodes[c].kids.insert!(0, moved)
+            }
+            return c
+        }
+        if i < self.nodes[p].keys.len() &&
+            self.nodes[self.nodes[p].kids[i + 1]].keys.len() >= half {
+            const r = self.nodes[p].kids[i + 1]
+            const downKey = self.nodes[p].keys.remove!(i)
+            const downVal = self.nodes[p].vals.remove!(i)
+            const upKey = self.nodes[r].keys.remove!(0)
+            const upVal = self.nodes[r].vals.remove!(0)
+            self.nodes[c].keys.push!(downKey)
+            self.nodes[c].vals.push!(downVal)
+            self.nodes[p].keys.insert!(i, upKey)
+            self.nodes[p].vals.insert!(i, upVal)
+            if !self.nodes[r].kids.isEmpty() {
+                const moved = self.nodes[r].kids.remove!(0)
+                self.nodes[c].kids.push!(moved)
+            }
+            return c
+        }
+        if i < self.nodes[p].keys.len() {
+            self.merge!(p, i)
+            return c
+        }
+        self.merge!(p, i - 1)
+        return self.nodes[p].kids[i - 1]
+    }
+
+    /// A root left without keys hands over to its only child.
+    fn shrink(inout self) {
+        if self.nodes[self.root].keys.isEmpty() && !self.nodes[self.root].kids.isEmpty() {
+            const old = self.root
+            self.root = self.nodes[old].kids.remove!(0)
+            self.spare.push!(old)
+        }
+    }
+
+    //~ Removes the entry for `key` and gives its value, or `none` when there is none.
+    fn remove(inout self, key: K) -> V? {
+        var n = self.root
+        while true {
+            var i = self.lower(n, key)
+            if self.matches(n, i, key) {
+                if self.nodes[n].kids.isEmpty() {
+                    self.nodes[n].keys.remove!(i)
+                    const val = self.nodes[n].vals.remove!(i)
+                    self.count -= 1
+                    self.shrink!()
+                    return val }
+                /// In an inner node: replace it with the neighbouring key of a child that can spare one,
+                /// or join the two children around it and look again one level down.
+                const l = self.nodes[n].kids[i]
+                const r = self.nodes[n].kids[i + 1]
+                if self.nodes[l].keys.len() >= half {
+                    const (k, v) = self.takeEnd!(l, true)
+                    return self.replace!(n, i, k, v)
+                }
+                if self.nodes[r].keys.len() >= half {
+                    const (k, v) = self.takeEnd!(r, false)
+                    return self.replace!(n, i, k, v)
+                }
+                self.merge!(n, i)
+                self.shrink!()
+                n = l
+                continue
+            }
+            if self.nodes[n].kids.isEmpty() { break }
+            n = self.thicken!(n, i)
+            self.shrink!()
+        }
+        return none
+    }
+
+    /// Puts an entry over the one at position `i` of `n`, whose value it gives back.
+    fn replace(inout self, n: int, i: int, sink key: K, sink value: V) -> V {
+        self.nodes[n].keys[i] = key
+        const old = self.nodes[n].vals.remove!(i)
+        self.nodes[n].vals.insert!(i, value)
+        self.count -= 1
+        old
+    }
+
+    /// Takes the last (or first) entry out of the subtree at `start`, which has a key to spare.
+    fn takeEnd(inout self, start: int, last: bool) -> (K, V) {
+        var n = start
+        while !self.nodes[n].kids.isEmpty() {
+            n = self.thicken!(n, last ? self.nodes[n].kids.len() - 1 : 0)
+        }
+        const i = last ? self.nodes[n].keys.len() - 1 : 0
+        const k = self.nodes[n].keys.remove!(i)
+        const v = self.nodes[n].vals.remove!(i)
+        (k, v)
+    }
+}
+
+impl<K: order + clone, V: clone> btreeMap<K, V> {
+    //~ The value for `key`, or `none`.
+    fn get(self, key: K) -> V? {
+        var n = self.root
+        while true {
+            const i = self.lower(n, key)
+            if self.matches(n, i, key) { return copy self.nodes[n].vals[i] }
+            if self.nodes[n].kids.isEmpty() { break }
+            n = self.nodes[n].kids[i]
+        }
+        return none
+    }
+
+    /// The entry at one end of the tree.
+    fn end(self, last: bool) -> (K, V)? {
+        if self.count == 0 { return none }
+        var n = self.root
+        while !self.nodes[n].kids.isEmpty() {
+            n = self.nodes[n].kids[last ? self.nodes[n].kids.len() - 1 : 0]
+        }
+        const i = last ? self.nodes[n].keys.len() - 1 : 0
+        return (copy self.nodes[n].keys[i], copy self.nodes[n].vals[i]) }
+
+    //~ The entry with the smallest key.
+    fn first(self) -> (K, V)? = self.end(false)
+    //~ The entry with the largest key.
+    fn last(self) -> (K, V)? = self.end(true)
+
+    /// Adds the entries of the subtree at `n` with `lo <= key < hi` to `out`, in order.
+    fn walk(self, n: int, lo: K?, hi: K?, inout out: [(K, V)]) {
+        var i = 0
+        if lo is some(low) { i = self.lower(n, low) }
+        const len = self.nodes[n].keys.len()
+        const leaf = self.nodes[n].kids.isEmpty()
+        while i <= len {
+            if !leaf { self.walk(self.nodes[n].kids[i], lo, hi, inout out) }
+            if i == len { break }
+            if hi is some(high) {
+                if self.nodes[n].keys[i].cmp(high) >= 0 { break }
+            }
+            out.push!((copy self.nodes[n].keys[i], copy self.nodes[n].vals[i]))
+            i += 1
+        }
+    }
+
+    //~ Every entry, smallest key first.
+    fn entries(self) -> [(K, V)] {
+        var out: [(K, V)] = []
+        self.walk(self.root, none, none, inout out)
+        out
+    }
+
+    //~ The entries with `lo <= key < hi`, smallest first.
+    fn between(self, lo: K, hi: K) -> [(K, V)] {
+        var out: [(K, V)] = []
+        self.walk(self.root, copy lo, copy hi, inout out)
+        out
+    }
+
+    //~ Every key, smallest first.
+    fn keys(self) -> [K] {
+        var out: [K] = []
+        for (k, v) in self.entries() { out.push!(copy k) }
+        out
+    }
+
+    //~ Every value, in the order of the keys.
+    fn values(self) -> [V] {
+        var out: [V] = []
+        for (k, v) in self.entries() { out.push!(copy v) }
+        out
+    }
+}
+
+impl<K: order + clone, V: clone> clone for btreeMap<K, V> {
+    fn clone(self) -> btreeMap<K, V> {
+        var out = btreeMap<K, V>()
+        for (k, v) in self.entries() { out.insert!(copy k, copy v) }
+        out
+    }
+}
+
+impl<K: order + clone + show, V: clone + show> show for btreeMap<K, V> {
+    fn show(self) -> string {
+        var parts: [string] = []
+        for (k, v) in self.entries() { parts.push!("#k: #v") }
+        const body = parts.join(", ")
+        "{#body}"
+    }
+}
+
+//~ A set whose members stay sorted.
+pub struct btreeSet<T> {
+    tree: btreeMap<T, bool>
+
+    init() {
+        self.tree = btreeMap<T, bool>()
+    }
+}
+
+impl<T: order> btreeSet<T> {
+    //~ The number of members.
+    fn len(self) -> int = self.tree.len()
+    //~ Does it hold nothing?
+    fn isEmpty(self) -> bool = self.tree.isEmpty()
+    //~ Removes every member.
+    fn clear(inout self) { self.tree.clear!() }
+    //~ Adds a member. Says whether it is new.
+    fn insert(inout self, sink value: T) -> bool = self.tree.insert!(value, true)
+    //~ Removes a member. Says whether it was there.
+    fn remove(inout self, value: T) -> bool = self.tree.remove!(value) is some(_)
+    //~ Is `value` a member?
+    fn contains(self, value: T) -> bool = self.tree.contains(value)
+}
+
+impl<T: order + clone> btreeSet<T> {
+    //~ The smallest member.
+    fn first(self) -> T? {
+        if self.tree.first() is some((k, v)) { return copy k }
+        return none
+    }
+
+    //~ The largest member.
+    fn last(self) -> T? {
+        if self.tree.last() is some((k, v)) { return copy k }
+        return none
+    }
+
+    //~ Every member, smallest first.
+    fn toList(self) -> [T] = self.tree.keys()
+
+    //~ The members with `lo <= member < hi`, smallest first.
+    fn between(self, lo: T, hi: T) -> [T] {
+        var out: [T] = []
+        for (k, v) in self.tree.between(lo, hi) { out.push!(copy k) }
+        out
+    }
+}
+
+impl<T: order + clone> clone for btreeSet<T> {
+    fn clone(self) -> btreeSet<T> {
+        var out = btreeSet<T>()
+        out.tree = copy self.tree
+        out
+    }
+}
+
+impl<T: order + clone + show> show for btreeSet<T> {
+    fn show(self) -> string {
+        var parts: [string] = []
+        for k in self.tree.keys() { parts.push!("#k") }
+        const body = parts.join(", ")
+        "{#body}"
+    }
+}

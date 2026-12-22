@@ -604,6 +604,11 @@ impl<'p> Checker<'p> {
                 .map(|x| x.3);
             let Some(ty) = ty else { continue };
             let ty = self.tt.zonk(ty);
+            // A `T` moves into a `sink` parameter without the word: it may own nothing, and then nothing changes.
+            if matches!(self.kind_of(ty), TyKind::Param(g) if !self.linear.contains(&g)) {
+                self.implicit_moves.insert((file, span.start, span.end));
+                continue;
+            }
             if self.owns(ty, &owning) {
                 // A value that has one owner only because of its `deinit` moves without the word, as before.
                 if !self.owns(ty, &by_contents) {
