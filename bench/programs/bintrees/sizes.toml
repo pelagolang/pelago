@@ -1,6 +1,6 @@
 # Replacements applied to the source text of every twin; the committed source is the medium size.
 [small]
-replace = [["make(16)", "make(12)"]]
+replace = [["make(16)", "make(12)"], ["make(inout a, 16)", "make(inout a, 12)"], ["make(&mut a, 16)", "make(&mut a, 12)"]]
 
 [large]
-replace = [["make(16)", "make(19)"]]
+replace = [["make(16)", "make(19)"], ["make(inout a, 16)", "make(inout a, 19)"], ["make(&mut a, 16)", "make(&mut a, 19)"]]
