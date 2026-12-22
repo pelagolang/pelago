@@ -1,0 +1,169 @@
+//~ Raw Linux system calls, for what the rest of `std` does not offer. `syscall0` to `syscall6` make the call with
+//~ the given number and arguments and give the kernel's answer: 0 or more, or a negated error number. A pointer
+//~ is passed as its address (`rtAddrInt`). The numbers below are those of the architecture the program is built
+//~ for. Nothing is checked: a wrong number or argument does what the kernel does with it. On other systems this
+//~ module is empty.
+
+meta if target.os == linux {
+    pub unsafe fn syscall0(number: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), 0)
+        rtStoreInt(rtOffset(block, 16), 0)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall1(number: int, a: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), 0)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall2(number: int, a: int, b: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall3(number: int, a: int, b: int, c: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall4(number: int, a: int, b: int, c: int, d: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), e)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall6(number: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), e)
+        rtStoreInt(rtOffset(block, 48), f)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+}
+
+meta if target.arch == x86_64 {
+    pub const sysRead = 0
+    pub const sysWrite = 1
+    pub const sysClose = 3
+    pub const sysMmap = 9
+    pub const sysMprotect = 10
+    pub const sysMunmap = 11
+    pub const sysIoctl = 16
+    pub const sysSchedYield = 24
+    pub const sysNanosleep = 35
+    pub const sysGetpid = 39
+    pub const sysSocket = 41
+    pub const sysConnect = 42
+    pub const sysBind = 49
+    pub const sysListen = 50
+    pub const sysKill = 62
+    pub const sysUname = 63
+    pub const sysFcntl = 72
+    pub const sysFsync = 74
+    pub const sysFtruncate = 77
+    pub const sysGettid = 186
+    pub const sysOpenat = 257
+    pub const sysAccept4 = 288
+    pub const sysEventfd2 = 290
+    pub const sysEpollCreate1 = 291
+    pub const sysDup3 = 292
+    pub const sysPipe2 = 293
+    pub const sysEpollCtl = 233
+    pub const sysEpollPwait = 281
+    pub const sysGetrandom = 318
+    pub const sysMemfdCreate = 319
+} else {
+    pub const sysRead = 63
+    pub const sysWrite = 64
+    pub const sysClose = 57
+    pub const sysMmap = 222
+    pub const sysMprotect = 226
+    pub const sysMunmap = 215
+    pub const sysIoctl = 29
+    pub const sysSchedYield = 124
+    pub const sysNanosleep = 101
+    pub const sysGetpid = 172
+    pub const sysSocket = 198
+    pub const sysConnect = 203
+    pub const sysBind = 200
+    pub const sysListen = 201
+    pub const sysKill = 129
+    pub const sysUname = 160
+    pub const sysFcntl = 25
+    pub const sysFsync = 82
+    pub const sysFtruncate = 46
+    pub const sysGettid = 178
+    pub const sysOpenat = 56
+    pub const sysAccept4 = 242
+    pub const sysEventfd2 = 19
+    pub const sysEpollCreate1 = 20
+    pub const sysDup3 = 24
+    pub const sysPipe2 = 59
+    pub const sysEpollCtl = 21
+    pub const sysEpollPwait = 22
+    pub const sysGetrandom = 278
+    pub const sysMemfdCreate = 279
+}

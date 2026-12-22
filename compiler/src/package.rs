@@ -49,6 +49,9 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("io", include_str!("../std/io.pel")),
     ("fs", include_str!("../std/fs.pel")),
     ("os", include_str!("../std/os.pel")),
+    ("os.linux", include_str!("../std/os/linux.pel")),
+    ("os.macos", include_str!("../std/os/macos.pel")),
+    ("os.windows", include_str!("../std/os/windows.pel")),
     ("env", include_str!("../std/env.pel")),
     ("time", include_str!("../std/time.pel")),
     ("calendar", include_str!("../std/calendar.pel")),
@@ -130,7 +133,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "system",
         "System",
         "the process and its environment",
-        &["os", "env", "ffi"],
+        &["os", "os.linux", "os.macos", "os.windows", "env", "ffi"],
     ),
     (
         "data",
