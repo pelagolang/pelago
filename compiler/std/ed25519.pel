@@ -1,0 +1,277 @@
+/// Ed25519 signatures (RFC 8032).
+///
+/// ```
+/// import std.ed25519
+/// import std.csprng
+///
+/// fn main() -> void ! io_error {
+///     var g = csprng.csrng.fromSystem()?
+///     const seed = g.bytes!(32)                     /// the secret key
+///     const public = ed25519.publicKey(seed)
+///     const msg = "release 1.0".bytes().toList()
+///     const sig = ed25519.sign(seed, msg)           /// 64 bytes
+///     print(ed25519.verify(public, msg, sig))       /// true
+/// }
+/// ```
+///
+/// Signing takes the same path for every secret key. `verify` handles only public data and is strict: a
+/// signature whose second half is not below the group order is refused, so a signature cannot be altered into
+/// another valid one. The method follows TweetNaCl (public domain).
+
+import std.field25519
+import std.hash
+import std.sha2
+import std.secret
+
+/// A point of the curve in extended coordinates.
+struct point {
+    x: field25519.fe
+    y: field25519.fe
+    z: field25519.fe
+    t: field25519.fe
+}
+
+fn d() -> field25519.fe =
+    field25519.limbs([
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+        0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+    ])
+
+fn d2() -> field25519.fe =
+    field25519.limbs([
+        0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+        0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+    ])
+
+fn baseX() -> field25519.fe =
+    field25519.limbs([
+        0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+        0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+    ])
+
+fn baseY() -> field25519.fe =
+    field25519.limbs([
+        0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    ])
+
+/// A square root of -1.
+fn rootMinusOne() -> field25519.fe =
+    field25519.limbs([
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+        0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+    ])
+
+/// The order of the base point, least byte first.
+fn order() -> [int] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+]
+
+fn neutral() -> point =
+    point { x: field25519.zero(), y: field25519.small(1), z: field25519.small(1), t: field25519.zero() }
+
+fn addPoint(p: point, q: point) -> point {
+    const a = field25519.mul(field25519.sub(p.y, p.x), field25519.sub(q.y, q.x))
+    const b = field25519.mul(field25519.add(p.x, p.y), field25519.add(q.x, q.y))
+    const c = field25519.mul(field25519.mul(p.t, q.t), d2())
+    const zz = field25519.mul(p.z, q.z)
+    const dd = field25519.add(zz, zz)
+    const e = field25519.sub(b, a)
+    const f = field25519.sub(dd, c)
+    const g = field25519.add(dd, c)
+    const h = field25519.add(b, a)
+    point {
+        x: field25519.mul(e, f),
+        y: field25519.mul(h, g),
+        z: field25519.mul(g, f),
+        t: field25519.mul(e, h),
+    }
+}
+
+fn swapPoints(inout p: point, inout q: point, bit: int) {
+    field25519.swapIf(p.x!, q.x!, bit)
+    field25519.swapIf(p.y!, q.y!, bit)
+    field25519.swapIf(p.z!, q.z!, bit)
+    field25519.swapIf(p.t!, q.t!, bit)
+}
+
+/// `s` (32 bytes) times `q`, the same work for every `s`.
+fn times(q: point, s: [byte]) -> point {
+    var p = neutral()
+    var r = point { x: q.x, y: q.y, z: q.z, t: q.t }
+    var i = 255
+    while i >= 0 {
+        const bit = ((s[i >> 3] to int) >> (i & 7)) & 1
+        swapPoints(p!, r!, bit)
+        r = addPoint(r, p)
+        p = addPoint(p, p)
+        swapPoints(p!, r!, bit)
+        i -= 1
+    }
+    p
+}
+
+fn timesBase(s: [byte]) -> point {
+    const x = baseX()
+    const y = baseY()
+    const t = field25519.mul(x, y)
+    times(point { x: x, y: y, z: field25519.small(1), t: t }, s)
+}
+
+fn parity(a: field25519.fe) -> int = (field25519.pack(a)[0] to int) & 1
+
+fn compress(p: point) -> [byte] {
+    const zi = field25519.invert(p.z)
+    var out = field25519.pack(field25519.mul(p.y, zi))
+    out[31] = out[31] ^ (parity(field25519.mul(p.x, zi)) << 7).wrapToByte()
+    out
+}
+
+fn same(a: field25519.fe, b: field25519.fe) -> bool = hash.equalConstTime(
+    field25519.pack(a),
+    field25519.pack(b),
+)
+
+/// The negative of the point that `bytes` compresses, or `none` when they are no point. Public data only.
+fn decompressNegated(bytes: [byte]) -> point? {
+    const y = field25519.unpack(bytes)
+    /// `y` must be written fully reduced.
+    var plain: [byte] = copy bytes
+    plain[31] = plain[31] & 127
+    if field25519.pack(y) != plain { return none }
+    const one = field25519.small(1)
+    const yy = field25519.square(y)
+    const num = field25519.sub(yy, one)
+    const den = field25519.add(field25519.mul(yy, d()), one)
+    const den2 = field25519.square(den)
+    const den4 = field25519.square(den2)
+    const den6 = field25519.mul(den4, den2)
+    var x = field25519.pow2523(field25519.mul(field25519.mul(den6, num), den))
+    x = field25519.mul(field25519.mul(x, num), den)
+    x = field25519.mul(field25519.mul(x, den), den)
+    if !same(
+        field25519.mul(field25519.square(x), den),
+        num,
+    ) { x = field25519.mul(x, rootMinusOne()) }
+    if !same(field25519.mul(field25519.square(x), den), num) { return none }
+    const sign = (bytes[31] to int) >> 7
+    if sign == 1 && same(x, field25519.zero()) { return none }
+    if parity(x) == sign { x = field25519.sub(field25519.zero(), x) }
+    const t = field25519.mul(x, y)
+    point { x: x, y: y, z: field25519.small(1), t: t }
+}
+
+/// The 64 numbers in `x` (bytes, or sums of products of bytes) modulo the group order, as 32 bytes.
+fn reduce(sink x: [int]) -> [byte] {
+    const l = order()
+    var i = 63
+    while i >= 32 {
+        var carried = 0
+        var j = i - 32
+        while j < i - 12 {
+            x[j] += carried - 16 * x[i] * l[j - (i - 32)]
+            carried = (x[j] + 128) >> 8
+            x[j] -= carried * 256
+            j += 1
+        }
+        x[j] += carried
+        x[i] = 0
+        i -= 1
+    }
+    var carried = 0
+    for j of 0..32 {
+        x[j] += carried - (x[31] >> 4) * l[j]
+        carried = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    for j of 0..32 { x[j] -= carried * l[j] }
+    var out: [byte] = []
+    for i of 0..32 {
+        x[i + 1] += x[i] >> 8
+        out.push!((x[i] & 255).wrapToByte())
+    }
+    out
+}
+
+/// SHA-512 of the three parts, as a number modulo the group order when `short` is wanted.
+fn digest(a: [byte], b: [byte], c: [byte]) -> [byte] {
+    var h = sha2.sha512.new()
+    h.update!(a)
+    h.update!(b)
+    h.update!(c)
+    h.finish()
+}
+
+fn modOrder(bytes: [byte]) -> [byte] {
+    var x: [int] = []
+    for b of bytes { x.push!(b to int) }
+    reduce(sink x)
+}
+
+/// The secret number and the nonce prefix that a 32-byte seed stands for.
+fn expand(seed: [byte]) -> ([byte], [byte]) {
+    assert(seed.len() == 32)
+    var h = digest(seed, [], [])
+    var s: [byte] = []
+    var prefix: [byte] = []
+    for i of 0..32 { s.push!(h[i]) }
+    for i of 32..64 { prefix.push!(h[i]) }
+    secret.wipe(h!)
+    s[0] = s[0] & 248
+    s[31] = (s[31] & 127) | 64
+    (s, prefix)
+}
+
+//~ The 32-byte public key of a 32-byte secret `seed`.
+pub fn publicKey(seed: [byte]) -> [byte] {
+    const k = expand(seed)
+    compress(timesBase(k.0))
+}
+
+//~ The 64-byte signature of `message`.
+pub fn sign(seed: [byte], message: [byte]) -> [byte] {
+    const k = expand(seed)
+    const public = compress(timesBase(k.0))
+    var r = modOrder(digest(k.1, message, []))
+    const first = compress(timesBase(r))
+    const h = modOrder(digest(first, public, message))
+    var x: [int] = []
+    for i of 0..64 { x.push!(i < 32 ? (r[i] to int) : 0) }
+    for i of 0..32 {
+        for j of 0..32 { x[i + j] += (h[i] to int) * (k.0[j] to int) }
+    }
+    const second = reduce(sink x)
+    secret.wipe(r!)
+    var out: [byte] = copy first
+    out.extend!(second)
+    out
+}
+
+/// Is the 32-byte number `s` below the group order?
+fn belowOrder(s: [byte]) -> bool {
+    const l = order()
+    var i = 31
+    while i >= 0 {
+        const a = s[i] to int
+        if a != l[i] { return a < l[i] }
+        i -= 1
+    }
+    false
+}
+
+//~ Is `signature` a signature of `message` by the owner of `public`?
+pub fn verify(public: [byte], message: [byte], signature: [byte]) -> bool {
+    if public.len() != 32 || signature.len() != 64 { return false }
+    var first: [byte] = []
+    var second: [byte] = []
+    for i of 0..32 { first.push!(signature[i]) }
+    for i of 32..64 { second.push!(signature[i]) }
+    if !belowOrder(second) { return false }
+    if decompressNegated(public) is some(a) {
+        const h = modOrder(digest(first, public, message))
+        const check = addPoint(times(a, h), timesBase(second))
+        return compress(check) == first
+    }
+    false
+}

@@ -428,6 +428,7 @@ pub fn ir_or_run(
             std::process::exit(1);
         }
         let env = crate::ir::OsEnv {
+            record_path: false,
             argv: std::iter::once(path.to_string())
                 .chain(prog_args.iter().cloned())
                 .collect(),
