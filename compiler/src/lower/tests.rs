@@ -4443,3 +4443,19 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("zext"), "{text}");
     assert!(text.contains("trunc"), "{text}");
 }
+
+#[test]
+fn one_word_values_move_in_registers() {
+    // A one-field struct as a result and as a `let` parameter travels by value once optimised.
+    let src = "struct id { n: int }\nfn make(n: int) -> id {\n    if n == 0 { return id { n: 1 } }\n    const a = make(n - 1)\n    const b = make(n - 1)\n    id { n: read(a) + read(b) }\n}\nfn read(x: id) -> int {\n    if x.n > 100 { return read(id { n: x.n - 100 }) }\n    x.n\n}\nfn main() { print(read(make(9))) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let make = m.funcs.iter().find(|f| f.name == "make").unwrap();
+    assert_eq!(
+        (make.ret, make.params.as_slice()),
+        (IrTy::I64, &[IrTy::I64][..])
+    );
+}
