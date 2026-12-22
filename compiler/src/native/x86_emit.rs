@@ -950,6 +950,7 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         flags: None,
     };
     em.env.a.bind(label);
+    let start = em.env.a.mark();
     em.prologue();
     for (bi, b) in f.blocks.iter().enumerate() {
         // A loop starts on a 16-byte boundary (when that costs at most 15 bytes of no-ops: a loop whose head
@@ -965,4 +966,5 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         }
     }
     em.cold_stubs();
+    em.env.a.shorten(start);
 }
