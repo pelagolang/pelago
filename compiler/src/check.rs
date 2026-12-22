@@ -36,10 +36,11 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 10] = [
+const KNOWN_ATTRS: [&str; 11] = [
     "c",
     "link",
     "symbol",
+    "indirect",
     "derive",
     "json",
     "regex",
@@ -430,6 +431,20 @@ impl<'a> Checker<'a> {
                 self.error(a.span, "`@link(\"name\")` takes the library's name (a file name such as \"libm.so.6\" is used as written; for different files per system, declare the function inside `meta if target.os == ...`)");
             }
         }
+        if let Some(a) = i.attrs.iter().find(|a| self.name(&a.name) == "indirect") {
+            let first_is_ptr = f.params.first().is_some_and(|p| {
+                p.mode.is_none()
+                    && p.ty.as_ref().is_some_and(|t| {
+                        &self.src[t.span.start as usize..t.span.end as usize] == "ptr"
+                    })
+            });
+            if !a.args.is_empty() || !first_is_ptr {
+                self.error(a.span, "`@indirect` takes no argument, and the first parameter is the function's address, a `ptr`");
+            }
+            if link + symbol > 0 {
+                self.error(a.span, "an `@indirect` function has no library or symbol: its address is the first argument");
+            }
+        }
         if link > 1 || symbol > 1 {
             self.error(i.span, "give `@link` and `@symbol` once each");
         }
@@ -443,7 +458,7 @@ impl<'a> Checker<'a> {
         } else {
             for a in &i.attrs {
                 let n = self.name(&a.name);
-                if n == "link" || n == "symbol" {
+                if n == "link" || n == "symbol" || n == "indirect" {
                     self.error(a.name.span, format!("`@{n}` belongs on an `ext \"C\" fn`"));
                 }
             }

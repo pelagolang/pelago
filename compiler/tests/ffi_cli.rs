@@ -549,6 +549,13 @@ mod linux_x86_64 {
     }
 
     #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libpelt.so") {
+            run_loaded(&dir, "libpelt.so", &[], &[]);
+        }
+    }
+
+    #[test]
     fn calls_run_through_the_loader() {
         for flags in [&["run"][..], &["run", "--spawn"]] {
             let (out, err, code, _) = pelago(flags, NUMBERS);
@@ -715,6 +722,25 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn a_library_is_loaded_while_running() {
+        let Some(runner) = runner() else { return };
+        let cc: &[&str] = if cfg!(target_arch = "aarch64") {
+            &["cc", "gcc", "clang"]
+        } else if Command::new("aarch64-linux-gnu-gcc")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            &["aarch64-linux-gnu-gcc"]
+        } else {
+            return;
+        };
+        if let Some(dir) = c_library(cc, "libpelt.so") {
+            run_loaded(&dir, "libpelt.so", &["--arch=aarch64"], &runner);
+        }
+    }
+
+    #[test]
     fn inout_parameters_are_copied_in_and_out() {
         let Some((out, err, code)) = run_built(OUTPARAMS) else {
             return;
@@ -762,6 +788,13 @@ mod windows {
     fn a_library_of_the_programs_own_is_found() {
         if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
             find_own_library(&dir, "pelt.dll", &[], &[]);
+        }
+    }
+
+    #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
+            run_loaded(&dir, "pelt.dll", &[], &[]);
         }
     }
 
@@ -860,6 +893,13 @@ mod macos {
     }
 
     #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["cc", "clang"], "libpelt.dylib") {
+            run_loaded(&dir, "libpelt.dylib", &[], &[]);
+        }
+    }
+
+    #[test]
     fn structs_and_callbacks_cross() {
         if let Some(dir) = c_library(&["cc", "clang"], "libt.dylib") {
             let link = dir.join("libt.dylib");
@@ -894,5 +934,82 @@ fn the_interpreter_says_why_it_cannot_call_foreign_code() {
     let (out, err, code, _) = pelago(&["run", "--interp"], NUMBERS);
     assert_eq!(out, "");
     assert!(err.contains("foreign function"), "{err}");
+    assert_ne!(code, 0);
+}
+
+/// `std.ffi.library`: a library opened while the program runs, its symbols called through `@indirect`
+/// declaration with enough operands to need the stack.
+const LOADED: &str = r#"
+import std.ffi.library
+
+@indirect
+ext "C" fn nine(at: ptr, a: float32, b: float32, c: float32, d: float32, e: float32, f: float32, g: float32, h: float32, i: float32, j: float32) -> float32
+
+fn main() {
+    switch library.open(OPEN) {
+        case ok(m): {
+            switch m.symbol("nine") {
+                case some(at): print(unsafe { nine(at, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0) })
+                case none: print("no symbol")
+            }
+            print(m.symbol("nothing_of_this_name") == none)
+        }
+        case err(why): print(why)
+    }
+    switch library.open("no-such-library") {
+        case ok(_): print("opened")
+        case err(_): print("refused")
+    }
+}
+"#;
+
+/// Builds `LOADED` against the library `file` in `dir` and runs it.
+fn run_loaded(dir: &std::path::Path, file: &str, flags: &[&str], runner: &[&str]) {
+    let path = dir.join(file).display().to_string().replace('\\', "/");
+    let source = dir.join("loaded.pel");
+    std::fs::write(&source, LOADED.replace("OPEN", &format!("\"{path}\""))).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        "loaded.exe"
+    } else {
+        "loaded"
+    });
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .arg("build")
+        .args(flags)
+        .arg("-o")
+        .arg(&exe)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut cmd = match runner.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => Command::new(&exe),
+    };
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "328\ntrue\nrefused\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn an_indirect_declaration_needs_an_address_first() {
+    let (_, err, code, _) = pelago(
+        &["check"],
+        "@indirect\next \"C\" fn f(x: int)\nfn main() {}\n",
+    );
+    assert!(err.contains("`@indirect`"), "{err}");
     assert_ne!(code, 0);
 }

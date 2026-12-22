@@ -1267,6 +1267,7 @@ impl<'m> Sel<'m> {
         let mut regs = Vec::new();
         let mut copies = Vec::new();
         let mut ret_addr = None;
+        let mut indirect = false;
         // The end of the stack arguments, then scratch words past it.
         let mut stack = locs.iter().fold(0, |end, l| match l {
             AbiLoc::Stack { off, bytes } => end.max(off + u32::from(*bytes)),
@@ -1327,11 +1328,20 @@ impl<'m> Sel<'m> {
                     }
                 }
                 AbiLoc::Dest => ret_addr = Some(*a),
+                AbiLoc::Target => {
+                    indirect = true;
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(CALL_TARGET), s));
+                }
             }
         }
         self.out_size = self.out_size.max(stack);
         self.copies(copies);
-        let mut ops = vec![Operand::Imm(i64::from(id))];
+        let mut ops = vec![if indirect {
+            Operand::use_(Reg::Phys(CALL_TARGET))
+        } else {
+            Operand::Imm(i64::from(id))
+        }];
         ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
         // The registers a struct result arrives in are results of the call.
         let ret_phys: Vec<super::mir::PReg> = ret_regs
@@ -1343,7 +1353,8 @@ impl<'m> Sel<'m> {
             })
             .collect();
         ops.extend(ret_phys.iter().map(|p| Operand::def(Reg::Phys(*p))));
-        self.emit(MInst::new(op::CALLGOT, ops).call(call_clobbers()));
+        let call = if indirect { op::CALLR } else { op::CALLGOT };
+        self.emit(MInst::new(call, ops).call(call_clobbers()));
         if let Some(addr) = ret_addr {
             // All registers are read into values first, then stored.
             let got: Vec<Reg> = ret_regs

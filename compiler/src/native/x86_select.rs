@@ -1286,6 +1286,7 @@ impl<'m> Sel<'m> {
         let mut stack = 0u32;
         let mut floats = 0i64;
         let mut ret_addr = None;
+        let mut indirect = false;
         for (a, loc) in args.iter().zip(locs) {
             let t = self.f.ty(*a);
             match loc {
@@ -1344,6 +1345,12 @@ impl<'m> Sel<'m> {
                     stack = stack.max(off + u32::from(bytes));
                 }
                 AbiLoc::Dest => ret_addr = Some(*a),
+                // `r10` carries no argument in either convention (`al` holds the vector count).
+                AbiLoc::Target => {
+                    indirect = true;
+                    let s = self.src(*a);
+                    copies.push((Reg::Phys(x::R10), s));
+                }
                 AbiLoc::X8 => unreachable!("`x8` is an AArch64 register"),
             }
         }
@@ -1358,7 +1365,11 @@ impl<'m> Sel<'m> {
             regs.push(RAX);
         }
         self.copies(copies);
-        let mut ops = vec![Operand::Imm(i64::from(id))];
+        let mut ops = vec![if indirect {
+            Operand::use_(Reg::Phys(x::R10))
+        } else {
+            Operand::Imm(i64::from(id))
+        }];
         ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
         // The registers a struct result arrives in are results of the call.
         let ret_phys: Vec<super::mir::PReg> = ret_regs
@@ -1370,7 +1381,8 @@ impl<'m> Sel<'m> {
             })
             .collect();
         ops.extend(ret_phys.iter().map(|p| Operand::def(Reg::Phys(*p))));
-        self.emit(MInst::new(op::CALLGOT, ops).call(call_clobbers()));
+        let call = if indirect { op::CALLR } else { op::CALLGOT };
+        self.emit(MInst::new(call, ops).call(call_clobbers()));
         if let Some(addr) = ret_addr {
             // All registers are read into values first, then stored.
             let got: Vec<Reg> = ret_regs

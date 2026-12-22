@@ -72,6 +72,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
+    ("ffi.library", include_str!("../std/ffi/library.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
@@ -126,7 +127,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "system",
         "System",
         "the process and its environment",
-        &["os", "env", "ffi"],
+        &["os", "env", "ffi", "ffi.library"],
     ),
     (
         "data",

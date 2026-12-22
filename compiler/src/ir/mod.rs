@@ -750,6 +750,8 @@ pub enum AbiLoc {
     Stack { off: u32, bytes: u8 },
     /// Not passed: the address where the result registers are stored.
     Dest,
+    /// Not passed: the address of the function to call (`@indirect`). Such an entry imports nothing.
+    Target,
 }
 
 #[derive(Clone, Default, Debug)]

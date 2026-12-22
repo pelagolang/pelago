@@ -196,6 +196,17 @@ impl<'a> Lowerer<'a> {
         self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
     }
 
+    /// Whether the declaration carries the attribute `name` (`@indirect` takes no argument).
+    fn has_attr(&self, def: DefId, name: &str) -> bool {
+        self.fns.get(&def).is_some_and(|entry| {
+            let src = &self.program.module(entry.file).src;
+            entry
+                .attrs
+                .iter()
+                .any(|a| &src[a.name.span.start as usize..a.name.span.end as usize] == name)
+        })
+    }
+
     pub(crate) fn foreign_call(
         &mut self,
         e: &'a Expr,
@@ -240,11 +251,21 @@ impl<'a> Lowerer<'a> {
         // the call. Exclusive access means nothing else can see the place meanwhile, so C may keep no
         // pointer into it that outlives the call; the copy also fixes the width C writes.
         let mut copy_back: Vec<(Value, Value, Ty)> = Vec::new();
+        // `@indirect`: the first argument is the address to call; C does not see it.
+        let indirect = self.has_attr(def, "indirect");
+        let mut target = None;
         let address = abi::ArgKind::Scalar {
             ty: IrTy::Ptr,
             bytes: 8,
         };
         for (i, a) in args.iter().enumerate() {
+            if indirect && i == 0 {
+                let Some(v) = self.scalar(&a.value) else {
+                    return Res::Never;
+                };
+                target = Some(v);
+                continue;
+            }
             if i < fixed && info.params[i].mode == Some(Mode::Inout) {
                 let t = self.conc(info.params[i].ty);
                 let Some(place) = self.place(&a.value) else {
@@ -322,13 +343,18 @@ impl<'a> Lowerer<'a> {
             vals.push(v);
         }
 
-        let target = self.program.target.clone();
-        let cc = abi::Cc::of(&target.os, &target.arch);
-        let (placed, ret_place) = abi::plan(cc, &kinds, fixed, variadic, ret_struct.as_ref());
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let named = fixed - usize::from(indirect);
+        let (placed, ret_place) = abi::plan(cc, &kinds, named, variadic, ret_struct.as_ref());
 
         // Where a struct result goes, and the operand that says so.
         let mut operands = Vec::new();
         let mut locs = Vec::new();
+        if let Some(t) = target {
+            operands.push(t);
+            locs.push(AbiLoc::Target);
+        }
         let mut ret_regs = Vec::new();
         let mut result_slot = None;
         // The words the result registers are stored in before the value is copied out.

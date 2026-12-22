@@ -181,6 +181,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = m
         .foreign
         .iter()
+        .filter(|g| !is_indirect(g))
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
@@ -268,10 +269,30 @@ fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
 /// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
 pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
     let list = import_list(m, os);
-    match os {
+    let slots: Vec<u32> = match os {
         Os::Windows => pe::foreign_slots(&list),
         _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
-    }
+    };
+    // One entry per foreign function (an `@indirect` one has no import), then the extra imports.
+    let mut rest = slots.into_iter();
+    let mut out: Vec<u32> = m
+        .foreign
+        .iter()
+        .map(|g| {
+            if is_indirect(g) {
+                0
+            } else {
+                rest.next().unwrap_or(0)
+            }
+        })
+        .collect();
+    out.extend(rest);
+    out
+}
+
+/// A foreign entry whose address the program gives at the call (`@indirect`).
+fn is_indirect(g: &crate::ir::ForeignFn) -> bool {
+    g.locs.contains(&crate::ir::AbiLoc::Target)
 }
 
 /// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
