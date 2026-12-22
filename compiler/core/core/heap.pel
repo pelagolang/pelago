@@ -63,9 +63,9 @@ fn heap_large_slow(n: int) -> int {
 
 //~ Whether `p` lies in the lanes (else it has a mapping of its own).
 fn heap_in_lanes(p: int) -> bool {
-    const w = heap_words()
-    const r = heap_ld(w +% 480)
-    r != 0 && p >= r && p -% r < HEAP_LANES << (heap_ld(w +% 488) & 63)
+    /// Before there is a range the shift is 0 and the range starts at 0, so no block's number is that small.
+    const k = heap_lane(p)
+    k >= 0 && k < HEAP_LANES
 }
 
 //~ The bytes the block at `p` can hold.
