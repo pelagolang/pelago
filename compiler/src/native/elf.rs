@@ -387,6 +387,28 @@ fn section_headers(w: &mut W, b: &DynBlobs, p: &DynPlaces, shoff_at: usize, shnu
     w.0[shnum_at + 2..shnum_at + 4].copy_from_slice(&9u16.to_le_bytes());
 }
 
+/// The same for AArch64 code.
+pub fn write_a64_shared(
+    asm: &super::a64::Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    dynamic: &Dynamic,
+    shared: &Shared,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        (Arch::Aarch64, 0),
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        None,
+        Some(dynamic),
+        Some(shared),
+    )
+}
+
 /// A shared library (see [`Shared`]).
 pub fn write_shared(
     asm: &Asm,

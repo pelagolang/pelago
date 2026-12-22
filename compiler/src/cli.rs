@@ -563,10 +563,6 @@ fn native_build(
             .contains(&"--lib")
             .then(|| library_name(out_name.as_deref(), path)),
     };
-    if opts.lib.is_some() && arch != crate::native::Arch::X86_64 {
-        eprintln!("native build failed: `--lib` builds Linux x86-64 libraries only so far");
-        std::process::exit(1);
-    }
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
         crate::native::Arch::Aarch64 => crate::native::gen_a64::compile,

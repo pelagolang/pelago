@@ -537,12 +537,89 @@ fn a_library_path_that_is_not_there_is_refused() {
     assert_eq!(code, 2);
 }
 
+/// `build --lib`: a C program includes the header, links the library and calls it, also from several
+/// threads at once. `runner` is the emulator of a cross build.
+#[cfg(target_os = "linux")]
+fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
+    let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("calc.pel"),
+        "@export\nfn pel_add(a: int, b: int) -> int = a + b\n\n@export(\"pel_half\")\nfn half(x: float64) -> float64 = x / 2.0\n\n@export\nfn pel_squares(n: int) {\n    var xs: [int] = []\n    for i of 0..n { xs.push!(i * i) }\n    print(xs)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.c"),
+        r#"#include <stdio.h>
+#include <pthread.h>
+#include "calc.h"
+static void *work(void *p) {
+long sum = 0;
+for (long i = 0; i < 100000; i++) sum += pel_add(i, 1);
+*(long *)p = sum;
+return 0;
+}
+int main(void) {
+printf("%ld %g\n", (long)pel_add(2, 3), pel_half(3.0));
+fflush(stdout);
+pel_squares(4);
+pthread_t t[4];
+long sum[4];
+for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &sum[i]);
+for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+for (int i = 0; i < 4; i++) printf("%ld\n", sum[i]);
+return 0;
+}
+"#,
+    )
+    .unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--lib"])
+        .args(flags)
+        .args(["-o", "libcalc.so", "calc.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let linked = Command::new(cc)
+        .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        linked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let mut run = match runner.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest)
+                .arg("-E")
+                .arg(format!("LD_LIBRARY_PATH={}", dir.display()))
+                .arg(dir.join("main"));
+            c
+        }
+        None => Command::new(dir.join("main")),
+    };
+    let out = run.env("LD_LIBRARY_PATH", &dir).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "5 1.5\n[0, 1, 4, 9]\n5000050000\n5000050000\n5000050000\n5000050000\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
 
-    /// `build --lib`: a C program includes the header, links the library and calls it, also from several
-    /// threads at once.
     #[test]
     fn a_c_program_calls_a_pelago_library() {
         let Some(cc) = ["cc", "gcc", "clang"]
@@ -552,69 +629,7 @@ mod linux_x86_64 {
             assert!(std::env::var_os("CI").is_none(), "no C compiler");
             return;
         };
-        let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("calc.pel"),
-            "@export\nfn pel_add(a: int, b: int) -> int = a + b\n\n@export(\"pel_half\")\nfn half(x: float64) -> float64 = x / 2.0\n\n@export\nfn pel_squares(n: int) {\n    var xs: [int] = []\n    for i of 0..n { xs.push!(i * i) }\n    print(xs)\n}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.c"),
-            r#"#include <stdio.h>
-#include <pthread.h>
-#include "calc.h"
-static void *work(void *p) {
-    long sum = 0;
-    for (long i = 0; i < 100000; i++) sum += pel_add(i, 1);
-    *(long *)p = sum;
-    return 0;
-}
-int main(void) {
-    printf("%ld %g\n", (long)pel_add(2, 3), pel_half(3.0));
-    fflush(stdout);
-    pel_squares(4);
-    pthread_t t[4];
-    long sum[4];
-    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &sum[i]);
-    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
-    for (int i = 0; i < 4; i++) printf("%ld\n", sum[i]);
-    return 0;
-}
-"#,
-        )
-        .unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
-            .args(["build", "--lib", "-o", "libcalc.so", "calc.pel"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let linked = Command::new(cc)
-            .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(
-            linked.status.success(),
-            "{}",
-            String::from_utf8_lossy(&linked.stderr)
-        );
-        let out = Command::new(dir.join("main"))
-            .env("LD_LIBRARY_PATH", &dir)
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "5 1.5\n[0, 1, 4, 9]\n5000050000\n5000050000\n5000050000\n5000050000\n",
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(out.status.code(), Some(0));
+        run_exporting(cc, &[], &[]);
     }
 
     #[test]
@@ -795,6 +810,20 @@ mod linux_aarch64 {
         if let Some(dir) = c_library(cc, "libpelt.so") {
             find_own_library(&dir, "libpelt.so", &["--arch=aarch64"], &runner);
         }
+    }
+
+    #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        let Some(runner) = runner() else { return };
+        let cc = if cfg!(target_arch = "aarch64") {
+            "cc"
+        } else {
+            "aarch64-linux-gnu-gcc"
+        };
+        if Command::new(cc).arg("--version").output().is_err() {
+            return;
+        }
+        run_exporting(cc, &["--arch=aarch64"], &runner);
     }
 
     #[test]

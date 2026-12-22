@@ -14,15 +14,21 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m, opts.target)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.os = opts.target;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt_a64::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -30,7 +36,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &super::gen::used_files(m),
     );
     g.rt = Some(rt);
@@ -55,6 +61,22 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             offset: start as u64,
             size: (g.a.here() - start) as u64,
         });
+    }
+    if let Some(name) = &opts.lib {
+        let mut exported = Vec::new();
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            g.a.align(16);
+            exported.push((e.symbol.clone(), g.a.here() as u64));
+            g.export_entry(g.funcs[body]);
+        }
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        return elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
     }
     match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_a64_dyn(
@@ -169,6 +191,39 @@ impl<'m> Gen<'m> {
         let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
         self.data_off = offs;
         zeroed
+    }
+
+    /// What a library's user calls for an `@export` function (at most four parameters): the library's lock
+    /// around the C-callable wrapper `body`.
+    pub(super) fn export_entry(&mut self, body: Label) {
+        let (enter, leave) = self
+            .rt
+            .as_ref()
+            .and_then(|r| r.library)
+            .expect("a library has its lock");
+        let a = &mut self.a;
+        a.stp_pre(FP, LR, SP, -16);
+        a.sub_ri(SP, SP, 64);
+        for (k, r) in [X0, X1, X2, X3].into_iter().enumerate() {
+            a.str(r, SP, 8 * k as i32, 8);
+            a.str_f(V(k as u8), SP, 32 + 8 * k as i32, 8);
+        }
+        a.bl(enter);
+        for (k, r) in [X0, X1, X2, X3].into_iter().enumerate() {
+            a.ldr(r, SP, 8 * k as i32, 8);
+            a.ldr_f(V(k as u8), SP, 32 + 8 * k as i32, 8);
+        }
+        a.add_ri(SP, SP, 64);
+        a.bl(body);
+        a.sub_ri(SP, SP, 16);
+        a.str(X0, SP, 0, 8);
+        a.str_f(V(0), SP, 8, 8);
+        a.bl(leave);
+        a.ldr(X0, SP, 0, 8);
+        a.ldr_f(V(0), SP, 8, 8);
+        a.add_ri(SP, SP, 16);
+        a.ldp_post(FP, LR, SP, 16);
+        a.ret();
     }
 
     /// Selects and allocates `f`; also gives the registers a call of it destroys.

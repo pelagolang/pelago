@@ -103,10 +103,20 @@ pub const PROCESS_REFUSED: &str = "the operating system layer is not built for t
 pub const FOREIGN_REFUSED: &str =
     "calling foreign functions (`ext \"C\" fn`) is not built for this target yet";
 
+/// What a library asks of the loader: the imports of its foreign functions, if it has any.
+pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynamic {
+    let mut dynamic = dynamic_imports(m, Os::Linux, &search_dirs(m, Os::Linux, lib_path, true));
+    if !uses_foreign(m) {
+        dynamic.libs.clear();
+        dynamic.syms.clear();
+    }
+    dynamic
+}
+
 /// What a shared library cannot yet be.
 pub fn check_library(m: &crate::ir::Module, os: Os) -> Result<(), String> {
     if os != Os::Linux {
-        return Err("`--lib` builds Linux x86-64 libraries only so far".to_string());
+        return Err("`--lib` builds Linux libraries only so far".to_string());
     }
     if m.exports.is_empty() {
         return Err("a library needs at least one `@export` function".to_string());

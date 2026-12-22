@@ -171,15 +171,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
     if let Some(name) = &opts.lib {
-        let mut dynamic = super::dynamic_imports(
-            m,
-            Os::Linux,
-            &super::search_dirs(m, Os::Linux, &opts.lib_path, true),
-        );
-        if !super::uses_foreign(m) {
-            dynamic.libs.clear();
-            dynamic.syms.clear();
-        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
         let shared = elf::Shared {
             name: name.clone(),
             exports: exported,

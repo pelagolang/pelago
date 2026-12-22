@@ -208,6 +208,8 @@ pub struct Runtime {
     /// `rtCtxSwitch(save = x0, to = x1)`: saves `x19` to `x30` on this stack, stores the stack pointer
     /// at `save`, and continues the context `to`.
     pub ctx_switch: Label,
+    /// In a shared library, the lock an exported function takes and releases (see `rt.rs`).
+    pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
     pub os: [Label; 27],
@@ -629,6 +631,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
+        library: uses.library.then(|| (a.new_label(), a.new_label())),
         os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
@@ -673,7 +676,18 @@ pub fn emit_for(
     };
 
     // ---- _start ------------------------------------------------------------------------------------
-    if os == Os::Linux {
+    // The registers a C caller expects back, in the order a library's initialiser saves them.
+    let saved = [(X19, X20), (X21, X22), (X23, X24), (X25, X26), (X27, X28)];
+    if uses.library {
+        // The loader calls this like `main(argc, argv, envp)` when the library is loaded, and it returns.
+        a.stp_pre(FP, LR, SP, -96);
+        for (k, (r, s)) in saved.into_iter().enumerate() {
+            a.stp(r, s, SP, 16 + 16 * k as i32);
+        }
+        a.sub_ri(X9, X1, 8);
+        state(a, X10, 168);
+        a.str(X9, X10, 0, 8);
+    } else if os == Os::Linux {
         // The kernel's start block (argument count, arguments, environment) is where the stack starts.
         a.mov_from_sp(X9);
         state(a, X10, 168);
@@ -693,6 +707,10 @@ pub fn emit_for(
     // interpreter; if the mapping fails, the stack the system gave us stays.
     let keep = a.new_label();
     let stack = if win { STACK_WIN } else { STACK };
+    if uses.library {
+        // The host's stack stays.
+        a.b(keep);
+    }
     mmap(a, os, stack, 0x4022); // Linux: private, anonymous, no reservation
     failed(a, os, X0, keep);
     a.mov_rr(X19, X0);
@@ -840,7 +858,15 @@ pub fn emit_for(
         a.add_ri(SP, SP, 64);
     }
     a.bind(nosig);
-    a.bl(main);
+    if uses.library {
+        for (k, (r, s)) in saved.into_iter().enumerate() {
+            a.ldp(r, s, SP, 16 + 16 * k as i32);
+        }
+        a.ldp_post(FP, LR, SP, 96);
+        a.ret();
+    } else {
+        a.bl(main);
+    }
     let clean = a.new_label();
     if leak_check {
         if threads {
@@ -903,6 +929,53 @@ pub fn emit_for(
     if uses.print {
         // ---- rtFlush ----------------------------------------------------------------------------------
         // Writes what the output buffer holds. Ends in `rtWrite` or a `ret`.
+        if let Some((enter, leave)) = rt.library {
+            // The owner (the thread pointer, 0 when free) and how deep it is.
+            let words = data.add_zero(16, 8);
+            let (retry, wait, inside, done) =
+                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+            a.bind(enter);
+            a.word(0xD53B_D049); // mrs x9, tpidr_el0
+            state(a, X10, words);
+            a.ldr(X11, X10, 0, 8);
+            a.cmp_rr(X11, X9);
+            a.b_cond(Cond::Eq, inside);
+            a.bind(retry);
+            a.ldaxr(X12, X10);
+            a.cbnz(X12, wait);
+            a.stlxr(X13, X9, X10);
+            a.cbnz(X13, retry);
+            a.b(inside);
+            a.bind(wait);
+            a.clrex();
+            a.mov_ri(X8, 124); // sched_yield
+            a.word(0xD400_0001); // svc #0
+            a.word(0xD53B_D049);
+            state(a, X10, words);
+            a.b(retry);
+            a.bind(inside);
+            a.ldr(X11, X10, 8, 8);
+            a.add_ri(X11, X11, 1);
+            a.str(X11, X10, 8, 8);
+            a.ret();
+
+            a.bind(leave);
+            state(a, X10, words);
+            a.ldr(X11, X10, 8, 8);
+            a.sub_ri(X11, X11, 1);
+            a.str(X11, X10, 8, 8);
+            a.cbnz(X11, done);
+            if uses.print {
+                a.stp_pre(FP, LR, SP, -16);
+                a.bl(flush);
+                a.ldp_post(FP, LR, SP, 16);
+                state(a, X10, words);
+            }
+            a.dmb_ish();
+            a.str(XZR, X10, 0, 8);
+            a.bind(done);
+            a.ret();
+        }
         a.bind(flush);
         {
             let none = a.new_label();
