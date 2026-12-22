@@ -116,6 +116,7 @@ pelago fmt --check .                # check formatting; drop --check to format i
 |---|---|
 | `pelago run <path>` | build and run `main`; `--interp` uses the IR interpreter, with `--opt` and `--stats` |
 | `pelago build [-o out] <path>` | native executable; `--target=linux\|windows\|macos`, `--arch=x86_64\|aarch64` (macOS is AArch64 only), `--symbols` keeps symbols for gdb and objdump |
+| `pelago api <dir>` | a package's public declarations, one per line, for comparing two versions |
 | `pelago check <path>` | names and types, no code generation |
 | `pelago test [--filter text] [--list] [--json] <path>` | run the tests in the package's `tests/` folder (each `test "name" { }` block, or a file's `main` when it has none) on their own in the interpreter; blocks outside `tests/` are not run; exit code 1 if one stops |
 | `pelago ir <path>` | lower to the IR, verify it and print it |
@@ -147,7 +148,7 @@ Pelago ships with a standard library written in Pelago. The full list, grouped, 
 
 - **Core types.** Integers from `int8` to `int256` and unsigned twins, `byte`, `float16` to `float256`, `str` and `string` with UTF-8 text, lists, maps, sets, options, results, iterators, boxes and arenas.
 - **Braids.** Fixed-size sequences of alternating types, `(int, string; 3)`, with pair and strand views. See the [braids guide](https://pelagolang.github.io/en-US/docs/guide/braids/). This feature is experimental.
-- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own stacks, one thread at a time by default. `workers(n)` runs them on `n` operating system threads; macOS does not have threads yet.
+- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own stacks, one thread at a time by default. `workers(n)` runs them on `n` operating system threads (Linux, Windows, and macOS 13 or later).
 - **Foreign functions.** `ext "C" fn` calls a library written in C, inside `unsafe`, with no linker involved; `std.ffi` helps with the types. See [foreign functions](https://pelagolang.github.io/en-US/docs/reference/declarations/foreign-functions/).
 - **Text and data.** `std.json` (with `@derive(fromJson)` for your own types) and `std.regex` (an own engine, with Unicode classes).
 - **Files and system.** `std.io`, `std.fs`, `std.path`, `std.os`, `std.env`.

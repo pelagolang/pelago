@@ -89,6 +89,8 @@ pub struct Uses {
     /// The program loaded the C library: the offset of the loader-table word that holds its `exit`, which the
     /// program's exit goes through so that the library flushes what it buffered (`printf`) and runs its `atexit`s.
     pub c_exit: Option<u32>,
+    /// Threads are made by the C library.
+    pub c_threads: Option<CThreads>,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -135,6 +137,18 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
         .iter()
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
+    // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
+    if os != Os::Windows && starts_threads(m) {
+        let lib = library_file(Some("pthread"), os);
+        let mac: &[&str] = if os == Os::MacOs {
+            &MAC_THREAD_IMPORTS
+        } else {
+            &[]
+        };
+        for name in LINUX_THREAD_IMPORTS.iter().chain(mac) {
+            v.push((lib.clone(), (*name).to_string()));
+        }
+    }
     v.push((library_file(None, os), "exit".to_string()));
     v
 }
@@ -157,6 +171,53 @@ pub fn macos_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
     }
 }
 
+/// Whether the module starts operating system threads.
+fn starts_threads(m: &crate::ir::Module) -> bool {
+    use crate::ir::{Op, OsKind};
+    m.funcs
+        .iter()
+        .flat_map(|f| &f.insts)
+        .any(|i| matches!(&i.op, Op::Os(OsKind::ThreadStart, ..)))
+}
+
+const LINUX_THREAD_IMPORTS: [&str; 2] = ["pthread_create", "pthread_detach"];
+const MAC_THREAD_IMPORTS: [&str; 3] = [
+    "pthread_key_create",
+    "pthread_setspecific",
+    "pthread_getspecific",
+];
+
+/// The C library's thread functions, for a program that calls foreign functions and starts threads (Linux and
+/// macOS; Windows threads are the system's own). There the thread register belongs to the C library, and a
+/// thread it did not make cannot call into it, so threads are made with `pthread_create`. On Linux the runtime's
+/// per-thread block is thread-local storage of the program; on macOS a `pthread` key finds the thread's words.
+/// Each field is the offset of the function's word in the table the loader fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CThreads {
+    pub create: u32,
+    pub detach: u32,
+    pub key_create: u32,
+    pub set_specific: u32,
+    pub get_specific: u32,
+}
+
+/// The [`CThreads`] of a program, when it needs them.
+fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
+    if os == Os::Windows || !uses_foreign(m) || !starts_threads(m) {
+        return None;
+    }
+    let slots = foreign_slots(m, os);
+    let first = m.foreign.len();
+    let mac = |k: usize| if os == Os::MacOs { slots[first + k] } else { 0 };
+    Some(CThreads {
+        create: slots[first],
+        detach: slots[first + 1],
+        key_create: mac(2),
+        set_specific: mac(3),
+        get_specific: mac(4),
+    })
+}
+
 /// The offset of each import's word in the table the loader fills (`Sect::Idata`), in the order of
 /// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
 pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
@@ -177,7 +238,13 @@ pub fn dynamic_imports(m: &crate::ir::Module, os: Os) -> elf::Dynamic {
             libs.push(f.clone());
         }
     }
+    let tls = if os == Os::Linux && c_threads(m, os).is_some() {
+        rt::TB_SIZE
+    } else {
+        0
+    };
     elf::Dynamic {
+        tls,
         libs,
         syms: list.into_iter().map(|(_, s)| s).collect(),
     }
@@ -208,6 +275,7 @@ impl Uses {
         threads: true,
         state: true,
         c_exit: None,
+        c_threads: None,
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
@@ -215,6 +283,7 @@ impl Uses {
         let mut u = Uses::of(m);
         if uses_foreign(m) {
             u.c_exit = foreign_slots(m, os).last().copied();
+            u.c_threads = c_threads(m, os);
         }
         u
     }
@@ -279,13 +348,17 @@ pub mod gen_a64;
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64")
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub mod jit;
 #[cfg(target_os = "linux")]
 pub mod load;
 #[cfg(windows)]
 #[path = "load_win.rs"]
+pub mod load;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "load_mac.rs"]
 pub mod load;
 pub mod macho;
 pub mod mir;

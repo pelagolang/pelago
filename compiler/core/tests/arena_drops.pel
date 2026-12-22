@@ -1,0 +1,35 @@
+/// An arena drops the values that need it: on `set!`, on `reset!` and on release, the newest first.
+
+struct held {
+    name: string
+    deinit { print("drop #(self.name)") }
+}
+
+fn held_(n: int) -> held = held { name: "h#n" }
+
+fn main() {
+    var a = arena()
+    const one = a.new!(held_(1))
+    const two = a.alloc!(held_(2))
+    const word = a.new!("kept")
+    const list = a.new!([1, 2, 3])
+    const n = a.new!(41)
+    print("#(a.get(word)) #(a.get(list)) #(a.get(n))")
+    a.set!(two, held_(3))
+    print("reset")
+    a.reset!()
+    print("after #(a.used())")
+    var i = 0
+    while i < 200 {
+        const s = a.new!("item #i")
+        if i == 199 { print(a.get(s)) }
+        i += 1
+    }
+    a.reset!()
+    var b = arena()
+    var inner = arena()
+    const x = inner.new!(held_(4))
+    const kept = b.new!(sink inner)
+    const y = b.new!(held_(5))
+    print("end")
+}

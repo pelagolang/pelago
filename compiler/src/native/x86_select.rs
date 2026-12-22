@@ -20,7 +20,8 @@ use super::x86_mir::{self as x, call_clobbers, cc_num, op, Cc, INT_ARGS, SYM_FUN
 use super::x86_mir::{RAX, RCX, RDX, RSI};
 use crate::ir::Target as JumpTarget;
 use crate::ir::{
-    BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin, VUn, Value,
+    AbiLoc, BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin,
+    VUn, Value,
 };
 use std::collections::HashMap;
 
@@ -1276,59 +1277,54 @@ impl<'m> Sel<'m> {
 
     /// A call of a foreign function through its slot in the loader's table (the C convention is the one
     /// the compiler's own calls use on this target, so the arguments go exactly as for any call).
+    /// A foreign call: every operand goes where the lowering placed it (see `lower/abi.rs`).
     fn call_foreign(&mut self, id: u32, args: &[Value], res: Option<Value>) {
-        let variadic = self.foreign[id as usize].variadic;
-        let fixed = self.foreign[id as usize].params.len();
-        let tys: Vec<IrTy> = args.iter().map(|a| self.f.ty(*a)).collect();
+        let g = &self.foreign[id as usize];
+        let (variadic, locs, ret_regs) = (g.variadic, g.locs.clone(), g.ret_regs.clone());
+        let win = self.win;
+        const WIN_INT: [super::mir::PReg; 4] = [x::RCX, x::RDX, x::R8, x::R9];
+        let int_reg = |i: u8| {
+            if win {
+                WIN_INT[usize::from(i)]
+            } else {
+                INT_ARGS[usize::from(i)]
+            }
+        };
         let mut regs = Vec::new();
         let mut copies = Vec::new();
         let mut stack = 0u32;
-        let win = self.win;
-        // Windows x64 gives each argument the register of its position, and reserves 32 bytes of shadow
-        // space under the stack arguments.
-        const WIN_INT: [super::mir::PReg; 4] = [x::RCX, x::RDX, x::R8, x::R9];
-        let locs: Vec<ArgLoc> = if win {
-            (0..args.len())
-                .map(|n| {
-                    if n >= 4 {
-                        ArgLoc::Stack(n)
-                    } else if tys[n].is_float() {
-                        ArgLoc::Float(n)
-                    } else {
-                        ArgLoc::Int(n)
-                    }
-                })
-                .collect()
-        } else {
-            classify(&tys)
-        };
-        for (n, (a, loc)) in args.iter().zip(locs).enumerate() {
+        let mut floats = 0i64;
+        let mut ret_addr = None;
+        for (a, loc) in args.iter().zip(locs) {
+            let t = self.f.ty(*a);
             match loc {
-                ArgLoc::Int(i) => {
-                    let p = if win { WIN_INT[i] } else { INT_ARGS[i] };
+                AbiLoc::Int(i) => {
+                    let p = int_reg(i);
                     regs.push(p);
                     let s = self.src(*a);
                     copies.push((Reg::Phys(p), s));
                 }
-                ArgLoc::Float(i) => {
-                    let p = x::xmm(i as u8);
+                AbiLoc::Float(i) | AbiLoc::Both(i) => {
+                    let p = x::xmm(i);
+                    floats += 1;
                     regs.push(p);
                     let s = self.src(*a);
                     copies.push((Reg::Phys(p), s));
-                    if win && variadic && n >= fixed {
+                    if matches!(loc, AbiLoc::Both(_)) {
                         // A variadic float also travels in the integer register of its position.
                         let sv = self.vr(*a);
-                        let t = self.new_vreg();
-                        let dbl = i64::from(tys[n] == IrTy::F64);
+                        let v = self.new_vreg();
+                        let dbl = i64::from(t == IrTy::F64);
                         self.emit(MInst::new(
                             op::FBITS,
-                            vec![Operand::def(t), Operand::use_(sv), Operand::Imm(dbl)],
+                            vec![Operand::def(v), Operand::use_(sv), Operand::Imm(dbl)],
                         ));
-                        regs.push(WIN_INT[i]);
-                        copies.push((Reg::Phys(WIN_INT[i]), Operand::use_(t)));
+                        let q = int_reg(i);
+                        regs.push(q);
+                        copies.push((Reg::Phys(q), Operand::use_(v)));
                     }
                 }
-                ArgLoc::Stack(k) => {
+                AbiLoc::Stack { off, bytes } => {
                     let out = match self.out_area {
                         Some(o) => o,
                         None => {
@@ -1340,44 +1336,82 @@ impl<'m> Sel<'m> {
                     let m = Operand::Mem {
                         base: MemBase::Frame(out),
                         index: None,
-                        disp: 8 * k as i32,
+                        disp: off as i32,
                     };
-                    if tys[n].is_float() {
+                    if t.is_float() {
                         let r = self.vr(*a);
-                        self.emit(MInst::new(
-                            op::FST,
-                            vec![
-                                m,
-                                Operand::use_(r),
-                                Operand::Imm(i64::from(tys[n] == IrTy::F64)),
-                            ],
-                        ));
+                        let dbl = Operand::Imm(i64::from(t == IrTy::F64));
+                        self.emit(MInst::new(op::FST, vec![m, Operand::use_(r), dbl]));
                     } else {
                         let s = match self.imm32(*a, false) {
                             Some(n) => Operand::Imm(n as i64),
                             None => Operand::use_(self.vr(*a)),
                         };
-                        self.emit(MInst::new(op::STORE, vec![m, s, Operand::Imm(8)]));
+                        let width = Operand::Imm(i64::from(bytes));
+                        self.emit(MInst::new(op::STORE, vec![m, s, width]));
                     }
-                    stack = stack.max(k as u32 + 1);
+                    stack = stack.max(off + u32::from(bytes));
                 }
+                AbiLoc::Dest => ret_addr = Some(*a),
+                AbiLoc::X8 => unreachable!("`x8` is an AArch64 register"),
             }
         }
-        self.out_size = self.out_size.max(8 * stack);
+        self.out_size = self.out_size.max(stack.div_ceil(8) * 8);
         if win {
+            // The 32 bytes of shadow space under the stack arguments.
             self.out_size = self.out_size.max(32);
         }
         if variadic && !win {
             // `al` is an upper bound of the vector registers the arguments use.
-            let floats = regs.iter().filter(|p| p.0 >= 16).count();
-            copies.push((Reg::Phys(RAX), Operand::Imm(floats as i64)));
+            copies.push((Reg::Phys(RAX), Operand::Imm(floats)));
             regs.push(RAX);
         }
-        let _ = fixed;
         self.copies(copies);
         let mut ops = vec![Operand::Imm(i64::from(id))];
         ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
+        // The registers a struct result arrives in are results of the call.
+        let ret_phys: Vec<super::mir::PReg> = ret_regs
+            .iter()
+            .map(|(loc, _, _)| match loc {
+                AbiLoc::Float(i) => x::xmm(*i),
+                AbiLoc::Int(0) => RAX,
+                _ => x::RDX,
+            })
+            .collect();
+        ops.extend(ret_phys.iter().map(|p| Operand::def(Reg::Phys(*p))));
         self.emit(MInst::new(op::CALLGOT, ops).call(call_clobbers()));
+        if let Some(addr) = ret_addr {
+            // All registers are read into values first, then stored.
+            let got: Vec<Reg> = ret_regs
+                .iter()
+                .zip(ret_phys)
+                .map(|((_, _, t), p)| {
+                    let class = if t.is_float() {
+                        Class::Float
+                    } else {
+                        Class::Int
+                    };
+                    let v = self.mf.new_vreg(class);
+                    self.emit(MInst::copy(v, Operand::use_(Reg::Phys(p))));
+                    v
+                })
+                .collect();
+            let base = self.vr(addr);
+            for (v, (_, off, t)) in got.into_iter().zip(ret_regs) {
+                let m = Operand::Mem {
+                    base: MemBase::Reg(base),
+                    index: None,
+                    disp: off as i32,
+                };
+                if t.is_float() {
+                    let dbl = Operand::Imm(i64::from(t == IrTy::F64));
+                    self.emit(MInst::new(op::FST, vec![m, Operand::use_(v), dbl]));
+                } else {
+                    let width = Operand::Imm(8);
+                    self.emit(MInst::new(op::STORE, vec![m, Operand::use_(v), width]));
+                }
+            }
+        }
         if let Some(r) = res {
             let d = self.reg_of(r);
             let from = if self.f.ty(r).is_float() {

@@ -518,8 +518,7 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
         }
         Op::CallForeign(id, args) => {
             if let Some(g) = m.and_then(|m| m.foreign.get(*id as usize)) {
-                let few = args.len() < g.params.len();
-                if few || (!g.variadic && args.len() != g.params.len()) {
+                if args.len() != g.params.len() || g.locs.len() != g.params.len() {
                     e.push(format!(
                         "`{}` takes {} arguments, but {} were given",
                         g.symbol,
@@ -532,15 +531,6 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
                             e.push(format!(
                                 "argument {} of `{}` has the wrong type",
                                 i + 1,
-                                g.symbol
-                            ));
-                        }
-                    }
-                    // A C variadic takes numbers and addresses only (the extra operands have no declared type).
-                    for a in args.iter().skip(g.params.len()) {
-                        if !matches!(t(*a), Some(ty) if ty != IrTy::Void && ty != IrTy::V2I64) {
-                            e.push(format!(
-                                "an extra argument of `{}` cannot be passed to C",
                                 g.symbol
                             ));
                         }

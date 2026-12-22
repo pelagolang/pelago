@@ -129,6 +129,329 @@ fn main() {
 
 const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
 
+/// `workers(4)` in a program that calls C: every worker must be a thread the C library knows, or `malloc`,
+/// `errno` and `printf` on it fail. The tasks allocate on both heaps while they run.
+const WORKERS: &str = r#"
+import std.ffi
+
+ext "C" fn malloc(n: int) -> ptr
+ext "C" fn free(p: ptr)
+ext "C" fn printf(fmt: ptr, ...) -> int32
+ext "C" fn close(fd: int32) -> int32
+
+fn work(k: int) -> task<int> {
+    var n = k
+    return spawn([sink n] () ~> {
+        var good = 0
+        var i = 0
+        while i < 200 {
+            const p = unsafe { malloc(64 + n) }
+            var xs: [int] = []
+            xs.push!(i)
+            const failed = unsafe { close(-1) }
+            if failed != 0 && ffi.errno() != 0 && xs[0] == i { good += 1 }
+            unsafe { free(p) }
+            i += 1
+        }
+        if ffi.cstr("") is some(s) {
+            unsafe { printf(s.ptr()) }
+        }
+        good
+    })
+}
+
+fn main() {
+    print(workers(4))
+    var ts: [task<int>] = []
+    var k = 0
+    while k < 32 {
+        ts.push!(work(k))
+        k += 1
+    }
+    var total = 0
+    while ts.len() > 0 {
+        const t = ts.remove!(0)
+        total += t.join!!()
+    }
+    print(total)
+    if ffi.cstr("from C\n") is some(s) {
+        unsafe { printf(s.ptr()) }
+    }
+}
+"#;
+
+const WORKERS_OUT: &str = "4\n6400\nfrom C\n";
+
+/// Structs by value, in both directions, against a library the system's C compiler builds (`ffi/structs.c`).
+const STRUCTS: &str = r##"
+@c struct point {
+    x: float64
+    y: float64
+}
+
+@c struct mixed {
+    a: int32
+    b: float32
+    n: int64
+}
+
+@c struct quad {
+    x: float32
+    y: float32
+    z: float32
+    w: float32
+}
+
+@c struct pair32 {
+    x: int32
+    y: int32
+}
+
+@c struct rgb {
+    r: uint8
+    g: uint8
+    b: uint8
+}
+
+@c struct big {
+    a: int64
+    b: int64
+    c: int64
+}
+
+@c struct arr3 {
+    v: [int32; 3]
+}
+
+@c struct pair64 {
+    a: int64
+    b: int64
+}
+
+@c struct nest {
+    p: pair32
+    f: float32
+}
+
+@link("LIB")
+ext "C" fn p_add(a: point, b: point) -> point
+@link("LIB")
+ext "C" fn mixed_sum(m: mixed) -> float64
+@link("LIB")
+ext "C" fn mixed_make(a: int32, b: float32, n: int64) -> mixed
+@link("LIB")
+ext "C" fn quad_sum(q: quad) -> float32
+@link("LIB")
+ext "C" fn quad_make(s: float32) -> quad
+@link("LIB")
+ext "C" fn pair_swap(p: pair32) -> pair32
+@link("LIB")
+ext "C" fn rgb_sum(c: rgb) -> int32
+@link("LIB")
+ext "C" fn rgb_make(x: uint8) -> rgb
+@link("LIB")
+ext "C" fn big_make(a: int64) -> big
+@link("LIB")
+ext "C" fn big_sum(b: big, k: int64) -> int64
+@link("LIB")
+ext "C" fn arr_make(s: int32) -> arr3
+@link("LIB")
+ext "C" fn arr_sum(a: arr3) -> int32
+@link("LIB")
+ext "C" fn nest_sum(n: nest) -> float64
+@link("LIB")
+ext "C" fn spill(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, p: pair64, h: int64) -> int64
+@link("LIB")
+ext "C" fn fspill(a: float64, b: float64, c: float64, d: float64, e: float64, f: float64, g: float64, p: point, h: float64) -> float64
+@link("LIB")
+ext "C" fn qspill(a: float32, b: float32, c: float32, d: float32, e: float32, f: float32, g: float32, q: quad, h: float32) -> float32
+@link("LIB")
+ext "C" fn narrow(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64, i: int8, j: uint8, k: int16, l: int32, m: int64) -> int64
+@link("LIB")
+ext "C" fn nine(a: float32, b: float32, c: float32, d: float32, e: float32, f: float32, g: float32, h: float32, i: float32, j: float32) -> float32
+@link("LIB")
+ext "C" fn bump(p!: pair32)
+
+fn main() {
+    const s = unsafe { p_add(point { x: 1.0, y: 2.0 }, point { x: 10.0, y: 20.0 }) }
+    print("#(s.x) #(s.y)")
+    print(unsafe { mixed_sum(mixed { a: 1, b: 2.0, n: 3 }) })
+    const m = unsafe { mixed_make(4, 5.0, 6) }
+    print("#(m.a) #(m.b) #(m.n)")
+    print(unsafe { quad_sum(quad { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }) })
+    const q = unsafe { quad_make(7.0) }
+    print("#(q.x) #(q.y) #(q.z) #(q.w)")
+    var p = pair32 { x: 3, y: 4 }
+    const w = unsafe { pair_swap(p) }
+    print("#(w.x) #(w.y) #(p.x)")
+    unsafe { bump(p!) }
+    print("#(p.x) #(p.y)")
+    print(unsafe { rgb_sum(rgb { r: 1, g: 2, b: 3 }) })
+    const c = unsafe { rgb_make(9) }
+    print("#(c.r) #(c.g) #(c.b)")
+    const b = unsafe { big_make(5) }
+    print("#(b.a) #(b.b) #(b.c)")
+    print(unsafe { big_sum(b, 7) })
+    const a = unsafe { arr_make(2) }
+    print(unsafe { arr_sum(a) })
+    print(unsafe { nest_sum(nest { p: pair32 { x: 1, y: 2 }, f: 3.0 }) })
+    print(unsafe { spill(1, 1, 1, 1, 1, 1, 1, pair64 { a: 2, b: 3 }, 4) })
+    print(unsafe { fspill(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, point { x: 2.0, y: 3.0 }, 4.0) })
+    print(unsafe { qspill(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, quad { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }, 5.0) })
+    print(unsafe { narrow(1, 1, 1, 1, 1, 1, 1, 1, -2, 200, -3, 4, 5) })
+    print(unsafe { nine(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0) })
+}
+"##;
+
+const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n";
+
+/// Pelago functions handed to C: the C library's `qsort` and the test library's callers.
+const CALLBACKS: &str = r##"
+import std.ffi
+
+ext "C" fn qsort(base: ptr, n: uint64, size: uint64, cmp: fn(ptr, ptr) -> int32)
+@link("LIB")
+ext "C" fn apply(f: fn(int32, int32) -> int32, a: int32, b: int32) -> int32
+@link("LIB")
+ext "C" fn churn(f: fn(float64, float64) -> float64, n: int32) -> float64
+@link("LIB")
+ext "C" fn mixed_args(f: fn(int8, float64, uint8, float32) -> int32) -> int32
+@link("LIB")
+ext "C" fn count_if(pred: fn(int32) -> bool, n: int32) -> int32
+@link("LIB")
+ext "C" fn each(f: fn(ptr, int32), ud: ptr, n: int32)
+
+fn ascending(a: ptr, b: ptr) -> int32 {
+    const x = unsafe { ffi.read<int32>(a, 0) }
+    const y = unsafe { ffi.read<int32>(b, 0) }
+    x - y
+}
+
+fn sub(a: int32, b: int32) -> int32 = a - b
+
+fn busy(a: float64, b: float64) -> float64 {
+    const c = a * 2.0
+    const d = b * 3.0
+    const e = c + d
+    const f = e * a
+    const g = f - c
+    (a + b) + (c + d + e + f + g) * 0.0
+}
+
+fn blend(a: int8, b: float64, c: uint8, d: float32) -> int32 = ((a to int32) * 1000) + (if b == 2.5 { 500 } else { 0 }) + (c to int32) + (if d == 0.5 { 1 } else { 0 })
+
+fn even(i: int32) -> bool = i % 2 == 0
+
+fn total(ud: ptr, i: int32) {
+    unsafe { ffi.write<int64>(ud, 0, ffi.read<int64>(ud, 0) + (i to int64)) }
+}
+
+fn main() {
+    const xs = rtAlloc(20)
+    var i = 0
+    for v in [30, 10, 50, 20, 40] {
+        unsafe { ffi.write<int32>(xs, i * 4, v to int32) }
+        i += 1
+    }
+    unsafe { qsort(xs, 5, 4, ascending) }
+    for k in 0..5 {
+        print(unsafe { ffi.read<int32>(xs, k * 4) })
+    }
+    print(unsafe { apply(sub, 9, 4) })
+    print(unsafe { churn(busy, 100) })
+    print(unsafe { mixed_args(blend) })
+    print(unsafe { count_if(even, 11) })
+    const sum = rtAlloc(8)
+    unsafe { ffi.write<int64>(sum, 0, 0) }
+    unsafe { each(total, sum, 100) }
+    print(unsafe { ffi.read<int64>(sum, 0) })
+}
+"##;
+
+const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n";
+
+/// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
+/// compiler for the target (never on CI).
+fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "pelago-ffi-c-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ffi/structs.c");
+    for compiler in cc {
+        let built = Command::new(compiler)
+            .args(["-shared", "-O1", "-o"])
+            .arg(dir.join(file))
+            .arg(source)
+            .args(if cfg!(windows) {
+                &[][..]
+            } else {
+                &["-fPIC"][..]
+            })
+            .output();
+        match built {
+            Ok(o) if o.status.success() => return Some(dir),
+            Ok(o) => eprintln!("{compiler}: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(e) => eprintln!("{compiler}: {e}"),
+        }
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "no C compiler built the test library"
+    );
+    None
+}
+
+/// Builds `STRUCTS` against the library in `dir` and runs it, through `runner` when the machine needs one.
+fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str]) {
+    run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
+    run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
+}
+
+fn run_against(
+    dir: &std::path::Path,
+    link: &str,
+    flags: &[&str],
+    runner: &[&str],
+    program: &str,
+    want: &str,
+) {
+    let file = dir.join("prog.pel");
+    std::fs::write(&file, program.replace("LIB", link)).unwrap();
+    let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .arg("build")
+        .args(flags)
+        .arg("-o")
+        .arg(&exe)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut cmd = match runner.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => Command::new(&exe),
+    };
+    let out = cmd.current_dir(dir).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        want,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
@@ -158,10 +481,27 @@ mod linux_x86_64 {
     }
 
     #[test]
+    fn workers_are_threads_of_the_c_library() {
+        for flag in [&["run"][..], &["run", "--no-opt"][..]] {
+            let (out, err, code, _) = pelago(flag, WORKERS);
+            assert_eq!(out, WORKERS_OUT, "{err}");
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
     fn std_ffi_works() {
         let (out, err, code, _) = pelago(&["run"], STD_FFI);
         assert_eq!(out, STD_FFI_OUT, "{err}");
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn structs_and_callbacks_cross() {
+        if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libt.so") {
+            let link = dir.join("libt.so");
+            run_structs(&dir, link.to_str().unwrap(), &[], &[]);
+        }
     }
 
     #[test]
@@ -241,11 +581,43 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn structs_and_callbacks_cross() {
+        let Some(runner) = runner() else { return };
+        let cc: &[&str] = if cfg!(target_arch = "aarch64") {
+            &["cc", "gcc", "clang"]
+        } else {
+            &["aarch64-linux-gnu-gcc"]
+        };
+        // The cross compiler is not part of every CI image that has qemu.
+        if !cfg!(target_arch = "aarch64")
+            && Command::new("aarch64-linux-gnu-gcc")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        if let Some(dir) = c_library(cc, "libt.so") {
+            let link = dir.join("libt.so");
+            run_structs(&dir, link.to_str().unwrap(), &["--arch=aarch64"], &runner);
+        }
+    }
+
+    #[test]
     fn inout_parameters_are_copied_in_and_out() {
         let Some((out, err, code)) = run_built(OUTPARAMS) else {
             return;
         };
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn workers_are_threads_of_the_c_library() {
+        let Some((out, err, code)) = run_built(WORKERS) else {
+            return;
+        };
+        assert_eq!(out, WORKERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
@@ -287,6 +659,13 @@ mod windows {
         let (out, err, code, _) = pelago(&["run"], STD_FFI);
         assert_eq!(out, STD_FFI_OUT, "{err}");
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn structs_and_callbacks_cross() {
+        if let Some(dir) = c_library(&["clang", "gcc"], "t.dll") {
+            run_structs(&dir, "t", &[], &[]);
+        }
     }
 
     #[test]
@@ -356,6 +735,14 @@ mod macos {
     }
 
     #[test]
+    fn structs_and_callbacks_cross() {
+        if let Some(dir) = c_library(&["cc", "clang"], "libt.dylib") {
+            let link = dir.join("libt.dylib");
+            run_structs(&dir, link.to_str().unwrap(), &[], &[]);
+        }
+    }
+
+    #[test]
     fn calls_run_through_the_loader() {
         let (out, err, code) = run_built(NUMBERS);
         assert_eq!(out, NUMBERS_OUT, "{err}");
@@ -367,6 +754,13 @@ mod macos {
         let (out, err, code) = run_built(VARIADIC);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
+    }
+
+    #[test]
+    fn workers_are_threads_of_the_c_library() {
+        let (out, err, code) = run_built(WORKERS);
+        assert_eq!(out, WORKERS_OUT, "{err}");
+        assert_eq!(code, 0);
     }
 }
 

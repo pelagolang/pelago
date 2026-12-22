@@ -36,6 +36,7 @@ pub use inline::is_cold;
 mod layout;
 mod licm;
 mod loops;
+mod marks;
 pub mod osr;
 mod peel;
 mod promote;
@@ -82,6 +83,7 @@ pub fn optimize(m: &mut Module, opts: Options) {
         return;
     }
     drop_idle_task_drain(m);
+    marks::run(m);
     bce::set_grow(Some(m));
     optimize_passes(m, opts);
     bce::set_grow(None);

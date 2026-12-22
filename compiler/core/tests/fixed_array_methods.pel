@@ -1,0 +1,26 @@
+fn main() {
+    var a: [int; 3] = [3, 1, 2]
+    a.sort!()
+    print(a)
+    a.reverse!()
+    print(a)
+    a.swap!(0, 2)
+    print(a)
+    a.sortBy!((x, y) ~> y - x)
+    print(a)
+    var names: [string; 3] = ["c", "a", "b"]
+    names.sort!()
+    print(names)
+    names.sortBy!((x, y) ~> y.len() - x.len())
+    names.reverse!()
+    print(names)
+    var grid: [[int; 2]; 2] = [[2, 1], [4, 3]]
+    grid[1].sort!()
+    print(grid)
+    var list = [5, 3, 4, 1]
+    list[0..3].sortBy!((x, y) ~> x - y)
+    print(list)
+    var copied = a.toList()
+    copied.push!(7)
+    print(copied, a.len())
+}

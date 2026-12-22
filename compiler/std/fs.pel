@@ -171,6 +171,17 @@ pub fn writeText(path: str, text: str) -> void ! io_error {
     f.writeText!(text)
 }
 
+//~ Copies the content of the file at `from` to `to`, creating or emptying it, and gives the count of bytes.
+//~ Permissions are not copied. Copying a file onto itself is an `invalid` error (it would empty the file).
+pub fn copyFile(from: str, to: str) -> int ! io_error {
+    var src = open(from)?
+    if exists(to) && canonicalize(from)? == canonicalize(to)? {
+        return err(io_error { kind: io_kind.invalid, code: 0, message: "copying #from: the target is the same file" })
+    }
+    var dst = create(to)?
+    io.copyAll(src!, dst!)
+}
+
 //~ Adds the text at the end of the file, creating it if needed.
 pub fn appendText(path: str, text: str) -> void ! io_error {
     var f = append(path)?
