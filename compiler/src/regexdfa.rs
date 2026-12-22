@@ -259,9 +259,9 @@ fn window(forward: &Code, classes: &Classes, asserts: bool) -> Option<Window> {
     let most = length - GRAM + 1;
     let mut shift = vec![most as u32; 1 << (3 * GRAM)];
     let mut steps = 0;
-    for offset in 0..most {
+    for (offset, set) in sets.iter().enumerate().take(most) {
         let mut found = Vec::new();
-        grams(forward, &sets[offset], GRAM, 0, &mut steps, &mut found)?;
+        grams(forward, set, GRAM, 0, &mut steps, &mut found)?;
         for hash in found {
             shift[hash] = shift[hash].min((most - 1 - offset) as u32);
         }
