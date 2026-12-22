@@ -166,6 +166,44 @@ fn names() -> void ! io_error {
     print(own.len() > 0)
 }
 
+/// Both halves of a connection in two tasks, gathered writes larger than the buffers, and waiting idle.
+fn halves() -> void ! io_error {
+    var server = tcp.listen(anyPort())?
+    const at = server.local()?
+    var client = tcp.connect(at)?
+    var peer = server.accept!()?
+    print(client.isIdle())
+    peer.writeParts!(["ab".bytes().toList(), [], "cd".bytes().toList()])?
+    client.readable!()?
+    print(client.isIdle())
+    var four: [byte; 4] = [0; 4]
+    io.readExact(inout client, four[..]!)?
+    print(four[0], four[3])
+    const (from, into) = client.split!!()
+    const task = spawn([sink into] () ~> big(into!!).isOk())
+    var buf: [byte; 4096] = [0; 4096]
+    var seen = 0
+    var sum = 0
+    while seen < 3000003 {
+        const n = peer.read!(buf[..]!)?
+        for i of 0..n { sum += buf[i] to int }
+        seen += n
+    }
+    print(seen, sum, task.join!!())
+    print(peer.read!(buf[..]!)?)
+}
+
+fn big(sink into: tcp.write_half) -> void ! io_error {
+    var w = into
+    var head: [byte] = []
+    for _ of 0..3 { head.push!(2) }
+    var body: [byte] = []
+    for _ of 0..1000000 { body.push!(1) }
+    var tail: [byte] = []
+    for _ of 0..2000000 { tail.push!(1) }
+    w.writeParts!([head, body, tail])?
+}
+
 fn all() -> void ! io_error {
     stream()?
     bulk()?
@@ -173,6 +211,7 @@ fn all() -> void ! io_error {
     refused()
     extras()?
     names()?
+    halves()?
 }
 
 fn main() {
@@ -184,7 +223,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ndone\n";
 
 #[test]
 fn sockets_over_loopback() {

@@ -26,6 +26,9 @@ meta if target.os == macos {
 }
 pub const eInterrupted = 4
 
+/// The most parts one gathered write hands the system.
+const maxParts = 64
+
 /// The bytes of a socket address: 28 hold either family.
 const addressRoom = 28
 
@@ -124,6 +127,7 @@ meta if target.os == linux {
         const sysSetsockopt = 54
         const sysGetsockopt = 55
         const sysPpoll = 271
+        const sysSendmsg = 46
     } else {
         const sysSendto = 206
         const sysRecvfrom = 207
@@ -133,6 +137,7 @@ meta if target.os == linux {
         const sysSetsockopt = 208
         const sysGetsockopt = 209
         const sysPpoll = 73
+        const sysSendmsg = 211
     }
 
     //~ Nothing to set up on this system.
@@ -184,6 +189,34 @@ meta if target.os == linux {
     pub fn send(fd: int, data: ptr, n: int) -> int {
         /// No `SIGPIPE` when the peer is gone: the error says it.
         unsafe { linux.syscall6(sysSendto, fd, rtAddrInt(data), n, 16384, 0, 0) }
+    }
+
+    //~ Writes the parts from the byte at `skip` on, in one call; gives how many bytes the system took.
+    pub fn sendParts(fd: int, parts: [[byte]], skip: int) -> int {
+        const vectors = zeroed(maxParts * 16)
+        var count = 0
+        var left = skip
+        for i of 0..parts.len() {
+            const size = parts[i].len()
+            if left >= size {
+                left -= size
+                continue
+            }
+            const entry = rtOffset(vectors, count * 16)
+            rtStorePtr(entry, rtOffset(rtHdrData(rtAddrOf(parts[i])), left))
+            rtStoreInt(rtOffset(entry, 8), size - left)
+            left = 0
+            count += 1
+            if count == maxParts { break }
+        }
+        /// `struct msghdr`: no address, the vectors at 16 and their number at 24.
+        const message = zeroed(56)
+        rtStorePtr(rtOffset(message, 16), vectors)
+        rtStoreInt(rtOffset(message, 24), count)
+        const r = unsafe { linux.syscall3(sysSendmsg, fd, rtAddrInt(message), 16384) }
+        rtFree(message)
+        rtFree(vectors)
+        r
     }
 
     pub fn receive(
@@ -248,7 +281,7 @@ meta if target.os == linux {
     }
 
     //~ Says that nothing more will be sent.
-    pub fn finishSending(fd: int) -> int = unsafe { linux.syscall2(sysShutdown, fd, 1) }
+    pub fn shutdown(fd: int, how: int) -> int = unsafe { linux.syscall2(sysShutdown, fd, how) }
 
     //~ Waits up to `millis` (-1: for ever) until the socket can be read, or written: 1 when it can (or holds an
     //~ error that the next call reports), 0 when the time passed.
@@ -278,6 +311,7 @@ meta if target.os == macos {
     const sysSendto = 133
     const sysShutdown = 134
     const sysPoll = 230
+    const sysSendmsg = 28
 
     pub fn startUp() -> int = 0
 
@@ -339,6 +373,34 @@ meta if target.os == macos {
         n: int,
     ) -> int = unsafe { macos.syscall6(sysSendto, fd, rtAddrInt(data), n, 0, 0, 0) }
 
+    //~ Writes the parts from the byte at `skip` on, in one call; gives how many bytes the system took.
+    pub fn sendParts(fd: int, parts: [[byte]], skip: int) -> int {
+        const vectors = zeroed(maxParts * 16)
+        var count = 0
+        var left = skip
+        for i of 0..parts.len() {
+            const size = parts[i].len()
+            if left >= size {
+                left -= size
+                continue
+            }
+            const entry = rtOffset(vectors, count * 16)
+            rtStorePtr(entry, rtOffset(rtHdrData(rtAddrOf(parts[i])), left))
+            rtStoreInt(rtOffset(entry, 8), size - left)
+            left = 0
+            count += 1
+            if count == maxParts { break }
+        }
+        /// `struct msghdr`: no address, the vectors at 16 and their number at 24.
+        const message = zeroed(56)
+        rtStorePtr(rtOffset(message, 16), vectors)
+        rtStoreInt(rtOffset(message, 24), count)
+        const r = unsafe { macos.syscall3(sysSendmsg, fd, rtAddrInt(message), 0) }
+        rtFree(message)
+        rtFree(vectors)
+        r
+    }
+
     pub fn receive(
         fd: int,
         data: ptr,
@@ -390,7 +452,7 @@ meta if target.os == macos {
         r < 0 ? r : 0 - e
     }
 
-    pub fn finishSending(fd: int) -> int = unsafe { macos.syscall2(sysShutdown, fd, 1) }
+    pub fn shutdown(fd: int, how: int) -> int = unsafe { macos.syscall2(sysShutdown, fd, how) }
 
     pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
         const p = zeroed(8)
@@ -473,6 +535,18 @@ meta if target.os == windows {
     @link("ws2_32")
     @symbol("setsockopt")
     ext "C" fn winSetOption(s: int, level: int32, name: int32, value: ptr, size: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("WSASend")
+    ext "C" fn winSendParts(
+        s: int,
+        buffers: ptr,
+        count: uint32,
+        sent: ptr,
+        flags: uint32,
+        overlapped: ptr,
+        routine: ptr,
+    ) -> int32
 
     @link("ws2_32")
     @symbol("shutdown")
@@ -609,6 +683,33 @@ meta if target.os == windows {
         n: int,
     ) -> int = answer(unsafe { winSend(fd, data, atMost(n), 0) })
 
+    //~ Writes the parts from the byte at `skip` on, in one call; gives how many bytes the system took.
+    pub fn sendParts(fd: int, parts: [[byte]], skip: int) -> int {
+        /// `WSABUF`: a 32-bit length, then the address.
+        const vectors = zeroed(maxParts * 16)
+        var count = 0
+        var left = skip
+        for i of 0..parts.len() {
+            const size = parts[i].len()
+            if left >= size {
+                left -= size
+                continue
+            }
+            const entry = rtOffset(vectors, count * 16)
+            rtStoreInt(entry, atMost(size - left) to int)
+            rtStorePtr(rtOffset(entry, 8), rtOffset(rtHdrData(rtAddrOf(parts[i])), left))
+            left = 0
+            count += 1
+            if count == maxParts { break }
+        }
+        const sent = zeroed(8)
+        const r = answer(unsafe { winSendParts(fd, vectors, count.wrapToUint32(), sent, 0, rtIntAddr(0), rtIntAddr(0)) })
+        const n = r < 0 ? r : rtLoadInt(sent)
+        rtFree(sent)
+        rtFree(vectors)
+        n
+    }
+
     pub fn receive(
         fd: int,
         data: ptr,
@@ -673,7 +774,10 @@ meta if target.os == windows {
         0 - e
     }
 
-    pub fn finishSending(fd: int) -> int = answer(unsafe { winShutdown(fd, 1) })
+    pub fn shutdown(
+        fd: int,
+        how: int,
+    ) -> int = answer(unsafe { winShutdown(fd, how.wrapToInt32()) })
 
     pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
         /// `WSAPOLLFD`: the socket (8 bytes), then the events asked and found.

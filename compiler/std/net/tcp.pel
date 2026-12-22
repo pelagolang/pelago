@@ -68,7 +68,7 @@ pub struct listener {
     }
 
     deinit {
-        sys.close(self.fd)
+        if self.fd >= 0 { sys.close(self.fd) }
     }
 }
 
@@ -85,7 +85,7 @@ pub struct stream {
     }
 
     deinit {
-        sys.close(self.fd)
+        if self.fd >= 0 { sys.close(self.fd) }
     }
 }
 
@@ -221,49 +221,198 @@ impl stream {
 
     //~ Says that nothing more will be written: the other end reads to the end, and can still answer.
     pub fn finish(inout self) -> void ! io_error {
-        const rc = sys.finishSending(self.fd)
+        const rc = sys.shutdown(self.fd, 1)
         if rc < 0 { return err(failed(rc, "closing", "the sending side of a connection")) }
     }
+
+    //~ Waits until there is something to read, or the other end has finished, without taking any of it and
+    //~ without a buffer: what a server does while a connection is idle.
+    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.readBy)
+
+    //~ Whether the connection is open with nothing waiting to be read, for one that is kept to be used again.
+    //~ The other end can close it right after, so a request on it can still fail.
+    pub fn isIdle(self) -> bool = sys.poll(self.fd, false, 0) == 0
+
+    //~ Writes all of the parts, one after the other, gathered into as few system calls as possible: a header and
+    //~ a body leave together without being copied into one buffer.
+    pub fn writeParts(inout self, parts: [[byte]]) -> void ! io_error = sendAllParts(
+        self.fd,
+        parts,
+        self.writeBy,
+    )
+
+    //~ Gives the two directions as values of their own, so that one task can read while another writes. The
+    //~ connection closes when both are gone; dropping the writing half ends the stream for the other side.
+    pub fn split(sink self) -> (read_half, write_half) {
+        const fd = self.fd
+        const readBy = self.readBy
+        const writeBy = self.writeBy
+        var whole = self
+        whole.fd = -1
+        const holders = rtAlloc(8)
+        rtStoreInt(holders, 2)
+        (read_half(fd, holders, readBy), write_half(fd, holders, writeBy))
+    }
+}
+
+fn waitFor(fd: int, forWrite: bool, deadline: int) -> void ! io_error {
+    const verb = forWrite ? "writing" : "reading"
+    if sys.passed(deadline) { return err(late(verb, "a connection")) }
+    const rc = sys.wait(fd, forWrite, deadline)
+    if rc < 0 { return err(failed(rc, verb, "a connection")) }
+}
+
+fn receiveSome(fd: int, buf!: [byte..], deadline: int) -> int ! io_error {
+    const want = buf.len()
+    if want == 0 { return ok(0) }
+    const dst = rtHdrData(rtAddrOf(buf))
+    if sys.passed(deadline) { return err(late("reading", "a connection")) }
+    while true {
+        const n = sys.receive(fd, dst, want)
+        if n >= 0 { return ok(n) }
+        if n == 0 - sys.eAgain {
+            waitFor(fd, false, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "reading", "a connection"))
+        }
+    }
+    unreachable()
+}
+
+fn sendSome(fd: int, data: [byte..], deadline: int) -> int ! io_error {
+    const want = data.len()
+    if want == 0 { return ok(0) }
+    const src = rtHdrData(rtAddrOf(data))
+    if sys.passed(deadline) { return err(late("writing", "a connection")) }
+    while true {
+        const n = sys.send(fd, src, want)
+        if n >= 0 { return ok(n) }
+        if n == 0 - sys.eAgain {
+            waitFor(fd, true, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "writing", "a connection"))
+        }
+    }
+    unreachable()
+}
+
+fn sendAllParts(fd: int, parts: [[byte]], deadline: int) -> void ! io_error {
+    var total = 0
+    for i of 0..parts.len() { total += parts[i].len() }
+    var done = 0
+    while done < total {
+        if sys.passed(deadline) { return err(late("writing", "a connection")) }
+        const n = sys.sendParts(fd, parts, done)
+        if n >= 0 {
+            done += n
+        } else if n == 0 - sys.eAgain {
+            waitFor(fd, true, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "writing", "a connection"))
+        }
+    }
+}
+
+/// Drops one half's hold on a split connection.
+fn release(fd: int, holders: ptr) {
+    if rtAtomicAdd(holders, -1) == 1 {
+        sys.close(fd)
+        rtFree(holders)
+    }
+}
+
+//~ The reading side of a split connection; an `io.reader`.
+pub struct read_half {
+    fd: int
+    holders: ptr
+    until: int
+
+    init(fd: int, holders: ptr, until: int) {
+        self.fd = fd
+        self.holders = holders
+        self.until = until
+    }
+
+    deinit {
+        release(self.fd, self.holders)
+    }
+}
+
+//~ The writing side of a split connection; an `io.writer`.
+pub struct write_half {
+    fd: int
+    holders: ptr
+    until: int
+
+    init(fd: int, holders: ptr, until: int) {
+        self.fd = fd
+        self.holders = holders
+        self.until = until
+    }
+
+    deinit {
+        sys.shutdown(self.fd, 1)
+        release(self.fd, self.holders)
+    }
+}
+
+impl read_half {
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
+    }
+
+    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.until)
+
+    //~ Ends both directions at once, which also wakes a task that waits in the other half.
+    pub fn abort(inout self) {
+        sys.shutdown(self.fd, 2)
+    }
+}
+
+impl write_half {
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
+    }
+
+    pub fn writeParts(inout self, parts: [[byte]]) -> void ! io_error = sendAllParts(
+        self.fd,
+        parts,
+        self.until,
+    )
+
+    pub fn finish(inout self) -> void ! io_error {
+        const rc = sys.shutdown(self.fd, 1)
+        if rc < 0 { return err(failed(rc, "closing", "the sending side of a connection")) }
+    }
+
+    //~ Ends both directions at once, which also wakes a task that waits in the other half.
+    pub fn abort(inout self) {
+        sys.shutdown(self.fd, 2)
+    }
+}
+
+impl io.reader for read_half {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = receiveSome(
+        self.fd,
+        buf[..]!,
+        self.until,
+    )
+}
+
+impl io.writer for write_half {
+    fn write(inout self, data: [byte..]) -> int ! io_error = sendSome(self.fd, data, self.until)
+    fn flush(inout self) -> void ! io_error {}
 }
 
 impl io.reader for stream {
-    fn read(inout self, buf!: [byte..]) -> int ! io_error {
-        const want = buf.len()
-        if want == 0 { return ok(0) }
-        const dst = rtHdrData(rtAddrOf(buf))
-        if sys.passed(self.readBy) { return err(late("reading", "a connection")) }
-        while true {
-            const n = sys.receive(self.fd, dst, want)
-            if n >= 0 { return ok(n) }
-            if n == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, false, self.readBy)
-                if rc < 0 { return err(failed(rc, "reading", "a connection")) }
-            } else if n != 0 - sys.eInterrupted {
-                return err(failed(n, "reading", "a connection"))
-            }
-        }
-        unreachable()
-    }
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = receiveSome(
+        self.fd,
+        buf[..]!,
+        self.readBy,
+    )
 }
 
 impl io.writer for stream {
-    fn write(inout self, data: [byte..]) -> int ! io_error {
-        const want = data.len()
-        if want == 0 { return ok(0) }
-        const src = rtHdrData(rtAddrOf(data))
-        if sys.passed(self.writeBy) { return err(late("writing", "a connection")) }
-        while true {
-            const n = sys.send(self.fd, src, want)
-            if n >= 0 { return ok(n) }
-            if n == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, true, self.writeBy)
-                if rc < 0 { return err(failed(rc, "writing", "a connection")) }
-            } else if n != 0 - sys.eInterrupted {
-                return err(failed(n, "writing", "a connection"))
-            }
-        }
-        unreachable()
-    }
-
+    fn write(inout self, data: [byte..]) -> int ! io_error = sendSome(self.fd, data, self.writeBy)
     fn flush(inout self) -> void ! io_error {}
 }
