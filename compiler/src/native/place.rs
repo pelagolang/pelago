@@ -69,7 +69,10 @@ impl<'l> Placed<'l> {
         ro: &mut Blob,
         data: &mut Blob,
     ) -> Result<(), String> {
-        let section = [addrs.text, addrs.rodata, addrs.data, addrs.data];
+        // The writer may move the runtime's state out of the front of the data blob: what follows it
+        // starts that much lower.
+        let data_at = addrs.data - u64::from(addrs.front.0);
+        let section = [addrs.text, addrs.rodata, data_at, data_at];
         let base: [u64; 4] = std::array::from_fn(|k| {
             (section[k] + self.at[k] as u64).next_multiple_of(self.l.align[k])
         });

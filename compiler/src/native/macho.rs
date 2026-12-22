@@ -137,6 +137,7 @@ pub fn write_a64(
     let fixups_size = fixups.len() as u64;
     let link_off = text_size + data_file + got_size;
     let code = asm.finish(SectAddrs {
+        front: (0, 0),
         text: IMAGE_BASE + CODE_AT,
         rodata: IMAGE_BASE + ro_at,
         data: IMAGE_BASE + data_vm,

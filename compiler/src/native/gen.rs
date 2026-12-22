@@ -328,7 +328,8 @@ impl<'m> Gen<'m> {
 
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
     pub(super) fn place_data(&mut self, bss: bool) -> usize {
-        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
+        let (offs, zeroed) =
+            super::place_module_data(&super::used_data(self.m), &mut self.data, bss);
         self.data_off = offs;
         zeroed
     }

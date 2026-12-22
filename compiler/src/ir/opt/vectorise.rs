@@ -11,7 +11,7 @@
 //! else) becomes `U` vectors of partial sums, added up after the loop. Everything else in the body
 //! is done lane by lane with the same operation. An element `xs[i]` of an array read with the test
 //! counter (`load (ptradd base, i * 8)`) is a vector load of two neighbours, and a store of the same
-//! shape is a vector store.
+//! shape is a vector store. A loop with no store may also read `xs[i + k]` for a constant `k`.
 //!
 //! Nothing here can change what the program does:
 //!
@@ -85,10 +85,10 @@ enum Lane {
     S(Value),
     /// A vector.
     V(Value),
-    /// `i * 8` for the test counter `i`: only ever the offset of an address.
-    Idx,
-    /// The address `base + i * 8`, of the element this copy starts at.
-    Addr(Value),
+    /// `(i + k) * 8` for the test counter `i`, holding `k`: only ever the offset of an address.
+    Idx(i128),
+    /// The address `base + (i + k) * 8`, of the element this copy starts at.
+    Addr(Value, i128),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -148,7 +148,7 @@ impl Ctx<'_> {
         match l {
             Lane::V(v) => Some(v),
             Lane::S(v) => Some(self.splat(v)),
-            Lane::Idx | Lane::Addr(_) => None,
+            Lane::Idx(_) | Lane::Addr(..) => None,
         }
     }
 
@@ -283,7 +283,38 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
         })
         .collect();
     // `i * 8`, and the addresses made from it: only for a test counter that steps by one.
-    let mut idx_muls: HashSet<Value> = HashSet::default();
+    let mut idx_muls: HashMap<Value, i128> = HashMap::default();
+    // `i + k` in the body: an element `k` places from the counter's.
+    let mut offs: HashMap<Value, i128> = HashMap::default();
+    if step == 1 {
+        for &k in &bb.insts {
+            let Some(r) = f.insts[k].result else { continue };
+            let by = match f.insts[k].op {
+                Op::Bin(BinOp::Add, a, c) if a == i => konst(c),
+                Op::Bin(BinOp::Add, c, a) if a == i => konst(c),
+                Op::Bin(BinOp::Sub, a, c) if a == i => konst(c).map(|c| -c),
+                _ => None,
+            };
+            if let Some(by) = by.filter(|by| by.abs() <= 1 << 20) {
+                offs.insert(r, by);
+            }
+        }
+    }
+    // Those of them read only to make an offset (or to go round again) need no vector.
+    let only_index: HashSet<Value> = offs
+        .keys()
+        .copied()
+        .filter(|x| {
+            let muls = bb
+                .insts
+                .iter()
+                .filter(|&&k| {
+                    matches!(f.insts[k].op, Op::Bin(BinOp::Mul, a, s) if a == *x && konst(s) == Some(ELEM))
+                })
+                .count();
+            muls > 0 && uses[x] == muls + back.args.iter().filter(|a| *a == x).count()
+        })
+        .collect();
     let mut addrs: HashSet<Value> = HashSet::default();
     let mut bases: Vec<Value> = Vec::new();
     let mut stored: Vec<Value> = Vec::new();
@@ -303,6 +334,9 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                     splats.insert(*c);
                 }
             }
+            Op::Bin(BinOp::Add | BinOp::Sub, ..) if only_index.contains(&inst.result?) => {
+                scalar_ops += 1;
+            }
             Op::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
                 work += 1;
                 scalar_ops += 1;
@@ -318,12 +352,14 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 scalar_ops += 1;
             }
             // `i * 8`: the offset of an element, read by addresses and nothing else (checked below).
-            Op::Bin(BinOp::Mul, a, s) if *a == i && step == 1 && konst(*s) == Some(ELEM) => {
-                idx_muls.insert(inst.result?);
+            Op::Bin(BinOp::Mul, a, s)
+                if (*a == i || offs.contains_key(a)) && step == 1 && konst(*s) == Some(ELEM) =>
+            {
+                idx_muls.insert(inst.result?, offs.get(a).copied().unwrap_or(0));
                 scalar_ops += 1;
             }
             Op::PtrAdd(base, off)
-                if idx_muls.contains(off)
+                if idx_muls.contains_key(off)
                     && !inside.contains(base)
                     && uses.get(&inst.result?).is_some_and(|&n| n <= 2) =>
             {
@@ -355,14 +391,19 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     let address_reads = bb
         .insts
         .iter()
-        .filter(|&&k| matches!(f.insts[k].op, Op::PtrAdd(_, off) if idx_muls.contains(&off)))
+        .filter(|&&k| matches!(f.insts[k].op, Op::PtrAdd(_, off) if idx_muls.contains_key(&off)))
         .count();
-    if idx_muls.iter().map(|m| uses[m]).sum::<usize>() != address_reads {
+    if idx_muls.keys().map(|m| uses[m]).sum::<usize>() != address_reads {
         return None;
     }
     // A loop that stores may reach a few arrays (the guard tells them apart), with no sum that can stop (it could not run again). One that
     // only fills (stores and reads nothing) is the fill pass's, and memory-bound anyway.
     if stores > 0 && (bases.len() > MAX_BASES || guarded || loads == 0) {
+        return None;
+    }
+    // A stored element must be the counter's own: with another offset one lane could read what the
+    // other writes.
+    if stores > 0 && idx_muls.values().any(|k| *k != 0) {
         return None;
     }
     // A second array means an overlap test and a second copy of the loop. That pays only for a long
@@ -392,7 +433,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     // vectors; the others are only worked out at the end.
     let mut uses_v: HashMap<Value, usize> = HashMap::default();
     for &k in &bb.insts {
-        if inst_is_idx(&f.insts[k], &idx_muls) {
+        let index_add = f.insts[k]
+            .result
+            .is_some_and(|r| only_index.contains(&r) && !back.args.contains(&r));
+        if index_add || inst_is_idx(&f.insts[k], &idx_muls) {
             continue;
         }
         f.insts[k]
@@ -629,6 +673,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 next_state[pos * U + u] = n;
                 continue;
             }
+            // Only an offset is made from it (or it only goes round again).
+            if r.is_some_and(|r| only_index.contains(&r)) {
+                continue;
+            }
             // A counter's update: only the jump back reads it, or the lanes of its next step.
             let counter = (0..hb.params.len())
                 .find(|idx| Some(back.args[*idx]) == r && matches!(kinds[*idx], Kind::Counter(_)));
@@ -655,27 +703,35 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
             }
             let out = match &inst.op {
                 Op::Const(_, Const::Int(n)) => Lane::S(cx.konst(*n)),
-                Op::Bin(BinOp::Mul, ..) if r.is_some_and(|r| idx_muls.contains(&r)) => Lane::Idx,
+                Op::Bin(BinOp::Mul, ..) if r.is_some_and(|r| idx_muls.contains_key(&r)) => {
+                    Lane::Idx(idx_muls[&r?])
+                }
                 Op::PtrAdd(base, off) if r.is_some_and(|r| addrs.contains(&r)) => {
-                    let (Lane::S(b), Lane::Idx) = (lane(&env, *base), lane(&env, *off)) else {
+                    let (Lane::S(b), Lane::Idx(k)) = (lane(&env, *base), lane(&env, *off)) else {
                         return None;
                     };
-                    Lane::Addr(b)
+                    Lane::Addr(b, k)
                 }
                 Op::Load(_, q) => {
-                    let Lane::Addr(base) = lane(&env, *q) else {
+                    let Lane::Addr(base, k) = lane(&env, *q) else {
                         return None;
                     };
-                    let at =
+                    let mut at =
                         cx.f.emit_at(b2, Op::PtrAdd(base, offset?), Some(IrTy::Ptr), inst.span)
                             .expect("an address");
+                    if k != 0 {
+                        let by = cx.konst(k * ELEM);
+                        at =
+                            cx.f.emit_at(b2, Op::PtrAdd(at, by), Some(IrTy::Ptr), inst.span)
+                                .expect("an address");
+                    }
                     Lane::V(
                         cx.f.emit_at(b2, Op::Load(v2, at), Some(v2), inst.span)
                             .expect("a vector"),
                     )
                 }
                 Op::Store(q, x) => {
-                    let Lane::Addr(base) = lane(&env, *q) else {
+                    let Lane::Addr(base, _) = lane(&env, *q) else {
                         return None;
                     };
                     let vx = {
@@ -938,8 +994,8 @@ fn gate(
 }
 
 /// Whether the instruction makes `i * 8` for an address.
-fn inst_is_idx(inst: &Inst, idx_muls: &HashSet<Value>) -> bool {
-    inst.result.is_some_and(|r| idx_muls.contains(&r))
+fn inst_is_idx(inst: &Inst, idx_muls: &HashMap<Value, i128>) -> bool {
+    inst.result.is_some_and(|r| idx_muls.contains_key(&r))
 }
 
 /// The loop-carried flag vector of a pass, when the loop has one.

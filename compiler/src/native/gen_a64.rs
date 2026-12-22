@@ -47,7 +47,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if let Some(l) = linked {
         g.foreign_direct = l.entry.iter().map(|e| e.map(|_| g.a.new_label())).collect();
     }
-    let (offs, mut bss) = super::place_module_data(&m.data, &mut g.data, opts.target == Os::Linux);
+    let (offs, mut bss) =
+        super::place_module_data(&super::used_data(m), &mut g.data, opts.target == Os::Linux);
     g.data_off = offs;
     if let Some(p) = &mut place {
         bss = p.zeroed(g.data.bytes.len(), bss);
