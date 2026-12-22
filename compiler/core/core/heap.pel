@@ -190,34 +190,135 @@ fn heap_release_raw() -> int {
     total
 }
 
-/// Threads. Word 62 is the lock and word 63 says that a thread has been started (`heap_threads_on`, called by the
-/// compiler in front of every thread start). A program that starts no thread calls the routines above directly; one that
-/// does pays a load and a branch until its first thread starts, and after that holds the lock around each routine. The
-/// lock is 0 free, 1 held, 2 held with a thread asleep on it: a waiter sleeps in the system instead of spinning.
+/// Threads. Word 63 says that a thread has been started (`heap_threads_on`, called by the compiler in front of every
+/// thread start). A program that starts no thread calls the routines above directly; one that does pays a load and a
+/// branch until its first thread starts.
+///
+/// From then on each lane has 16 free lists besides its shared one, each set of them (a shard) with a lock of its own.
+/// A thread picks its shard by the address of its stack, so threads rarely meet on a lock. An empty list takes a batch
+/// from the shared heap, and a long one gives a batch back, so blocks freed by one thread reach the others. Word 62 is
+/// the shared heap's lock. A lock is 0 free, 1 held, 2 held with a thread asleep on it. The shards are one mapping,
+/// named by word 58: 256 bytes each, a head and a count for every lane, then the lock at byte 208. Large blocks have
+/// no shared state and need no lock.
+const HEAP_SHARDS: int = 16
+const HEAP_SHARD_BYTES: int = 256
+const HEAP_BATCH_BYTES: int = 4096
+
 pub fn heap_threads_on() {
-    heap_st(heap_words() +% 504, 1)
+    const w = heap_words()
+    if heap_ld(w +% 504) != 0 { return }
+    if heap_ld(w +% 480) == 0 { heap_init_slow() }
+    const len = HEAP_SHARDS * HEAP_SHARD_BYTES
+    const m = rtOsReserve(len)
+    if m <= 0 || rtOsCommit(rtIntAddr(m), len) != 0 { heap_stop_slow() }
+    heap_st(w +% 464, m)
+    heap_st(w +% 504, 1)
 }
 
-fn heap_lock() {
-    const l = rtDataWord(126)
-    if rtAtomicCas(l, 0, 1) == 0 { return }
+fn heap_lock_slow(l: ptr) {
     while rtAtomicSwap(l, 2) != 0 {
         rtFutexWait(l, 2, -1)
     }
 }
 
-fn heap_unlock() {
-    const l = rtDataWord(126)
+fn heap_lock(l: ptr) {
+    if rtAtomicCas(l, 0, 1) != 0 { heap_lock_slow(l) }
+}
+
+fn heap_unlock(l: ptr) {
     if rtAtomicSwap(l, 0) == 2 { rtFutexWake(l, 1) }
+}
+
+//~ The calling thread's shard.
+fn heap_shard() -> int {
+    var here = 0
+    const sp = rtAddrInt(rtAddrOf(here))
+    const k = ((sp >> 16) ^ (sp >> 20) ^ (sp >> 24)) & (HEAP_SHARDS - 1)
+    heap_ld(heap_words() +% 464) +% k *% HEAP_SHARD_BYTES
+}
+
+//~ How many blocks of lane `k` move at once between a shard and the shared heap.
+fn heap_batch(k: int) -> int {
+    const n = HEAP_BATCH_BYTES >> ((k +% 4) & 63)
+    if n < 1 { 1 } else { n }
+}
+
+fn heap_alloc_shared_slow(n: int) -> int {
+    if n > HEAP_SMALL_MAX { return heap_large_slow(n) }
+    const k = heap_class(n)
+    const size = 16 << (k & 63)
+    const s = heap_shard()
+    const l = rtIntAddr(s +% 208)
+    heap_lock(l)
+    const e = s +% k *% 16
+    var head = heap_ld(e)
+    if head == 0 {
+        const g = rtDataWord(126)
+        heap_lock(g)
+        var i = 0
+        while i < heap_batch(k) {
+            const b = heap_alloc_raw(size)
+            if !heap_in_lanes(b) {
+                /// The lane is full: this block has a mapping of its own and stays out of the lists.
+                heap_unlock(g)
+                heap_unlock(l)
+                return b
+            }
+            heap_st(b, head)
+            head = b
+            i = i +% 1
+        }
+        heap_unlock(g)
+        heap_st(e +% 8, heap_batch(k))
+    }
+    heap_st(e, heap_ld(head))
+    heap_st(e +% 8, heap_ld(e +% 8) -% 1)
+    heap_unlock(l)
+    var i = 0
+    while i < size {
+        heap_st(head +% i, 0)
+        i = i +% 8
+    }
+    head
+}
+
+//~ Moves `n` blocks of the list at `e` (lane `k` of a locked shard) to the shared heap.
+fn heap_give_slow(e: int, n: int) {
+    const g = rtDataWord(126)
+    heap_lock(g)
+    var i = 0
+    while i < n {
+        const b = heap_ld(e)
+        heap_st(e, heap_ld(b))
+        heap_free_raw(b)
+        i = i +% 1
+    }
+    heap_unlock(g)
+    heap_st(e +% 8, heap_ld(e +% 8) -% n)
+}
+
+fn heap_free_shared_slow(p: int) {
+    if p == 0 { return }
+    if !heap_in_lanes(p) {
+        heap_free_raw(p)
+        return
+    }
+    const k = heap_lane(p)
+    const s = heap_shard()
+    const l = rtIntAddr(s +% 208)
+    heap_lock(l)
+    const e = s +% k *% 16
+    heap_st(p, heap_ld(e))
+    heap_st(e, p)
+    heap_st(e +% 8, heap_ld(e +% 8) +% 1)
+    if heap_ld(e +% 8) > 2 * heap_batch(k) { heap_give_slow(e, heap_batch(k)) }
+    heap_unlock(l)
 }
 
 //~ Zeroed memory of `n` bytes, 16-byte aligned; stops when there is none.
 pub fn heap_alloc(n: int) -> int {
     if heap_ld(heap_words() +% 504) == 0 { return heap_alloc_raw(n) }
-    heap_lock()
-    const r = heap_alloc_raw(n)
-    heap_unlock()
-    r
+    heap_alloc_shared_slow(n)
 }
 
 //~ Gives a block back (`p` is a block from `heap_alloc` or `0`).
@@ -226,26 +327,43 @@ pub fn heap_free(p: int) {
         heap_free_raw(p)
         return
     }
-    heap_lock()
-    heap_free_raw(p)
-    heap_unlock()
+    heap_free_shared_slow(p)
 }
 
 //~ A block of `n` bytes holding the first bytes of `p` (`0` allocates), the rest zero; `p` is dead afterwards.
 pub fn heap_realloc(p: int, n: int) -> int {
-    if heap_ld(heap_words() +% 504) == 0 { return heap_realloc_raw(p, n) }
-    heap_lock()
-    const r = heap_realloc_raw(p, n)
-    heap_unlock()
-    r
+    if heap_ld(heap_words() +% 504) == 0 || (p != 0 && !heap_in_lanes(p)) { return heap_realloc_raw(p, n) }
+    if p == 0 { return heap_alloc_shared_slow(n) }
+    const size = heap_usable(p)
+    if n <= size { return p }
+    const q = heap_alloc_shared_slow(n)
+    rtCopy(rtIntAddr(q), rtIntAddr(p), size)
+    heap_free_shared_slow(p)
+    q
 }
 
 //~ Gives free memory back to the system (`std.os.trimMemory`); the bytes given back. Large blocks went back when freed.
 pub fn heap_release() -> int {
-    if heap_ld(heap_words() +% 504) == 0 { return heap_release_raw() }
-    heap_lock()
+    const w = heap_words()
+    if heap_ld(w +% 504) == 0 { return heap_release_raw() }
+    var i = 0
+    while i < HEAP_SHARDS {
+        const s = heap_ld(w +% 464) +% i *% HEAP_SHARD_BYTES
+        const l = rtIntAddr(s +% 208)
+        heap_lock(l)
+        var k = 0
+        while k < HEAP_LANES {
+            const e = s +% k *% 16
+            heap_give_slow(e, heap_ld(e +% 8))
+            k = k +% 1
+        }
+        heap_unlock(l)
+        i = i +% 1
+    }
+    const g = rtDataWord(126)
+    heap_lock(g)
     const r = heap_release_raw()
-    heap_unlock()
+    heap_unlock(g)
     r
 }
 
