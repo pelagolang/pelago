@@ -1517,6 +1517,17 @@ impl<'a> Lowerer<'a> {
     /// The ownership flag of a variable, when `e` names one that has it.
     pub(crate) fn local_flag(&mut self, e: &Expr) -> Option<Value> {
         let e = strip_parens(e);
+        if let ExprKind::Field { base, name, .. } = &e.kind {
+            let base = strip_parens(base);
+            let (this, flags) = self.f.init_fields.as_ref()?;
+            let is_self = matches!(base.kind, ExprKind::SelfValue)
+                && self.res.use_at(self.f.file, base.span.start) == Some(*this);
+            return if is_self {
+                flags.get(self.src_text(name.span)).copied()
+            } else {
+                None
+            };
+        }
         let def = match &e.kind {
             ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start)?,
             ExprKind::SelfValue => self.res.use_at(self.f.file, e.span.start)?,

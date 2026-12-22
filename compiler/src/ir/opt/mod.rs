@@ -161,6 +161,13 @@ pub fn optimize_func(f: &mut Func) {
 }
 
 fn passes(f: &mut Func, divs: bool) {
+    // What the passes look at besides the function: which run, and the list's growth routine.
+    let grow = bce::grow().map_or(0, |g| g + 1).to_le_bytes();
+    let context = [u8::from(divs), grow[0], grow[1], grow[2], grow[3]];
+    crate::mircache::memo(f, &context, |f| run_passes(f, divs));
+}
+
+fn run_passes(f: &mut Func, divs: bool) {
     rounds(f, divs);
     // After inlining, once: the copies it makes must not be unrolled again.
     if divs {
@@ -208,6 +215,16 @@ fn rounds(f: &mut Func, divs: bool) {
         if !changed {
             break;
         }
+    }
+}
+
+/// What the baseline tier of the tiered runtime does to the IR before compiling it: locals become values
+/// (so they can live in registers) and what nothing reads goes. Both are a small part of a full
+/// optimisation and take well under a millisecond on the benchmark programs.
+pub fn baseline(m: &mut Module) {
+    for f in &mut m.funcs {
+        promote::run(f);
+        dce::run(f);
     }
 }
 

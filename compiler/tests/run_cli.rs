@@ -896,6 +896,45 @@ fn the_tiered_runtime_agrees_with_a_plain_run() {
     }
 }
 
+/// A loop that has moved to optimised code stops where, and as, a plain run does, with what it printed
+/// before: many locals live in it, and the stop is in its inner loop.
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn a_stop_in_a_loop_moved_to_optimised_code_is_the_same_stop() {
+    let src = "fn main() {\n    var a = 1\n    var b = 2\n    var c = 3\n    var d = 4\n    var e = 5\n    var f = 6\n    var g = 7\n    const list: [int] = [1, 2, 3]\n    for i in 0..100 {\n        for j in 0..100000 {\n            a += 1\n            b += a & 1\n            c += b & 1\n            d += c & 1\n            e += d & 1\n            f += e & 1\n            g += f & 1\n            if i == 60 && j == 70000 { print(list[a]) }\n        }\n        if i == 30 { print(a, b, c, d, e, f, g) }\n    }\n}\n";
+    let want = run(&[], src);
+    assert_ne!(want.2, 0, "{}", want.1);
+    for tier in ["--tier=1", "--tier=auto"] {
+        let got = run(&[tier], src);
+        assert_eq!((&got.0, got.2), (&want.0, want.2), "{tier}: {}", got.1);
+        assert!(got.1.contains("prog:19:"), "{tier}: {}", got.1);
+    }
+}
+
+/// A program the engine cannot take is built ahead of time, and the user is told.
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn a_program_the_jit_cannot_run_is_built_instead_and_says_so() {
+    let src = "import std.env\nfn main() {\n    print(env.has(\"PELAGO_NOT_SET\"))\n}\n";
+    let (out, err, code) = run(&["--tier=auto"], src);
+    assert_eq!((out.as_str(), code), ("false\n", 0), "{err}");
+    assert!(err.contains("building it ahead of time instead"), "{err}");
+}
+
 /// `--outcome` reports a run as one JSON object, with the program's output in it, on every host.
 #[test]
 fn an_outcome_is_reported_as_json() {
@@ -932,7 +971,12 @@ fn the_run_cache_runs_an_unchanged_program_again() {
             out.status.code(),
         )
     };
-    let entries = || std::fs::read_dir(&cache).unwrap().count();
+    // Executables only: the `.pmir` files of the module cache are in a folder of their own.
+    let entries = || {
+        let read = std::fs::read_dir(&cache).unwrap();
+        read.filter(|e| e.as_ref().unwrap().path().is_file())
+            .count()
+    };
     let first = "fn main() {\n  print(\"one\")\n}\n";
     let (out, err, code) = run(first, &[]);
     assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");

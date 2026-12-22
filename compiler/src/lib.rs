@@ -24,6 +24,7 @@ pub mod link;
 pub mod lower;
 pub mod lsp;
 pub mod meta;
+pub mod mircache;
 pub mod naming;
 pub mod native;
 pub mod package;

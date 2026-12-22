@@ -1,0 +1,134 @@
+/// Arithmetic modulo `2^255 - 19`, shared by `std.x25519` and `std.ed25519`. Programs want those two.
+///
+/// A number is 16 limbs of 16 bits in `int`s, least first, as in TweetNaCl (public domain): no product of
+/// limbs can overflow, so the code does the same work for every value.
+
+//~ A number modulo `2^255 - 19`.
+pub struct fe {
+    v: [int; 16]
+}
+
+//~ The number whose limbs are `v`.
+pub fn limbs(v: [int; 16]) -> fe = fe { v: v }
+
+//~ Zero.
+pub fn zero() -> fe = fe { v: [0; 16] }
+
+//~ A small number.
+pub fn small(n: int) -> fe {
+    var o = [0; 16]
+    o[0] = n
+    fe { v: o }
+}
+
+//~ Moves each limb's excess into the next one; the excess of the last comes back times 38.
+fn carry(inout o: [int; 16]) {
+    for i of 0..16 {
+        o[i] += 65536
+        const c = o[i] >> 16
+        if i < 15 {
+            o[i + 1] += c - 1
+        } else {
+            o[0] += 38 * (c - 1)
+        }
+        o[i] -= c * 65536
+    }
+}
+
+pub fn add(a: fe, b: fe) -> fe {
+    var o = [0; 16]
+    for i of 0..16 { o[i] = a.v[i] + b.v[i] }
+    fe { v: o }
+}
+
+pub fn sub(a: fe, b: fe) -> fe {
+    var o = [0; 16]
+    for i of 0..16 { o[i] = a.v[i] - b.v[i] }
+    fe { v: o }
+}
+
+pub fn mul(a: fe, b: fe) -> fe {
+    var t = [0; 31]
+    for i of 0..16 {
+        for j of 0..16 { t[i + j] += a.v[i] * b.v[j] }
+    }
+    var o = [0; 16]
+    for i of 0..16 { o[i] = t[i] + (i < 15 ? 38 * t[i + 16] : 0) }
+    carry(o!)
+    carry(o!)
+    fe { v: o }
+}
+
+pub fn square(a: fe) -> fe = mul(a, a)
+
+//~ Swaps `p` and `q` when `bit` is 1 and leaves them when it is 0, with the same work either way.
+pub fn swapIf(inout p: fe, inout q: fe, bit: int) {
+    const mask = 0 - bit
+    for i of 0..16 {
+        const t = mask & (p.v[i] ^ q.v[i])
+        p.v[i] = p.v[i] ^ t
+        q.v[i] = q.v[i] ^ t
+    }
+}
+
+//~ The 32 bytes of the number fully reduced, least first.
+pub fn pack(n: fe) -> [byte] {
+    var t = n.v
+    carry(t!)
+    carry(t!)
+    carry(t!)
+    for round of 0..2 {
+        var m = [0; 16]
+        m[0] = t[0] - 0xffed
+        for i of 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        const borrow = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        var tt = fe { v: t }
+        var mm = fe { v: m }
+        swapIf(tt!, mm!, 1 - borrow)
+        t = tt.v
+    }
+    var out: [byte] = []
+    for i of 0..16 {
+        out.push!((t[i] & 255).wrapToByte())
+        out.push!(((t[i] >> 8) & 255).wrapToByte())
+    }
+    out
+}
+
+//~ Reads 32 bytes, least first; the top bit is ignored.
+pub fn unpack(b: [byte]) -> fe {
+    assert(b.len() == 32)
+    var o = [0; 16]
+    for i of 0..16 { o[i] = (b[2 * i] to int) + ((b[2 * i + 1] to int) << 8) }
+    o[15] = o[15] & 0x7fff
+    fe { v: o }
+}
+
+//~ `1 / a` (and 0 for 0): `a` to the power `p - 2`.
+pub fn invert(a: fe) -> fe {
+    var c = fe { v: a.v }
+    var i = 253
+    while i >= 0 {
+        c = square(c)
+        if i != 2 && i != 4 { c = mul(c, a) }
+        i -= 1
+    }
+    c
+}
+
+//~ `a` to the power `(p - 5) / 8`, for square roots.
+pub fn pow2523(a: fe) -> fe {
+    var c = fe { v: a.v }
+    var i = 250
+    while i >= 0 {
+        c = square(c)
+        if i != 1 { c = mul(c, a) }
+        i -= 1
+    }
+    c
+}

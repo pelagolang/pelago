@@ -1,0 +1,164 @@
+# Builds, packages and install-tests one target. Called by build-release.yml.
+name: build-target
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      os:
+        description: "The runner label"
+        required: true
+        type: string
+      rust:
+        required: true
+        type: string
+      musl:
+        type: boolean
+        default: false
+    outputs:
+      started:
+        description: "true once a runner has taken the job; empty when none ever did"
+        value: ${{ jobs.build.outputs.started }}
+
+jobs:
+  build:
+    name: build ${{ inputs.target }}
+    runs-on: ${{ inputs.os }}
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      - id: start
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.rust }}
+      - name: Install musl tools
+        if: inputs.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        env:
+          PELAGO_BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          export PELAGO_BUILD_COMMIT="$(git rev-parse --short=7 HEAD)"
+          export PELAGO_BUILD_DATE="$(git show -s --format=%cs HEAD)"
+          case "${{ inputs.target }}" in
+            *windows) export RUSTFLAGS="-C target-feature=+crt-static" ;;
+          esac
+          cargo build --release --locked --target ${{ inputs.rust }} -p pelago
+      - name: Smoke test
+        shell: bash
+        run: |
+          exe=target/${{ inputs.rust }}/release/pelago
+          case "${{ inputs.target }}" in *windows) exe="$exe.exe" ;; esac
+          out="$("$exe" --version)"
+          echo "$out"
+          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
+          cc="$(dirname "$exe")/pelagoc"
+          case "${{ inputs.target }}" in *windows) cc="$cc.exe" ;; esac
+          out="$("$cc" --version)"
+          echo "$out"
+          case "$out" in "pelagoc ${{ inputs.version }}"*) ;; *) echo "wrong pelagoc version"; exit 1 ;; esac
+      - name: Package
+        shell: bash
+        run: |
+          exe=target/${{ inputs.rust }}/release/pelago
+          case "${{ inputs.target }}" in *windows) exe="$exe.exe" ;; esac
+          python3 tools/release/release.py package --binary "$exe" --target ${{ inputs.target }} --version "${{ inputs.version }}" --out dist
+      - name: Linux packages (.deb and .rpm)
+        if: inputs.musl
+        shell: bash
+        run: |
+          sudo apt-get install -y rpm
+          python3 tools/release/release.py linux-packages --binary target/${{ inputs.rust }}/release/pelago --target ${{ inputs.target }} --version "${{ inputs.version }}" --out dist
+          ls dist/*.deb dist/*.rpm
+      - name: Install the .deb and run it
+        if: inputs.musl
+        shell: bash
+        run: |
+          sudo dpkg -i dist/*.deb
+          out="$(pelago --version)"
+          echo "$out"
+          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
+          pelagoc --version
+          sudo dpkg -r pelago
+          rpm -qpi dist/*.rpm
+      - name: macOS package (.pkg)
+        if: contains(inputs.target, 'macos')
+        shell: bash
+        run: |
+          version="${{ inputs.version }}"
+          base="${version%%-*}"
+          root="$RUNNER_TEMP/pkgroot"
+          mkdir -p "$root" dist
+          install -m 0755 target/${{ inputs.rust }}/release/pelago "$root/pelago"
+          install -m 0755 target/${{ inputs.rust }}/release/pelagoc "$root/pelagoc"
+          pkgbuild --root "$root" --identifier org.pelagolang.pelago --version "$base" \
+            --install-location /usr/local/bin "dist/pelago-$version-${{ inputs.target }}.pkg"
+      - name: Install the .pkg and run it
+        if: contains(inputs.target, 'macos')
+        shell: bash
+        run: |
+          sudo installer -pkg dist/*.pkg -target /
+          out="$(/usr/local/bin/pelago --version)"
+          echo "$out"
+          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
+          /usr/local/bin/pelagoc --version
+          sudo rm /usr/local/bin/pelago /usr/local/bin/pelagoc
+          sudo pkgutil --forget org.pelagolang.pelago
+      - name: Install WiX
+        if: contains(inputs.target, 'windows')
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Windows installer (.msi)
+        if: contains(inputs.target, 'windows')
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          $base = $version.Split('-')[0]
+          $arch = if ("${{ inputs.target }}" -like 'aarch64*') { 'arm64' } else { 'x64' }
+          $code = if ($arch -eq 'arm64') { '{d9b7eb33-f0dc-4f3b-8d26-6661f5ee86dd}' } else { '{e15b89a0-e7f6-454a-bc73-988bc31e8e7b}' }
+          $exe = (Resolve-Path "target/${{ inputs.rust }}/release/pelago.exe").Path
+          $cc = (Resolve-Path "target/${{ inputs.rust }}/release/pelagoc.exe").Path
+          $comp = if ($arch -eq 'arm64') { '{d8adb53a-3445-454d-af29-ef01c07c2d12}' } else { '{5b4ad019-d84a-47db-912f-767b4ce9629f}' }
+          $out = "dist/pelago-$version-${{ inputs.target }}.msi"
+          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "ComponentGuid=$comp" -d "PelagoExe=$exe" -d "PelagocExe=$cc" -pdbtype none -o $out tools/release/windows/pelago.wxs
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+          Get-Item $out
+      - name: Install the .msi and run it
+        if: contains(inputs.target, 'windows')
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem dist/*.msi).FullName
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v `"$env:RUNNER_TEMP\install.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log" -Tail 60; throw "msiexec install failed: $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Pelago'
+          $out = & (Join-Path $dir 'pelago.exe') --version
+          Write-Host $out
+          if (-not $out.StartsWith("pelago ${{ inputs.version }}")) { throw "wrong version" }
+          & (Join-Path $dir 'pelagoc.exe') --version
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir })) { throw "the install folder is not on the user PATH" }
+          $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec uninstall failed: $($p.ExitCode)" }
+          if ((Test-Path (Join-Path $dir 'pelago.exe')) -or (Test-Path (Join-Path $dir 'pelagoc.exe'))) { throw "the executables are still installed" }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir }) { throw "the install folder is still on the user PATH" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ inputs.target }}
+          path: dist/*
+          if-no-files-found: error

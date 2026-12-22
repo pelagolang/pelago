@@ -209,7 +209,12 @@ fn see(cmd: &mut Command) -> Seen {
     Seen {
         out: String::from_utf8_lossy(&o.stdout).into_owned(),
         code: o.status.code(),
-        stop: err.lines().last().unwrap_or("").to_string(),
+        // A note (the JIT handing a program back to the ordinary build) is not how the program ended.
+        stop: err
+            .lines()
+            .rfind(|l| !l.starts_with("note: "))
+            .unwrap_or("")
+            .to_string(),
     }
 }
 

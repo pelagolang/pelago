@@ -9,6 +9,7 @@
 
 mod interp;
 pub mod opt;
+pub(crate) mod pmir;
 mod print;
 #[cfg(test)]
 mod tests;
