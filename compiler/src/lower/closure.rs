@@ -549,6 +549,11 @@ impl<'a> Lowerer<'a> {
         args: &'a [Arg],
         dst: Option<Value>,
     ) -> Res {
+        if let Some(t) = self.ty_of(callee) {
+            if matches!(self.kind(t), TyKind::CFn(..)) {
+                return self.c_pointer_call(e, callee, t, args);
+            }
+        }
         let srcs: Vec<ArgSource<'a>> = args.iter().map(|a| ArgSource::Expr(&a.value)).collect();
         self.call_value_with(e, callee, srcs, dst)
     }

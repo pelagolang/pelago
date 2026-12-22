@@ -683,6 +683,42 @@ impl<'p> Checker<'p> {
     /// Calls a function value (`f(1, 2)` where `f` has a `fn` type).
     fn call_value(&mut self, e: &'p Expr, ft: Ty, args: &'p [Arg]) -> Ty {
         match self.kind_of(ft) {
+            TyKind::CFn(ps, ret) => {
+                if self.unsafe_depth == 0 {
+                    self.err(
+                        e.span,
+                        "calling a C function pointer needs `unsafe { ... }`: nothing checks what is there",
+                    );
+                }
+                if ps.len() != args.len() {
+                    self.err(
+                        e.span,
+                        format!(
+                            "this function takes {} argument(s), but {} given",
+                            ps.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if a.label.is_some() || a.spread {
+                        self.err(
+                            a.value.span,
+                            "arguments of a function pointer are given one by one, without names",
+                        );
+                    }
+                    match ps.get(i) {
+                        Some(p) => {
+                            let found = self.check_expr(&a.value, Exp::Is(*p));
+                            self.coerce_at(found, *p, a.value.span, "this");
+                        }
+                        None => {
+                            self.check_expr(&a.value, Exp::Any);
+                        }
+                    }
+                }
+                ret
+            }
             TyKind::Fn(ps, ret, once) => {
                 let mark = match &e.kind {
                     ExprKind::Call { mark, .. } => *mark,
@@ -1165,7 +1201,10 @@ impl<'p> Checker<'p> {
             // A field that holds a function: `self.callback(x)`.
             if let TyKind::Adt(def, targs) = &rk {
                 if let Some(ft) = self.find_field(*def, targs, n, name.span) {
-                    if matches!(self.kind_of(ft), TyKind::Fn(..)) {
+                    if matches!(self.kind_of(ft), TyKind::Fn(..) | TyKind::CFn(..)) {
+                        if let ExprKind::Call { callee, .. } = &e.kind {
+                            self.record(callee, ft);
+                        }
                         return self.call_value(e, ft, args);
                     }
                 }

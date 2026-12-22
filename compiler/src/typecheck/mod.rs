@@ -36,6 +36,8 @@ use crate::token::Punct;
 use crate::types::*;
 use std::collections::HashMap;
 
+const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s and other C function pointers (the result may be nothing)";
+
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
@@ -1325,11 +1327,16 @@ impl<'p> Checker<'p> {
             TyKind::Adt(d, _) => self.c_structs.contains(d),
             TyKind::Int(k) => k.bits() <= 64,
             TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
-            TyKind::Bool | TyKind::Char | TyKind::Ptr => true,
+            TyKind::Bool | TyKind::Char | TyKind::Ptr | TyKind::CFn(..) => true,
             TyKind::Void | TyKind::Never => result,
             TyKind::Unknown | TyKind::Error => true,
             _ => false,
         }
+    }
+
+    /// A value that crosses to C in one register: a number, `bool`, `char`, `ptr` or a C function pointer.
+    pub(crate) fn c_word(&self, t: Ty) -> bool {
+        self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
     }
 
     fn check_foreign_sig(&mut self, f: &'p FnDecl, params: &[ParamSig], ret: Ty) {
@@ -1352,20 +1359,16 @@ impl<'p> Checker<'p> {
             }
             let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
             if let TyKind::Fn(ps, r, once) = self.tt.kind_of(sp.ty).clone() {
-                let scalar = |t: Ty| {
-                    self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
-                };
                 let params_ok = !once
-                    && ps.len() <= 4
                     && ps
                         .iter()
-                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && scalar(p.ty));
+                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && self.c_word(p.ty));
                 let ret_ok =
-                    scalar(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
+                    self.c_word(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
                 if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
                     self.err(
                         at,
-                        "a callback takes at most four numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
+                        "a callback takes numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
                     );
                 }
             } else if !self.ffi_type_ok(sp.ty, false) {
@@ -1649,7 +1652,35 @@ impl<'p> Checker<'p> {
                 let b = self.lower_type(b);
                 self.tt.result(a, b)
             }
-            TypeKind::Fn { once, params, ret } => {
+            TypeKind::Fn {
+                c_abi: true,
+                params,
+                ret,
+                ..
+            } => {
+                let mut ps = Vec::new();
+                for p in params {
+                    let t = self.lower_type(&p.ty);
+                    if p.mode.is_some() || !self.c_word(t) {
+                        self.err(p.ty.span, C_FN_TYPES);
+                    }
+                    ps.push(t);
+                }
+                let r = match ret {
+                    Some(r) => {
+                        let t = self.lower_type(r);
+                        if !self.c_word(t) && !matches!(self.tt.kind_of(t), TyKind::Void) {
+                            self.err(r.span, C_FN_TYPES);
+                        }
+                        t
+                    }
+                    None => self.tt.void,
+                };
+                self.tt.mk(TyKind::CFn(ps, r))
+            }
+            TypeKind::Fn {
+                once, params, ret, ..
+            } => {
                 let ps: Vec<ParamTy> = params
                     .iter()
                     .map(|p| ParamTy {

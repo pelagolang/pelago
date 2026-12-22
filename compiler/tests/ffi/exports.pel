@@ -112,3 +112,12 @@ fn lengths(points: slice<vec2>) -> float64 {
     for p of points { s += p.x * p.y }
     s
 }
+
+/// C gives a function pointer and takes one back.
+@export
+fn apply(f: ext "C" fn(int32, int32) -> int32, a: int32, b: int32) -> int32 = unsafe { f(a, b) }
+
+fn mul(a: int32, b: int32) -> int32 = a * b
+
+@export
+fn multiplier() -> ext "C" fn(int32, int32) -> int32 = mul

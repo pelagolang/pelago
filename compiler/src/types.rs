@@ -204,6 +204,8 @@ pub enum TyKind {
     Fn(Vec<ParamTy>, Ty, bool),
     /// `ptr`: a raw address, used by the library (`unsafe`).
     Ptr,
+    /// `ext "C" fn(..) -> R`: the address of a function with C's calling convention.
+    CFn(Vec<Ty>, Ty),
     /// `any iface`
     Any(DefId),
     /// An inference variable.
@@ -386,6 +388,7 @@ impl TypeTable {
                 self.occurs(v, *a) || self.occurs(v, *b)
             }
             TyKind::Fn(ps, r, _) => ps.iter().any(|p| self.occurs(v, p.ty)) || self.occurs(v, *r),
+            TyKind::CFn(ps, r) => ps.iter().any(|p| self.occurs(v, *p)) || self.occurs(v, *r),
             _ => false,
         }
     }
@@ -485,6 +488,14 @@ impl TypeTable {
                         .iter()
                         .zip(p2.iter())
                         .all(|(x, y)| x.mode == y.mode && self.unify_inner(x.ty, y.ty))
+                    && self.unify_inner(*r1, *r2)
+            }
+            (TyKind::CFn(p1, r1), TyKind::CFn(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(x, y)| self.unify_inner(*x, *y))
                     && self.unify_inner(*r1, *r2)
             }
             _ => false,
@@ -617,6 +628,9 @@ impl TypeTable {
                 self.zonk(r),
                 once,
             ),
+            TyKind::CFn(ps, r) => {
+                TyKind::CFn(ps.into_iter().map(|p| self.zonk(p)).collect(), self.zonk(r))
+            }
             _ => return t,
         };
         self.mk(new)
@@ -672,6 +686,10 @@ impl TypeTable {
                 self.subst(r, map),
                 once,
             ),
+            TyKind::CFn(ps, r) => TyKind::CFn(
+                ps.into_iter().map(|p| self.subst(p, map)).collect(),
+                self.subst(r, map),
+            ),
             _ => return t,
         };
         self.mk(new)
@@ -699,6 +717,7 @@ impl TypeTable {
                 self.has_vars(*a) || self.has_vars(*b)
             }
             TyKind::Fn(ps, r, _) => ps.iter().any(|p| self.has_vars(p.ty)) || self.has_vars(*r),
+            TyKind::CFn(ps, r) => ps.iter().any(|p| self.has_vars(*p)) || self.has_vars(*r),
             _ => false,
         }
     }
@@ -830,6 +849,14 @@ impl TypeTable {
                     format!("{kw}({})", params.join(", "))
                 } else {
                     format!("{kw}({}) -> {}", params.join(", "), d(*r))
+                }
+            }
+            TyKind::CFn(ps, r) => {
+                let params: Vec<String> = ps.iter().map(|p| d(*p)).collect();
+                if self.kind_of(*r) == &TyKind::Void {
+                    format!("ext \"C\" fn({})", params.join(", "))
+                } else {
+                    format!("ext \"C\" fn({}) -> {}", params.join(", "), d(*r))
                 }
             }
             TyKind::Any(def) => format!("any {}", name_of(*def)),

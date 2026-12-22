@@ -536,7 +536,10 @@ impl<'p> Checker<'p> {
                 }
                 _ => self.local_tys.get(&def).copied().unwrap_or(self.tt.unknown),
             },
-            DefKind::Fn => match self.fn_value(def, span) {
+            DefKind::Fn => match self
+                .c_fn_value(def, span, exp)
+                .or_else(|| self.fn_value(def, span))
+            {
                 Some(t) => t,
                 None => self.tt.unknown,
             },
@@ -572,6 +575,42 @@ impl<'p> Checker<'p> {
     }
 
     /// A function used as a value: `fn(params) -> ret`, generics instantiated.
+    /// The name of a top-level function where a C function pointer is wanted: the address C can call.
+    fn c_fn_value(&mut self, def: DefId, span: Span, exp: Exp) -> Option<Ty> {
+        let Exp::Is(want) = exp else {
+            return None;
+        };
+        let want = self.peel_option(want);
+        let TyKind::CFn(ps, r) = self.kind_of(want) else {
+            return None;
+        };
+        let sig = self.fn_sig(def)?;
+        let plain = sig.generics.is_empty()
+            && !sig.has_self
+            && !self.async_fns_decl.contains(&def)
+            && !self.foreign_fns.contains(&def)
+            && sig.params.len() == ps.len()
+            && sig
+                .params
+                .iter()
+                .all(|p| matches!(p.mode, None | Some(Mode::Let)));
+        let matches = plain
+            && sig
+                .params
+                .iter()
+                .zip(&ps)
+                .all(|(p, w)| self.tt.unify(p.ty, *w))
+            && self.tt.unify(sig.ret, r);
+        if !matches {
+            let (name, t) = (self.def(def).name.clone(), self.show(want));
+            self.err(
+                span,
+                format!("`{name}` cannot be a `{t}`: only a top-level Pelago function with the same parameters and result can (no method, generic or `async fn`, no `inout` or `sink`)"),
+            );
+        }
+        Some(want)
+    }
+
     pub(crate) fn fn_value(&mut self, def: DefId, span: Span) -> Option<Ty> {
         let sig = self.fn_sig(def)?;
         if sig.has_self {
@@ -1742,7 +1781,11 @@ impl<'p> Checker<'p> {
 
     fn convert(&mut self, e: &'p Expr, value: &'p Expr, ty: &'p Type, checked: bool) -> Ty {
         let target = self.lower_type(ty);
-        let vt = self.check_expr(value, Exp::Any);
+        let want = match self.kind_of(target) {
+            TyKind::CFn(..) => Exp::Is(target),
+            _ => Exp::Any,
+        };
+        let vt = self.check_expr(value, want);
         if checked {
             // `a to? dog`: a downcast, giving an option.
             if let (TyKind::Adt(from, fa), TyKind::Adt(to, ta)) =
@@ -1784,6 +1827,16 @@ impl<'p> Checker<'p> {
             (TyKind::Float(a), TyKind::Float(b)) => a.bits() <= b.bits(),
             (TyKind::Char, TyKind::Int(b)) => b.bits() >= 32,
             (TyKind::Bool, TyKind::Int(_)) => true,
+            (TyKind::CFn(..), TyKind::Ptr) => true,
+            (TyKind::Ptr, TyKind::CFn(..)) => {
+                if self.unsafe_depth == 0 {
+                    self.err(
+                        e.span,
+                        "nothing checks that an address is a function of this type: convert it inside `unsafe { ... }`",
+                    );
+                }
+                true
+            }
             (TyKind::Str, TyKind::String) | (TyKind::String, TyKind::Str) => true,
             (_, TyKind::String) => true, // anything printable becomes text
             (TyKind::Adt(..), TyKind::Adt(..)) | (TyKind::Adt(..), TyKind::Any(_)) => {

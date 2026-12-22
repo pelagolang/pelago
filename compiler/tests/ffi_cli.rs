@@ -343,6 +343,14 @@ ext "C" fn mixed_args(f: fn(int8, float64, uint8, float32) -> int32) -> int32
 ext "C" fn count_if(pred: fn(int32) -> bool, n: int32) -> int32
 @link("LIB")
 ext "C" fn each(f: fn(ptr, int32), ud: ptr, n: int32)
+@link("LIB")
+ext "C" fn many(f: fn(int, float64, int, float64, int, int, int, int, int, float64, float64, float64, float64, float64, float64, float64, float64, float64) -> float64) -> float64
+
+fn weigh(a: int, b: float64, c: int, d: float64, e: int, f: int, g: int, h: int, i: int, j: float64, k: float64, l: float64, m: float64, n: float64, o: float64, p: float64, q: float64, r: float64) -> float64 {
+    const ints = a + 10 * c + 100 * e + 1000 * f + 10000 * g + 100000 * h + 1000000 * i
+    const floats = b + d + j + 2.0 * k + 3.0 * l + 4.0 * m + 5.0 * n + 6.0 * o + 7.0 * p + 8.0 * q + 9.0 * r
+    (ints to float64) + floats
+}
 
 fn ascending(a: ptr, b: ptr) -> int32 {
     const x = unsafe { ffi.read<int32>(a, 0) }
@@ -388,10 +396,67 @@ fn main() {
     unsafe { ffi.write<int64>(sum, 0, 0) }
     unsafe { each(total, sum, 100) }
     print(unsafe { ffi.read<int64>(sum, 0) })
+    print(unsafe { many(weigh) })
 }
 "##;
 
-const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n";
+const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n7654606.75\n";
+
+/// C function pointers: struct fields, results, `to ptr` and back, and callbacks with more parameters than
+/// the registers hold.
+const C_POINTERS: &str = r##"
+import std.ffi
+
+@c
+struct ops {
+    add: ext "C" fn(int32, int32) -> int32
+    log: ext "C" fn(int32)
+}
+
+ext "C" fn qsort(base: ptr, n: int, size: int, compare: ext "C" fn(ptr, ptr) -> int32)
+ext "C" fn abs(x: int32) -> int32
+
+fn add(a: int32, b: int32) -> int32 = a + b
+fn show(x: int32) { print("show", x) }
+
+fn six(a: int32, b: int8, c: int, d: float64, e: bool, f: int32) -> int {
+    print(a, b, c, d, e, f)
+    c + 1
+}
+
+fn nine(a: int, b: float64, c: int, d: float64, e: int, f: int, g: int, h: int, i: int) -> int {
+    print(a, b, c, d, e, f, g, h, i)
+    a + i
+}
+
+fn up(a: ptr, b: ptr) -> int32 {
+    unsafe { ffi.read<int32>(a, 0) - ffi.read<int32>(b, 0) }
+}
+
+fn pick() -> ext "C" fn(int32, int32) -> int32 = add
+
+fn main() {
+    const t = ops { add: add, log: show }
+    unsafe {
+        print((t.add)(2, 3), t.add(4, 5))
+        t.log(7)
+    }
+    const g = pick()
+    print(unsafe { g(10, 20) })
+    const s: ext "C" fn(int32, int8, int, float64, bool, int32) -> int = six
+    print(unsafe { s(1, -2, 3000000000, 4.5, true, 6) })
+    const n: ext "C" fn(int, float64, int, float64, int, int, int, int, int) -> int = nine
+    print(unsafe { n(1, 2.5, 3, 4.5, 5, 6, 7, 8, 9) })
+    var xs: list<int32> = [3, 1, 2]
+    unsafe { qsort(ffi.dataMut(xs!), 3, 4, up) }
+    print(xs[0], xs[1], xs[2])
+    const p = g to ptr
+    const back = unsafe { p to ext "C" fn(int32, int32) -> int32 }
+    print(unsafe { back(1, 1) })
+}
+"##;
+
+const C_POINTERS_OUT: &str = "5 9\nshow 7\n30\n1 -2 3000000000 4.5 true 6\n3000000001\n1 2.5 3 4.5 5 6 7 8 9\n10\n1 2 3\n2\n";
 
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
@@ -639,7 +704,7 @@ fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).replace('\r', ""),
         "1275\n10936\n11 22\n2 4 19 5 12\n8 5\n[hello, bob] 4 0\nfirst second \n6 0 2 4 6 14\n\
-         4999950000\n4999950000\n4999950000\n4999950000\ndone\n",
+         4999950000\n4999950000\n4999950000\n4999950000\n7 42\ndone\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -712,6 +777,13 @@ mod linux_x86_64 {
             assert_eq!(out, WORKERS_OUT, "{err}");
             assert_eq!(code, 0);
         }
+    }
+
+    #[test]
+    fn c_function_pointers_work() {
+        let (out, err, code, _) = pelago(&["run"], C_POINTERS);
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
+        assert_eq!(code, 0);
     }
 
     #[test]
@@ -899,6 +971,15 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn c_function_pointers_work() {
+        let Some((out, err, code)) = run_built(C_POINTERS) else {
+            return;
+        };
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn std_ffi_works() {
         let Some((out, err, code)) = run_built(STD_FFI) else {
             return;
@@ -1029,6 +1110,13 @@ fn pel_hello(times: int) {
     fn inout_parameters_are_copied_in_and_out() {
         let (out, err, code, _) = pelago(&["run"], OUTPARAMS);
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn c_function_pointers_work() {
+        let (out, err, code, _) = pelago(&["run"], C_POINTERS);
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 

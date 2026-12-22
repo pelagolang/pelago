@@ -173,6 +173,14 @@ impl<'a> Lowerer<'a> {
         let Some((target, map)) = self.call_target(e.span) else {
             // A field that holds a function: `self.callback(x)`.
             let _ = name;
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                if self
+                    .ty_of(callee)
+                    .is_some_and(|t| matches!(self.kind(t), TyKind::CFn(..)))
+                {
+                    return self.call_value(e, callee, args, dst);
+                }
+            }
             return self.unsupported(e.span, "calling a field that holds a function");
         };
         self.emit_call(e, target, map, Some(base), args, mark, dst)

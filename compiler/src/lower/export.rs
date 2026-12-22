@@ -189,6 +189,35 @@ impl Lowerer<'_> {
             }
             return Some(name);
         }
+        if let TyKind::CFn(ps, r) = self.kind(t) {
+            let mut args = Vec::new();
+            for p in ps {
+                args.push(self.c_name(p)?);
+            }
+            let ret = match self.kind(r) {
+                TyKind::Void => "void".to_string(),
+                _ => self.c_name(r)?,
+            };
+            let args = if args.is_empty() {
+                "void".to_string()
+            } else {
+                args.join(", ")
+            };
+            // Named after the signature, so equal ones share a `typedef`.
+            let shape: String = format!("{ret} {args}")
+                .replace('*', "p")
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .map(|w| w.trim_end_matches("_t"))
+                .collect::<Vec<_>>()
+                .join("_");
+            let name = format!("pel_fn_{shape}");
+            let typedef = format!("typedef {ret} (*{name})({args});");
+            if !self.module.c_types.contains(&typedef) {
+                self.module.c_types.push(typedef);
+            }
+            return Some(name);
+        }
         let ir = self.scalar_of(t)?;
         let signed = self.is_signed(t);
         let name = match (ir, signed) {

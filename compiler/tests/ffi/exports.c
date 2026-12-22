@@ -12,6 +12,8 @@ static void *work(void *p) {
     *(int64_t *)p = sum;
     return 0;
 }
+static int32_t minus(int32_t a, int32_t b) { return a - b; }
+
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) many(INT64_MAX, 1, 0, 0, 0, 0, 0, 0, 0, 0, false);
@@ -45,6 +47,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &sum[i]);
     for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
     for (int i = 0; i < 4; i++) printf("%lld\n", (long long)sum[i]);
+    printf("%d %d\n", apply(minus, 10, 3), multiplier()(6, 7));
     puts("done");
     return 0;
 }

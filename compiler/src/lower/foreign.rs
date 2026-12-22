@@ -3,7 +3,7 @@
 //! The system's loader finds the function when the program starts; nothing here knows how.
 
 use super::*;
-use crate::ir::{AbiLoc, ForeignFn};
+use crate::ir::{AbiLoc, CAbi, ForeignFn, FuncId};
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -104,41 +104,59 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The address C calls for the named function `arg`, a parameter of the function type `ft`: a function
-    /// that takes what C passes, calls the Pelago one and gives its result back the way C reads it.
-    fn callback(&mut self, arg: &'a Expr, ft: Ty) -> Option<Value> {
+    /// The address C calls for the named function `arg`, passed where a parameter has a function type.
+    fn callback(&mut self, arg: &'a Expr) -> Option<Value> {
         let named = match &arg.kind {
             ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start),
             _ => None,
         };
         let entry = named.and_then(|d| self.fns.get(&d).map(|f| (d, f.mods.is_async)));
-        let (Some((def, false)), Some(sig)) = (entry, self.fn_value_sig(ft)) else {
+        let Some((def, false)) = entry else {
             self.unsupported(
                 arg.span,
                 "a callback that is not the name of a top-level function",
             );
             return None;
         };
+        self.c_adapter(arg.span, def)
+    }
+
+    /// The name of a top-level function used as a C function pointer.
+    pub(crate) fn c_fn_address(&mut self, e: &'a Expr, def: DefId) -> Res {
+        match self.c_adapter(e.span, def) {
+            Some(v) => Res::Val(v),
+            None => Res::Never,
+        }
+    }
+
+    /// The address of a function that takes what C passes, calls the Pelago function `def` and gives its
+    /// result back the way C reads it.
+    fn c_adapter(&mut self, at: Span, def: DefId) -> Option<Value> {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
-            self.unsupported(arg.span, "a function without a signature");
+            self.unsupported(at, "a function without a signature");
             return None;
         };
         if !info.generics.is_empty() || info.has_self {
-            self.unsupported(arg.span, "a generic function or a method as a callback");
+            self.unsupported(at, "a generic function or a method as a callback");
             return None;
         }
         let Some(target) = self.request_fn(def, &HashMap::new()) else {
-            self.unsupported(arg.span, "this function as a callback");
+            self.unsupported(at, "this function as a callback");
             return None;
         };
-        let own: Vec<IrTy> = sig.ir_params[1..].to_vec();
+        let name = format!("{} as callback", self.module.funcs[target.0 as usize].name);
+        if let Some(i) = self.module.funcs.iter().position(|f| f.name == name) {
+            return self.emit(Op::FuncAddr(FuncId(i as u32)), Some(IrTy::Ptr), at);
+        }
+        let sig = self.sig_of(&info, &HashMap::new());
+        let own: Vec<IrTy> = sig.ir_params.clone();
         let ret_signed = self.is_signed(sig.ret);
         let name = self.unique_name(format!(
             "{} as callback",
             self.module.funcs[target.0 as usize].name
         ));
         let id = self.c_wrapper(target, &own, sig.ir_ret, ret_signed, &name)?;
-        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), at)
     }
 
     /// A function that C can call (`c_callback`) and that calls `target`: narrow values are cleaned up on
@@ -155,6 +173,21 @@ impl<'a> Lowerer<'a> {
         let ret_wire = Self::wire(ir_ret);
         let mut func = Func::new(name, &wire, ret_wire);
         func.c_callback = true;
+        // Where C puts each argument, in registers and on the stack.
+        let kinds: Vec<abi::ArgKind> = wire
+            .iter()
+            .map(|t| abi::ArgKind::Scalar {
+                ty: *t,
+                bytes: t.size().max(1),
+            })
+            .collect();
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let (placed, _) = abi::plan(cc, &kinds, kinds.len(), false, None);
+        func.c_abi = Some(Box::new(CAbi {
+            params: placed.iter().map(|p| p.loc).collect(),
+            result: Vec::new(),
+        }));
         let entry = func.entry();
         let params = func.block_params(entry).to_vec();
         let mut args = Vec::new();
@@ -207,6 +240,95 @@ impl<'a> Lowerer<'a> {
         };
         func.terminate(entry, Term::Return(result));
         Some(self.module.add(func))
+    }
+
+    /// `f(a, b)` where `f` is a C function pointer.
+    pub(crate) fn c_pointer_call(
+        &mut self,
+        e: &'a Expr,
+        callee: &'a Expr,
+        ty: Ty,
+        args: &'a [Arg],
+    ) -> Res {
+        let ty = self.conc(ty);
+        let TyKind::CFn(ps, ret_ty) = self.kind(ty) else {
+            return self.unsupported(e.span, "calling something that is not a function pointer");
+        };
+        let Some(target) = self.scalar(callee) else {
+            return Res::Never;
+        };
+        let mut operands = vec![target];
+        let mut kinds = Vec::new();
+        for (a, p) in args.iter().zip(&ps) {
+            let Some(v) = self.scalar(&a.value) else {
+                return Res::Never;
+            };
+            let signed = self.is_signed(*p);
+            let bytes = self.vty(v).size().max(1);
+            let Some(v) = self.widen(v, signed, e.span) else {
+                return Res::Never;
+            };
+            kinds.push(abi::ArgKind::Scalar {
+                ty: self.vty(v),
+                bytes,
+            });
+            operands.push(v);
+        }
+        let own_ret = match self.kind(ret_ty) {
+            TyKind::Void => IrTy::Void,
+            _ => match self.scalar_of(ret_ty) {
+                Some(t) => t,
+                None => return self.unsupported(e.span, "a result that C cannot give"),
+            },
+        };
+        let ret = Self::wire(own_ret);
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let (placed, _) = abi::plan(cc, &kinds, kinds.len(), false, None);
+        let mut locs = vec![AbiLoc::Target];
+        locs.extend(placed.iter().map(|p| p.loc));
+        let params = operands.iter().map(|v| self.vty(*v)).collect();
+        let id = self.module.add_foreign(ForeignFn {
+            lib: None,
+            symbol: "function pointer".to_string(),
+            params,
+            locs,
+            ret,
+            ret_regs: Vec::new(),
+            variadic: false,
+        });
+        let result = self.emit(
+            Op::CallForeign(id, operands),
+            (ret != IrTy::Void).then_some(ret),
+            e.span,
+        );
+        let result = self.narrowed(result, own_ret, e.span);
+        match result {
+            Some(v) => Res::Val(v),
+            None => Res::Unit,
+        }
+    }
+
+    /// A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
+    fn narrowed(&mut self, result: Option<Value>, own: IrTy, span: Span) -> Option<Value> {
+        match (result, own) {
+            (Some(v), IrTy::Bool) => {
+                let low = self.emit(Op::Cast(CastKind::Trunc, v, IrTy::I8), Some(IrTy::I8), span);
+                let zero = self.emit(Op::Const(IrTy::I8, Const::Int(0)), Some(IrTy::I8), span);
+                match (low, zero) {
+                    (Some(l), Some(z)) => {
+                        self.emit(Op::Cmp(CmpOp::Ne, l, z), Some(IrTy::Bool), span)
+                    }
+                    _ => None,
+                }
+            }
+            (Some(v), IrTy::Int(b)) if b < 32 => self.emit(
+                Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
+                Some(IrTy::Int(b)),
+                span,
+            ),
+            (r, _) => r,
+        }
     }
 
     /// Whether the declaration carries the attribute `name` (`@indirect` takes no argument).
@@ -295,8 +417,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if i < fixed && matches!(self.kind(info.params[i].ty), TyKind::Fn(..)) {
-                let t = self.conc(info.params[i].ty);
-                let Some(code) = self.callback(&a.value, t) else {
+                let Some(code) = self.callback(&a.value) else {
                     return Res::Never;
                 };
                 kinds.push(address.clone());
@@ -440,29 +561,7 @@ impl<'a> Lowerer<'a> {
                 Res::Unit
             };
         }
-        // A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
-        let result = match (result, own_ret) {
-            (Some(v), IrTy::Bool) => {
-                let low = self.emit(
-                    Op::Cast(CastKind::Trunc, v, IrTy::I8),
-                    Some(IrTy::I8),
-                    e.span,
-                );
-                let zero = self.emit(Op::Const(IrTy::I8, Const::Int(0)), Some(IrTy::I8), e.span);
-                match (low, zero) {
-                    (Some(l), Some(z)) => {
-                        self.emit(Op::Cmp(CmpOp::Ne, l, z), Some(IrTy::Bool), e.span)
-                    }
-                    _ => None,
-                }
-            }
-            (Some(v), IrTy::Int(b)) if b < 32 => self.emit(
-                Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
-                Some(IrTy::Int(b)),
-                e.span,
-            ),
-            (r, _) => r,
-        };
+        let result = self.narrowed(result, own_ret, e.span);
         match result {
             Some(v) => Res::Val(v),
             None if ret == IrTy::Void => Res::Unit,
