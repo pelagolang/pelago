@@ -5,18 +5,16 @@ struct node {
 }
 
 fn make(inout a: arena, d: int) -> aref<node> {
-    if d == 0 { return a.new!(node { l: a.noRef(), r: a.noRef() }) }
+    if d == 0 { return a.noRef() }
     const l = make(inout a, d - 1)
     const r = make(inout a, d - 1)
     a.new!(node { l: l, r: r })
 }
 
 fn check(a: arena, t: aref<node>) -> int {
+    if a.isNone(t) { return 0 }
     const n = a.get(t)
-    var c = 0
-    if !a.isNone(n.l) { c += 1 + check(a, n.l) }
-    if !a.isNone(n.r) { c += check(a, n.r) }
-    c
+    1 + check(a, n.l) + check(a, n.r)
 }
 
 fn main() {
