@@ -3,6 +3,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// One test at a time: each writes programs and then runs them, and a process started by another
+/// test in between can still hold one open, which Linux refuses with "text file busy".
+static ONE: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A directory holding a copy of `pelago` and a small program.
 fn install(name: &str) -> PathBuf {
@@ -45,11 +54,12 @@ fn outputs(dir: &Path) -> Vec<(Option<i32>, String)> {
 
 #[test]
 fn the_same_with_and_without_pelagoc() {
+    let _one = alone();
     let dir = install("same");
-    let alone = outputs(&dir);
-    assert_eq!(alone[2].0, Some(0), "{alone:?}");
+    let without = outputs(&dir);
+    assert_eq!(without[2].0, Some(0), "{without:?}");
     std::fs::copy(env!("CARGO_BIN_EXE_pelagoc"), dir.join(exe("pelagoc"))).unwrap();
-    assert_eq!(outputs(&dir), alone);
+    assert_eq!(outputs(&dir), without);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -58,6 +68,7 @@ fn the_same_with_and_without_pelagoc() {
 #[test]
 fn a_pelagoc_from_another_build_is_left_alone() {
     use std::os::unix::fs::PermissionsExt;
+    let _one = alone();
     let dir = install("stale");
     let fake = dir.join("pelagoc");
     std::fs::write(&fake, "#!/bin/sh\nexit 42\n").unwrap();
@@ -72,6 +83,7 @@ fn a_pelagoc_from_another_build_is_left_alone() {
 #[test]
 fn a_marked_pelagoc_is_run() {
     use std::os::unix::fs::PermissionsExt;
+    let _one = alone();
     let dir = install("marked");
     let fake = dir.join("pelagoc");
     let script = format!(

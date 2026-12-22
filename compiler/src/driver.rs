@@ -5,6 +5,7 @@
 //! no `pelagoc`, another one, or one that cannot start, `pelago` compiles in its own process. `PATH`
 //! is never searched.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -35,8 +36,31 @@ fn sibling() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Reads the file a piece at a time and stops at the mark, which the Linux linker puts near the start.
+/// Reading all of it into new memory cost 4 ms on every hand-off.
 fn carries_mark(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| contains(&bytes, MARK.as_bytes()))
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mark = MARK.as_bytes();
+    let mut buffer = [0u8; 64 << 10];
+    // Bytes carried over from the last piece, in case the mark straddles two.
+    let mut kept = 0;
+    loop {
+        match file.read(&mut buffer[kept..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                let have = kept + n;
+                if contains(&buffer[..have], mark) {
+                    return true;
+                }
+                kept = have.min(mark.len() - 1);
+                buffer.copy_within(have - kept..have, 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Horspool's search: it skips most of a file of several megabytes, which every hand-off reads.
@@ -65,6 +89,10 @@ mod tests {
         let file = std::env::temp_dir().join(format!("pelago-mark-{}", std::process::id()));
         std::fs::write(&file, format!("abc{MARK}def")).unwrap();
         assert!(carries_mark(&file));
+        let mut far = vec![b'x'; (64 << 10) - 5];
+        far.extend_from_slice(MARK.as_bytes());
+        std::fs::write(&file, far).unwrap();
+        assert!(carries_mark(&file), "across two pieces");
         std::fs::write(&file, "pelago-build-mark:0000000000000000;").unwrap();
         assert!(!carries_mark(&file));
         let _ = std::fs::remove_file(&file);
