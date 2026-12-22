@@ -595,7 +595,12 @@ impl<'p> Checker<'p> {
         adts.sort();
         let mut owning = std::collections::HashSet::new();
         for d in &adts {
-            if self.def(*d).kind == DefKind::Obj || self.linear.contains(d) {
+            // A value with a `deinit` has one owner, even when all its fields are plain data: a bitwise copy
+            // would run the `deinit` twice.
+            if self.def(*d).kind == DefKind::Obj
+                || self.linear.contains(d)
+                || self.res.member(*d, "deinit").is_some()
+            {
                 owning.insert(*d);
             }
         }

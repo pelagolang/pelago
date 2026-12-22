@@ -1,0 +1,23 @@
+/// A value with a `deinit` has one owner, so `deinit` runs once for each value, also when every field is plain data.
+struct res {
+    n: int,
+    deinit { print("drop #(self.n)") }
+}
+
+fn take(sink r: res) { print("took #(r.n)") }
+
+fn main() {
+    var xs: list<res> = []
+    xs.push!(res { n: 1 })
+    const y = copy xs[0]
+    print("#(y.n) #(xs[0].n)")
+    const a = res { n: 2 }
+    const b = a
+    take(sink b)
+    var i = 0
+    while i < 2 {
+        const t = res { n: 10 + i }
+        i += 1
+    }
+    print("end")
+}
