@@ -30,7 +30,7 @@
 
 use super::elf::Blob;
 use super::x86::*;
-use super::{Os, Uses};
+use super::{CThreads, Os, Uses};
 
 pub const STATE_SIZE: usize = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
@@ -47,7 +47,7 @@ pub(super) const CHUNK_BYTES: i64 = 1 << 20;
 /// Linux, with threads: a thread's block (the word at `fs:0` points to it), kept at the top of its stack and for the
 /// main thread in `.data`: the block's own address, the thread's change of the live-block count, then per class
 /// 32 bytes (head of the cache's list, how many it holds, the block size) from offset 32.
-const TB_SIZE: usize = 32 + 64 * 32;
+pub(super) const TB_SIZE: usize = 32 + 64 * 32;
 /// A thread's cache keeps this many freed blocks per class; at the limit half of them go back to the shared lists.
 const CACHE_LIMIT: i32 = 64;
 const CACHE_FLUSH: i32 = 32;
@@ -550,6 +550,16 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     a.ret();
 }
 
+/// `r10` = this thread's block. In a program that makes its own threads `fs:0` holds the block's address. In
+/// one whose threads are the C library's, `fs:0` holds the thread's own address, and the block is the
+/// program's thread-local storage, which ends there.
+fn load_thread_block(a: &mut Asm, c_threads: bool) {
+    a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+    if c_threads {
+        a.lea(R10, mem(R10, -(TB_SIZE as i32)));
+    }
+}
+
 /// The entry points of the runtime.
 #[derive(Clone)]
 pub struct Runtime {
@@ -587,7 +597,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 27],
+    pub os: [Label; 28],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -643,7 +653,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 27].map(|_| a.new_label()),
+        os: [(); 28].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1278,8 +1288,8 @@ pub fn emit_for(
         a.ret();
     }
     if mt {
-        // `mov r10, fs:[0]`: this thread's block.
-        let thread_block = |a: &mut Asm| a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]);
+        let c_threads = uses.c_threads.is_some();
+        let thread_block = |a: &mut Asm| load_thread_block(a, c_threads);
         let unlock = |a: &mut Asm| {
             state(a, R11, 176);
             a.store_imm(mem(R11, 8), 0, 8);
@@ -1609,6 +1619,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             mt.then_some((main_tb as usize, flush_all)),
+            uses.c_threads,
             uses.io,
         );
     }
@@ -2184,6 +2195,68 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.ret();
 }
 
+/// `thread_start` where the C library makes the threads: `pthread_create` (then `pthread_detach`) on a
+/// routine that moves to the stack the caller gave, runs `code(arg)` there, moves back, and then clears the
+/// word at the top of that stack and wakes its waiters, as the kernel does for the runtime's own threads.
+/// The top of the stack holds, from `stack_top - 48`: the code, the argument, two unused words and, at
+/// `stack_top - 8`, the word.
+fn emit_c_thread_start(a: &mut Asm, c: CThreads, flush_all: Label, failed: Label) {
+    let (start, bad) = (a.new_label(), a.new_label());
+    state(a, R11, 176);
+    a.store_imm(mem(R11, 0), 1, 8); // from now on the heap and the output buffer are locked
+    a.alu_ri(Alu::And, RDX, -16, 8);
+    a.store(mem(RDX, -48), RDI, 8);
+    a.store(mem(RDX, -40), RSI, 8);
+    a.store_imm(mem(RDX, -8), 1, 8);
+    a.push(RBP);
+    a.mov_rr(RBP, RSP, 8);
+    a.alu_ri(Alu::And, RSP, -16, 8);
+    a.alu_ri(Alu::Sub, RSP, 16, 8); // the new thread's id
+    a.lea(RCX, mem(RDX, -48));
+    a.mov_rr(RDI, RSP, 8);
+    a.alu_rr(Alu::Xor, RSI, RSI, 4);
+    a.lea_label(RDX, start);
+    a.call_mem_sect(Sect::Idata, c.create);
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::Ne, bad);
+    a.load(RDI, mem(RSP, 0), 8);
+    a.call_mem_sect(Sect::Idata, c.detach);
+    a.mov_rr(RSP, RBP, 8);
+    a.pop(RBP);
+    a.mov_ri(RAX, 1);
+    a.ret();
+    a.bind(bad);
+    a.mov_rr(RSP, RBP, 8);
+    a.pop(RBP);
+    a.jmp(failed);
+
+    // start(block = rdi), called by the C library.
+    a.bind(start);
+    for r in [RBP, RBX, R12, R13, R14, R15] {
+        a.push(r);
+    }
+    a.mov_rr(R12, RSP, 8);
+    a.mov_rr(RBX, RDI, 8);
+    a.mov_rr(RSP, RDI, 8); // 16-byte aligned: the block is 48 below the aligned top
+    a.load(RAX, mem(RBX, 0), 8);
+    a.load(RDI, mem(RBX, 8), 8);
+    a.call_reg(RAX);
+    a.call(flush_all);
+    a.mov_rr(RSP, R12, 8);
+    // Past this store the stack may be freed.
+    a.store_imm(mem(RBX, 40), 0, 8);
+    a.lea(RDI, mem(RBX, 40));
+    a.mov_ri(RSI, 1); // FUTEX_WAKE
+    a.mov_ri(RDX, i64::from(i32::MAX));
+    a.mov_ri(RAX, 202);
+    a.syscall();
+    for r in [R15, R14, R13, R12, RBX, RBP] {
+        a.pop(r);
+    }
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.ret();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
@@ -2193,6 +2266,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    uses_c: Option<CThreads>,
     io: bool,
 ) {
     let mt = threads.is_some();
@@ -2342,12 +2416,39 @@ fn emit_os(
         a.syscall();
         a.jmp(os_error);
     }
-    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    // advise_huge(addr, size)
+    a.bind(rt.os[26]);
+    page_aligned(a, RDI, bad);
+    page_size(a, RSI, bad);
+    if win {
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.ret();
+    } else {
+        a.mov_ri(RDX, 14); // MADV_HUGEPAGE
+        a.mov_ri(RAX, 28);
+        a.syscall();
+        a.jmp(os_error);
+    }
+    // discard(addr, size): the pages are dead and read as zero afterwards. Linux: `MADV_DONTNEED`. Windows:
+    // decommit and commit again.
     a.bind(rt.os[22]);
     page_aligned(a, RDI, bad);
     page_size(a, RSI, bad);
     if win {
-        a.mov_ri(RAX, -3);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x4000); // decommit
+        win_call(a, IMP_VIRTUAL_FREE, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x1000); // commit
+        a.mov_ri(R9, 4); // read and write
+        win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
         a.ret();
     } else {
         a.mov_ri(RDX, 4); // MADV_DONTNEED
@@ -2651,7 +2752,7 @@ fn emit_os(
     a.mov_rr(RAX, RSI, 8);
     a.ret();
     // syscall(block = rdi): the number and six arguments from the block; Windows has none to offer.
-    a.bind(rt.os[26]);
+    a.bind(rt.os[27]);
     if win {
         a.mov_ri(RAX, -3);
     } else {
@@ -2683,6 +2784,10 @@ fn emit_os(
         state(a, RAX, THREAD_WORD);
         a.bind(have);
         a.ret();
+    } else if mt && uses_c.is_some() {
+        load_thread_block(a, true);
+        a.lea(RAX, mem(R10, 16));
+        a.ret();
     } else if mt {
         let tls = a.new_label();
         state(a, R11, 176);
@@ -2691,7 +2796,7 @@ fn emit_os(
         a.lea_sect(RAX, Sect::Data, main_tb as u32 + 16);
         a.ret();
         a.bind(tls);
-        a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+        load_thread_block(a, false);
         a.lea(RAX, mem(R10, 16));
         a.ret();
     } else {
@@ -2709,7 +2814,9 @@ fn emit_os(
         if !mt {
             a.jmp(failed);
         }
-        if mt {
+        if let (true, Some(c)) = (mt, uses_c) {
+            emit_c_thread_start(a, c, flush_all, failed);
+        } else if mt {
             // The first thread: the main thread gets a block of its own too (its `fs` base, which is 0 until now).
             let started = a.new_label();
             state(a, R11, 176);

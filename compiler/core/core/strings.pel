@@ -136,7 +136,7 @@ impl str {
     //~ Does `part` occur anywhere in the text?
     fn contains(self, part: str) -> bool = rtFind(self, part) >= 0
 
-    //~ A copy with the ASCII letters in upper case.
+    //~ Every character mapped like `char.toUpper`.
     fn toUpper(self) -> string {
         var out = ""
         const p = rtHdrData(rtAddrOf(self))
@@ -144,13 +144,18 @@ impl str {
         const n = self.len()
         while i < n {
             const b = rtLoadByte(rtOffset(p, i)) to int
+            if b >= 128 {
+                /// not all ASCII: go on character by character
+                for c of self.chars().skip(out.chars().count()) { out.pushChar!(c.toUpper()) }
+                return out
+            }
             rtPushByte(rtAddrOf(out), b >= 97 && b <= 122 ? b - 32 : b)
             i += 1
         }
         out
     }
 
-    //~ A copy with the ASCII letters in lower case.
+    //~ Every character mapped like `char.toLower`.
     fn toLower(self) -> string {
         var out = ""
         const p = rtHdrData(rtAddrOf(self))
@@ -158,6 +163,11 @@ impl str {
         const n = self.len()
         while i < n {
             const b = rtLoadByte(rtOffset(p, i)) to int
+            if b >= 128 {
+                /// not all ASCII: go on character by character
+                for c of self.chars().skip(out.chars().count()) { out.pushChar!(c.toLower()) }
+                return out
+            }
             rtPushByte(rtAddrOf(out), b >= 65 && b <= 90 ? b + 32 : b)
             i += 1
         }

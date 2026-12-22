@@ -116,12 +116,11 @@ impl<'a> Lowerer<'a> {
                 Res::Unit
             }
             "rtOsReserve" | "rtOsCommit" | "rtOsRelease" | "rtOsRemap" | "rtOsAdviseNohuge"
-            | "rtOsDiscard" | "rtOsState" | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv"
-            | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep" | "rtAtomicCas"
-            | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait" | "rtFutexWake"
-            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" | "rtSyscall" => {
-                self.intr_os(&name, args, sp)
-            }
+            | "rtOsDiscard" | "rtOsAdviseHuge" | "rtOsState" | "rtOsWrite" | "rtOsRead"
+            | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep"
+            | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait"
+            | "rtFutexWake" | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord"
+            | "rtSyscall" => self.intr_os(&name, args, sp),
             "rtPow5Table" => {
                 let d = self.module.add_data(&crate::lower::pow5::table());
                 let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
@@ -149,7 +148,7 @@ impl<'a> Lowerer<'a> {
                 else {
                     return self.unsupported(
                         sp,
-                        "`rtDataWord` needs a number literal below 64 (`DATA_WORDS`)",
+                        "`rtDataWord` needs a number literal below 128 (`DATA_WORDS`)",
                     );
                 };
                 let d = self.module.word_block();
@@ -738,6 +737,7 @@ impl<'a> Lowerer<'a> {
             "rtOsRemap" => crate::ir::OsKind::Remap,
             "rtOsDiscard" => crate::ir::OsKind::Discard,
             "rtOsState" => crate::ir::OsKind::State,
+            "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
             "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,

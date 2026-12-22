@@ -222,12 +222,8 @@ pub fn ir_or_run(
     if failed {
         std::process::exit(1);
     }
-    let lowered = crate::lower::lower_with(
-        &program,
-        &resolved,
-        &typed,
-        flags.contains(&"--heap=pelago"),
-    );
+    let language_heap = language_heap(&program.target.os, native, flags);
+    let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap);
     timer.lap("lower to IR");
     for d in &lowered.diagnostics {
         let module = program.module(d.module);
@@ -254,7 +250,6 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
-    let language_heap = flags.contains(&"--heap=pelago");
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
@@ -395,6 +390,26 @@ pub fn ir_or_run(
     if failed {
         std::process::exit(1);
     }
+}
+
+/// Which heap a program gets: the one written in Pelago (`core/heap.pel`) or the one written in assembly.
+/// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
+/// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
+fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
+    if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
+        match name {
+            "pelago" => return true,
+            "asm" => return false,
+            other => {
+                eprintln!("unknown heap `{other}` (use --heap=pelago or --heap=asm)");
+                std::process::exit(2);
+            }
+        }
+    }
+    native
+        && target_os != "linux"
+        && !flags.contains(&"--leak-check")
+        && !flags.iter().any(|f| f.starts_with("--tier="))
 }
 
 /// What `target` means in a `meta if`: the system the program is built for (`--target=`, `--arch=`), the host's

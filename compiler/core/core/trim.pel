@@ -11,9 +11,11 @@
 /// keeps a table with an entry (base, where carving stopped) for every chunk it has left. `trim_chunks` finds the
 /// chunks whose carved bytes are all on the free lists, takes those blocks off the lists and gives the chunks back.
 ///
+/// The heap written in the language (`heap.pel`, the default on Windows and macOS) has its own `heap_release`.
+///
 /// `rtOsState` gives the address of the state words with the allocator's kind in the low four bits (1 the region's, 2 the
-/// chunks'). Where the target keeps neither (the interpreter, the `--heap=pelago` heap) it gives 0 and both functions
-/// return 0 and change nothing.
+/// chunks'). Where the target keeps neither (the interpreter) it gives 0 and both functions return 0 and change
+/// nothing.
 ///
 /// The words of the runtime state used here (offsets from `rtOsState`, see `native/rt.rs`): 0 the region base, 8 its size,
 /// 16 the next unused span, 120 the one freed large block kept for reuse, 144 the base of the start stack, 176 and 184 the
@@ -66,6 +68,8 @@ fn trim_give(base: int, from: int, to: int) {
 
 //~ Gives back the spans of the region whose blocks are all free, and the cached large block. Returns the bytes handed back.
 pub fn trim_memory() -> int {
+    const own = heap_release()
+    if own > 0 { return own }
     const v = rtOsState()
     if v == 0 { return 0 }
     const s = v & -16

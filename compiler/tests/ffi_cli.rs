@@ -129,6 +129,59 @@ fn main() {
 
 const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
 
+/// `workers(4)` in a program that calls C: every worker must be a thread the C library knows, or `malloc`,
+/// `errno` and `printf` on it fail. The tasks allocate on both heaps while they run.
+const WORKERS: &str = r#"
+import std.ffi
+
+ext "C" fn malloc(n: int) -> ptr
+ext "C" fn free(p: ptr)
+ext "C" fn printf(fmt: ptr, ...) -> int32
+ext "C" fn close(fd: int32) -> int32
+
+fn work(k: int) -> task<int> {
+    var n = k
+    return spawn([sink n] () ~> {
+        var good = 0
+        var i = 0
+        while i < 200 {
+            const p = unsafe { malloc(64 + n) }
+            var xs: [int] = []
+            xs.push!(i)
+            const failed = unsafe { close(-1) }
+            if failed != 0 && ffi.errno() != 0 && xs[0] == i { good += 1 }
+            unsafe { free(p) }
+            i += 1
+        }
+        if ffi.cstr("") is some(s) {
+            unsafe { printf(s.ptr()) }
+        }
+        good
+    })
+}
+
+fn main() {
+    print(workers(4))
+    var ts: [task<int>] = []
+    var k = 0
+    while k < 32 {
+        ts.push!(work(k))
+        k += 1
+    }
+    var total = 0
+    while ts.len() > 0 {
+        const t = ts.remove!(0)
+        total += t.join!!()
+    }
+    print(total)
+    if ffi.cstr("from C\n") is some(s) {
+        unsafe { printf(s.ptr()) }
+    }
+}
+"#;
+
+const WORKERS_OUT: &str = "4\n6400\nfrom C\n";
+
 /// Structs by value, in both directions, against a library the system's C compiler builds (`ffi/structs.c`).
 const STRUCTS: &str = r##"
 @c struct point {
@@ -446,6 +499,15 @@ mod linux_x86_64 {
     }
 
     #[test]
+    fn workers_are_threads_of_the_c_library() {
+        for flag in [&["run"][..], &["run", "--no-opt"][..]] {
+            let (out, err, code, _) = pelago(flag, WORKERS);
+            assert_eq!(out, WORKERS_OUT, "{err}");
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
     fn std_ffi_works() {
         let (out, err, code, _) = pelago(&["run"], STD_FFI);
         assert_eq!(out, STD_FFI_OUT, "{err}");
@@ -574,6 +636,15 @@ mod linux_aarch64 {
             return;
         };
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn workers_are_threads_of_the_c_library() {
+        let Some((out, err, code)) = run_built(WORKERS) else {
+            return;
+        };
+        assert_eq!(out, WORKERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
@@ -726,6 +797,13 @@ mod macos {
         let (out, err, code) = run_built(VARIADIC);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
+    }
+
+    #[test]
+    fn workers_are_threads_of_the_c_library() {
+        let (out, err, code) = run_built(WORKERS);
+        assert_eq!(out, WORKERS_OUT, "{err}");
+        assert_eq!(code, 0);
     }
 }
 
