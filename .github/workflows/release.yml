@@ -37,6 +37,8 @@ jobs:
 
   publish:
     needs: [plan, build]
+    # Not `success()`: a Mac job GitHub never ran is left cancelled even when its fallback built the target.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.outputs.ok == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
