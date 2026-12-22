@@ -3406,7 +3406,14 @@ fn emit_os(
     let res = a.new_label();
     start(a, rt.os[12]);
     if win && !heap {
-        // No allocator in this program: nothing to convert the path with.
+        // No allocator in this program: nothing to convert the path with. The process id (8) has no path.
+        let other = a.new_label();
+        a.cmp_ri(X0, 8);
+        a.b_cond(Cond::Ne, other);
+        win_call(a, IMP_GET_PID);
+        a.uxt(X0, X0, 32);
+        finish(a);
+        a.bind(other);
         a.mov_ri(X0, -3);
         finish(a);
     } else if win {

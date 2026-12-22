@@ -3475,7 +3475,15 @@ fn emit_os(
         // or -4 (no such file), -5 (denied), -3 (anything else). Without the allocator there is nothing to convert
         // with. `dents` (directory listing) has no Windows form yet.
         if !heap {
+            // The process id (8) converts no path, so a program without the allocator has it too.
+            let other = a.new_label();
             a.bind(rt.os[12]);
+            a.alu_ri(Alu::Cmp, RDI, 8, 8);
+            a.jcc(Cc::Ne, other);
+            win_call(a, IMP_GET_PID, |_| {});
+            a.mov_rr(RAX, RAX, 4);
+            a.ret();
+            a.bind(other);
             a.mov_ri(RAX, -3);
             a.ret();
         } else {
