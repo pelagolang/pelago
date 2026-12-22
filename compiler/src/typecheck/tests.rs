@@ -1673,6 +1673,28 @@ fn c_structs_may_cross_a_foreign_call() {
 }
 
 #[test]
+fn callbacks_take_and_give_what_c_passes() {
+    clean("ext \"C\" fn f(cmp: fn(ptr, ptr) -> int32)");
+    clean("ext \"C\" fn f(done: fn())");
+    flagged("ext \"C\" fn f(g: fn(string))", "a callback takes at most");
+    flagged(
+        "ext \"C\" fn f(g: fn() -> string)",
+        "a callback takes at most",
+    );
+    flagged(
+        "ext \"C\" fn f(g: fn(int, int, int, int, int))",
+        "a callback takes at most",
+    );
+    flagged("ext \"C\" fn f() -> fn()", "C cannot take or give this");
+    let f = "ext \"C\" fn f(g: fn() -> int32)\nfn one() -> int32 = 1\n";
+    clean(&format!("{f}fn main() {{ unsafe {{ f(one) }} }}"));
+    flagged(
+        &format!("{f}fn main() {{ const k: int32 = 1; unsafe {{ f(() ~> k) }} }}"),
+        "a callback is the name of a top-level function",
+    );
+}
+
+#[test]
 fn unsafe_is_enforced() {
     let decl = "ext \"C\" fn c_abs(x: int32) -> int32\nunsafe fn danger() -> int = 1\n";
     flagged(

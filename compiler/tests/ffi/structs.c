@@ -53,3 +53,28 @@ API float nine(float a, float b, float c, float d, float e, float f, float g, fl
     return a + b + c + d + e + f + g + h + 10 * i + 100 * j;
 }
 API void bump(pair32 *p) { p->x += 1; p->y += 2; }
+
+/* Callbacks. The loops keep values live in registers across each call, so a callback that fails to keep
+ * what C expects back shows in the sums. */
+#include <stdbool.h>
+
+API int32_t apply(int32_t (*f)(int32_t, int32_t), int32_t a, int32_t b) { return f(a, b) * 10; }
+API double churn(double (*f)(double, double), int32_t n) {
+    double a = 1, b = 2, c = 3, d = 4, e = 5, s = 0;
+    int64_t i1 = 1, i2 = 2, i3 = 3, i4 = 4, i5 = 5;
+    for (int32_t i = 0; i < n; i++) {
+        s += f((double)i, 1);
+        a += 1; b += 1; c += 1; d += 1; e += 1;
+        i1 += i; i2 += i; i3 += i; i4 += i; i5 += i;
+    }
+    return s + a + b + c + d + e + (double)(i1 + i2 + i3 + i4 + i5);
+}
+API int32_t mixed_args(int32_t (*f)(int8_t, double, uint8_t, float)) { return f(-3, 2.5, 200, 0.5f); }
+API int32_t count_if(bool (*pred)(int32_t), int32_t n) {
+    int32_t k = 0;
+    for (int32_t i = 0; i < n; i++) k += pred(i) ? 1 : 0;
+    return k;
+}
+API void each(void (*f)(void *, int32_t), void *ud, int32_t n) {
+    for (int32_t i = 1; i <= n; i++) f(ud, i);
+}
