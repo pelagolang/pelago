@@ -123,3 +123,9 @@ jobs:
           python3 tools/release/release.py prune-nightlies --names assets.txt --keep 14 | while read -r name; do
             gh release delete-asset nightly "$name" --yes
           done
+
+  # Runs even on days with nothing new to build, so a broken install script is still noticed.
+  smoke:
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result != 'failure' }}
+    uses: ./.github/workflows/install-smoke.yml
