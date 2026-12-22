@@ -177,6 +177,22 @@ impl Typed {
         }
     }
 
+    /// Might a value of this type own something? Like `is_owning`, but a type parameter counts: inside generic
+    /// code nobody knows what `T` will be, so taking one from a place that keeps it needs `copy`.
+    pub fn may_own(&self, t: Ty) -> bool {
+        let t = self.types.shallow(t);
+        match self.types.kind(t) {
+            TyKind::Param(_) => true,
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.may_own(*e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.may_own(*x)),
+            TyKind::Result(a, b) => self.may_own(*a) || self.may_own(*b),
+            TyKind::Adt(d, args) => {
+                self.owning.contains(d) || args.iter().any(|x| self.may_own(*x))
+            }
+            _ => self.is_owning(t),
+        }
+    }
+
     /// A type written the way it is in source.
     pub fn show(&self, t: Ty) -> String {
         self.types.display(t, &|d| {

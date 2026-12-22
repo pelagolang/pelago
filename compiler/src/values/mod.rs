@@ -244,7 +244,7 @@ impl<'a> Walker<'a> {
         self.typed
             .tys
             .get(&(self.file, e.span.start, e.span.end))
-            .is_some_and(|t| self.typed.is_owning(*t))
+            .is_some_and(|t| self.typed.may_own(*t))
     }
 
     fn expr_never(&self, e: &Expr) -> bool {
@@ -533,7 +533,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&root)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                 if local && owns {
                     let n = self.name_of(root);
                     let what = if is_strand { "strand" } else { "str" };
@@ -1111,7 +1111,7 @@ impl<'a> Walker<'a> {
                                     .typed
                                     .local_tys
                                     .get(&d)
-                                    .is_some_and(|t| self.typed.is_owning(*t));
+                                    .is_some_and(|t| self.typed.may_own(*t));
                                 self.touch(d, name.span, Ctx::Consume, owning);
                             }
                         }
@@ -1487,7 +1487,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&d)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                     self.touch(d, cap.name.span, Ctx::Consume, owning);
                 }
                 Some(Mode::Inout) => {
@@ -1667,7 +1667,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&d)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                     if owning {
                         self.report(
                             closure.span,
