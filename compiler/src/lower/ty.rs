@@ -361,6 +361,48 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Does a value of this type need to be destroyed when it goes away?
+    /// Is a value of this type copied by running code (`clone`) wherever it is taken from a place that keeps it?
+    /// Such a type has a `deinit` and `impl clone` (or holds one), and owns nothing that would make it move.
+    pub(crate) fn copies_by_clone(&self, t: Ty) -> bool {
+        self.holds_counted(t) && !self.moves(t)
+    }
+
+    fn holds_counted(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            TyKind::Adt(d, args) => {
+                self.typed.hooked.contains(&d) || args.into_iter().any(|x| self.holds_counted(x))
+            }
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.holds_counted(e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => {
+                ts.into_iter().any(|x| self.holds_counted(x))
+            }
+            TyKind::Result(a, b) => self.holds_counted(a) || self.holds_counted(b),
+            _ => false,
+        }
+    }
+
+    fn moves(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            TyKind::String
+            | TyKind::List(_)
+            | TyKind::Soa(..)
+            | TyKind::Map(..)
+            | TyKind::Set(_)
+            | TyKind::Box(_)
+            | TyKind::Iter(_)
+            | TyKind::Any(_)
+            | TyKind::Fn(_, _, true) => true,
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.moves(e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.into_iter().any(|x| self.moves(x)),
+            TyKind::Result(a, b) => self.moves(a) || self.moves(b),
+            TyKind::Adt(d, args) => {
+                self.typed.owning.contains(&d)
+                    || (!self.typed.hooked.contains(&d) && args.into_iter().any(|x| self.moves(x)))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn needs_drop(&mut self, t: Ty) -> bool {
         let t = self.types.shallow(t);
         if let Some(b) = self.drop_cache.get(&t) {

@@ -111,6 +111,24 @@ fn moves_of_owning_values() {
 }
 
 #[test]
+fn a_value_with_a_deinit_has_one_owner() {
+    // All fields are plain data, but a second bitwise copy would run `deinit` again.
+    let r = "struct res { n: int\n deinit { } }\n";
+    flagged(
+        &format!("{r}fn t(xs: list<res>) {{ const y = xs[0] }}"),
+        "cannot be taken out",
+    );
+    flagged(
+        &format!("{r}fn t() {{ const a = res {{ n: 1 }}\n const b = a\n const c = a }}"),
+        "a",
+    );
+    clean(&format!(
+        "{r}fn t(xs: list<res>) {{ const y = copy xs[0] }}"
+    ));
+    clean(&format!("{r}fn t(xs: list<res>) -> int = xs[0].n"));
+}
+
+#[test]
 fn moves_through_branches_and_loops() {
     flagged(
         "fn t(c: bool) { const a = \"x\"\n if c { const b = a }\n print(a) }",
