@@ -985,58 +985,58 @@ pub fn emit_for(
     }
     a.ud2();
 
+    if let Some((enter, leave)) = rt.library {
+        // The owner (the thread pointer, 0 when free) and how deep it is.
+        let words = data.add_zero(16, 8);
+        let (retry, inside, held, done) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        // `mov rax, fs:[0]`, or on Windows the thread's id, `mov rax, gs:[0x48]`.
+        let thread_pointer = if win {
+            [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0]
+        } else {
+            [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]
+        };
+        a.bind(enter);
+        a.bytes(&thread_pointer);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.alu_rm(Alu::Cmp, RAX, mem(RCX, 0), 8);
+        a.jcc(Cc::E, inside);
+        a.bind(retry);
+        a.bytes(&thread_pointer);
+        a.mov_rr(R10, RAX, 8);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.lock_cmpxchg(mem(RCX, 0), R10);
+        a.jcc(Cc::E, inside);
+        if win {
+            a.alu_rr(Alu::Xor, RCX, RCX, 4);
+            win_call(a, IMP_SLEEP, |_| {});
+        } else {
+            a.mov_ri(RAX, 24); // sched_yield
+            a.syscall();
+        }
+        a.jmp(retry);
+        a.bind(inside);
+        a.alu_mi(Alu::Add, mem(RCX, 8), 1, 8);
+        a.ret();
+
+        a.bind(leave);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.alu_mi(Alu::Sub, mem(RCX, 8), 1, 8);
+        a.jcc(Cc::Ne, held);
+        if uses.print {
+            a.call(flush);
+        }
+        a.lea_sect(RCX, Sect::Data, words);
+        a.store_imm(mem(RCX, 0), 0, 8);
+        a.jmp(done);
+        a.bind(held);
+        a.bind(done);
+        a.ret();
+    }
     if uses.print {
         // ---- rtFlush ----------------------------------------------------------------------------------
         // Writes what the output buffer holds. Falls through nowhere: it ends in `rtWrite` or a `ret`.
-        if let Some((enter, leave)) = rt.library {
-            // The owner (the thread pointer, 0 when free) and how deep it is.
-            let words = data.add_zero(16, 8);
-            let (retry, inside, held, done) =
-                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
-            // `mov rax, fs:[0]`, or on Windows the thread's id, `mov rax, gs:[0x48]`.
-            let thread_pointer = if win {
-                [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0]
-            } else {
-                [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]
-            };
-            a.bind(enter);
-            a.bytes(&thread_pointer);
-            a.lea_sect(RCX, Sect::Data, words);
-            a.alu_rm(Alu::Cmp, RAX, mem(RCX, 0), 8);
-            a.jcc(Cc::E, inside);
-            a.bind(retry);
-            a.bytes(&thread_pointer);
-            a.mov_rr(R10, RAX, 8);
-            a.alu_rr(Alu::Xor, RAX, RAX, 4);
-            a.lea_sect(RCX, Sect::Data, words);
-            a.lock_cmpxchg(mem(RCX, 0), R10);
-            a.jcc(Cc::E, inside);
-            if win {
-                a.alu_rr(Alu::Xor, RCX, RCX, 4);
-                win_call(a, IMP_SLEEP, |_| {});
-            } else {
-                a.mov_ri(RAX, 24); // sched_yield
-                a.syscall();
-            }
-            a.jmp(retry);
-            a.bind(inside);
-            a.alu_mi(Alu::Add, mem(RCX, 8), 1, 8);
-            a.ret();
-
-            a.bind(leave);
-            a.lea_sect(RCX, Sect::Data, words);
-            a.alu_mi(Alu::Sub, mem(RCX, 8), 1, 8);
-            a.jcc(Cc::Ne, held);
-            if uses.print {
-                a.call(flush);
-            }
-            a.lea_sect(RCX, Sect::Data, words);
-            a.store_imm(mem(RCX, 0), 0, 8);
-            a.jmp(done);
-            a.bind(held);
-            a.bind(done);
-            a.ret();
-        }
         a.bind(flush);
         {
             let none = a.new_label();

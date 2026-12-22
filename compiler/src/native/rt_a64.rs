@@ -943,79 +943,79 @@ pub fn emit_for(
     }
     a.brk();
 
+    if let Some((enter, leave)) = rt.library {
+        // The owner (the thread pointer, 0 when free) and how deep it is.
+        let words = data.add_zero(16, 8);
+        let (retry, wait, inside, done) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.bind(enter);
+        // Who is calling: the thread pointer (`mrs x9, tpidr_el0`), or on Windows the thread's id in
+        // the block `x18` points at.
+        let who = |a: &mut Asm| {
+            if win {
+                a.ldr(X9, Reg(18), 0x48, 8);
+            } else if mac {
+                a.word(0xD53B_D069); // mrs x9, tpidrro_el0
+                a.lsr_ri(X9, X9, 3); // the low bits are not the thread's
+            } else {
+                a.word(0xD53B_D049);
+            }
+        };
+        who(a);
+        state(a, X10, words);
+        a.ldr(X11, X10, 0, 8);
+        a.cmp_rr(X11, X9);
+        a.b_cond(Cond::Eq, inside);
+        a.bind(retry);
+        a.ldaxr(X12, X10);
+        a.cbnz(X12, wait);
+        a.stlxr(X13, X9, X10);
+        a.cbnz(X13, retry);
+        a.b(inside);
+        a.bind(wait);
+        a.clrex();
+        if win {
+            a.stp_pre(FP, LR, SP, -16);
+            a.mov_ri(X0, 0);
+            win_call(a, super::rt::IMP_SLEEP);
+            a.ldp_post(FP, LR, SP, 16);
+        } else if mac {
+            a.mov_ri(X0, 0);
+            a.mov_ri(X16, -59); // swtch_pri
+            a.word(0xD400_1001); // svc #0x80
+        } else {
+            a.mov_ri(X8, 124); // sched_yield
+            a.word(0xD400_0001); // svc #0
+        }
+        who(a);
+        state(a, X10, words);
+        a.b(retry);
+        a.bind(inside);
+        a.ldr(X11, X10, 8, 8);
+        a.add_ri(X11, X11, 1);
+        a.str(X11, X10, 8, 8);
+        a.ret();
+
+        a.bind(leave);
+        state(a, X10, words);
+        a.ldr(X11, X10, 8, 8);
+        a.sub_ri(X11, X11, 1);
+        a.str(X11, X10, 8, 8);
+        a.cbnz(X11, done);
+        if uses.print {
+            a.stp_pre(FP, LR, SP, -16);
+            a.bl(flush);
+            a.ldp_post(FP, LR, SP, 16);
+            state(a, X10, words);
+        }
+        a.dmb_ish();
+        a.str(XZR, X10, 0, 8);
+        a.bind(done);
+        a.ret();
+    }
     if uses.print {
         // ---- rtFlush ----------------------------------------------------------------------------------
         // Writes what the output buffer holds. Ends in `rtWrite` or a `ret`.
-        if let Some((enter, leave)) = rt.library {
-            // The owner (the thread pointer, 0 when free) and how deep it is.
-            let words = data.add_zero(16, 8);
-            let (retry, wait, inside, done) =
-                (a.new_label(), a.new_label(), a.new_label(), a.new_label());
-            a.bind(enter);
-            // Who is calling: the thread pointer (`mrs x9, tpidr_el0`), or on Windows the thread's id in
-            // the block `x18` points at.
-            let who = |a: &mut Asm| {
-                if win {
-                    a.ldr(X9, Reg(18), 0x48, 8);
-                } else if mac {
-                    a.word(0xD53B_D069); // mrs x9, tpidrro_el0
-                    a.lsr_ri(X9, X9, 3); // the low bits are not the thread's
-                } else {
-                    a.word(0xD53B_D049);
-                }
-            };
-            who(a);
-            state(a, X10, words);
-            a.ldr(X11, X10, 0, 8);
-            a.cmp_rr(X11, X9);
-            a.b_cond(Cond::Eq, inside);
-            a.bind(retry);
-            a.ldaxr(X12, X10);
-            a.cbnz(X12, wait);
-            a.stlxr(X13, X9, X10);
-            a.cbnz(X13, retry);
-            a.b(inside);
-            a.bind(wait);
-            a.clrex();
-            if win {
-                a.stp_pre(FP, LR, SP, -16);
-                a.mov_ri(X0, 0);
-                win_call(a, super::rt::IMP_SLEEP);
-                a.ldp_post(FP, LR, SP, 16);
-            } else if mac {
-                a.mov_ri(X0, 0);
-                a.mov_ri(X16, -59); // swtch_pri
-                a.word(0xD400_1001); // svc #0x80
-            } else {
-                a.mov_ri(X8, 124); // sched_yield
-                a.word(0xD400_0001); // svc #0
-            }
-            who(a);
-            state(a, X10, words);
-            a.b(retry);
-            a.bind(inside);
-            a.ldr(X11, X10, 8, 8);
-            a.add_ri(X11, X11, 1);
-            a.str(X11, X10, 8, 8);
-            a.ret();
-
-            a.bind(leave);
-            state(a, X10, words);
-            a.ldr(X11, X10, 8, 8);
-            a.sub_ri(X11, X11, 1);
-            a.str(X11, X10, 8, 8);
-            a.cbnz(X11, done);
-            if uses.print {
-                a.stp_pre(FP, LR, SP, -16);
-                a.bl(flush);
-                a.ldp_post(FP, LR, SP, 16);
-                state(a, X10, words);
-            }
-            a.dmb_ish();
-            a.str(XZR, X10, 0, 8);
-            a.bind(done);
-            a.ret();
-        }
         a.bind(flush);
         {
             let none = a.new_label();

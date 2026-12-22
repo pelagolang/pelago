@@ -590,6 +590,20 @@ return 0;
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+    // A library that never prints leaves the output buffer out of its runtime.
+    std::fs::write(dir.join("quiet.pel"), "@export\nfn q(a: int) -> int = a\n").unwrap();
+    let quiet = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--lib"])
+        .args(flags)
+        .args(["-o", "libquiet", "quiet.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        quiet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
     let linked = Command::new(cc)
         .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
         .arg(format!("-Wl,-rpath,{}", dir.display()))
