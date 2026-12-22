@@ -8,7 +8,7 @@ impl<'a> Lowerer<'a> {
     /// `a + b`, `-a` or `a += b` on a user type: a call to the operator's method, when the checker
     /// recorded one for this expression.
     pub(crate) fn user_operator(&mut self, e: &'a Expr, _span: Span) -> Option<Res> {
-        let (def, map) = self.call_target(e.span)?;
+        let (def, map) = self.operator_target(e.span)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
                 let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];
@@ -48,8 +48,25 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The method an operator calls, if it calls one. The checker resolves `a * b` on a bounded `T`
+    /// through the bound; where this instance's `T` is a number there is no method, and the plain
+    /// operator does the work.
+    pub(crate) fn operator_target(&mut self, span: Span) -> Option<(DefId, HashMap<DefId, Ty>)> {
+        let (def, map) = self.call_target(span)?;
+        let parent = self.res.def(def).parent;
+        if let Some(parent) = parent.filter(|p| self.res.def(*p).kind == DefKind::Interface) {
+            if let Some(&t) = map.get(&parent) {
+                let t = self.conc(t);
+                if matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_)) {
+                    return None;
+                }
+            }
+        }
+        Some((def, map))
+    }
+
     pub(crate) fn user_operator_into(&mut self, e: &'a Expr, dst: Value) -> Option<Res> {
-        let (def, map) = self.call_target(e.span)?;
+        let (def, map) = self.operator_target(e.span)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
                 let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];
