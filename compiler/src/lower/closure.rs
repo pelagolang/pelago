@@ -303,7 +303,7 @@ impl<'a> Lowerer<'a> {
                 }
             });
         }
-        self.emit(Op::Free(env), None, sp);
+        self.emit(Op::Free(env, 0), None, sp);
         self.terminate(Term::Return(None));
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
         let mut func = st.func;

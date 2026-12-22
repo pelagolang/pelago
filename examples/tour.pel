@@ -369,6 +369,10 @@ impl<T> show for stack<T> where T: show {
 
 fn largest<T>(xs: [T]) -> T? where T: ordered, T: eq { none }
 fn sized<meta N: int>() -> [int; N] { [0; N] }
+/// A generator: `yield` gives the next value. A `for` over the call runs the body in place.
+fn evens(limit: int) -> iter<int> {
+    for i of 0..limit { yield i * 2 }
+}
 fn apply(f: fn(int) -> int, x: int) -> int = f(f(x))
 /// Access modes in a function type: `T!` is `inout T`, `T!!` is `sink T`.
 fn bump_twice(step: fn(int!), n!: int) {

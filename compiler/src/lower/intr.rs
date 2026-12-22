@@ -112,7 +112,7 @@ impl<'a> Lowerer<'a> {
                 let Some(p) = self.arg_scalar(args, 0) else {
                     return Res::Never;
                 };
-                self.emit(Op::Free(p), None, sp);
+                self.emit(Op::Free(p, 0), None, sp);
                 Res::Unit
             }
             "rtOsReserve" | "rtOsCommit" | "rtOsRelease" | "rtOsRemap" | "rtOsAdviseNohuge"

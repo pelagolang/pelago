@@ -1,0 +1,88 @@
+//~ Generators: `yield` in a `for` (walked in place) and collected everywhere else.
+struct tracer {
+    name: string,
+    deinit() { print("drop #(self.name)") }
+}
+
+fn count(limit: int) -> iter<int> {
+    defer print("count done")
+    var i = 0
+    while i < limit {
+        yield i
+        i += 1
+    }
+    print("ran out")
+}
+
+fn two() -> iter<string> {
+    const t = tracer { name: "gen" }
+    yield "a"
+    yield "b" + t.name
+}
+
+fn naturals() -> iter<int> {
+    var n = 0
+    loop {
+        yield n
+        n += 1
+    }
+}
+
+struct tree {
+    items: list<int>,
+    fn iter(self) -> iter<int> {
+        for x of self.items { yield x * 10 }
+    }
+}
+
+fn walk(depth: int) -> iter<int> {
+    if depth == 0 { return }
+    for x of walk(depth - 1) { yield x }
+    yield depth
+}
+
+fn chars(s: str) -> iter<char> {
+    for c of s.chars() { yield c }
+}
+
+fn firstOver(limit: int) -> int {
+    for x of naturals() {
+        if x > limit { return x }
+    }
+    0
+}
+
+fn main() {
+    for x of count(3) { print(x) }
+    for x of count(10) {
+        if x == 1 { continue }
+        if x == 3 { break }
+        print(x)
+    }
+    for s of two() { print(s) }
+    for s of two() {
+        print(s)
+        break
+    }
+    print(firstOver(4))
+    for x of naturals().map(n ~> n * n).filter(n ~> n % 2 == 1) {
+        if x > 30 { break }
+        print(x)
+    }
+    for i, x of count(2) { print("#i:#x") }
+    outer: for a of count(3) {
+        for b of count(3) {
+            if b == 2 { continue outer }
+            if a == 2 { break outer }
+            print("#a#b")
+        }
+    }
+    const t = tree { items: [1, 2, 3] }
+    for x of t.iter() { print(x) }
+    for x of t { print(x) }
+    for x of walk(3) { print(x) }
+    for c of chars("hi") { print(c) }
+    const all = count(4).toList()
+    print(all, count(3).sum(), two().count())
+    print([x of count(3) ~> x * 2])
+}
