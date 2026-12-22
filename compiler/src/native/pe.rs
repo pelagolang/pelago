@@ -265,6 +265,7 @@ fn write_with(
     }
     let image_size = align_up(id_rva + id.len() as u64, SECT_ALIGN);
     let text = finish(SectAddrs {
+        front: (0, 0),
         text: IMAGE_BASE + text_rva,
         rodata: IMAGE_BASE + ro_rva,
         data: IMAGE_BASE + data_rva,
