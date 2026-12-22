@@ -22,7 +22,8 @@
 //! - Memory: the loads are the ones the original loop would do a few passes later. A loop that stores
 //!   reads and writes with the test counter as index, so through one base address a lane only ever
 //!   touches its own element. With more than one base a test in front of the loop sends arrays that
-//!   overlap by less than a pass (and are not the same) to the original loop.
+//!   overlap by less than a pass (and are not the same) to the original loop. Such a loop is taken only
+//!   with a constant bound.
 //! - A *checked* sum (`t += xs[i]` stops on overflow) is vectorised only behind a guard that makes
 //!   overflow impossible: the start value of the sum, the first index and the bound are in a range
 //!   where `n` additions of elements below 2^29 in absolute value cannot overflow, and the vector
@@ -68,9 +69,8 @@ pub fn run(f: &mut Func) -> bool {
         .collect();
     let mut did = false;
     for (h, b) in found {
-        if let Some((vector_header, short)) = vectorise(f, h, b) {
-            // A loop that may be handed every iteration, when it is short, is still the unroller's.
-            f.blocks[h.0 as usize].tail = !short;
+        if let Some(vector_header) = vectorise(f, h, b) {
+            f.blocks[h.0 as usize].tail = true;
             f.blocks[vector_header.0 as usize].tail = true;
             did = true;
         }
@@ -162,8 +162,7 @@ impl Ctx<'_> {
 /// The element size of the arrays this pass reads: a vector load covers two of them.
 const ELEM: i128 = 8;
 
-/// The vector loop's header, and whether short runs of the loop are left to the original one.
-fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
+fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     let hb = f.blocks[h.0 as usize].clone();
     let bb = f.blocks[b.0 as usize].clone();
     // The header: `c = lt i, n` and a branch into the body (the unroller's shape).
@@ -366,6 +365,12 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
     if stores > 0 && (bases.len() > MAX_BASES || guarded || loads == 0) {
         return None;
     }
+    // A second array means an overlap test and a second copy of the loop. That pays only for a long
+    // loop, and only a constant bound shows one (checked against `MIN_TRIPS` above): short copies ran
+    // slower as vectors (`bench/programs/levenshtein`), and the others grew for no gain.
+    if stored.iter().any(|d| bases.iter().any(|s| s != d)) && bound.is_none() {
+        return None;
+    }
     // A checked sum adds up elements the guard can bound: loads, or a value masked small.
     let mut checked_loads = 0usize;
     for (idx, k) in kinds.iter().enumerate() {
@@ -427,9 +432,6 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
         return None;
     }
 
-    // Two arrays and a bound only known when running: the loop may be a short one.
-    let short = bound.is_none() && stored.iter().any(|d| bases.iter().any(|s| s != d));
-
     // ---- Build -----------------------------------------------------------------------------------
     let v2 = IrTy::V2I64;
     let span = ((2 * U as i128) - 1) * step;
@@ -490,12 +492,6 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
     let least = cx.konst(i64::MIN as i128);
     let mut lim = match bound {
         Some(bnd) => cx.konst(bnd - span),
-        // The gate has already sent a small bound to the original loop. (A `select` fused with its
-        // comparison would also need four registers at once.)
-        None if short => {
-            let by = cx.konst(span);
-            cx.pre_op(Op::Bin(BinOp::Sub, n, by), i64t)
-        }
         None => {
             let floor = cx.konst(i64::MIN as i128 + span);
             let ok = cx.pre_op(Op::Cmp(CmpOp::Ge, n, floor), IrTy::Bool);
@@ -856,17 +852,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
     );
     let f = cx.f;
     let mut gates = Vec::new();
-    let entry = gate(
-        f,
-        h,
-        pre,
-        n,
-        &tys,
-        &stored,
-        &bases,
-        short.then_some(step),
-        &mut gates,
-    );
+    let entry = gate(f, h, pre, &tys, &stored, &bases, &mut gates);
     // Everything that entered the loop from outside goes through the entry block.
     let preds = f.predecessors();
     for p in preds[h.0 as usize].clone() {
@@ -882,29 +868,23 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<(BlockId, bool)> {
         }
     }
     let _ = (yes, no);
-    Some((h2, short))
+    Some(h2)
 }
 
-/// The tests a loop that stores into one of several arrays passes before the vector loop's set-up, each
-/// a block of its own that goes on or falls back to the original loop. Gives the block to enter the
-/// loop by (`pre` itself when there is nothing to test) and lists the new blocks in `gates`.
-///
-/// - `short_step`: the bound is only known when running, so the loop may be short, and a short copy is
-///   faster one element at a time: its vector loads often follow scalar stores to the same elements
-///   and wait for them to reach the cache (`bench/programs/levenshtein`, rows of under 50, ran a
-///   quarter slower).
-/// - Two arrays may be the same one, or lie a whole pass apart, but not overlap more closely: an element
-///   would be read before the earlier iteration that writes it.
+/// The tests a loop that stores into one of several arrays passes before the vector loop's set-up: two
+/// arrays may be the same one, or lie a whole pass apart, but not overlap more closely, or an element
+/// would be read before the earlier iteration that writes it. Each test is a block of its own that goes
+/// on or falls back to the original loop. Gives the block to enter the loop by (`pre` itself when there
+/// is nothing to test) and lists the new blocks in `gates`. (Branches, not a `select`: one fused with
+/// its comparison needs four registers at once.)
 #[allow(clippy::too_many_arguments)]
 fn gate(
     f: &mut Func,
     h: BlockId,
     pre: BlockId,
-    n: Value,
     tys: &[IrTy],
     stored: &[Value],
     bases: &[Value],
-    short_step: Option<i128>,
     gates: &mut Vec<BlockId>,
 ) -> BlockId {
     let mut pairs = Vec::new();
@@ -935,14 +915,6 @@ fn gate(
         |f: &mut Func, at: BlockId, c: i128| op(f, at, Op::Const(IrTy::I64, Const::Int(c)), t);
     let mut at = entry;
     gates.push(at);
-    if let Some(step) = short_step {
-        let least = konst(f, at, MIN_TRIPS * step);
-        let long = op(f, at, Op::Cmp(CmpOp::Ge, n, least), IrTy::Bool);
-        let next = f.new_block(&[]);
-        f.terminate(at, Term::Branch(long, to(next, &[]), to(h, &args)));
-        at = next;
-        gates.push(at);
-    }
     let pass = 2 * U as i128 * ELEM;
     for (d, s) in pairs {
         let di = op(f, at, Op::Cast(CastKind::PtrToInt, d, t), t);
