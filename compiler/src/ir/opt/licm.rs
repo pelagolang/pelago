@@ -70,13 +70,7 @@ fn once(f: &mut Func) -> bool {
     false
 }
 
-fn candidates(
-    f: &Func,
-    dom: &Dom,
-    lp: &Loop,
-    home: &[u32],
-    defs: &[Option<usize>],
-) -> Vec<usize> {
+fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize>]) -> Vec<usize> {
     let writes = f.blocks.iter().enumerate().any(|(bi, b)| {
         lp.contains(BlockId(bi as u32))
             && b.insts.iter().any(|&ii| {
