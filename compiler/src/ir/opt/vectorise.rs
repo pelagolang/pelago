@@ -269,7 +269,8 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
 
     // Which body instructions are vector work, and is it worth it.
     let mut work = 0usize; // vector operations per copy
-    let mut scalar_ops = 0usize; // instructions of one iteration (without constants)
+    let mut scalar_ops = 0usize;
+    let mut elementwise = 0usize; // instructions of one iteration (without constants)
     let mut loads = 0usize;
     let mut stores = 0usize;
     // The constants that become splats (a shift count does not), by value.
@@ -345,6 +346,12 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 work += 1;
                 scalar_ops += 1;
             }
+            // An element-wise checked operation: a flag is made from its operands and result.
+            Op::Checked(BinOp::Add | BinOp::Sub, true, ..) => {
+                elementwise += 1;
+                work += 1;
+                scalar_ops += 2;
+            }
             Op::Bin(BinOp::Shl | BinOp::UShr, _, s)
                 if konst(*s).is_some_and(|s| (0..64).contains(&s)) =>
             {
@@ -403,6 +410,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     }
     // A stored element must be the counter's own: with another offset one lane could read what the
     // other writes.
+    // Checked sums have a guard of their own, which counts on every element being a plain load.
+    if elementwise > 0 && guarded {
+        return None;
+    }
     if stores > 0 && idx_muls.values().any(|k| *k != 0) {
         return None;
     }
@@ -604,6 +615,9 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     } else {
         None
     };
+    // The overflow flag of the pass (its sign bits), and the stores, which wait until it is read.
+    let mut over: Option<Value> = None;
+    let mut late: Vec<(Value, Value, crate::span::Span)> = Vec::new();
     for u in 0..U {
         let mut env: HashMap<Value, Lane> = HashMap::default();
         for (pos, &idx) in vec_params.iter().enumerate() {
@@ -741,7 +755,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                     let at =
                         cx.f.emit_at(b2, Op::PtrAdd(base, offset?), Some(IrTy::Ptr), inst.span)
                             .expect("an address");
-                    cx.f.emit_at(b2, Op::Store(at, vx), None, inst.span);
+                    late.push((at, vx, inst.span));
                     continue;
                 }
                 Op::Bin(o @ (BinOp::Shl | BinOp::UShr), a, s) => {
@@ -758,6 +772,30 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                         cx.f.emit_at(b2, Op::VUn(un, va), Some(v2), inst.span)
                             .expect("a vector"),
                     )
+                }
+                Op::Checked(o, _, a, c) => {
+                    let (la, lc) = (lane(&env, *a), lane(&env, *c));
+                    let (x, y) = (cx.vec(la)?, cx.vec(lc)?);
+                    let vo = if *o == BinOp::Add { VBin::Add } else { VBin::Sub };
+                    let mut v = |op: VBin, a: Value, b: Value| {
+                        cx.f.emit_at(b2, Op::VBin(op, a, b), Some(v2), inst.span)
+                            .expect("a vector")
+                    };
+                    let z = v(vo, x, y);
+                    // Overflow: the signs of the operands (for a difference, unlike ones) and of
+                    // the result disagree.
+                    let p = v(VBin::Xor, x, z);
+                    let q = if *o == BinOp::Add {
+                        v(VBin::Xor, y, z)
+                    } else {
+                        v(VBin::Xor, x, y)
+                    };
+                    let bad = v(VBin::And, p, q);
+                    over = Some(match over {
+                        Some(o) => v(VBin::Or, o, bad),
+                        None => bad,
+                    });
+                    Lane::V(z)
                 }
                 Op::Bin(o, a, c) => {
                     let (la, lc) = (lane(&env, *a), lane(&env, *c));
@@ -806,8 +844,43 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     let mut jump = vec![i2];
     jump.extend(next_state);
     jump.extend(flags);
+    // A pass in which an operation would overflow stores nothing: the original loop takes over at
+    // its first element, and stops exactly where it did.
+    let mut last = b2;
+    if let Some(o) = over {
+        let sign =
+            cx.f.emit(b2, Op::VUn(VUn::UShr(63), o), Some(v2))
+                .expect("a vector");
+        let n =
+            cx.f.emit(b2, Op::VUn(VUn::ReduceAdd, sign), Some(i64t))
+                .expect("a sum");
+        let z =
+            cx.f.emit(b2, Op::Const(i64t, Const::Int(0)), Some(i64t))
+                .expect("a constant");
+        let bad =
+            cx.f.emit(b2, Op::Cmp(CmpOp::Ne, n, z), Some(IrTy::Bool))
+                .expect("a comparison");
+        last = cx.f.new_block(&[]);
+        cx.f.terminate(
+            b2,
+            Term::Branch(
+                bad,
+                Target {
+                    block: exit,
+                    args: h2p.clone(),
+                },
+                Target {
+                    block: last,
+                    args: vec![],
+                },
+            ),
+        );
+    }
+    for (at, v, span) in late {
+        cx.f.emit_at(last, Op::Store(at, v), None, span);
+    }
     cx.f.terminate(
-        b2,
+        last,
         Term::Jump(Target {
             block: h2,
             args: jump,
