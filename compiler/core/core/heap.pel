@@ -133,11 +133,14 @@ fn heap_lane(p: int) -> int {
 
 fn heap_free_raw(p: int) {
     if p == 0 { return }
-    if !heap_in_lanes(p) {
+    /// One shift and one range test: outside the lanes (and before there is a range, when the shift is 0) the lane
+    /// number is out of bounds.
+    const k = heap_lane(p)
+    if k < 0 || k >= HEAP_LANES {
         rtOsRelease(rtIntAddr(p -% 16), heap_ld(p -% 16))
         return
     }
-    const e = heap_words() +% heap_lane(p) *% 16
+    const e = heap_words() +% k *% 16
     heap_st(p, heap_ld(e))
     heap_st(e, p)
 }
