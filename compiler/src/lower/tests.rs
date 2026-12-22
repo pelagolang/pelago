@@ -4475,6 +4475,18 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+/// The tiered runtime optimises IR whose locals are already values. A counter that starts below zero
+/// then reaches the loop-test rewrite as a folded constant, which it once read as a huge number.
+#[test]
+fn optimising_promoted_ir_keeps_a_loop_that_starts_below_zero() {
+    let src = "fn kernel(xs: [int], a: int, n: int) -> int {\n var acc = 0\n var j = 0\n var i = a\n while i + 3 <= xs.len() {\n if i % 3 == 0 { acc += xs[j - 1] }\n }\n while i < n {\n j += 1\n acc += 0\n i += 1\n }\n print(acc, j)\n acc\n}\nfn main() {\n var xs: [int] = []\n print(kernel(xs, -1, 0))\n}\n";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::baseline(&mut m);
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert_eq!(run_full(&m, "main", &[]).output, "0 1\n0\n");
+}
+
 // ---- Constant time -----------------------------------------------------------------------------------------
 
 /// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
