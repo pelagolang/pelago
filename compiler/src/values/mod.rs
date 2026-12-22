@@ -29,7 +29,7 @@ use crate::package::{Diagnostic, ModuleId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::typecheck::Typed;
-use crate::types::TyKind;
+use crate::types::{Ty, TyKind};
 use crate::visit::{self, Visitor};
 use std::collections::{HashMap, HashSet};
 
@@ -128,6 +128,8 @@ struct ClosureFrame {
     scope_base: usize,
     span: Span,
     caps: Vec<(DefId, Option<Mode>)>,
+    /// Every outer variable the body mentions: a closure only points at what it did not take.
+    uses: Vec<DefId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -170,6 +172,12 @@ struct Walker<'a> {
     binds: HashMap<DefId, Bind>,
     /// Names that hold a `str` view, with the place the text belongs to.
     views: HashMap<DefId, PlaceKey>,
+    /// What each variable points into: the locals that must live at least as long as it does.
+    borrows: HashMap<DefId, HashSet<DefId>>,
+    /// The same for each closure expression, by where it starts.
+    closure_borrows: HashMap<u32, HashSet<DefId>>,
+    /// How many scopes were open where each variable was introduced.
+    depths: HashMap<DefId, usize>,
     /// Loop names that are elements of a container, which cannot be moved out.
     elements: HashSet<DefId>,
     state: State,
@@ -195,6 +203,9 @@ impl<'a> Walker<'a> {
             seen: HashSet::new(),
             binds: HashMap::new(),
             views: HashMap::new(),
+            borrows: HashMap::new(),
+            closure_borrows: HashMap::new(),
+            depths: HashMap::new(),
             elements: HashSet::new(),
             state: State::default(),
             loops: Vec::new(),
@@ -244,7 +255,7 @@ impl<'a> Walker<'a> {
         self.typed
             .tys
             .get(&(self.file, e.span.start, e.span.end))
-            .is_some_and(|t| self.typed.is_owning(*t))
+            .is_some_and(|t| self.typed.may_own(*t))
     }
 
     fn expr_never(&self, e: &Expr) -> bool {
@@ -404,6 +415,7 @@ impl<'a> Walker<'a> {
                     _ => Bind::Let,
                 };
                 self.binds.insert(d, b);
+                self.depths.insert(d, self.scopes.len());
                 if matches!(b, Bind::Sink | Bind::Owned) {
                     self.track_linear(d);
                 }
@@ -484,6 +496,26 @@ impl<'a> Walker<'a> {
         if !self.closures.is_empty() {
             return;
         }
+        let mut into: Vec<DefId> = self.borrowed(e).into_iter().collect();
+        into.sort_by_key(|d| self.res.def(*d).span.start);
+        // A view written here is reported below, in its own words.
+        let gone = into.into_iter().find(|d| {
+            matches!(
+                self.binds.get(d),
+                Some(Bind::Var | Bind::Const | Bind::Sink | Bind::Owned)
+            )
+        });
+        if let Some(d) = gone {
+            if self.holds_closure(e) {
+                let n = self.name_of(d);
+                self.report(
+                    e.span,
+                    "escape",
+                    format!("this holds a closure that uses `{n}`, which is gone when the function ends; move it in with `[sink {n}]`"),
+                );
+                return;
+            }
+        }
         match &Self::strip(e).kind {
             ExprKind::Block(b) | ExprKind::Unsafe(b) => {
                 if let Some(t) = &b.tail {
@@ -533,7 +565,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&root)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                 if local && owns {
                     let n = self.name_of(root);
                     let what = if is_strand { "strand" } else { "str" };
@@ -550,6 +582,155 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+    }
+
+    fn is_local(&self, d: DefId) -> bool {
+        matches!(
+            self.binds.get(&d),
+            Some(Bind::Var | Bind::Const | Bind::Sink | Bind::Owned)
+        )
+    }
+
+    fn local_owns(&self, d: DefId) -> bool {
+        self.typed
+            .local_tys
+            .get(&d)
+            .is_some_and(|t| self.typed.may_own(*t))
+    }
+
+    fn holds_closure(&self, e: &Expr) -> bool {
+        self.typed
+            .tys
+            .get(&(self.file, e.span.start, e.span.end))
+            .is_some_and(|t| self.has_fn(*t, 0))
+    }
+
+    fn has_fn(&self, t: Ty, depth: u32) -> bool {
+        match self.typed.types.kind_of(t) {
+            TyKind::Fn(..) => true,
+            TyKind::Array(x, _) => depth < 4 && self.has_fn(*x, depth + 1),
+            TyKind::Option(x) => depth < 4 && self.has_fn(*x, depth + 1),
+            TyKind::List(x) | TyKind::Set(x) | TyKind::Box(x) => {
+                depth < 4 && self.has_fn(*x, depth + 1)
+            }
+            TyKind::Map(_, x) | TyKind::Result(x, _) => depth < 4 && self.has_fn(*x, depth + 1),
+            TyKind::Tuple(xs) => depth < 4 && xs.iter().any(|x| self.has_fn(*x, depth + 1)),
+            TyKind::Adt(_, xs) => depth < 4 && xs.iter().any(|x| self.has_fn(*x, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// The locals the value of `e` points into: through closures, `str` views, and literals that hold them.
+    fn borrowed(&self, e: &Expr) -> HashSet<DefId> {
+        let mut out = HashSet::new();
+        self.gather(e, &mut out);
+        out
+    }
+
+    fn gather(&self, e: &Expr, out: &mut HashSet<DefId>) {
+        let e = Self::strip(e);
+        match &e.kind {
+            ExprKind::Closure(_) => {
+                out.extend(
+                    self.closure_borrows
+                        .get(&e.span.start)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+            ExprKind::List(items) | ExprKind::Set(items) => {
+                for i in items {
+                    self.gather(&i.value, out);
+                }
+            }
+            ExprKind::Tuple(items) => {
+                for i in items {
+                    self.gather(i, out);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    match f {
+                        StructInit::Field(FieldInit { value: Some(v), .. }) => self.gather(v, out),
+                        StructInit::Field(FieldInit { name, value: None }) => {
+                            if let Some(d) = self.def_at_use(name.span.start) {
+                                out.extend(self.borrows.get(&d).into_iter().flatten().copied());
+                            }
+                        }
+                        StructInit::Spread(s) => self.gather(s, out),
+                    }
+                }
+            }
+            ExprKind::Call { callee, args, .. } if self.is_constructor(callee) => {
+                for a in args {
+                    self.gather(&a.value, out);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                if let Some(t) = &b.tail {
+                    self.gather(t, out);
+                }
+            }
+            ExprKind::If(i) | ExprKind::Unless(i) => {
+                if let Some(t) = &i.then.tail {
+                    self.gather(t, out);
+                }
+                if let Some(el) = &i.else_ {
+                    self.gather(el, out);
+                }
+            }
+            ExprKind::Ternary { then, else_, .. } => {
+                self.gather(then, out);
+                self.gather(else_, out);
+            }
+            ExprKind::Switch(s) => {
+                for arm in &s.arms {
+                    if let Some(t) = &arm.body.tail {
+                        self.gather(t, out);
+                    }
+                }
+            }
+            ExprKind::Name(id) => {
+                if let Some(d) = self.def_at_use(id.span.start) {
+                    out.extend(self.borrows.get(&d).into_iter().flatten().copied());
+                }
+            }
+            _ => {
+                let is_str = self
+                    .typed
+                    .tys
+                    .get(&(self.file, e.span.start, e.span.end))
+                    .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Str));
+                if let Some(root) = is_str.then(|| self.origin_root(e)).flatten() {
+                    if self.is_local(root) && self.local_owns(root) {
+                        out.insert(root);
+                    }
+                    out.extend(self.borrows.get(&root).into_iter().flatten().copied());
+                }
+            }
+        }
+    }
+
+    /// `value` goes into the variable `root`: nothing it points at may be declared further in than `root`.
+    fn store(&mut self, root: DefId, value: &Expr) {
+        let into = self.borrowed(value);
+        let home = self.depths.get(&root).copied().unwrap_or(usize::MAX);
+        let mut inner: Vec<DefId> = into
+            .iter()
+            .copied()
+            .filter(|d| self.depths.get(d).is_some_and(|x| *x > home))
+            .collect();
+        inner.sort_by_key(|d| self.res.def(*d).span.start);
+        if let Some(&d) = inner.first() {
+            let (n, r) = (self.name_of(d), self.name_of(root));
+            self.report(
+                value.span,
+                "escape",
+                format!("this points into `{n}`, which is gone before `{r}` is; give `{r}` its own copy (`[sink {n}]` for a closure, `to string` for text), or declare `{n}` further out"),
+            );
+        }
+        self.borrows.entry(root).or_default().extend(into);
     }
 
     /// The variable a view was taken from: `s` in `s`, `s[1..]`, `s.trim()`, `p.name`.
@@ -605,6 +786,8 @@ impl<'a> Walker<'a> {
         if let (PatternKind::Binding { name, .. }, Some(init)) = (&d.pattern.kind, &d.init) {
             if let Some(&def) = self.res.decls.get(&(self.file, name.span.start)) {
                 self.track_view(def, init);
+                let into = self.borrowed(init);
+                self.borrows.insert(def, into);
             }
         }
     }
@@ -677,6 +860,7 @@ impl<'a> Walker<'a> {
             _ => default,
         };
         self.binds.insert(d, b);
+        self.depths.insert(d, self.scopes.len());
         self.state.moved.remove(&d);
         if matches!(b, Bind::Var | Bind::Const | Bind::Sink | Bind::Owned) {
             self.track_linear(d);
@@ -702,6 +886,18 @@ impl<'a> Walker<'a> {
         let Some(&bind) = self.binds.get(&d) else {
             return;
         };
+        if owning && matches!(ctx, Ctx::Consume) {
+            self.typed
+                .moved_names
+                .borrow_mut()
+                .insert((self.file, span.start, span.end));
+        }
+        let at = self.res.def(d).span;
+        for f in &mut self.closures {
+            if (at.start < f.span.start || at.start >= f.span.end) && !f.uses.contains(&d) {
+                f.uses.push(d);
+            }
+        }
         if let Some(&at) = self.state.moved.get(&d) {
             let (n, line) = (self.name_of(d), self.line_of(at));
             self.report(
@@ -783,6 +979,56 @@ impl<'a> Walker<'a> {
             return;
         }
         self.views.insert(name, origin);
+    }
+
+    /// The names a pattern binds view `source`: replacing or changing it leaves them pointing at freed memory.
+    fn view_pattern(&mut self, p: &Pattern, source: &Expr) {
+        let Some(place) = self.place_of(source) else {
+            return;
+        };
+        let mut names = Vec::new();
+        self.pattern_defs(p, &mut names);
+        for d in names {
+            self.state.stale.remove(&d);
+            if self.local_owns(d) {
+                self.views.insert(d, place.clone());
+            }
+        }
+    }
+
+    fn pattern_defs(&self, p: &Pattern, out: &mut Vec<DefId>) {
+        let mut name = |n: &Ident| {
+            out.extend(self.res.decls.get(&(self.file, n.span.start)).copied());
+        };
+        match &p.kind {
+            PatternKind::Binding { name: n, .. } => name(n),
+            PatternKind::As { name: n, pattern } => {
+                name(n);
+                self.pattern_defs(pattern, out);
+            }
+            PatternKind::Tuple(ps) => {
+                for s in ps {
+                    self.pattern_defs(s, out);
+                }
+            }
+            PatternKind::List(items) => {
+                for it in items {
+                    match it {
+                        ListPatItem::Pattern(s) => self.pattern_defs(s, out),
+                        ListPatItem::Rest { name: Some(n), .. } => {
+                            out.extend(self.res.decls.get(&(self.file, n.span.start)).copied());
+                        }
+                        ListPatItem::Rest { .. } => {}
+                    }
+                }
+            }
+            PatternKind::Variant { args, .. } => {
+                for a in args.iter().flatten() {
+                    self.pattern_defs(&a.pattern, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The text at `changed` is being changed or moved: views of it are no longer safe to use.
@@ -1111,7 +1357,7 @@ impl<'a> Walker<'a> {
                                     .typed
                                     .local_tys
                                     .get(&d)
-                                    .is_some_and(|t| self.typed.is_owning(*t));
+                                    .is_some_and(|t| self.typed.may_own(*t));
                                 self.touch(d, name.span, Ctx::Consume, owning);
                             }
                         }
@@ -1136,6 +1382,7 @@ impl<'a> Walker<'a> {
             ExprKind::Is { value, pattern } => {
                 self.place_read(value);
                 self.bind_pattern(pattern, Bind::View);
+                self.view_pattern(pattern, value);
             }
             ExprKind::Closure(c) => self.closure(e, c),
             ExprKind::If(i) | ExprKind::Unless(i) => self.if_expr(i, ctx),
@@ -1206,9 +1453,9 @@ impl<'a> Walker<'a> {
             ExprKind::Return(v) | ExprKind::Yield(v) => {
                 if let Some(v) = v {
                     self.expr(v, Ctx::Consume);
-                    if matches!(e.kind, ExprKind::Return(_)) {
-                        self.check_escape(v);
-                    }
+                    // A collected generator keeps what it yields, so a view may not leave either way.
+                    self.check_escape(v);
+                    if matches!(e.kind, ExprKind::Return(_)) {}
                 }
                 if matches!(e.kind, ExprKind::Return(_)) {
                     self.exit_scopes(0, e.span, "this `return`");
@@ -1318,6 +1565,7 @@ impl<'a> Walker<'a> {
                 self.may_change(p.root, Self::strip(lhs).span);
                 self.invalidate(&p, Self::strip(lhs).span);
                 self.track_view(p.root, rhs);
+                self.store(p.root, rhs);
                 if self.state.held.contains(&p.root) {
                     let n = self.name_of(p.root);
                     self.report(
@@ -1334,6 +1582,9 @@ impl<'a> Walker<'a> {
             }
             self.place_read(lhs);
             self.change_place(lhs);
+            if let Some(p) = self.place_of(lhs) {
+                self.store(p.root, rhs);
+            }
         } else {
             self.expr(rhs, Ctx::Read);
             self.place_read(lhs);
@@ -1376,6 +1627,9 @@ impl<'a> Walker<'a> {
                     Bind::View
                 };
                 self.bind_pattern(p, b);
+                if s.mode != Some(Mode::Sink) {
+                    self.view_pattern(p, &s.scrutinee);
+                }
             }
             if let Some(g) = &arm.guard {
                 self.expr(g, Ctx::Read);
@@ -1487,7 +1741,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&d)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                     self.touch(d, cap.name.span, Ctx::Consume, owning);
                 }
                 Some(Mode::Inout) => {
@@ -1503,6 +1757,7 @@ impl<'a> Walker<'a> {
             scope_base: self.scopes.len(),
             span: e.span,
             caps,
+            uses: Vec::new(),
         });
         // The modes the closure's type gives its parameters (`fn(inout int)`).
         let modes: Vec<Option<Mode>> = self
@@ -1557,7 +1812,23 @@ impl<'a> Walker<'a> {
             })
             .unwrap_or_default();
         self.report_held(&owned, e.span, "the closure ends");
-        self.closures.pop();
+        if let Some(f) = self.closures.pop() {
+            let mut into = HashSet::new();
+            for d in f.uses {
+                if f.caps
+                    .iter()
+                    .any(|(c, m)| *c == d && *m == Some(Mode::Sink))
+                {
+                    continue;
+                }
+                // Plain data is copied into the closure; anything with memory of its own is pointed at.
+                if self.is_local(d) && self.local_owns(d) {
+                    into.insert(d);
+                }
+                into.extend(self.borrows.get(&d).into_iter().flatten().copied());
+            }
+            self.closure_borrows.insert(e.span.start, into);
+        }
         self.state = after_captures;
     }
 
@@ -1667,7 +1938,7 @@ impl<'a> Walker<'a> {
                         .typed
                         .local_tys
                         .get(&d)
-                        .is_some_and(|t| self.typed.is_owning(*t));
+                        .is_some_and(|t| self.typed.may_own(*t));
                     if owning {
                         self.report(
                             closure.span,
@@ -1811,6 +2082,7 @@ impl<'a> Walker<'a> {
         }
         let ctor = self.is_constructor(callee);
         let mut accesses: Vec<Access> = Vec::new();
+        let mut stored: Vec<(DefId, &Expr)> = Vec::new();
         let receiver = match &Self::strip(callee).kind {
             ExprKind::Field { base, name, .. } if self.def_at_use(name.span.start).is_none() => {
                 Some(&**base)
@@ -1821,6 +2093,17 @@ impl<'a> Walker<'a> {
             Some(base) => match mark {
                 CallMark::Changes => {
                     self.check_window_length(callee, base);
+                    if let ExprKind::Field { name, .. } = &Self::strip(callee).kind {
+                        let stores = ["push", "insert", "pushFront", "pushBack", "add", "append"];
+                        if stores.contains(&self.text(name.span)) {
+                            if let Some(p) = self.place_of(base) {
+                                for a in args {
+                                    // The argument is walked below; a closure's borrows are known after that.
+                                    stored.push((p.root, &a.value));
+                                }
+                            }
+                        }
+                    }
                     self.place_read(base);
                     self.change_place(base);
                     self.access(base, true, &mut accesses);
@@ -1867,6 +2150,9 @@ impl<'a> Walker<'a> {
                     self.access(&a.value, false, &mut accesses);
                 }
             }
+        }
+        for (root, value) in stored {
+            self.store(root, value);
         }
         self.exclusive(&accesses);
         let _ = e;

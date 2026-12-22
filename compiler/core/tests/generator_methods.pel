@@ -1,0 +1,23 @@
+//~ Generator methods: one that walks itself, and ones an `obj` picks at run time.
+struct node { kids: list<node>, v: int,
+    fn iter(self) -> iter<int> {
+        yield self.v
+        for k of self.kids { for x of k.iter() { yield x } }
+    }
+}
+open obj base {
+    open fn items(self) -> iter<int> { yield 1 }
+}
+obj child: base {
+    override fn items(self) -> iter<int> { yield 2
+        yield 3 }
+}
+fn main() {
+    const n = node { v: 1, kids: [node { v: 2, kids: [node { v: 3, kids: [] }] }] }
+    for x of n.iter() { print(x) }
+    for x of n { print(x) }
+    const c: base = child {}
+    for x of c.items() { print(x) }
+    const d = base {}
+    for x of d.items() { print(x) }
+}

@@ -21,15 +21,16 @@ cargo run -- lex <file>          # print tokens, report lexer errors (`-` reads 
 cargo run -- lex-bench <file>    # time the lexer alone
 cargo run -- parse <file>        # print the syntax tree, report errors
 cargo run -- parse-bench <file>  # time lexing plus parsing
-cargo run -- check <path>        # parse, resolve names and check types of a file or a directory
+cargo run -- check <path>...     # parse, resolve names and check types of files or directories (several share one process)
 cargo run -- api <dir>             # public declarations of a package, one per line (used by `islet update`)
-cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or a file's `main`; `--filter`, `--list`, `--json`)
+cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or a file's `main`; `--filter`, `--list`, `--json`, `--cache <dir>` skips passes whose code is unchanged)
 cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
 # `run --cache` (or `PELAGO_CACHE=1`) keeps the executable and runs it again while the sources, flags and compiler are unchanged
+# `build --cache` and `run --cache` also keep what the optimiser made of each function (`.pmir` files), so a rebuild redoes only what changed
 # `run --sandbox` runs untrusted code in a child: no files, `--fuel=`, `--memory-mb=`, `--timeout-ms=`, a JSON outcome
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
-cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`)
+cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
 python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [name ...]   # full benchmark harness (gcc, clang, tcc, g++, rustc; time, compile time, size, memory)
 cargo run -- fmt [--check] <path>   # format .pel files in place (`-` filters stdin)

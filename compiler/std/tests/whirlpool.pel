@@ -1,0 +1,11 @@
+/// Whirlpool against OpenSSL's legacy `whirlpool`, around the padding boundary.
+import std.whirlpool
+import std.hash
+
+fn main() {
+    print(hash.hex(hash.digestText(whirlpool.whirlpool.new(), "")))
+    print(hash.hex(hash.digestText(whirlpool.whirlpool.new(), "abc")))
+    print(hash.hex(hash.digestText(whirlpool.whirlpool.new(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    print(hash.hex(hash.digestText(whirlpool.whirlpool.new(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    print(hash.hex(hash.digestText(whirlpool.whirlpool.new(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+}

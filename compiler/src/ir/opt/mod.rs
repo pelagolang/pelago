@@ -14,6 +14,7 @@
 #![allow(clippy::needless_range_loop)]
 
 mod bce;
+mod byvalue;
 mod cache;
 mod cfg;
 mod constdata;
@@ -102,6 +103,8 @@ fn optimize_passes(m: &mut Module, opts: Options) {
     }
     if inlining {
         inline::run(m);
+        // Before `cache`, so that it does not copy slots around calls that no longer get them.
+        byvalue::run(m);
         cache::run(m);
         for i in 0..m.funcs.len() {
             passes(&mut m.funcs[i], true);
@@ -158,6 +161,13 @@ pub fn optimize_func(f: &mut Func) {
 }
 
 fn passes(f: &mut Func, divs: bool) {
+    // What the passes look at besides the function: which run, and the list's growth routine.
+    let grow = bce::grow().map_or(0, |g| g + 1).to_le_bytes();
+    let context = [u8::from(divs), grow[0], grow[1], grow[2], grow[3]];
+    crate::mircache::memo(f, &context, |f| run_passes(f, divs));
+}
+
+fn run_passes(f: &mut Func, divs: bool) {
     rounds(f, divs);
     // After inlining, once: the copies it makes must not be unrolled again.
     if divs {
@@ -319,7 +329,7 @@ impl Op {
             | Op::Cast(_, a, _)
             | Op::Load(_, a)
             | Op::Alloc(a)
-            | Op::Free(a) => f(*a),
+            | Op::Free(a, _) => f(*a),
             Op::CheckedIf(_, _, test, a, b) => {
                 test.for_each_value(&mut f);
                 f(*a);
@@ -374,7 +384,7 @@ impl Op {
             | Op::Cast(_, a, _)
             | Op::Load(_, a)
             | Op::Alloc(a)
-            | Op::Free(a) => *a = f(*a),
+            | Op::Free(a, _) => *a = f(*a),
             Op::CheckedIf(_, _, test, a, b) => {
                 test.map_values(&mut f);
                 *a = f(*a);
@@ -510,6 +520,25 @@ impl Func {
             }
         }
         p
+    }
+
+    /// May `op` be run where the program did not ask for it (hoisted out of a loop, or both sides of
+    /// a branch at once)? A division stops on zero, and a shift on a count of the width or more, so a
+    /// shift qualifies only when its count is a constant in range: the program's own test of the
+    /// count may be what keeps it from running.
+    pub fn may_speculate(&self, op: &Op, defs: &[Option<usize>]) -> bool {
+        match op {
+            Op::Bin(BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem, ..) => false,
+            Op::Bin(BinOp::Shl | BinOp::Shr | BinOp::UShr, a, k) => {
+                let IrTy::Int(bits) = self.ty(*a) else {
+                    return false;
+                };
+                defs[k.0 as usize].is_some_and(|d| {
+                    matches!(self.insts[d].op, Op::Const(_, Const::Int(n)) if (0..i128::from(bits)).contains(&n))
+                })
+            }
+            _ => true,
+        }
     }
 
     /// The instruction that makes each value (`None` for parameters).

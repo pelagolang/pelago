@@ -1,0 +1,631 @@
+/// A strict reader for a small YAML subset: block mappings and lists, comments, quoted and plain text, whole
+/// numbers, booleans, `{}` and `[]`. Everything else is an error with a line and a column.
+/// `pelago run examples/programs/yaml_reader.pel -- file.yaml` prints the tree, with byte offsets, or the error.
+import std.fs
+
+enum val {
+    text(string)
+    whole(int)
+    flag(bool)
+    arr([node])
+    table([entry])
+}
+
+struct node { v: val, at: int }
+struct entry { key: string, keyAt: int, value: node }
+struct fault { at: int, msg: string }
+
+/// A line with content: its indentation and the bytes `start..end` of the source that hold it.
+struct line { indent: int, start: int, end: int }
+
+struct reader {
+    src: string
+    lines: [line]
+    i: int
+}
+
+fn isSpace(c: char) -> bool {
+    const n = c to int
+    (n >= 9 && n <= 13) ||
+        n == 32 ||
+        n == 133 ||
+        n == 160 ||
+        n == 5760 ||
+        (n >= 8192 && n <= 8202) ||
+        n == 8232 || n == 8233 || n == 8239 || n == 8287 || n == 12288
+}
+
+/// The text without white space at its start, and without it at its end (any Unicode white space).
+fn trimStartAll(s: str) -> string {
+    var out = ""
+    var started = false
+    for c of s.chars() {
+        if started || !isSpace(c) {
+            started = true
+            out.pushChar!(c)
+        }
+    }
+    out
+}
+
+fn trimEndAll(s: str) -> string {
+    var out = ""
+    var held = ""
+    for c of s.chars() {
+        if isSpace(c) {
+            held.pushChar!(c)
+        } else {
+            out.pushStr!(held)
+            held.clear!()
+            out.pushChar!(c)
+        }
+    }
+    out
+}
+
+fn byteOf(s: str, i: int) -> int = s.byteAt(i) to int
+
+/// Where a trailing comment starts: a `#` first or after a space, outside quotes. The length if there is none.
+fn commentStart(s: str) -> int {
+    const n = s.len()
+    var quote = 0
+    var i = 0
+    while i < n {
+        const c = byteOf(s, i)
+        if quote == 34 {
+            if c == 92 { i += 1 } else if c == 34 { quote = 0 }
+        } else if quote == 39 {
+            if c == 39 { quote = 0 }
+        } else if c == 35 && (i == 0 || byteOf(s, i - 1) == 32) {
+            return i
+        } else if (c == 34 || c == 39) && opensScalar(s, i) {
+            quote = c
+        }
+        i += 1
+    }
+    n
+}
+
+/// A quote opens a string only at the start of a scalar: first on the line, or after `- ` or `: `.
+fn opensScalar(s: str, i: int) -> bool {
+    var j = i
+    while j > 0 && byteOf(s, j - 1) == 32 {
+        j -= 1
+    }
+    j == 0 || (j < i && (byteOf(s, j - 1) == 58 || byteOf(s, j - 1) == 45))
+}
+
+fn scanLines(src: str) -> [line] ! fault {
+    var lines: [line] = []
+    const n = src.len()
+    var off = 0
+    while off < n {
+        var next = off
+        while next < n && byteOf(src, next) != 10 {
+            next += 1
+        }
+        var end = next
+        while end > off && byteOf(src, end - 1) == 13 {
+            end -= 1
+        }
+        var start = off
+        while start < end && byteOf(src, start) == 32 {
+            start += 1
+        }
+        if start < end && byteOf(src, start) == 9 {
+            return err(fault { at: start, msg: "tabs are not allowed in indentation; use spaces" })
+        }
+        const body = src[start..end]
+        const text = trimEndAll(body[0..commentStart(body)])
+        if !text.isEmpty() {
+            if text == "---" || text == "..." || text.startsWith("--- ") {
+                return err(fault { at: start, msg: "document markers are not supported; a file is one document" })
+            }
+            lines.push!(line { indent: start - off, start: start, end: start + text.len() })
+        }
+        off = next + 1
+    }
+    ok(lines)
+}
+
+fn isItem(t: str) -> bool = t == "-" || t.startsWith("- ")
+
+impl reader {
+    fn textOf(self, i: int) -> string = "#(self.src[self.lines[i].start..self.lines[i].end])"
+
+    fn block(inout self, indent: int) -> node ! fault {
+        if isItem(self.textOf(self.i)) {
+            self.sequence!(indent)
+        } else {
+            self.mapping!(indent)
+        }
+    }
+
+    fn mapping(inout self, indent: int) -> node ! fault {
+        const first = self.lines[self.i].start
+        var entries: [entry] = []
+        var seen: set<string> = set {}
+        while self.i < self.lines.len() {
+            const ind = self.lines[self.i].indent
+            const at = self.lines[self.i].start
+            const text = self.textOf(self.i)
+            if ind < indent { break }
+            if ind > indent { return err(fault { at: at, msg: "unexpected indentation" }) }
+            if isItem(text) {
+                return err(fault { at: at, msg: "list items must be indented under their key" })
+            }
+            const (key, after) = splitKey(text, at)?
+            const rest = trimStartAll(text[after..])
+            const restAt = at + (text.len() - rest.len())
+            self.i += 1
+            if key in seen { return err(fault { at: at, msg: "duplicate key `#key`" }) }
+            seen.insert!(copy key)
+            var value = node { v: val.flag(false), at: 0 }
+            if !rest.isEmpty() {
+                value = scalar(rest, restAt)?
+            } else if self.i < self.lines.len() && self.lines[self.i].indent > indent {
+                const child = self.lines[self.i].indent
+                value = self.block!(child)?
+            } else if self.i < self.lines.len() &&
+                self.lines[self.i].indent == indent &&
+                isItem(self.textOf(self.i)) {
+                return err(fault { at: self.lines[self.i].start, msg: "list items must be indented under their key" })
+            } else {
+                return err(fault {
+                    at: at,
+                    msg: "`#key:` needs a value or an indented block (null is not supported; write `{}` or `[]` for empty)",
+                })
+            }
+            entries.push!(entry { key: key, keyAt: at, value: value })
+        }
+        ok(node { v: val.table(entries), at: first })
+    }
+
+    fn sequence(inout self, indent: int) -> node ! fault {
+        const first = self.lines[self.i].start
+        var items: [node] = []
+        while self.i < self.lines.len() {
+            const ind = self.lines[self.i].indent
+            const at = self.lines[self.i].start
+            const end = self.lines[self.i].end
+            const text = self.textOf(self.i)
+            if ind < indent { break }
+            if ind > indent { return err(fault { at: at, msg: "unexpected indentation" }) }
+            if !isItem(text) { return err(fault { at: at, msg: "expected a list item starting with `- `" }) }
+            const rest = trimStartAll(text[1..])
+            const restAt = at + (text.len() - rest.len())
+            if rest.isEmpty() {
+                self.i += 1
+                if self.i < self.lines.len() && self.lines[self.i].indent > indent {
+                    const child = self.lines[self.i].indent
+                    const item = self.block!(child)?
+                    items.push!(sink item)
+                } else {
+                    return err(fault { at: at, msg: "an empty list item is not supported" })
+                }
+            } else if isItem(rest) {
+                return err(fault { at: restAt, msg: "a list inside a list is not supported" })
+            } else if splitKey(rest, restAt) is ok(_) {
+                /// `- key: value` opens a mapping whose other keys line up under the first.
+                const col = indent + (text.len() - rest.len())
+                self.lines[self.i] = line { indent: col, start: restAt, end: end }
+                const item = self.mapping!(col)?
+                items.push!(sink item)
+            } else {
+                self.i += 1
+                items.push!(scalar(rest, restAt)?)
+            }
+        }
+        ok(node { v: val.arr(items), at: first })
+    }
+}
+
+/// The top level of a document must be a mapping.
+fn parse(src: str) -> [entry] ! fault {
+    const lines = scanLines(src)?
+    if lines.isEmpty() { return ok([]) }
+    if lines[0].indent != 0 {
+        return err(fault { at: lines[0].start, msg: "the file must start at the first column" })
+    }
+    if isItem(src[lines[0].start..lines[0].end]) {
+        return err(fault { at: lines[0].start, msg: "the top level must be a mapping (`key: value`), not a list" })
+    }
+    var r = reader { src: "#src", lines: lines, i: 0 }
+    const root = r.mapping!(0)?
+    if r.i < r.lines.len() {
+        return err(fault { at: r.lines[r.i].start, msg: "unexpected indentation" })
+    }
+    switch root.v {
+        case .table(entries): ok(copy entries)
+        default: unreachable()
+    }
+}
+
+/// Splits `key: rest`: the key, and where the text just after the colon starts.
+fn splitKey(text: str, at: int) -> (string, int) ! fault {
+    const n = text.len()
+    const q = byteOf(text, 0)
+    if q == 34 || q == 39 {
+        const (key, used) = quotedAt(text, at)?
+        const after = trimStartAll(text[used..])
+        if !after.startsWith(":") || !(after.len() == 1 || byteOf(after, 1) == 32) {
+            return err(fault { at: at, msg: "expected `key: value`" })
+        }
+        return ok((key, n - after.len() + 1))
+    }
+    var i = 0
+    while i < n {
+        if byteOf(text, i) == 58 && (i + 1 == n || byteOf(text, i + 1) == 32) {
+            const key = trimEndAll(text[0..i])
+            if key.isEmpty() { return err(fault { at: at, msg: "expected a key before `:`" }) }
+            const c = byteOf(key, 0)
+            /// One of [ { & * ! | > % @ `
+            if c == 91 ||
+                c == 123 ||
+                c == 38 ||
+                c == 42 ||
+                c == 33 ||
+                c == 124 ||
+                c == 62 ||
+                c == 37 ||
+                c == 64 ||
+                c == 96 {
+                return err(fault { at: at, msg: "a key cannot start with that character; quote it" })
+            }
+            return ok((key, i + 1))
+        }
+        i += 1
+    }
+    err(fault { at: at, msg: "expected `key: value`" })
+}
+
+fn hexDigit(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+/// The code point of the four bytes after `\u` (hex digits, the first may be `+`), or -1.
+fn hex4(text: str, i: int) -> int {
+    if i + 4 > text.len() { return -1 }
+    var n = 0
+    var k = i
+    if byteOf(text, k) == 43 { k += 1 }
+    while k < i + 4 {
+        const d = hexDigit(byteOf(text, k))
+        if d < 0 { return -1 }
+        n = n * 16 + d
+        k += 1
+    }
+    if n >= 55296 && n <= 57343 { return -1 }
+    n
+}
+
+/// A quoted string at the start of `text`: the string and how many bytes it used.
+fn quotedAt(text: str, at: int) -> (string, int) ! fault {
+    const single = byteOf(text, 0) == 39
+    var out = ""
+    var pos = 0
+    /// The byte after the last one handled: characters before it were used by an escape.
+    var skip = 1
+    var escape = false
+    for c of text.chars() {
+        const here = pos
+        pos += utf8Len(c)
+        if here < skip { continue }
+        if escape {
+            escape = false
+            const escAt = at + here - 1
+            switch c {
+                case '"': out.pushChar!('"')
+                case '\\': out.pushChar!('\\')
+                case '/': out.pushChar!('/')
+                case 'n': out.pushChar!('\n')
+                case 't': out.pushChar!('\t')
+                case 'r': out.pushChar!('\r')
+                case 'u': {
+                    const n = hex4(text, pos)
+                    if n < 0 { return err(fault { at: escAt, msg: "bad \\u escape" }) }
+                    switch n.toCharChecked() {
+                        case some(u): out.pushChar!(u)
+                        case none: return err(fault { at: escAt, msg: "bad \\u escape" })
+                    }
+                    skip = pos + 4
+                }
+                default: return err(fault { at: escAt, msg: "unknown escape `\\#c`" })
+            }
+        } else if single {
+            if c == '\'' {
+                if pos < text.len() && byteOf(text, pos) == 39 {
+                    out.pushChar!('\'')
+                    skip = pos + 1
+                } else {
+                    return ok((out, pos))
+                }
+            } else {
+                out.pushChar!(c)
+            }
+        } else if c == '"' {
+            return ok((out, pos))
+        } else if c == '\\' {
+            escape = true
+        } else {
+            out.pushChar!(c)
+        }
+    }
+    err(fault { at: at, msg: "string is not closed" })
+}
+
+fn utf8Len(c: char) -> int {
+    const n = c to int
+    if n < 128 { 1 } else if n < 2048 { 2 } else if n < 65536 { 3 } else { 4 }
+}
+
+fn scalar(text: str, at: int) -> node ! fault {
+    const first = byteOf(text, 0)
+    if first == 34 || first == 39 {
+        const (s, used) = quotedAt(text, at)?
+        if !trimStartAll(text[used..]).isEmpty() {
+            return err(fault { at: at + used, msg: "unexpected text after the string" })
+        }
+        return ok(node { v: val.text(s), at: at })
+    }
+    if first == 123 || first == 91 {
+        const squeezed = text.replace(" ", "")
+        const empty = first == 123 ? "{}" : "[]"
+        if squeezed != empty {
+            return err(fault { at: at, msg: "flow style (`{ }` and `[ ]` with content) is not supported; use indented blocks" })
+        }
+        if first == 123 { return ok(node { v: val.table([]), at: at }) }
+        return ok(node { v: val.arr([]), at: at })
+    }
+    if first == 38 || first == 42 || first == 33 {
+        return err(fault { at: at, msg: "anchors, aliases and tags are not supported" })
+    }
+    if first == 124 || first == 62 {
+        return err(fault { at: at, msg: "block scalars (`|` and `>`) are not supported" })
+    }
+    if first == 37 || first == 64 || first == 96 {
+        return err(fault { at: at, msg: "a plain value cannot start with that character; quote it" })
+    }
+    const v = plain(text, at)?
+    ok(node { v: v, at: at })
+}
+
+fn asciiLower(s: str) -> string {
+    var out = ""
+    for c of s.chars() {
+        const n = c to int
+        if n >= 65 && n <= 90 {
+            switch (n + 32).toCharChecked() {
+                case some(l): out.pushChar!(l)
+                case none: unreachable()
+            }
+        } else {
+            out.pushChar!(c)
+        }
+    }
+    out
+}
+
+/// Plain words YAML tools read as something other than text.
+fn isSpecialWord(s: str) -> bool {
+    const w = asciiLower(s)
+    w == "null" ||
+        w == "~" ||
+        w == "true" ||
+        w == "false" ||
+        w == "yes" ||
+        w == "no" ||
+        w == "on" ||
+        w == "off" ||
+        w == "y" || w == "n"
+}
+
+fn isDigit(c: int) -> bool = c >= 48 && c <= 57
+
+/// Is every byte of `s[from..to]` a digit or `_`, with at least one byte?
+fn digitsOrBars(s: str, from: int, to: int) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        const c = byteOf(s, i)
+        if !isDigit(c) && c != 95 { return false }
+    }
+    true
+}
+
+fn allDigits(s: str, from: int, to: int) -> bool {
+    for i in from..to {
+        if !isDigit(byteOf(s, i)) { return false }
+    }
+    true
+}
+
+fn signLength(s: str) -> int = s.startsWith("+") || s.startsWith("-") ? 1 : 0
+
+/// Plain text that some YAML tool reads as a number or a date.
+fn looksNumeric(s: str) -> bool {
+    const t = s[signLength(s)..]
+    const n = t.len()
+    if n == 0 { return false }
+    const c = byteOf(t, 0)
+    if !isDigit(c) && c != 46 { return false }
+    if n > 2 && (t.startsWith("0x") || t.startsWith("0o") || t.startsWith("0b")) { return true }
+    const low = asciiLower(t)
+    if low == ".inf" || low == ".nan" { return true }
+    if digitsOrBars(t, 0, n) { return true }
+    /// A float: digits with one dot, an exponent, or both.
+    var mant = n
+    for i in 0..n {
+        const b = byteOf(t, i)
+        if b == 101 || b == 69 {
+            mant = i
+            break
+        }
+    }
+    const hasExp = mant < n
+    if hasExp {
+        var from = mant + 1
+        if from < n && (byteOf(t, from) == 43 || byteOf(t, from) == 45) { from += 1 }
+        if from >= n || !allDigits(t, from, n) { return false }
+    }
+    var dots = 0
+    var digits = 0
+    var bodyOk = true
+    for i in 0..mant {
+        const b = byteOf(t, i)
+        if b == 46 {
+            dots += 1
+        } else if isDigit(b) {
+            digits += 1
+        } else if b != 95 {
+            bodyOk = false
+        }
+    }
+    if bodyOk && digits > 0 && (dots == 1 || (dots == 0 && hasExp)) { return true }
+    /// A date such as 2024-01-01, with anything after it.
+    n >= 10 && allDigits(t, 0, 4) && byteOf(t, 4) == 45 && allDigits(t, 5, 7) && byteOf(
+        t,
+        7,
+    ) == 45 && allDigits(t, 8, 10)
+}
+
+fn plain(text: str, at: int) -> val ! fault {
+    if text.contains(": ") || text.endsWith(":") {
+        return err(fault { at: at, msg: "unexpected `:` in a value; quote the value if it is text" })
+    }
+    if text == "true" { return ok(val.flag(true)) }
+    if text == "false" { return ok(val.flag(false)) }
+    if isSpecialWord(text) {
+        const hint = asciiLower(text) == "null" || text == "~"
+            ? "null is not supported"
+            : "YAML tools disagree about this word; write true or false, or quote it to make it text"
+        return err(fault { at: at, msg: "`#text`: #hint" })
+    }
+    if looksNumeric(text) {
+        const from = signLength(text)
+        const n = text.len()
+        if from < n && allDigits(text, from, n) {
+            if n - from > 1 && byteOf(text, from) == 48 {
+                return err(fault {
+                    at: at,
+                    msg: "`#text`: leading zeros are read differently by different YAML tools; quote it",
+                })
+            }
+            switch wholeNumber(text) {
+                case some(v): return ok(val.whole(v))
+                case none: return err(fault { at: at, msg: "integer is too large" })
+            }
+        }
+        return err(fault {
+            at: at,
+            msg: "`#text` would be read as a number or date by other YAML tools; quote it to make it text",
+        })
+    }
+    ok(val.text("#text"))
+}
+
+/// A signed decimal number that fits `int`. It is summed below zero, where the range is one larger.
+fn wholeNumber(text: str) -> int? {
+    const minus = text.startsWith("-")
+    var n = 0
+    for i in signLength(text)..text.len() {
+        const d = byteOf(text, i) - 48
+        if n < (int.MIN + d) / 10 { return none }
+        n = n * 10 - d
+    }
+    if minus { return n }
+    if n == int.MIN { return none }
+    -n
+}
+
+fn quoted(s: str) -> string {
+    var out = "\""
+    for c of s.chars() {
+        const n = c to int
+        if c == '"' {
+            out.pushStr!("\\\"")
+        } else if c == '\\' {
+            out.pushStr!("\\\\")
+        } else if c == '\n' {
+            out.pushStr!("\\n")
+        } else if c == '\t' {
+            out.pushStr!("\\t")
+        } else if c == '\r' {
+            out.pushStr!("\\r")
+        } else if n < 32 {
+            const hex = "0123456789abcdef"
+            out.pushStr!("\\u00")
+            out.pushStr!(hex[n / 16..n / 16 + 1])
+            out.pushStr!(hex[n % 16..n % 16 + 1])
+        } else {
+            out.pushChar!(c)
+        }
+    }
+    out.pushStr!("\"")
+    out
+}
+
+fn dumpValue(v: val, depth: int) {
+    const pad = "  ".repeat(depth)
+    switch v {
+        case .text(s): print("#(pad)str #(quoted(s))")
+        case .whole(n): print("#(pad)int #n")
+        case .flag(b): print("#(pad)bool #b")
+        case .arr(items): {
+            print("#(pad)list")
+            for item of items {
+                print("#(pad)- @#(item.at)")
+                dumpValue(item.v, depth + 1)
+            }
+        }
+        case .table(entries): {
+            print("#(pad)map")
+            dumpEntries(entries, depth)
+        }
+    }
+}
+
+fn dumpEntries(entries: [entry], depth: int) {
+    const pad = "  ".repeat(depth)
+    for e of entries {
+        print("#(pad)#(quoted(e.key)) @#(e.keyAt) @#(e.value.at)")
+        dumpValue(e.value.v, depth + 1)
+    }
+}
+
+/// Line and column (both from 1, in characters) of a byte offset.
+fn position(src: str, at: int) -> (int, int) {
+    var line = 1
+    var col = 1
+    for i in 0..(at < src.len() ? at : src.len()) {
+        const b = byteOf(src, i)
+        if b == 10 {
+            line += 1
+            col = 1
+        } else if b < 128 || b >= 192 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+fn main(args: [string]) {
+    /// The first argument is the program itself.
+    for path of args[1..] {
+        print("== #(path[(path.findLast("/") ?? -1) + 1..])")
+        switch fs.readText(path) {
+            case ok(src): {
+                switch parse(src) {
+                    case ok(entries): dumpEntries(entries, 0)
+                    case err(e): {
+                        const (line, col) = position(src, e.at)
+                        print("error #line:#col: #(e.msg)")
+                    }
+                }
+            }
+            case err(e): print("cannot read: #e")
+        }
+    }
+}
