@@ -1611,6 +1611,28 @@ fn foreign_signatures_use_c_types() {
 }
 
 #[test]
+fn c_structs_may_cross_a_foreign_call() {
+    let point = "@c struct point { x: float64, y: float64 }\n";
+    clean(&format!(
+        "{point}ext \"C\" fn f(p: point, q!: point) -> point"
+    ));
+    clean("@c struct inner { a: [uint8; 4] }\n@c struct outer { i: inner, p: ptr }\next \"C\" fn f(o: outer)");
+    // Only `@c` structs have C's layout.
+    flagged(
+        "struct plain { x: int32 }\next \"C\" fn f(p: plain)",
+        "C cannot take or give this",
+    );
+    flagged("@c struct bad { s: string }", "C cannot lay this out");
+    flagged("@c struct bad { }", "needs a field");
+    flagged("@c struct bad<T> { x: T }", "no type parameters");
+    flagged("@c obj bad { x: int32 }", "`@c` goes on a `struct`");
+    flagged(
+        &format!("{point}ext \"C\" fn f(p: point, ...)"),
+        "takes no struct by value",
+    );
+}
+
+#[test]
 fn unsafe_is_enforced() {
     let decl = "ext \"C\" fn c_abs(x: int32) -> int32\nunsafe fn danger() -> int = 1\n";
     flagged(
