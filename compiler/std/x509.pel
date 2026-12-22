@@ -478,30 +478,31 @@ pub struct roots {
     //~ Just this one, for a private authority or a self-signed test server.
     fn only(sink c: certificate) -> roots = roots { list: [c] }
 
-    //~ What this computer trusts: `SSL_CERT_FILE` when set, else the system's certificate bundle (Linux and
-    //~ macOS; keychain additions on macOS are not seen). Certificates that do not parse are left out. Not
-    //~ yet on Windows.
+    //~ What this computer trusts: `SSL_CERT_FILE` when set, else on Linux and macOS the system's certificate
+    //~ bundle (keychain additions on macOS are not seen), and on Windows the registry's root stores without
+    //~ what `Disallowed` lists. Windows downloads some roots only when its own checker first meets them, so a
+    //~ fresh machine may lack one. Certificates that do not parse are left out.
     fn system() -> roots ! io_error {
-        meta if target.os == windows {
-            return err(io_error { kind: io_kind.other, code: 0, message: "system root certificates: not supported on Windows yet" })
-        }
-        var places: [string] = []
+        var out = roots.empty()
         if env.get("SSL_CERT_FILE") is some(path) {
-            places.push!(sink path)
+            out.addBundle!(fs.readText(path)?)
         } else {
-            places = [
-                "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
-            ]
+            meta if target.os == windows {
+                addStores(out.list!)
+            } else {
+                const places = [
+                    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                    "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
+                ]
+                for path of places {
+                    if out.list.len() == 0 && fs.exists(path) { out.addBundle!(fs.readText(path)?) }
+                }
+            }
         }
-        for path of places {
-            if !fs.exists(path) { continue }
-            const text = fs.readText(path)?
-            var out = roots.empty()
-            out.addBundle!(text)
-            if out.list.len() > 0 { return ok(out) }
+        if out.list.len() == 0 {
+            return err(io_error { kind: io_kind.notFound, code: 0, message: "no system root certificates found" })
         }
-        err(io_error { kind: io_kind.notFound, code: 0, message: "no system root certificates found" })
+        ok(out)
     }
 
     fn len(self) -> int = self.list.len()
@@ -523,6 +524,202 @@ pub struct roots {
                     case err(_): {}
                 }
             }
+        }
+    }
+}
+
+/// ---- Windows: the root stores in the registry ------------------------------------------------------------------
+
+/// The registry's two hives (`HKEY_LOCAL_MACHINE` and `HKEY_CURRENT_USER`).
+const localMachine = -2147483646
+const currentUser = -2147483647
+
+meta if target.os == windows {
+    @link("advapi32")
+    @symbol("RegOpenKeyExW")
+    ext "C" fn regOpen(key: int, sub: ptr, options: uint32, access: uint32, out: ptr) -> int32
+
+    @link("advapi32")
+    @symbol("RegEnumKeyExW")
+    ext "C" fn regEnum(
+        key: int, index: uint32, name: ptr, length: ptr, reserved: ptr, className: ptr, classLength: ptr, written: ptr,
+    ) -> int32
+
+    @link("advapi32")
+    @symbol("RegQueryValueExW")
+    ext "C" fn regQuery(
+        key: int,
+        name: ptr,
+        reserved: ptr,
+        kind: ptr,
+        data: ptr,
+        size: ptr,
+    ) -> int32
+
+    @link("advapi32")
+    @symbol("RegCloseKey")
+    ext "C" fn regClose(key: int) -> int32
+
+    /// ASCII `text` as zero-terminated UTF-16 in a block the caller frees.
+    fn wide(text: str) -> ptr {
+        const p = rtAlloc(2 * text.len() + 2)
+        for i of 0..2 * text.len() + 2 { rtStoreByte(rtOffset(p, i), 0) }
+        for i of 0..text.len() { rtStoreByte(rtOffset(p, 2 * i), text.byteAt(i)) }
+        p
+    }
+
+    /// Opens a key for reading; 0 when it is not there.
+    fn openKey(parent: int, path: str) -> int {
+        const name = wide(path)
+        const out = [0]
+        const rc = unsafe { regOpen(parent, name, 0, 0x20019, rtHdrData(rtAddrOf(out))) }
+        rtFree(name)
+        rc == 0 ? out[0] : 0
+    }
+
+    /// The names of the keys under `key` (certificate thumbprints, so ASCII).
+    fn subKeys(key: int) -> [string] {
+        var out: [string] = []
+        const name = rtAlloc(512)
+        var index = 0
+        while index < 10000 {
+            const length = [255]
+            const nil = rtIntAddr(0)
+            const rc = unsafe {
+                regEnum(
+                    key,
+                    index.wrapToUint32(),
+                    name,
+                    rtHdrData(rtAddrOf(length)),
+                    nil,
+                    nil,
+                    nil,
+                    nil,
+                )
+            }
+            if rc != 0 { break }
+            var text = ""
+            for i of 0..length[0] & 255 { text.pushByte!(rtLoadByte(rtOffset(name, 2 * i))) }
+            out.push!(sink text)
+            index += 1
+        }
+        rtFree(name)
+        out
+    }
+
+    /// The `Blob` value of a certificate's key; empty when it cannot be read.
+    fn blobOf(key: int) -> [byte] {
+        const name = wide("Blob")
+        const size = [0]
+        const nil = rtIntAddr(0)
+        var out: [byte] = []
+        if unsafe { regQuery(key, name, nil, nil, nil, rtHdrData(rtAddrOf(size))) } == 0 &&
+            size[0] > 0 &&
+            size[0] <= 65536 {
+            const data = rtAlloc(size[0])
+            if unsafe { regQuery(key, name, nil, nil, data, rtHdrData(rtAddrOf(size))) } == 0 {
+                for i of 0..size[0] { out.push!(rtLoadByte(rtOffset(data, i))) }
+            }
+            rtFree(data)
+        }
+        rtFree(name)
+        out
+    }
+
+    /// A 32-bit number, least byte first.
+    fn little(data: [byte], at: int) -> int =
+        (data[at] to int) | ((data[at + 1] to int) << 8) | ((data[at + 2] to int) << 16) | ((data[at + 3] to int) << 24)
+
+    /// Adds the certificate in a store's `Blob`: a list of properties, each an id, a flag word, a length
+    /// and that many bytes. Property 32 is the certificate; property 9, when present, is the list of uses
+    /// Windows limits it to.
+    fn addBlob(inout list: [certificate], blob: [byte]) {
+        var raw: [byte] = []
+        var uses: [byte] = []
+        var at = 0
+        while at + 12 <= blob.len() {
+            const id = little(blob, at)
+            const n = little(blob, at + 8)
+            if n > blob.len() - at - 12 { return }
+            if id == 32 { raw = der.slice(blob, at + 12, at + 12 + n) }
+            if id == 9 { uses = der.slice(blob, at + 12, at + 12 + n) }
+            at += 12 + n
+        }
+        if raw.len() == 0 { return }
+        switch parse(raw) {
+            case ok(c): {
+                var kept = copy c
+                if uses.len() > 0 { limit(kept!, uses) }
+                list.push!(sink kept)
+            }
+            case err(_): {}
+        }
+    }
+
+    fn addStores(inout list: [certificate]) {
+        var banned: [string] = []
+        const refused = [
+            "SOFTWARE\\Microsoft\\SystemCertificates\\Disallowed\\Certificates",
+            "SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\Disallowed\\Certificates",
+        ]
+        for hive of [localMachine, currentUser] {
+            for path of refused {
+                const key = openKey(hive, path)
+                if key == 0 { continue }
+                for thumb of subKeys(key) { banned.push!(copy thumb) }
+                unsafe { regClose(key) }
+            }
+        }
+        const trusted = [
+            "SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates",
+            "SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\Certificates",
+            "SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\Root\\Certificates",
+            "SOFTWARE\\Microsoft\\EnterpriseCertificates\\Root\\Certificates",
+        ]
+        var seen: [string] = []
+        for hive of [localMachine, currentUser] {
+            for path of trusted {
+                const key = openKey(hive, path)
+                if key == 0 { continue }
+                for thumb of subKeys(key) {
+                    var skip = false
+                    for other of banned {
+                        if other == thumb { skip = true }
+                    }
+                    for other of seen {
+                        if other == thumb { skip = true }
+                    }
+                    if skip { continue }
+                    const entry = openKey(key, thumb)
+                    if entry == 0 { continue }
+                    addBlob(list!, blobOf(entry))
+                    seen.push!(copy thumb)
+                    unsafe { regClose(entry) }
+                }
+                unsafe { regClose(key) }
+            }
+        }
+    }
+
+    /// Narrows a root to the uses in `list` (a SEQUENCE of object ids).
+    fn limit(inout c: certificate, list: [byte]) {
+        if der.read(list, 0, list.len()) is some(all) {
+            var server = false
+            var client = false
+            var at = all.body
+            while at < all.end {
+                if der.read(list, at, all.end) is some(one) {
+                    const which = der.contents(list, one)
+                    if which == oidServerAuth || which == oidAnyUsage { server = true }
+                    if which == oidClientAuth || which == oidAnyUsage { client = true }
+                    at = one.end
+                } else {
+                    break
+                }
+            }
+            c.serverAuth = server && (!c.hasExtendedUsage || c.serverAuth)
+            c.clientAuth = client && (!c.hasExtendedUsage || c.clientAuth)
+            c.hasExtendedUsage = true
         }
     }
 }
