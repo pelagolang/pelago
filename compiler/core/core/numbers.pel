@@ -1,6 +1,7 @@
 /// `range`, `int`, `float` and `char`.
 
 impl<T> range<T> {
+    //~ Does the range hold `item`?
     fn contains(self, item: T) -> bool {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
@@ -59,6 +60,7 @@ impl range<int> {
         return n
     }
 
+    //~ The integers of the range, in order.
     fn iter(self) -> iter<int> {
         const h = rtAddrOf(self)
         if !rtLoadBool(rtOffset(h, 17)) { panic("an open range with no start cannot be iterated") }
@@ -141,8 +143,11 @@ impl int {
         return rtWrap<uint32>(self)
     }
 
+    //~ The value without its sign.
     fn abs(self) -> int = self < 0 ? 0 - self : self
+    //~ The smaller of `self` and `other`.
     fn min(self, other: int) -> int = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: int) -> int = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number). Stops the program on a negative exponent and when the
@@ -179,18 +184,21 @@ impl int {
         return rtToChar(self)
     }
 
+    //~ `self + other`, or `none` when the result does not fit.
     fn checkedAdd(self, other: int) -> int? {
         if other > 0 && self > 9223372036854775807 - other { return none }
         if other < 0 && self < -9223372036854775808 - other { return none }
         return self + other
     }
 
+    //~ `self - other`, or `none` when the result does not fit.
     fn checkedSub(self, other: int) -> int? {
         if other < 0 && self > 9223372036854775807 + other { return none }
         if other > 0 && self < -9223372036854775808 + other { return none }
         return self - other
     }
 
+    //~ `self * other`, or `none` when the result does not fit.
     fn checkedMul(self, other: int) -> int? {
         if self == 0 || other == 0 { return 0 }
         const product = self *% other
@@ -200,10 +208,14 @@ impl int {
         return product
     }
 
+    //~ Addition that wraps around on overflow (`+%`).
     fn wrappingAdd(self, other: int) -> int = self +% other
+    //~ Subtraction that wraps around on overflow (`-%`).
     fn wrappingSub(self, other: int) -> int = self -% other
+    //~ Multiplication that wraps around on overflow (`*%`).
     fn wrappingMul(self, other: int) -> int = self *% other
 
+    //~ Addition that stops at `int.MIN` or `int.MAX` instead of overflowing.
     fn saturatingAdd(self, other: int) -> int {
         const r = self.checkedAdd(other)
         switch r {
@@ -212,6 +224,7 @@ impl int {
         }
     }
 
+    //~ Subtraction that stops at `int.MIN` or `int.MAX` instead of overflowing.
     fn saturatingSub(self, other: int) -> int {
         const r = self.checkedSub(other)
         switch r {
@@ -222,11 +235,14 @@ impl int {
 }
 
 impl float {
+    //~ The value without its sign.
     fn abs(self) -> float = self < 0.0 ? 0.0 - self : self
     //~ `self * b + c` rounded once, not twice: the same result on every target and in the interpreter.
     //~ Plain `a * b + c` is never fused, so it keeps rounding after the product.
     fn fma(self, b: float, c: float) -> float = rtFma(self, b, c)
+    //~ The smaller of `self` and `other`.
     fn min(self, other: float) -> float = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: float) -> float = self > other ? self : other
 
     //~ The square root, correctly rounded (`sqrtsd` on x86-64, `fsqrt` on AArch64). A negative number gives NaN.
@@ -262,6 +278,7 @@ impl float {
     //~ The nearest whole number, halves away from zero, as an `int`.
     fn roundInt(self) -> int = self.round().truncInt()
 
+    //~ `self` to the power of a whole `exponent`.
     fn pow(self, exponent: float) -> float {
         const n = rtToInt(exponent)
         if (n to float) != exponent { panic("pow: only whole exponents are supported") }
@@ -277,18 +294,28 @@ impl float {
 }
 
 impl char {
+    //~ Is it an ASCII digit, `0` to `9`?
     fn isDigit(self) -> bool = (self to int) >= 48 && (self to int) <= 57
+    //~ Is it an ASCII upper case letter?
     fn isUpper(self) -> bool = (self to int) >= 65 && (self to int) <= 90
+    //~ Is it an ASCII lower case letter?
     fn isLower(self) -> bool = (self to int) >= 97 && (self to int) <= 122
+    //~ Is it an ASCII letter?
     fn isAlpha(self) -> bool = self.isUpper() || self.isLower()
+    //~ Is it a space, tab or line break?
     fn isSpace(self) -> bool = rtIsSpace(self to int)
+    //~ The upper case form of an ASCII letter; other characters stay as they are.
     fn toUpper(self) -> char = self.isLower() ? rtToChar((self to int) - 32) : self
+    //~ The lower case form of an ASCII letter; other characters stay as they are.
     fn toLower(self) -> char = self.isUpper() ? rtToChar((self to int) + 32) : self
 }
 
 impl int8 {
+    //~ The value without its sign.
     fn abs(self) -> int8 = self < 0 ? 0 - self : self
+    //~ The smaller of `self` and `other`.
     fn min(self, other: int8) -> int8 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: int8) -> int8 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -305,8 +332,11 @@ impl int8 {
 }
 
 impl int16 {
+    //~ The value without its sign.
     fn abs(self) -> int16 = self < 0 ? 0 - self : self
+    //~ The smaller of `self` and `other`.
     fn min(self, other: int16) -> int16 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: int16) -> int16 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -323,8 +353,11 @@ impl int16 {
 }
 
 impl int32 {
+    //~ The value without its sign.
     fn abs(self) -> int32 = self < 0 ? 0 - self : self
+    //~ The smaller of `self` and `other`.
     fn min(self, other: int32) -> int32 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: int32) -> int32 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -341,7 +374,9 @@ impl int32 {
 }
 
 impl uint8 {
+    //~ The smaller of `self` and `other`.
     fn min(self, other: uint8) -> uint8 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: uint8) -> uint8 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -358,7 +393,9 @@ impl uint8 {
 }
 
 impl uint16 {
+    //~ The smaller of `self` and `other`.
     fn min(self, other: uint16) -> uint16 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: uint16) -> uint16 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -375,7 +412,9 @@ impl uint16 {
 }
 
 impl uint32 {
+    //~ The smaller of `self` and `other`.
     fn min(self, other: uint32) -> uint32 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: uint32) -> uint32 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -392,7 +431,9 @@ impl uint32 {
 }
 
 impl uint64 {
+    //~ The smaller of `self` and `other`.
     fn min(self, other: uint64) -> uint64 = self < other ? self : other
+    //~ The larger of `self` and `other`.
     fn max(self, other: uint64) -> uint64 = self > other ? self : other
 
     //~ `self` to the power of `exponent` (a whole number, not below 0); stops the program when the result does not fit.
@@ -405,5 +446,60 @@ impl uint64 {
             i += 1
         }
         result
+    }
+}
+
+impl float {
+    //~ `self` as a `float32`, rounded to the nearest; a value too large becomes infinity.
+    fn toFloat32(self) -> float32 = rtToF32(self)
+}
+
+/// `float32` has the same roots and roundings as `float`: going through `float` is exact, and rounding its square
+/// root once more gives the correctly rounded `float32` one.
+impl float32 {
+    fn abs(self) -> float32 = (self to float).abs().toFloat32()
+    fn min(self, other: float32) -> float32 = self < other ? self : other
+    fn max(self, other: float32) -> float32 = self > other ? self : other
+    fn sqrt(self) -> float32 = (self to float).sqrt().toFloat32()
+    fn floor(self) -> float32 = (self to float).floor().toFloat32()
+    fn ceil(self) -> float32 = (self to float).ceil().toFloat32()
+    fn round(self) -> float32 = (self to float).round().toFloat32()
+
+    //~ The whole number below `self` toward zero.
+    fn trunc(self) -> float32 = self < 0.0 ? self.ceil() : self.floor()
+}
+
+impl int {
+    //~ `self` written in `base` (2 to 36), digits `0-9` then `a-z`, with a `-` for a negative number.
+    fn toRadix(self, base: int) -> string {
+        if base < 2 || base > 36 { panic("toRadix: the base must be 2 to 36") }
+        /// Digits are taken from the negative side, which holds one more value than the positive one.
+        var n = self < 0 ? self : 0 - self
+        var digits: [char] = []
+        while true {
+            const d = 0 - (n % base)
+            digits.push!(rtToChar(d < 10 ? 48 + d : 87 + d))
+            n /= base
+            if n == 0 { break }
+        }
+        var out = self < 0 ? "-" : ""
+        var i = digits.len() - 1
+        while i >= 0 {
+            out.pushChar!(digits[i])
+            i -= 1
+        }
+        out
+    }
+
+    //~ The quotient that goes with `remEuclid`: `self == q * d + self.remEuclid(d)`.
+    fn divEuclid(self, d: int) -> int {
+        const q = self / d
+        self % d < 0 ? (d > 0 ? q - 1 : q + 1) : q
+    }
+
+    //~ The remainder that is never negative: `0 <= r < |d|`.
+    fn remEuclid(self, d: int) -> int {
+        const r = self % d
+        r < 0 ? (d < 0 ? r - d : r + d) : r
     }
 }

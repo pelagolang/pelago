@@ -339,7 +339,7 @@ impl<'p> Checker<'p> {
     }
 
     /// The types of all fields of a struct, or of all payloads of an enum.
-    fn field_types_of(&mut self, d: DefId, args: &[Ty]) -> Vec<Ty> {
+    pub(crate) fn field_types_of(&mut self, d: DefId, args: &[Ty]) -> Vec<Ty> {
         let map = self.adt_map_of(d, args);
         let mut out = Vec::new();
         if self.def(d).kind == DefKind::Enum {
