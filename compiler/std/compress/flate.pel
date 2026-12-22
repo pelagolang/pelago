@@ -5,7 +5,7 @@
 /// ```
 /// import std.compress.flate
 ///
-/// fn main() -> void ! flate_error {
+/// fn main() -> void ! compress_error {
 ///     const packed: [byte] = [203, 72, 205, 201, 201, 7, 0]
 ///     print(flate.decompress(packed, 1024)?.len())      /// 5
 /// }
@@ -14,36 +14,20 @@
 /// A decoder is a plain value, so `copy` of it is a checkpoint. No input stops the program: every code, length and
 /// distance is checked before use.
 
-/// Why a stream was refused.
-pub enum flate_kind {
-    badData
-    truncated
-    tooLarge
-}
+import std.compress
+import std.io
+import { coder, compress_error, compress_kind, progress, status } = std.compress
 
-//~ A stream that could not be decompressed: `offset` is the input byte it was noticed at.
-pub struct flate_error {
-    pub kind: flate_kind
-    pub message: string
-    pub offset: int
-}
+//~ Reads the plain bytes of a raw DEFLATE stream from `inner`.
+pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = compress.readerOf(
+    inner,
+    decoder(),
+)
 
-impl show for flate_error {
-    fn show(self) -> string = "#(self.message) at input byte #(self.offset)"
-}
-
-//~ Why `advance!` came back.
-pub enum status {
-    needInput
-    needOutput
-    done
-}
-
-//~ What one `advance!` did.
-pub struct progress {
-    pub consumed: int
-    pub produced: int
-    pub status: status
+//~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
+pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    var d = decoder()
+    compress.decompressWith(d!, data, maxOutput)
 }
 
 /// Where the decoder is between two calls.
@@ -196,20 +180,37 @@ pub struct decoder {
     windowAt: int
     windowHave: int
     total: int
-    failed: flate_error?
-}
+    failed: compress_error?
 
-//~ A decoder at the start of a stream.
-pub fn newDecoder() -> decoder = decoder {
-    state: atBlock, bits: 0, nbits: 0, lastBlock: false, lit: [], dist: [], lens: [], codeLen: [],
-    litCount: 0, distCount: 0, lenCount: 0, index: 0, length: 0, distance: 0, extra: 0,
-    window: [], windowAt: 0, windowHave: 0, total: 0, failed: none,
+    //~ A decoder at the start of a stream.
+    init() {
+        self.state = atBlock
+        self.bits = 0
+        self.nbits = 0
+        self.lastBlock = false
+        self.lit = []
+        self.dist = []
+        self.lens = []
+        self.codeLen = []
+        self.litCount = 0
+        self.distCount = 0
+        self.lenCount = 0
+        self.index = 0
+        self.length = 0
+        self.distance = 0
+        self.extra = 0
+        self.window = []
+        self.windowAt = 0
+        self.windowHave = 0
+        self.total = 0
+        self.failed = none
+    }
 }
 
 impl decoder {
     //~ Decompresses from `src` into `dst` until one of them runs out or the stream ends. Call again with the rest
     //~ of the input (from `consumed` on) and fresh room.
-    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! flate_error {
+    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error {
         if self.failed is some(e) { return err(copy e) }
         const inLen = src.len()
         const room = dst.len()
@@ -269,7 +270,7 @@ impl decoder {
                         dst[k] = d <= k ? dst[k - d] : self.window[(self.windowAt - (d - k)) & (windowSize - 1)]
                     }
                     op += len
-}
+                }
             }
             if state == atSymbol {
                 const e = lookup(self.lit, litRoot, bits)
@@ -502,59 +503,68 @@ impl decoder {
         self.state = state
         self.total += ip
         if bad != "" {
-            const e = flate_error { kind: flate_kind.badData, message: copy bad, offset: self.total }
+            const e = compress_error { kind: compress_kind.badData, message: copy bad, offset: self.total }
             self.failed = copy e
             return err(e)
         }
         /// Keep the tail of this call's output for the next call's matches.
-        const first = op > windowSize ? op - windowSize : 0
-        if op > 0 && self.window.len() == 0 {
+        self.remember!(dst[..op])
+        ok(progress { consumed: ip, produced: op, status: why })
+    }
+
+    //~ Gives the decoder the bytes that are taken to come before the stream (only the last 32 KiB count), before
+    //~ the first `advance!`.
+    pub fn withDictionary(inout self, bytes: [byte..]) {
+        self.remember!(bytes)
+    }
+
+    /// Puts `bytes` at the end of the window.
+    fn remember(inout self, bytes: [byte..]) {
+        const n = bytes.len()
+        if n == 0 { return }
+        if self.window.len() == 0 {
             for i of 0..windowSize { self.window.push!(0) }
         }
-        var i = first
-        while i < op {
-            const run = min(op - i, windowSize - self.windowAt)
+        var i = n > windowSize ? n - windowSize : 0
+        while i < n {
+            const run = min(n - i, windowSize - self.windowAt)
             rtCopy(
                 rtOffset(rtHdrData(rtAddrOf(self.window)), self.windowAt),
-                rtOffset(rtHdrData(rtAddrOf(dst)), i),
+                rtOffset(rtHdrData(rtAddrOf(bytes)), i),
                 run,
             )
             self.windowAt = (self.windowAt + run) & (windowSize - 1)
             i += run
         }
-        self.windowHave = min(windowSize, self.windowHave + op)
-        ok(progress { consumed: ip, produced: op, status: why })
+        self.windowHave = min(windowSize, self.windowHave + n)
+    }
+
+    //~ Starts again, ready for another stream.
+    pub fn reset(inout self) {
+        self.state = atBlock
+        self.bits = 0
+        self.nbits = 0
+        self.lastBlock = false
+        self.windowAt = 0
+        self.windowHave = 0
+        self.total = 0
+        self.failed = none
     }
 
     //~ Says that the input is over: an error unless the stream has ended.
-    pub fn end(self) -> void ! flate_error {
+    pub fn end(self) -> void ! compress_error {
         if self.state != atEnd {
-            return err(flate_error { kind: flate_kind.truncated, message: "the stream is cut short",
+            return err(compress_error { kind: compress_kind.truncated, message: "the stream is cut short",
                 offset: self.total })
         }
     }
 }
 
-//~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
-pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! flate_error {
-    var d = newDecoder()
-    var out: [byte] = []
-    var room: [byte] = [0; 32768].toList()
-    var at = 0
-    while true {
-        const p = d.advance!(data[at..], room[..]!)?
-        at += p.consumed
-        if out.len() + p.produced > maxOutput {
-            return err(flate_error { kind: flate_kind.tooLarge, message: "the output is over the limit", offset: at })
-        }
-        for i of 0..p.produced { out.push!(room[i]) }
-        if p.status == status.done { break }
-        if p.status == status.needInput && at == data.len() {
-            d.end()?
-        }
-    }
-    if at != data.len() {
-        return err(flate_error { kind: flate_kind.badData, message: "bytes after the end of the stream", offset: at })
-    }
-    ok(out)
+impl coder for decoder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error = self.advance!(
+        src,
+        dst!,
+    )
+    fn finished(self) -> void ! compress_error = self.end()
+    fn nextMember(inout self) -> bool = false
 }

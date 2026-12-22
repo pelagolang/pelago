@@ -97,8 +97,9 @@ fn reverseBits(x: uint64, width: int) -> uint64 {
     r
 }
 
-impl hasher for crc {
-    fn update(inout self, data: [byte]) {
+impl crc {
+        //~ The same as `update!` for a part of a list.
+    pub fn feed(inout self, data: [byte..]) {
         var r = self.reg
         if self.reflect {
             /// Eight bytes at a time (slicing-by-8). The seven further tables are built on the first long input.
@@ -133,6 +134,10 @@ impl hasher for crc {
         }
         self.reg = r
     }
+}
+
+impl hasher for crc {
+    fn update(inout self, data: [byte]) { self.feed!(data[..]) }
     fn finish(self) -> [byte] {
         const v = self.value()
         var out: [byte] = []
@@ -175,8 +180,9 @@ pub struct adler32 {
     fn new() -> adler32 = adler32 { a: 1, b: 0 }
 }
 
-impl hasher for adler32 {
-    fn update(inout self, data: [byte]) {
+impl adler32 {
+        //~ The same as `update!` for a part of a list.
+    pub fn feed(inout self, data: [byte..]) {
         /// The remainder is taken once per block: a block of 5552 bytes is the longest for which the sums stay
         /// below 2^32 (zlib's `NMAX`).
         var a = self.a
@@ -196,6 +202,10 @@ impl hasher for adler32 {
         self.a = a
         self.b = b
     }
+}
+
+impl hasher for adler32 {
+    fn update(inout self, data: [byte]) { self.feed!(data[..]) }
     fn finish(self) -> [byte] {
         const v = (self.b << 16) | self.a
         [
