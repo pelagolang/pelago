@@ -434,7 +434,7 @@ pub fn workers(n: int) -> int {
     if n <= 1 || rtWorkers > 1 || rtTasks.len() != 0 { return 1 }
     const count = if n > 62 { 62 } else { n }
     rtMainInit()
-    const region = rtAddrInt(rtStackNew(8192))
+    const region = rtAddrInt(rtStackNew(16384))
     rtRegion = region
     rtSched = region
     const w0 = rtOffset(rtCast<int, ptr>(region), 64)
@@ -464,7 +464,7 @@ pub fn workers(n: int) -> int {
         /// No thread could start: everything goes back to one worker.
         rtWorkers = 1
         rtStoreInt(rtCast<int, ptr>(rtThreadWord()), 0)
-        rtStackFree(rtCast<int, ptr>(region), 8192)
+        rtStackFree(rtCast<int, ptr>(region), 16384)
         rtRegion = 0
         rtSched = 0
         rtMainT = 0

@@ -1,0 +1,16 @@
+fn work() {
+    rtStoreInt(rtDataWord(1), 42)
+}
+fn main() {
+    const stack = rtAlloc(65536)
+    const r = rtThreadStart(rtFnAddr(work), 0, rtAddrInt(rtOffset(stack, 65536)))
+    print(r)
+    var i = 0
+    while i < 100 && rtAtomicAdd(rtDataWord(1), 0) == 0 {
+        rtOsSleep(0, 10000000)
+        i += 1
+    }
+    print(rtAtomicAdd(rtDataWord(1), 0))
+    print(rtAtomicAdd(rtOffset(stack, 65536 - 8), 0))
+    print(i)
+}
