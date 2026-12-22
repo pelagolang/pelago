@@ -510,18 +510,39 @@ pub fn rtFloatFast(p: ptr, len: int) -> int {
 pub fn rtIsSpace(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13
 pub fn rtIsDigit(b: int) -> bool = b >= 48 && b <= 57
 
+/// The first position in `from..to` holding the byte `b`, or `to`. Eight bytes are looked at together:
+/// a byte of `x` is zero exactly where the word holds `b`, and subtracting one from every byte borrows
+/// into the top bit of a zero byte (a byte above the first zero one may be marked too, so the marked
+/// word is searched byte by byte).
+pub fn rtFindByte(p: ptr, from: int, to: int, b: int) -> int {
+    const ones = 0x0101010101010101
+    const tops = ones *% 128
+    const wanted = ones *% b
+    var i = from
+    while i + 8 <= to {
+        const x = rtLoadInt(rtOffset(p, i)) ^ wanted
+        if (x -% ones) & ~x & tops != 0 { break }
+        i += 8
+    }
+    while i < to && rtLoadByte(rtOffset(p, i)) to int != b { i += 1 }
+    i
+}
+
 //~ The position of the first occurrence of `part` in `text`, or -1.
 pub fn rtFind(text: str, part: str) -> int {
     const n = text.len()
     const pn = part.len()
     if pn == 0 { return 0 }
+    const hay = rtHdrData(rtAddrOf(text))
+    const needle = rtHdrData(rtAddrOf(part))
+    /// Most places differ at the first byte, so go from one of those to the next, and compare there.
+    const first = rtLoadByte(needle) to int
+    const last = n - pn + 1
     var i = 0
-    while i + pn <= n {
-        if rtBytesEq(
-            rtOffset(rtHdrData(rtAddrOf(text)), i),
-            rtHdrData(rtAddrOf(part)),
-            pn,
-        ) { return i }
+    while i < last {
+        i = rtFindByte(hay, i, last, first)
+        if i == last { break }
+        if rtBytesEq(rtOffset(hay, i), needle, pn) { return i }
         i += 1
     }
     -1

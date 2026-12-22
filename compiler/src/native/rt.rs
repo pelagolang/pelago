@@ -637,6 +637,7 @@ pub fn emit_for(
     let free_used = uses.free || uses.realloc;
     let state_at = data.add_zero(STATE_SIZE, 16);
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
+    data.front = STATE_SIZE;
     let rt = Runtime {
         write_fd: a.new_label(),
         print: a.new_label(),

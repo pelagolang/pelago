@@ -76,6 +76,8 @@ pub struct SectAddrs {
     pub rodata: u64,
     pub data: u64,
     pub idata: u64,
+    /// Bytes at the start of the data blob that sit somewhere else, and where: the runtime's state, all zeros.
+    pub front: (u32, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1218,6 +1220,7 @@ impl Asm {
             rodata,
             data,
             idata,
+            front: addrs_front,
         } = addrs;
         let mut out = self.code.clone();
         for f in &self.fixups {
@@ -1238,7 +1241,13 @@ impl Asm {
                         Sect::Data => data,
                         Sect::Idata => idata,
                     };
-                    base as i64 + off as i64
+                    match s {
+                        Sect::Data if off < addrs_front.0 => {
+                            (addrs_front.1 + u64::from(off)) as i64
+                        }
+                        Sect::Data => base as i64 + i64::from(off - addrs_front.0),
+                        _ => base as i64 + off as i64,
+                    }
                 }
             };
             let rel = target - end;

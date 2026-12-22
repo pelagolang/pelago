@@ -506,6 +506,29 @@ fn boxes_of_several_sizes_are_freed_and_reused() {
     }
 }
 
+/// The runtime's state is all zeros and takes no room in the file: no long run of them is left in an executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn zeroed_runtime_state_takes_no_room_in_the_file() {
+    let dir = std::env::temp_dir().join(format!("pelago-no-zeros-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("hi.pel"), dir.join("hi"));
+    std::fs::write(&src, "fn main() { print(\"hi\") }\n").unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .args([&exe, &src])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let bytes = std::fs::read(&exe).unwrap();
+    assert!(!bytes.windows(64).any(|w| w.iter().all(|&b| b == 0)));
+    // Nor are the strings of functions that were pruned.
+    assert!(!bytes.windows(12).any(|w| w == b"out of range"));
+    let ran = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(ran.stdout, b"hi\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A program that starts no thread keeps none of the language heap's locked code.
 #[cfg(target_os = "linux")]
 #[test]
