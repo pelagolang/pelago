@@ -33,7 +33,7 @@ use super::rt::{
     IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE, THREAD_WORD,
     WAIT_ON_ADDRESS,
 };
-use super::{Os, Uses};
+use super::{CThreads, Os, Uses};
 
 pub use super::rt::STATE_SIZE;
 
@@ -350,7 +350,7 @@ fn leave(a: &mut Asm) {
 /// Linux, with threads: a thread's block (`tpidr_el0` points to it), kept at the top of its stack and for the main
 /// thread in `.data`: the block's own address, the thread's change of the live-block count, then per class 32
 /// bytes (head of the cache's list, how many it holds, the block size) from offset 32. As in `rt.rs`.
-const TB_SIZE: usize = 32 + 64 * 32;
+const TB_SIZE: usize = super::rt::TB_SIZE;
 /// A thread's cache keeps this many freed blocks per class; at the limit half of them go back to the shared lists.
 const CACHE_LIMIT: u32 = 64;
 const CACHE_FLUSH: u32 = 32;
@@ -633,6 +633,8 @@ pub fn emit_for(
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
+    // macOS with the C library's threads: the `pthread` key of a thread's block, and whether it has been made.
+    let mac_key = (mac && uses.c_threads.is_some()).then(|| data.add_zero(16, 8));
     let main_tb = if threads {
         data.add_zero(TB_SIZE, 16)
     } else {
@@ -1404,6 +1406,8 @@ pub fn emit_for(
             alloc_used && free_used,
             threads.then_some((main_tb as usize, flush_all)),
             uses.threads,
+            uses.c_threads,
+            mac_key,
             uses.io,
         );
         if locks && !threads {
@@ -1434,6 +1438,7 @@ pub fn emit_for(
                 (alloc_used, alloc_mt),
                 (free_used, free_mt),
                 (lock_l, flush_all, flush_some),
+                uses.c_threads.is_some(),
             );
         }
     }
@@ -2134,6 +2139,16 @@ fn emit_locked_entries(a: &mut Asm, routines: [(bool, Label, Label, Option<Label
     }
 }
 
+/// `r` = this thread's block (Linux). In a program that makes its own threads `tpidr_el0` points to it. In one
+/// whose threads are the C library's, `tpidr_el0` is that library's, and the block is the program's
+/// thread-local storage, which starts 16 bytes after it.
+fn load_thread_block(a: &mut Asm, r: Reg, c_threads: bool) {
+    a.word(0xD53B_D040 | u32::from(r.0)); // mrs r, tpidr_el0
+    if c_threads {
+        a.add_ri(r, r, 16);
+    }
+}
+
 /// With several threads: `rtAlloc` and `rtFree` serve from the thread's own cache of blocks (the block at
 /// `tpidr_el0`), and go to the shared heap under the lock only when it cannot; the same design as `rt.rs`.
 /// Touch only `x0` to `x15` and the link register.
@@ -2143,9 +2158,10 @@ fn emit_thread_caches(
     (alloc_used, alloc_mt): (bool, Label),
     (free_used, free_mt): (bool, Label),
     (lock_l, flush_all, flush_some): (Label, Label, Label),
+    c_threads: bool,
 ) {
-    // `mrs x15, tpidr_el0`: this thread's block.
-    let thread_block = |a: &mut Asm| a.word(0xD53B_D040 | 15);
+    // This thread's block, in `x15`.
+    let thread_block = |a: &mut Asm| load_thread_block(a, Reg(15), c_threads);
     let unlock = |a: &mut Asm| {
         state(a, X10, 184);
         a.dmb_ish();
@@ -2523,6 +2539,118 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
+/// A call of the imported function whose address is in word `slot` of the loader's table.
+fn call_import(a: &mut Asm, slot: u32) {
+    a.lea_sect(X16, Sect::Idata, slot);
+    a.ldr(X16, X16, 0, 8);
+    a.blr(X16);
+}
+
+/// `thread_start(code = x0, arg = x1, stack_top = x2)` where the C library makes the threads, as in `rt.rs`:
+/// `pthread_create` (then `pthread_detach`) on a routine that moves to the stack the caller gave, runs
+/// `code(arg)` there, moves back, and then clears the word at the top of that stack and wakes its waiters. The
+/// top of the stack holds, from `stack_top - 48`: the code, the argument, the thread's two words (macOS) and,
+/// at `stack_top - 8`, the word. On macOS `mac_key` is the data holding the `pthread` key of the block and, at
+/// +8, whether it has been made; a branch to `failed` is left where the key cannot be made.
+fn emit_c_thread_start(
+    a: &mut Asm,
+    os: Os,
+    c: CThreads,
+    flush_all: Label,
+    failed: Label,
+    mac_key: Option<u32>,
+) {
+    let (start, bad, out) = (a.new_label(), a.new_label(), a.new_label());
+    a.stp_pre(FP, LR, SP, -48); // at sp+16 the new thread's id, at sp+24 the block
+    state(a, X9, 176);
+    a.mov_ri(X10, 1);
+    a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+    assert!(a.and_ri(X10, X2, !15u64));
+    a.sub_ri(X12, X10, 48);
+    a.stp(X0, X1, X12, 0);
+    a.stp(XZR, XZR, X12, 16);
+    a.mov_ri(X13, 1);
+    a.str(X13, X12, 40, 8);
+    a.str(X12, SP, 24, 8);
+    if let Some(key) = mac_key {
+        let have = a.new_label();
+        a.lea_sect(X9, Sect::Data, key);
+        a.ldr(X10, X9, 8, 8);
+        a.cbnz(X10, have);
+        a.mov_rr(X0, X9);
+        a.mov_ri(X1, 0);
+        call_import(a, c.key_create);
+        a.uxt(X0, X0, 32);
+        a.cbnz(X0, bad);
+        a.lea_sect(X9, Sect::Data, key);
+        a.mov_ri(X10, 1);
+        a.str(X10, X9, 8, 8);
+        a.bind(have);
+    }
+    a.mov_from_sp(X0);
+    a.add_ri(X0, X0, 16);
+    a.mov_ri(X1, 0);
+    a.lea_label(X2, start);
+    a.ldr(X3, SP, 24, 8);
+    call_import(a, c.create);
+    a.uxt(X0, X0, 32);
+    a.cbnz(X0, bad);
+    a.ldr(X0, SP, 16, 8);
+    call_import(a, c.detach);
+    a.mov_ri(X0, 1);
+    a.b(out);
+    a.bind(bad);
+    a.ldp_post(FP, LR, SP, 48);
+    a.b(failed);
+    a.bind(out);
+    a.ldp_post(FP, LR, SP, 48);
+    a.ret();
+
+    // start(block = x0), called by the C library. `x19` and `x20` are preserved by the code it calls.
+    a.bind(start);
+    a.stp_pre(FP, LR, SP, -96);
+    a.stp(X19, X20, SP, 16);
+    a.stp(X21, X22, SP, 32);
+    a.stp(X23, X24, SP, 48);
+    a.stp(X25, X26, SP, 64);
+    a.stp(X27, X28, SP, 80);
+    a.mov_rr(X19, X0);
+    if let Some(key) = mac_key {
+        a.lea_sect(X9, Sect::Data, key);
+        a.ldr(X0, X9, 0, 8);
+        a.mov_rr(X1, X19);
+        call_import(a, c.set_specific);
+    }
+    a.mov_from_sp(X20);
+    a.mov_to_sp(X19); // 16-byte aligned: the block is 48 below the aligned top
+    a.ldr(X9, X19, 0, 8);
+    a.ldr(X0, X19, 8, 8);
+    a.blr(X9);
+    a.bl(flush_all);
+    a.mov_to_sp(X20);
+    // Past this store the stack may be freed.
+    a.str(XZR, X19, 40, 8);
+    if os == Os::MacOs {
+        a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+        a.add_ri(X1, X19, 40);
+        a.mov_ri(X2, 0);
+        sys(a, os, Sys::UlockWake);
+    } else {
+        a.add_ri(X0, X19, 40);
+        a.mov_ri(X1, 1); // FUTEX_WAKE
+        a.mov_ri(X2, i64::from(i32::MAX));
+        sys(a, os, Sys::Futex);
+    }
+    a.ldp(X19, X20, SP, 16);
+    a.ldp(X21, X22, SP, 32);
+    a.ldp(X23, X24, SP, 48);
+    a.ldp(X25, X26, SP, 64);
+    a.ldp(X27, X28, SP, 80);
+    a.ldp_post(FP, LR, SP, 96);
+    a.mov_ri(X0, 0);
+    a.ret();
+}
+
 /// macOS threads, without `libSystem`. A thread is made by the Mach kernel itself: `thread_start` sends
 /// `thread_create_running` to its own task with the new thread's registers (`mach_msg2`, so macOS 13 or later;
 /// the older `mach_msg` kills the program). Nothing is registered and no `pthread` exists. The new thread
@@ -2531,7 +2659,7 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
 /// `stack_top - 8` is cleared and woken, as on Linux, and the thread ends with `bsdthread_terminate`. The waits
 /// are `__ulock_wait` and `__ulock_wake` (`UL_COMPARE_AND_WAIT`, 32 bits, with `ULF_NO_ERRNO`; the wait's time
 /// is in microseconds, 0 for none).
-fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
+fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os, c: Option<(CThreads, u32, Label)>) {
     // Mach traps have negative numbers.
     let trap = |a: &mut Asm, n: i64| {
         a.mov_ri(X16, n);
@@ -2540,112 +2668,120 @@ fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
     const MSG: i32 = 512; // the request and then the reply; above it the block, the task and the reply port
     const SIZE: i64 = 312; // header, NDR record, flavour, count and 68 words of registers
     let (thunk, failed, done) = (a.new_label(), a.new_label(), a.new_label());
-    // thread_start(code = x0, arg = x1, stack_top = x2)
-    a.bind(rt.os[19]);
-    state(a, X9, 176);
-    a.mov_ri(X10, 1);
-    a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
-    assert!(a.and_ri(X10, X2, !15u64));
-    a.sub_ri(X12, X10, 64); // the thread's block: itself, the address of its word, its two words, code, argument
-    a.str(X12, X12, 0, 8);
-    a.sub_ri(X11, X10, 8);
-    a.str(X11, X12, 8, 8);
-    a.stp(XZR, XZR, X12, 16);
-    a.stp(X0, X1, X12, 32);
-    a.mov_ri(X13, 1);
-    a.str(X13, X11, 0, 8); // the word: 1 while the thread lives
-    a.sub_ri(SP, SP, MSG as u32 + 32);
-    a.str(X12, SP, MSG, 8);
-    a.mov_from_sp(X9);
-    a.mov_ri(X10, i64::from(MSG) / 16);
-    let zero = a.new_label();
-    a.bind(zero);
-    a.stp(XZR, XZR, X9, 0);
-    a.add_ri(X9, X9, 16);
-    a.sub_ri(X10, X10, 1);
-    a.cbnz(X10, zero);
-    trap(a, -28); // mach_task_self
-    a.str(X0, SP, MSG + 8, 8);
-    trap(a, -26); // mach_reply_port
-    a.str(X0, SP, MSG + 16, 8);
-    let word = |a: &mut Asm, off: i32, v: i64| {
-        a.mov_ri(X9, v);
-        a.str(X9, SP, off, 4);
-    };
-    word(a, 0, 0x1513); // copy the task port, make a send-once right for the reply
-    word(a, 4, SIZE);
-    a.ldr(X9, SP, MSG + 8, 8);
-    a.str(X9, SP, 8, 4);
-    a.ldr(X9, SP, MSG + 16, 8);
-    a.str(X9, SP, 12, 4);
-    word(a, 20, 3412); // thread_create_running
-    word(a, 28, 1); // little-endian
-    word(a, 32, 6); // ARM_THREAD_STATE64
-    word(a, 36, 68);
-    // The registers, from offset 40: x0 = the block, sp = the block (the stack starts under it), pc = the thunk.
-    a.ldr(X9, SP, MSG, 8);
-    a.str(X9, SP, 40, 8);
-    a.str(X9, SP, 40 + 248, 8);
-    a.lea_label(X9, thunk);
-    a.str(X9, SP, 40 + 256, 8);
-    a.mov_from_sp(X0);
-    a.mov_ri(X1, 3 | (1 << 33)); // send, receive, a call to a kernel object
-    a.mov_ri(X2, 0x1513 | (SIZE << 32));
-    a.ldr(X3, SP, MSG + 8, 8);
-    a.ldr(X9, SP, MSG + 16, 8);
-    a.add_rr_sh(X3, X3, X9, Shift::Lsl, 32);
-    a.mov_ri(X4, 3412 << 32);
-    a.lsl_ri(X5, X9, 32);
-    a.mov_ri(X6, i64::from(MSG));
-    a.mov_ri(X7, 0);
-    trap(a, -47); // mach_msg2
-    a.cbnz(X0, failed);
-    a.ldr(X9, SP, 0, 4);
-    assert!(a.and_ri(X9, X9, 0x8000_0000));
-    a.cbz(X9, failed); // a reply with no port is an error
-    a.ldr(X0, SP, MSG + 8, 8);
-    a.ldr(X1, SP, 28, 4);
-    trap(a, -18); // mach_port_deallocate: the new thread's port
-    a.mov_ri(X9, 1);
-    a.str(X9, SP, MSG + 24, 8);
-    a.b(done);
-    a.bind(failed);
-    a.mov_ri(X9, -3);
-    a.str(X9, SP, MSG + 24, 8);
-    a.bind(done);
-    a.ldr(X0, SP, MSG + 8, 8);
-    a.ldr(X1, SP, MSG + 16, 8);
-    a.mov_ri(X2, 1); // the receive right
-    a.mov_ri(X3, -1);
-    trap(a, -19); // mach_port_mod_refs: the reply port goes
-    a.ldr(X0, SP, MSG + 24, 8);
-    a.add_ri(SP, SP, MSG as u32 + 32);
-    a.ret();
+    if let Some((c, key, flush_all)) = c {
+        a.bind(rt.os[19]);
+        emit_c_thread_start(a, os, c, flush_all, failed, Some(key));
+        a.bind(failed);
+        a.mov_ri(X0, -3);
+        a.ret();
+    } else {
+        // thread_start(code = x0, arg = x1, stack_top = x2)
+        a.bind(rt.os[19]);
+        state(a, X9, 176);
+        a.mov_ri(X10, 1);
+        a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+        assert!(a.and_ri(X10, X2, !15u64));
+        a.sub_ri(X12, X10, 64); // the thread's block: itself, the address of its word, its two words, code, argument
+        a.str(X12, X12, 0, 8);
+        a.sub_ri(X11, X10, 8);
+        a.str(X11, X12, 8, 8);
+        a.stp(XZR, XZR, X12, 16);
+        a.stp(X0, X1, X12, 32);
+        a.mov_ri(X13, 1);
+        a.str(X13, X11, 0, 8); // the word: 1 while the thread lives
+        a.sub_ri(SP, SP, MSG as u32 + 32);
+        a.str(X12, SP, MSG, 8);
+        a.mov_from_sp(X9);
+        a.mov_ri(X10, i64::from(MSG) / 16);
+        let zero = a.new_label();
+        a.bind(zero);
+        a.stp(XZR, XZR, X9, 0);
+        a.add_ri(X9, X9, 16);
+        a.sub_ri(X10, X10, 1);
+        a.cbnz(X10, zero);
+        trap(a, -28); // mach_task_self
+        a.str(X0, SP, MSG + 8, 8);
+        trap(a, -26); // mach_reply_port
+        a.str(X0, SP, MSG + 16, 8);
+        let word = |a: &mut Asm, off: i32, v: i64| {
+            a.mov_ri(X9, v);
+            a.str(X9, SP, off, 4);
+        };
+        word(a, 0, 0x1513); // copy the task port, make a send-once right for the reply
+        word(a, 4, SIZE);
+        a.ldr(X9, SP, MSG + 8, 8);
+        a.str(X9, SP, 8, 4);
+        a.ldr(X9, SP, MSG + 16, 8);
+        a.str(X9, SP, 12, 4);
+        word(a, 20, 3412); // thread_create_running
+        word(a, 28, 1); // little-endian
+        word(a, 32, 6); // ARM_THREAD_STATE64
+        word(a, 36, 68);
+        // The registers, from offset 40: x0 = the block, sp = the block (the stack starts under it), pc = the thunk.
+        a.ldr(X9, SP, MSG, 8);
+        a.str(X9, SP, 40, 8);
+        a.str(X9, SP, 40 + 248, 8);
+        a.lea_label(X9, thunk);
+        a.str(X9, SP, 40 + 256, 8);
+        a.mov_from_sp(X0);
+        a.mov_ri(X1, 3 | (1 << 33)); // send, receive, a call to a kernel object
+        a.mov_ri(X2, 0x1513 | (SIZE << 32));
+        a.ldr(X3, SP, MSG + 8, 8);
+        a.ldr(X9, SP, MSG + 16, 8);
+        a.add_rr_sh(X3, X3, X9, Shift::Lsl, 32);
+        a.mov_ri(X4, 3412 << 32);
+        a.lsl_ri(X5, X9, 32);
+        a.mov_ri(X6, i64::from(MSG));
+        a.mov_ri(X7, 0);
+        trap(a, -47); // mach_msg2
+        a.cbnz(X0, failed);
+        a.ldr(X9, SP, 0, 4);
+        assert!(a.and_ri(X9, X9, 0x8000_0000));
+        a.cbz(X9, failed); // a reply with no port is an error
+        a.ldr(X0, SP, MSG + 8, 8);
+        a.ldr(X1, SP, 28, 4);
+        trap(a, -18); // mach_port_deallocate: the new thread's port
+        a.mov_ri(X9, 1);
+        a.str(X9, SP, MSG + 24, 8);
+        a.b(done);
+        a.bind(failed);
+        a.mov_ri(X9, -3);
+        a.str(X9, SP, MSG + 24, 8);
+        a.bind(done);
+        a.ldr(X0, SP, MSG + 8, 8);
+        a.ldr(X1, SP, MSG + 16, 8);
+        a.mov_ri(X2, 1); // the receive right
+        a.mov_ri(X3, -1);
+        trap(a, -19); // mach_port_mod_refs: the reply port goes
+        a.ldr(X0, SP, MSG + 24, 8);
+        a.add_ri(SP, SP, MSG as u32 + 32);
+        a.ret();
 
-    // The thread's first code: x0 = sp = its block.
-    a.bind(thunk);
-    a.sub_ri(SP, SP, 16);
-    a.str(X0, SP, 0, 8);
-    a.mov_ri(X3, 2); // set the thread's own pointer (`tpidrro_el0`) to x0
-    trap(a, 0x8000_0000);
-    a.ldr(X10, SP, 0, 8);
-    a.ldr(X9, X10, 32, 8);
-    a.ldr(X0, X10, 40, 8);
-    a.blr(X9);
-    a.ldr(X10, SP, 0, 8);
-    a.ldr(X9, X10, 8, 8);
-    // Past this store the stack may be freed: only registers from here on.
-    a.str(XZR, X9, 0, 8);
-    a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
-    a.mov_rr(X1, X9);
-    a.mov_ri(X2, 0);
-    sys(a, os, Sys::UlockWake);
-    a.mov_ri(X0, 0);
-    a.mov_ri(X1, 0);
-    a.mov_ri(X2, 0);
-    a.mov_ri(X3, 0);
-    sys(a, os, Sys::ThreadExit);
-    a.brk();
+        // The thread's first code: x0 = sp = its block.
+        a.bind(thunk);
+        a.sub_ri(SP, SP, 16);
+        a.str(X0, SP, 0, 8);
+        a.mov_ri(X3, 2); // set the thread's own pointer (`tpidrro_el0`) to x0
+        trap(a, 0x8000_0000);
+        a.ldr(X10, SP, 0, 8);
+        a.ldr(X9, X10, 32, 8);
+        a.ldr(X0, X10, 40, 8);
+        a.blr(X9);
+        a.ldr(X10, SP, 0, 8);
+        a.ldr(X9, X10, 8, 8);
+        // Past this store the stack may be freed: only registers from here on.
+        a.str(XZR, X9, 0, 8);
+        a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+        a.mov_rr(X1, X9);
+        a.mov_ri(X2, 0);
+        sys(a, os, Sys::UlockWake);
+        a.mov_ri(X0, 0);
+        a.mov_ri(X1, 0);
+        a.mov_ri(X2, 0);
+        a.mov_ri(X3, 0);
+        sys(a, os, Sys::ThreadExit);
+        a.brk();
+    }
 
     // futex_wait(address = x0, expected = x1, nanoseconds = x2)
     let (forever, go) = (a.new_label(), a.new_label());
@@ -2696,6 +2832,8 @@ fn emit_os(
     heap: bool,
     threads: Option<(usize, Label)>,
     threads_wanted: bool,
+    c_threads: Option<CThreads>,
+    mac_key: Option<u32>,
     io: bool,
 ) {
     let win = os == Os::Windows;
@@ -4198,6 +4336,23 @@ fn emit_os(
         state(a, X0, THREAD_WORD);
         a.bind(have);
         a.ret();
+    } else if let (Some(c), Some(key)) = (c_threads, mac_key) {
+        // A thread made by `thread_start` has its block in a `pthread` key; the main thread has none.
+        let (main, out) = (a.new_label(), a.new_label());
+        a.stp_pre(FP, LR, SP, -16);
+        a.lea_sect(X9, Sect::Data, key);
+        a.ldr(X10, X9, 8, 8);
+        a.cbz(X10, main); // no thread has been started
+        a.ldr(X0, X9, 0, 8);
+        call_import(a, c.get_specific);
+        a.cbz(X0, main);
+        a.add_ri(X0, X0, 16);
+        a.b(out);
+        a.bind(main);
+        state(a, X0, THREAD_WORD);
+        a.bind(out);
+        a.ldp_post(FP, LR, SP, 16);
+        a.ret();
     } else if os == Os::MacOs && threads_wanted {
         // A thread made by `thread_start` points `tpidrro_el0` at its block; the main thread's is not ours (its
         // first word is not its own address), so it uses the static words. The low bits can hold the CPU number.
@@ -4212,6 +4367,10 @@ fn emit_os(
         state(a, X0, THREAD_WORD);
         a.ret();
         a.bind(mine);
+        a.add_ri(X0, X9, 16);
+        a.ret();
+    } else if threads.is_some() && c_threads.is_some() {
+        load_thread_block(a, X9, true);
         a.add_ri(X0, X9, 16);
         a.ret();
     } else if threads.is_some() {
@@ -4239,6 +4398,8 @@ fn emit_os(
         a.bind(rt.os[19]);
         if threads.is_none() {
             a.b(failed);
+        } else if let Some(c) = c_threads {
+            emit_c_thread_start(a, os, c, flush_all, failed, None);
         } else {
             // The first thread: the main thread gets a block of its own too (`tpidr_el0` is 0 until now).
             let started = a.new_label();
@@ -4320,7 +4481,12 @@ fn emit_os(
         if win {
             emit_win_threads(a, rt);
         } else if threads_wanted {
-            emit_mac_threads(a, rt, os);
+            emit_mac_threads(
+                a,
+                rt,
+                os,
+                c_threads.zip(mac_key).map(|(c, key)| (c, key, flush_all)),
+            );
         } else {
             for i in [19, 20, 21] {
                 a.bind(rt.os[i]);
