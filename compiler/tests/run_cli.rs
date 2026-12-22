@@ -1035,6 +1035,8 @@ fn the_library_tests_agree_under_the_tiered_runtime() {
                     .arg(&file)
                     .env("PELAGO_TIER2_AFTER", "2")
                     .env("PELAGO_OSR_AFTER", "100")
+                    // Another test of this process sets it, and `env_set.pel` starts without it.
+                    .env_remove("PELAGO_ENV_TEST_A")
                     .output()
                     .unwrap();
                 let out = String::from_utf8_lossy(&o.stdout);
