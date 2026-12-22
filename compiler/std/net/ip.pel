@@ -1,0 +1,388 @@
+/// IP addresses, endpoints (an address and a port) and networks, as plain values: parsing, formatting and the
+/// questions a server asks about a peer. Nothing here touches the network, so it works everywhere.
+///
+/// ```
+/// import std.net.ip
+///
+/// fn main() {
+///     const home = ip.v4(192, 168, 1, 20)
+///     print(home)                                       /// 192.168.1.20
+///     print(home.isPrivate())                           /// true
+///     print(ip.parseEndpoint("[2001:db8::1]:443"))     /// some([2001:db8::1]:443)
+/// }
+/// ```
+
+//~ An IPv4 or IPv6 address, the bytes in network order from the top: `127.0.0.1` is `v4(0x7F000001)`, `::1`
+//~ is `v6(0, 1)`. A zone (`%eth0`) is not part of an address here.
+@derive(eq, order, hash)
+pub enum address {
+    v4(uint32)
+    v6(uint64, uint64)
+}
+
+//~ An address and a port: what a socket connects to or listens on.
+@derive(eq, order, hash)
+pub struct endpoint {
+    pub address: address
+    pub port: uint16
+}
+
+//~ A block of addresses such as `10.0.0.0/8`: the first `prefix` bits of `base` are fixed.
+@derive(eq, hash)
+pub struct network {
+    pub base: address
+    pub prefix: int
+}
+
+//~ The IPv4 address `a.b.c.d`.
+pub fn v4(a: byte, b: byte, c: byte, d: byte) -> address =
+    address.v4(((a to uint32) << 24) | ((b to uint32) << 16) | ((c to uint32) << 8) | (d to uint32))
+
+//~ `127.0.0.1`
+pub fn localhost() -> address = v4(127, 0, 0, 1)
+
+//~ `::1`
+pub fn localhost6() -> address = address.v6(0, 1)
+
+//~ `0.0.0.0`: every IPv4 interface, when listening.
+pub fn any() -> address = address.v4(0)
+
+//~ `::`: every interface, when listening.
+pub fn any6() -> address = address.v6(0, 0)
+
+/// The value of a hexadecimal digit, or -1.
+fn hexValue(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    -1
+}
+
+/// A decimal number of at most `digits` digits, no sign and no leading zero, not above `max`; -1 otherwise.
+fn decimal(text: str, digits: int, max: int) -> int {
+    const n = text.len()
+    if n == 0 || n > digits { return -1 }
+    if n > 1 && text.byteAt(0) == 48 { return -1 }
+    var value = 0
+    var i = 0
+    while i < n {
+        const d = (text.byteAt(i) to int) - 48
+        if d < 0 || d > 9 { return -1 }
+        value = value * 10 + d
+        i += 1
+    }
+    value > max ? -1 : value
+}
+
+/// The index of the first `byte` in the text at or after `from`, or -1.
+fn find(text: str, b: int, from: int) -> int {
+    var i = from
+    while i < text.len() {
+        if (text.byteAt(i) to int) == b { return i }
+        i += 1
+    }
+    -1
+}
+
+/// The 32 bits of dotted decimal text, or -1. Exactly four parts, no leading zeros (other readers take those
+/// as octal, so they are refused rather than guessed at).
+fn read4(text: str) -> int {
+    var value = 0
+    var at = 0
+    var part = 0
+    while part < 4 {
+        var end = find(text, 46, at)
+        if part == 3 {
+            if end >= 0 { return -1 }
+            end = text.len()
+        }
+        if end < 0 { return -1 }
+        const n = decimal(text[at..end], 3, 255)
+        if n < 0 { return -1 }
+        value = value * 256 + n
+        at = end + 1
+        part += 1
+    }
+    value
+}
+
+/// The 16-bit groups of a run of IPv6 text between `::` marks, appended to `out`; the last one of the address
+/// may be dotted IPv4. False when the run is not well formed. An empty run holds no groups.
+fn readGroups(text: str, last: bool, inout out: [int]) -> bool {
+    if text.isEmpty() { return true }
+    var at = 0
+    while at <= text.len() {
+        var end = find(text, 58, at)
+        const final = end < 0
+        if final { end = text.len() }
+        const group = text[at..end]
+        if final && last && find(group, 46, 0) >= 0 {
+            const v = read4(group)
+            if v < 0 { return false }
+            out.push!(v / 65536)
+            out.push!(v % 65536)
+            return true
+        }
+        if group.len() == 0 || group.len() > 4 { return false }
+        var value = 0
+        var i = 0
+        while i < group.len() {
+            const d = hexValue(group.byteAt(i) to int)
+            if d < 0 { return false }
+            value = value * 16 + d
+            i += 1
+        }
+        out.push!(value)
+        at = end + 1
+    }
+    true
+}
+
+fn read6(text: str) -> option<address> {
+    var gap = -1
+    var i = 0
+    while i + 1 < text.len() {
+        if text.byteAt(i) == 58 && text.byteAt(i + 1) == 58 {
+            gap = i
+            break
+        }
+        i += 1
+    }
+    var head: [int] = []
+    var tail: [int] = []
+    if gap < 0 {
+        if !readGroups(text, true, inout head) || head.len() != 8 { return none }
+    } else {
+        if !readGroups(text[0..gap], false, inout head) { return none }
+        if !readGroups(text[gap + 2..text.len()], true, inout tail) { return none }
+        /// `::` stands for at least one group.
+        if head.len() + tail.len() > 7 { return none }
+        while head.len() + tail.len() < 8 { head.push!(0) }
+        for g of tail { head.push!(g) }
+    }
+    var hi: uint64 = 0
+    var lo: uint64 = 0
+    var k = 0
+    while k < 4 {
+        hi = (hi << 16) | ((head[k].wrapToUint16() to uint64))
+        lo = (lo << 16) | ((head[k + 4].wrapToUint16() to uint64))
+        k += 1
+    }
+    address.v6(hi, lo)
+}
+
+//~ The address written in the text: dotted decimal for IPv4, and for IPv6 the forms of RFC 4291 (`::` and a
+//~ dotted tail included). `none` for anything else, a host name or a port among it.
+pub fn parse(text: str) -> option<address> {
+    if find(text, 58, 0) >= 0 { return read6(text) }
+    const v = read4(text)
+    if v < 0 { return none }
+    address.v4(v.wrapToUint32())
+}
+
+//~ `address:port`, with an IPv6 address in brackets (`[::1]:80`).
+pub fn parseEndpoint(text: str) -> option<endpoint> {
+    var colon = text.len() - 1
+    while colon >= 0 && text.byteAt(colon) != 58 { colon -= 1 }
+    if colon < 0 { return none }
+    const port = decimal(text[colon + 1..text.len()], 5, 65535)
+    if port < 0 { return none }
+    var host = text[0..colon]
+    var found: option<address> = none
+    if host.len() >= 2 && host.byteAt(0) == 91 && host.byteAt(host.len() - 1) == 93 {
+        found = read6(host[1..host.len() - 1])
+    } else {
+        const v = read4(host)
+        if v >= 0 { found = address.v4(v.wrapToUint32()) }
+    }
+    switch found {
+        case some(a): endpoint { address: a, port: port.wrapToUint16() }
+        case none: none
+    }
+}
+
+//~ `address/prefix`, such as `192.168.0.0/16`. The bits after the prefix are cleared.
+pub fn parseNetwork(text: str) -> option<network> {
+    const slash = find(text, 47, 0)
+    if slash < 0 { return none }
+    switch parse(text[0..slash]) {
+        case some(a): {
+            const prefix = decimal(text[slash + 1..text.len()], 3, a.bits())
+            if prefix < 0 { return none }
+            network { base: a.masked(prefix), prefix: prefix }
+        }
+        case none: none
+    }
+}
+
+fn hexText(value: int) -> string {
+    var out = ""
+    var shift = 12
+    while shift >= 0 {
+        const d = (value >> shift) & 15
+        if d != 0 || !out.isEmpty() || shift == 0 {
+            out.pushByte!((d < 10 ? d + 48 : d + 87).wrapToByte())
+        }
+        shift -= 4
+    }
+    out
+}
+
+fn show4(v: int) -> string = "#((v >> 24) & 255).#((v >> 16) & 255).#((v >> 8) & 255).#(v & 255)"
+
+/// The canonical form of RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups
+/// written `::`, and a mapped IPv4 address with its dotted tail.
+fn show6(hi: uint64, lo: uint64) -> string {
+    if hi == 0 && (lo >> 32) == 65535 {
+        return "::ffff:#(show4(small(lo & 4294967295)))"
+    }
+    var groups: [int] = []
+    var shift = 48
+    while shift >= 0 {
+        groups.push!(small((hi >> shift) & 65535))
+        shift -= 16
+    }
+    shift = 48
+    while shift >= 0 {
+        groups.push!(small((lo >> shift) & 65535))
+        shift -= 16
+    }
+    var start = -1
+    var run = 1
+    var i = 0
+    while i < 8 {
+        var j = i
+        while j < 8 && groups[j] == 0 { j += 1 }
+        if j - i > run {
+            start = i
+            run = j - i
+        }
+        i = j + 1
+    }
+    var out = ""
+    var k = 0
+    while k < 8 {
+        if k == start {
+            out.pushStr!("::")
+            k += run
+        } else {
+            if !out.isEmpty() && out.byteAt(out.len() - 1) != 58 { out.pushStr!(":") }
+            out.pushStr!(hexText(groups[k]))
+            k += 1
+        }
+    }
+    out
+}
+
+impl show for address {
+    fn show(self) -> string {
+        switch self {
+            case .v4(v): show4(v to int)
+            case .v6(hi, lo): show6(hi, lo)
+        }
+    }
+}
+
+impl show for endpoint {
+    fn show(self) -> string {
+        switch self.address {
+            case .v4(_): "#(self.address):#(self.port)"
+            case .v6(_, _): "[#(self.address)]:#(self.port)"
+        }
+    }
+}
+
+impl show for network {
+    fn show(self) -> string = "#(self.base)/#(self.prefix)"
+}
+
+/// A `uint64` known to fit an `int`.
+fn small(v: uint64) -> int = rtCast<uint64, int>(v)
+
+/// A word with its first `n` bits set (`n` of 0 or less gives none, 64 or more all of them).
+fn topBits(n: int) -> uint64 {
+    const all: uint64 = 18446744073709551615
+    if n <= 0 { return 0 }
+    if n >= 64 { return all }
+    all << ((64 - n) & 63)
+}
+
+impl address {
+    //~ 32 or 128.
+    pub fn bits(self) -> int {
+        switch self {
+            case .v4(_): 32
+            case .v6(_, _): 128
+        }
+    }
+
+    //~ The address with everything after its first `prefix` bits cleared.
+    pub fn masked(self, prefix: int) -> address {
+        switch self {
+            case .v4(v): address.v4(small((v to uint64) & (topBits(prefix + 32) & 4294967295)).wrapToUint32())
+            case .v6(hi, lo): address.v6(hi & topBits(prefix), lo & topBits(prefix - 64))
+        }
+    }
+
+    //~ For an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`, what a dual-stack listener reports) the IPv4 address;
+    //~ any other address as it is. Ask this before judging where a peer is from.
+    pub fn unmapped(self) -> address {
+        switch self {
+            case .v4(_): self
+            case .v6(
+                hi,
+                lo,
+            ): hi == 0 &&
+                (lo >> 32) == 65535 ? address.v4(small(lo & 4294967295).wrapToUint32()) : self
+        }
+    }
+
+    //~ `127.0.0.0/8` or `::1`, mapped or not.
+    pub fn isLoopback(self) -> bool {
+        switch self.unmapped() {
+            case .v4(v): (v >> 24) == 127
+            case .v6(hi, lo): hi == 0 && lo == 1
+        }
+    }
+
+    //~ `0.0.0.0` or `::`.
+    pub fn isUnspecified(self) -> bool {
+        switch self {
+            case .v4(v): v == 0
+            case .v6(hi, lo): hi == 0 && lo == 0
+        }
+    }
+
+    //~ An address of a private network: `10/8`, `172.16/12`, `192.168/16`, or a unique local `fc00::/7`.
+    pub fn isPrivate(self) -> bool {
+        switch self.unmapped() {
+            case .v4(v): (v >> 24) == 10 || (v >> 20) == 2753 || (v >> 16) == 49320
+            case .v6(hi, _): (hi >> 57) == 126
+        }
+    }
+
+    //~ Usable on one link only: `169.254/16` or `fe80::/10`.
+    pub fn isLinkLocal(self) -> bool {
+        switch self.unmapped() {
+            case .v4(v): (v >> 16) == 43518
+            case .v6(hi, _): (hi >> 54) == 1018
+        }
+    }
+
+    //~ A group address: `224.0.0.0/4` or `ff00::/8`.
+    pub fn isMulticast(self) -> bool {
+        switch self.unmapped() {
+            case .v4(v): (v >> 28) == 14
+            case .v6(hi, _): (hi >> 56) == 255
+        }
+    }
+}
+
+impl network {
+    //~ Whether the address is in the block. IPv4 and IPv6 blocks do not contain each other's addresses (ask
+    //~ `unmapped` first for a mapped one).
+    pub fn contains(
+        self,
+        a: address,
+    ) -> bool = a.bits() == self.base.bits() && a.masked(self.prefix) == self.base
+}

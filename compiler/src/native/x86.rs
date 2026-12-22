@@ -188,8 +188,49 @@ struct Fixup {
     kind: FixKind,
 }
 
+/// Code whose length depends on where it sits, so that [`Asm::shorten`] can lay a stretch out again.
+enum Item {
+    /// `len` bytes of no-ops from `at`, to a multiple of `to` when that takes at most `max`.
+    Align {
+        at: usize,
+        len: usize,
+        to: usize,
+        max: usize,
+    },
+    /// `len` bytes of no-ops from `at`, in front of a jump (and the compare that fuses with it) that ends at `end`.
+    Guard { at: usize, len: usize, end: usize },
+    /// A near jump (`cc` is `None` for an unconditional one) at `at`.
+    Jump {
+        at: usize,
+        cc: Option<u8>,
+        to: Label,
+    },
+}
+
+/// Where a stretch of code starts, for [`Asm::shorten`].
+#[derive(Clone, Copy)]
+pub struct Mark {
+    code: usize,
+    items: usize,
+    fixups: usize,
+    bound: usize,
+}
+
+/// The no-ops that keep the `len` bytes of a fused jump, starting at `start`, off a 32-byte boundary.
+fn guard_pad(start: usize, len: usize) -> usize {
+    let end = start + len;
+    if len >= 32 || (start / 32 == (end - 1) / 32 && !end.is_multiple_of(32)) {
+        0
+    } else {
+        32 - start % 32
+    }
+}
+
 #[derive(Default)]
 pub struct Asm {
+    items: Vec<Item>,
+    /// The labels bound here, in the order they were.
+    bound: Vec<u32>,
     pub code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
@@ -200,6 +241,14 @@ pub struct Asm {
     last_bound: usize,
     /// Labels that name code outside this assembler, at an absolute address (see [`Asm::chunk_after`]).
     externs: std::collections::HashMap<u32, u64>,
+}
+
+/// Where the place `p` is after the moves of [`Asm::shorten`].
+fn place(moves: &[(usize, isize)], p: usize) -> usize {
+    match moves.partition_point(|m| m.0 <= p) {
+        0 => p,
+        n => (p as isize + moves[n - 1].1) as usize,
+    }
 }
 
 fn fits_i8(v: i64) -> bool {
@@ -252,6 +301,7 @@ impl Asm {
     pub fn bind(&mut self, l: Label) {
         debug_assert!(self.labels[l.0 as usize].is_none(), "label bound twice");
         self.labels[l.0 as usize] = Some(self.code.len());
+        self.bound.push(l.0);
         self.last_bound = self.code.len();
     }
 
@@ -293,9 +343,14 @@ impl Asm {
     /// Pads with no-ops up to a multiple of `to` (a power of two) when that takes at most `max_skip` bytes.
     pub fn align(&mut self, to: usize, max_skip: usize) {
         let skip = self.code.len().wrapping_neg() & (to - 1);
-        if skip != 0 && skip <= max_skip {
-            self.nops(skip);
-        }
+        let len = if skip <= max_skip { skip } else { 0 };
+        self.items.push(Item::Align {
+            at: self.code.len(),
+            len,
+            to,
+            max: max_skip,
+        });
+        self.nops(len);
     }
 
     /// Called before emitting a jump of `len` bytes. `start` is where the instruction that sets its flags
@@ -306,23 +361,145 @@ impl Asm {
         if !self.pad_jumps {
             return;
         }
-        let end = self.code.len() + len;
-        if end - start >= 32 || (start / 32 == (end - 1) / 32 && !end.is_multiple_of(32)) {
-            return;
-        }
-        let pad = 32 - start % 32;
-        if start == self.code.len() {
-            self.nops(pad);
-        } else if self.fixups.last().is_none_or(|f| f.at < start) && self.last_bound <= start {
-            // Insert the no-ops in front of the instruction that sets the flags. A label that sits there
-            // keeps pointing at the no-ops, which is harmless.
-            let tail = self.code.split_off(start);
-            self.nops(pad);
-            self.code.extend_from_slice(&tail);
-        } else {
+        let jump_end = self.code.len() + len;
+        let pad = guard_pad(start, jump_end - start);
+        // The no-ops go in front of the instruction that sets the flags, when nothing after it names a place.
+        // A label that sits there keeps pointing at the no-ops, which is harmless.
+        if start != self.code.len()
+            && (self.fixups.last().is_some_and(|f| f.at >= start) || self.last_bound > start)
+        {
             let here = self.code.len();
             self.guard_jump(here, len);
+            return;
         }
+        self.items.push(Item::Guard {
+            at: start,
+            len: pad,
+            end: jump_end + pad,
+        });
+        let tail = self.code.split_off(start);
+        self.nops(pad);
+        self.code.extend_from_slice(&tail);
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark {
+            code: self.code.len(),
+            items: self.items.len(),
+            fixups: self.fixups.len(),
+            bound: self.bound.len(),
+        }
+    }
+
+    /// Gives the jumps written since `from` whose target is near and was bound since then their two-byte form,
+    /// and pads the alignments and guarded jumps of that stretch again for where they now sit.
+    pub fn shorten(&mut self, from: Mark) {
+        let items = self.items.split_off(from.items);
+        let end = self.code.len();
+        let labels = &self.labels;
+        let near = |l: Label| labels[l.0 as usize].filter(|&t| t >= from.code && t <= end);
+        let mut short: Vec<bool> = items
+            .iter()
+            .map(|i| matches!(i, Item::Jump { to, .. } if near(*to).is_some()))
+            .collect();
+        // The old end of each item, and how far a place from there on has moved.
+        let moves = loop {
+            let mut moves: Vec<(usize, isize)> = Vec::with_capacity(items.len());
+            let mut moved = 0isize;
+            for (k, item) in items.iter().enumerate() {
+                let now = |at: usize| (at as isize + moved) as usize;
+                let (old_end, old, new) = match *item {
+                    Item::Align { at, len, to, max } => {
+                        let skip = now(at).wrapping_neg() & (to - 1);
+                        (at + len, len, if skip <= max { skip } else { 0 })
+                    }
+                    Item::Guard { at, len, end } => {
+                        // The jump this guards is the next one.
+                        let cut = match items[k + 1..]
+                            .iter()
+                            .position(|i| matches!(i, Item::Jump { .. }))
+                        {
+                            Some(j) if short[k + 1 + j] => match items[k + 1 + j] {
+                                Item::Jump { cc, .. } => 3 + usize::from(cc.is_some()),
+                                _ => 0,
+                            },
+                            _ => 0,
+                        };
+                        (at + len, len, guard_pad(now(at), end - at - len - cut))
+                    }
+                    Item::Jump { at, cc, .. } => {
+                        let long = 5 + usize::from(cc.is_some());
+                        (at + long, long, if short[k] { 2 } else { long })
+                    }
+                };
+                moved += new as isize - old as isize;
+                moves.push((old_end, moved));
+            }
+            let place = |p: usize| place(&moves, p);
+            let mut grew = false;
+            for (k, item) in items.iter().enumerate() {
+                if let Item::Jump { at, to, .. } = *item {
+                    if short[k] {
+                        let target = near(to).expect("a short jump has a near target");
+                        if !fits_i8(place(target) as i64 - (place(at) + 2) as i64) {
+                            short[k] = false;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break moves;
+            }
+        };
+        let targets: Vec<usize> = items
+            .iter()
+            .map(|i| match i {
+                Item::Jump { to, .. } => near(*to).unwrap_or(0),
+                _ => 0,
+            })
+            .collect();
+        let old = self.code.split_off(from.code);
+        let mut done = from.code;
+        let mut gone = Vec::new();
+        for (k, item) in items.iter().enumerate() {
+            let (at, len) = match *item {
+                Item::Align { at, len, .. } | Item::Guard { at, len, .. } => (at, len),
+                Item::Jump { at, cc, .. } => (at, 5 + usize::from(cc.is_some())),
+            };
+            if matches!(item, Item::Jump { .. }) && !short[k] {
+                continue;
+            }
+            self.code
+                .extend_from_slice(&old[done - from.code..at - from.code]);
+            done = at + len;
+            let new_at = self.code.len();
+            let new_len = (at + len) as isize + moves[k].1 - new_at as isize;
+            match *item {
+                Item::Jump { cc, .. } => {
+                    let target = place(&moves, targets[k]);
+                    let rel = target as isize - (new_at + 2) as isize;
+                    self.code
+                        .extend_from_slice(&[cc.map_or(0xEB, |c| 0x70 + c), rel as i8 as u8]);
+                    // The displacement field of the near form, which is no longer there.
+                    gone.push(at + len - 4);
+                }
+                _ => self.nops(new_len as usize),
+            }
+        }
+        self.code.extend_from_slice(&old[done - from.code..]);
+        let mut tail = self.fixups.split_off(from.fixups);
+        tail.retain(|f| gone.binary_search(&f.at).is_err());
+        for f in &mut tail {
+            f.at = place(&moves, f.at);
+        }
+        self.fixups.append(&mut tail);
+        for &l in &self.bound[from.bound..] {
+            if let Some(at) = &mut self.labels[l as usize] {
+                *at = place(&moves, *at);
+            }
+        }
+        self.last_bound = place(&moves, self.last_bound.max(from.code));
     }
 
     pub fn bytes(&mut self, b: &[u8]) {
@@ -733,12 +910,22 @@ impl Asm {
 
     pub fn jmp(&mut self, l: Label) {
         self.guard_jump(self.code.len(), 5);
+        self.items.push(Item::Jump {
+            at: self.code.len(),
+            cc: None,
+            to: l,
+        });
         self.byte(0xE9);
         self.rel32_to(l, 0);
     }
 
     pub fn jcc(&mut self, cc: Cc, l: Label) {
         self.guard_jump(self.code.len(), 6);
+        self.items.push(Item::Jump {
+            at: self.code.len(),
+            cc: Some(cc as u8),
+            to: l,
+        });
         self.bytes(&[0x0F, 0x80 + cc as u8]);
         self.rel32_to(l, 0);
     }
@@ -1067,6 +1254,59 @@ impl Asm {
 #[cfg(test)]
 mod pad_tests {
     use super::*;
+
+    /// Forward and backward jumps take two bytes where the target is near, and still land on it, with loops
+    /// still aligned and jumps still clear of 32-byte boundaries.
+    #[test]
+    fn near_jumps_are_shortened_and_still_land() {
+        for lead in 0..70 {
+            for body in [0, 1, 20, 100, 126, 127, 128, 200] {
+                let mut a = Asm::new();
+                a.pad_jumps = true;
+                a.nops(lead);
+                let from = a.mark();
+                let (top, out) = (a.new_label(), a.new_label());
+                a.align(16, 15);
+                a.bind(top);
+                a.jcc(Cc::E, out);
+                a.nops(body);
+                a.jmp(top);
+                a.bind(out);
+                a.byte(0xC3);
+                a.shorten(from);
+                let at = |l| a.label_offset(l).unwrap();
+                assert_eq!(a.code[at(out)], 0xC3, "{lead} {body}");
+                assert!(at(top).is_multiple_of(16), "{lead} {body}");
+                let text = a.finish(SectAddrs::default()).unwrap();
+                // Walk the jumps: each lands where its label is.
+                let mut seen = Vec::new();
+                let mut p = at(top);
+                while p < at(out) {
+                    let (len, to) = match text[p] {
+                        0x74 | 0xEB => (2, Some(text[p + 1] as i8 as isize)),
+                        0xE9 => (5, Some(rel32(&text, p + 1))),
+                        0x0F if text[p + 1] == 0x84 => (6, Some(rel32(&text, p + 2))),
+                        _ => (1, None),
+                    };
+                    if let Some(rel) = to {
+                        assert!(
+                            p / 32 == (p + len - 1) / 32 && !(p + len).is_multiple_of(32),
+                            "{lead} {body}"
+                        );
+                        seen.push(((p + len) as isize + rel) as usize);
+                        p += len;
+                    } else {
+                        p += 1;
+                    }
+                }
+                assert_eq!(seen, [at(out), at(top)], "{lead} {body}");
+            }
+        }
+    }
+
+    fn rel32(code: &[u8], at: usize) -> isize {
+        i32::from_le_bytes(code[at..at + 4].try_into().unwrap()) as isize
+    }
 
     #[test]
     fn a_jump_never_crosses_or_ends_at_a_32_byte_boundary() {

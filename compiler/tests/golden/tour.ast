@@ -18,6 +18,7 @@
   (call
     print
     (str "Score: " (# score) ", next: " (# (+ score 1)) ", name: " (# name) ", hash: \\#"))
+  (call print (str (# score :08) " " (# score :>6x) " " (# 2.5 :.2)))
   (const whole 7)
   (const decimal (to whole float))
   (fn
@@ -358,6 +359,12 @@
     (where (T ordered) (T eq))
     (block (tail none)))
   (fn sized (generics (meta N int)) () -> (array int N) (block (tail (repeat 0 N))))
+  (fn
+    evens
+    ((limit : int))
+    ->
+    (iter int)
+    (block (tail (for-of (i) (.. 0 limit) (block (tail (yield (* i 2))))))))
   (fn apply ((f : (fn (int) -> int)) (x : int)) -> int = (call f (call f x)))
   (fn
     bump_twice

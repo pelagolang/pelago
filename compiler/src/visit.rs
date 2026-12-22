@@ -311,7 +311,7 @@ pub fn walk_expr<V: Visitor>(v: &mut V, e: &Expr) {
         | ExprKind::Error => {}
         ExprKind::Str(parts) => {
             for p in parts {
-                if let StrPart::Interp(e) = p {
+                if let StrPart::Interp(e, _) = p {
                     v.visit_expr(e);
                 }
             }
