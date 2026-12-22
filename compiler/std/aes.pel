@@ -1,0 +1,412 @@
+/// AES (FIPS 197) with 128, 192 or 256-bit keys, in counter mode and as AES-GCM.
+///
+/// ```
+/// import std.aes
+///
+/// fn main() {
+///     var key: [byte] = []
+///     for i of 0..32 { key.push!(7) }
+///     var nonce: [byte] = []
+///     for i of 0..12 { nonce.push!(1) }                    /// never reuse one with the same key
+///     const sealed = aes.seal(key, nonce, "hello".bytes().toList(), [])
+///     print(aes.open(key, nonce, sealed, []) != none)      /// true
+/// }
+/// ```
+///
+/// `seal` and `open` are AES-GCM with a 12-byte nonce and a 16-byte tag, the same shape as `std.aead`.
+///
+/// Constant time: there is no lookup table. Four blocks are worked on at once as eight words, word `i`
+/// holding bit `i` of all 64 bytes, and the S-box is the Boyar-Peralta circuit. It is written in plain
+/// Pelago and does not use the processor's AES instructions, so it is much slower than code that does;
+/// `std.aead` (ChaCha20-Poly1305) is the faster choice when both sides are yours.
+
+import std.secret
+import std.hash
+
+const ones: uint64 = 0xffffffffffffffff
+
+/// The S-box of all 64 bytes held in `q`.
+fn substitute(inout q: [uint64; 8]) {
+    const x0 = q[7]
+    const x1 = q[6]
+    const x2 = q[5]
+    const x3 = q[4]
+    const x4 = q[3]
+    const x5 = q[2]
+    const x6 = q[1]
+    const x7 = q[0]
+    const y14 = x3 ^ x5
+    const y13 = x0 ^ x6
+    const y9 = x0 ^ x3
+    const y8 = x0 ^ x5
+    const t0 = x1 ^ x2
+    const y1 = t0 ^ x7
+    const y4 = y1 ^ x3
+    const y12 = y13 ^ y14
+    const y2 = y1 ^ x0
+    const y5 = y1 ^ x6
+    const y3 = y5 ^ y8
+    const t1 = x4 ^ y12
+    const y15 = t1 ^ x5
+    const y20 = t1 ^ x1
+    const y6 = y15 ^ x7
+    const y10 = y15 ^ t0
+    const y11 = y20 ^ y9
+    const y7 = x7 ^ y11
+    const y17 = y10 ^ y11
+    const y19 = y10 ^ y8
+    const y16 = t0 ^ y11
+    const y21 = y13 ^ y16
+    const y18 = x0 ^ y16
+    const t2 = y12 & y15
+    const t3 = y3 & y6
+    const t4 = t3 ^ t2
+    const t5 = y4 & x7
+    const t6 = t5 ^ t2
+    const t7 = y13 & y16
+    const t8 = y5 & y1
+    const t9 = t8 ^ t7
+    const t10 = y2 & y7
+    const t11 = t10 ^ t7
+    const t12 = y9 & y11
+    const t13 = y14 & y17
+    const t14 = t13 ^ t12
+    const t15 = y8 & y10
+    const t16 = t15 ^ t12
+    const t17 = t4 ^ t14
+    const t18 = t6 ^ t16
+    const t19 = t9 ^ t14
+    const t20 = t11 ^ t16
+    const t21 = t17 ^ y20
+    const t22 = t18 ^ y19
+    const t23 = t19 ^ y21
+    const t24 = t20 ^ y18
+    const t25 = t21 ^ t22
+    const t26 = t21 & t23
+    const t27 = t24 ^ t26
+    const t28 = t25 & t27
+    const t29 = t28 ^ t22
+    const t30 = t23 ^ t24
+    const t31 = t22 ^ t26
+    const t32 = t31 & t30
+    const t33 = t32 ^ t24
+    const t34 = t23 ^ t33
+    const t35 = t27 ^ t33
+    const t36 = t24 & t35
+    const t37 = t36 ^ t34
+    const t38 = t27 ^ t36
+    const t39 = t29 & t38
+    const t40 = t25 ^ t39
+    const t41 = t40 ^ t37
+    const t42 = t29 ^ t33
+    const t43 = t29 ^ t40
+    const t44 = t33 ^ t37
+    const t45 = t42 ^ t41
+    const z0 = t44 & y15
+    const z1 = t37 & y6
+    const z2 = t33 & x7
+    const z3 = t43 & y16
+    const z4 = t40 & y1
+    const z5 = t29 & y7
+    const z6 = t42 & y11
+    const z7 = t45 & y17
+    const z8 = t41 & y10
+    const z9 = t44 & y12
+    const z10 = t37 & y3
+    const z11 = t33 & y4
+    const z12 = t43 & y13
+    const z13 = t40 & y5
+    const z14 = t29 & y2
+    const z15 = t42 & y9
+    const z16 = t45 & y14
+    const z17 = t41 & y8
+    const t46 = z15 ^ z16
+    const t47 = z10 ^ z11
+    const t48 = z5 ^ z13
+    const t49 = z9 ^ z10
+    const t50 = z2 ^ z12
+    const t51 = z2 ^ z5
+    const t52 = z7 ^ z8
+    const t53 = z0 ^ z3
+    const t54 = z6 ^ z7
+    const t55 = z16 ^ z17
+    const t56 = z12 ^ t48
+    const t57 = t50 ^ t53
+    const t58 = z4 ^ t46
+    const t59 = z3 ^ t54
+    const t60 = t46 ^ t57
+    const t61 = z14 ^ t57
+    const t62 = t52 ^ t58
+    const t63 = t49 ^ t58
+    const t64 = z4 ^ t59
+    const t65 = t61 ^ t62
+    const t66 = z1 ^ t63
+    const s0 = t59 ^ t63
+    const s6 = t56 ^ (t62 ^ ones)
+    const s7 = t48 ^ (t60 ^ ones)
+    const t67 = t64 ^ t65
+    const s3 = t53 ^ t66
+    const s4 = t51 ^ t66
+    const s5 = t47 ^ t65
+    const s1 = t64 ^ (s3 ^ ones)
+    const s2 = t55 ^ (t67 ^ ones)
+    q[7] = s0
+    q[6] = s1
+    q[5] = s2
+    q[4] = s3
+    q[3] = s4
+    q[2] = s5
+    q[1] = s6
+    q[0] = s7
+}
+
+/// Spreads up to 64 bytes over the eight words: byte `n` becomes bit `n` of each.
+fn slice(bytes: [byte]) -> [uint64; 8] {
+    var q: [uint64; 8] = [0; 8]
+    for n of 0..bytes.len() {
+        const b = bytes[n] to uint64
+        for i of 0..8 { q[i] = q[i] | (((b >> i) & 1) << n) }
+    }
+    q
+}
+
+/// The first `count` bytes held in `q`.
+fn unslice(q: [uint64; 8], count: int) -> [byte] {
+    var out: [byte] = []
+    for n of 0..count {
+        var b: uint64 = 0
+        for i of 0..8 { b = b | (((q[i] >> n) & 1) << i) }
+        out.push!(rtCast<uint64, int>(b).wrapToByte())
+    }
+    out
+}
+
+/// Bytes of one block are in column order: row `r` of column `c` is bit `4 * c + r` of its 16. ShiftRows
+/// turns row `r` left by `r` columns.
+fn shiftRows(w: uint64) -> uint64 {
+    const row0 = w & 0x1111111111111111
+    const row1 = w & 0x2222222222222222
+    const row2 = w & 0x4444444444444444
+    const row3 = w & 0x8888888888888888
+    const one = ((row1 >> 4) & 0x0fff0fff0fff0fff) | ((row1 << 12) & 0xf000f000f000f000)
+    const two = ((row2 >> 8) & 0x00ff00ff00ff00ff) | ((row2 << 8) & 0xff00ff00ff00ff00)
+    const three = ((row3 >> 12) & 0x000f000f000f000f) | ((row3 << 4) & 0xfff0fff0fff0fff0)
+    row0 | one | two | three
+}
+
+/// Every byte takes the value of the one a row further down its column.
+fn nextRow(w: uint64) -> uint64 = ((w >> 1) & 0x7777777777777777) | ((w << 3) & 0x8888888888888888)
+
+fn mixColumns(inout q: [uint64; 8]) {
+    var one: [uint64; 8] = [0; 8]
+    var two: [uint64; 8] = [0; 8]
+    var three: [uint64; 8] = [0; 8]
+    var t: [uint64; 8] = [0; 8]
+    for i of 0..8 {
+        one[i] = nextRow(q[i])
+        two[i] = nextRow(one[i])
+        three[i] = nextRow(two[i])
+        t[i] = q[i] ^ one[i]
+    }
+    /// `t` doubled in GF(2^8), plus the other three.
+    const top = t[7]
+    var d: [uint64; 8] = [top, t[0] ^ top, t[1], t[2] ^ top, t[3] ^ top, t[4], t[5], t[6]]
+    for i of 0..8 { q[i] = d[i] ^ one[i] ^ two[i] ^ three[i] }
+}
+
+/// An expanded key.
+pub struct cipher {
+    /// Eight words for each round key, the same in all four blocks.
+    keys: [uint64]
+    rounds: int
+
+    deinit {
+        secret.wipe(self.keys!)
+    }
+
+    //~ Expands a key of 16, 24 or 32 bytes.
+    fn new(key: [byte]) -> cipher {
+        const n = key.len() / 4
+        assert(key.len() == 16 || key.len() == 24 || key.len() == 32)
+        const rounds = n + 6
+        var w: [byte] = copy key
+        w.reserve!(16 * (rounds + 1) - w.len())
+        var rcon = 1
+        for i of n..4 * (rounds + 1) {
+            var word: [byte] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+            if i % n == 0 {
+                word = [word[1], word[2], word[3], word[0]]
+                word = subBytes(word)
+                word[0] = word[0] ^ rcon.wrapToByte()
+                rcon = (rcon * 2) ^ (27 * (rcon >> 7))
+                rcon = rcon & 255
+            } else if n == 8 && i % n == 4 {
+                word = subBytes(word)
+            }
+            for j of 0..4 { w.push!(w[4 * (i - n) + j] ^ word[j]) }
+        }
+        var keys: [uint64] = []
+        keys.reserve!(8 * (rounds + 1))
+        for r of 0..rounds + 1 {
+            var four: [byte] = []
+            for b of 0..4 {
+                for p of 0..16 { four.push!(w[16 * r + p]) }
+            }
+            const q = slice(four)
+            for i of 0..8 { keys.push!(q[i]) }
+            secret.wipe(four!)
+        }
+        secret.wipe(w!)
+        cipher { keys: keys, rounds: rounds }
+    }
+
+    fn addKey(self, inout q: [uint64; 8], r: int) {
+        for i of 0..8 { q[i] = q[i] ^ self.keys[8 * r + i] }
+    }
+
+    //~ Encrypts one to four whole blocks, each on its own. A building block: use a mode, not this, for data.
+    fn encryptBlocks(self, blocks: [byte]) -> [byte] {
+        assert(blocks.len() % 16 == 0 && blocks.len() <= 64)
+        var q = slice(blocks)
+        self.addKey(q!, 0)
+        for r of 1..self.rounds {
+            substitute(q!)
+            for i of 0..8 { q[i] = shiftRows(q[i]) }
+            mixColumns(q!)
+            self.addKey(q!, r)
+        }
+        substitute(q!)
+        for i of 0..8 { q[i] = shiftRows(q[i]) }
+        self.addKey(q!, self.rounds)
+        unslice(q, blocks.len())
+    }
+
+    //~ Counter mode: `data` with the key stream that starts at the 16-byte `counter`, whose last four bytes
+    //~ count up (big-endian). The same call decrypts. It does not detect changes; `seal` does.
+    fn ctr(self, counter: [byte], data: [byte]) -> [byte] {
+        assert(counter.len() == 16)
+        var n = 0
+        for i of 12..16 { n = (n << 8) | (counter[i] to int) }
+        var out: [byte] = []
+        out.reserve!(data.len())
+        while out.len() < data.len() {
+            var blocks: [byte] = []
+            for b of 0..4 {
+                for i of 0..12 { blocks.push!(counter[i]) }
+                for i of 0..4 { blocks.push!(((n >> (24 - 8 * i)) & 255).wrapToByte()) }
+                n = (n + 1) & 0xffffffff
+            }
+            var stream = self.encryptBlocks(blocks)
+            var i = 0
+            while i < 64 && out.len() < data.len() {
+                out.push!(data[out.len()] ^ stream[i])
+                i += 1
+            }
+            secret.wipe(stream!)
+        }
+        out
+    }
+}
+
+/// The S-box of four bytes, for the key schedule.
+fn subBytes(word: [byte]) -> [byte] {
+    var q = slice(word)
+    substitute(q!)
+    unslice(q, word.len())
+}
+
+/// Eight bytes from `at`, big-endian, zeros past the end.
+fn load(data: [byte], at: int) -> uint64 {
+    var w: uint64 = 0
+    for i of 0..8 {
+        const b: uint64 = at + i < data.len() ? (data[at + i] to uint64) : 0
+        w = (w << 8) | b
+    }
+    w
+}
+
+/// `x` times `h` in GF(2^128) as GCM orders the bits, one bit of `x` at a time.
+fn multiply(x: (uint64, uint64), h: (uint64, uint64)) -> (uint64, uint64) {
+    var zh: uint64 = 0
+    var zl: uint64 = 0
+    var vh = h.0
+    var vl = h.1
+    for i of 0..128 {
+        const bit = i < 64 ? (x.0 >> (63 - i)) & 1 : (x.1 >> (127 - i)) & 1
+        const take = 0 -% bit
+        zh = zh ^ (vh & take)
+        zl = zl ^ (vl & take)
+        const reduce = 0 -% (vl & 1)
+        vl = (vl >> 1) | (vh << 63)
+        vh = (vh >> 1) ^ (reduce & 0xe100000000000000)
+    }
+    (zh, zl)
+}
+
+/// GHASH of the additional data and the ciphertext, each padded to whole blocks, then their bit lengths.
+fn ghash(h: (uint64, uint64), aad: [byte], data: [byte]) -> (uint64, uint64) {
+    var y: (uint64, uint64) = (0, 0)
+    var at = 0
+    while at < aad.len() {
+        y = multiply((y.0 ^ load(aad, at), y.1 ^ load(aad, at + 8)), h)
+        at += 16
+    }
+    at = 0
+    while at < data.len() {
+        y = multiply((y.0 ^ load(data, at), y.1 ^ load(data, at + 8)), h)
+        at += 16
+    }
+    multiply(
+        (y.0 ^ rtCast<int, uint64>(aad.len() * 8), y.1 ^ rtCast<int, uint64>(data.len() * 8)),
+        h,
+    )
+}
+
+/// The tag of `data` (ciphertext) under the counter block `first`.
+fn tag(c: cipher, first: [byte], aad: [byte], data: [byte]) -> [byte] {
+    var zeros: [byte] = []
+    for i of 0..16 { zeros.push!(0) }
+    const hb = c.encryptBlocks(zeros)
+    const y = ghash((load(hb, 0), load(hb, 8)), aad, data)
+    const mask = c.encryptBlocks(first)
+    var out: [byte] = []
+    for i of 0..16 {
+        const word = i < 8 ? y.0 : y.1
+        out.push!(rtCast<uint64, int>(word >> (56 - 8 * (i % 8))).wrapToByte() ^ mask[i])
+    }
+    out
+}
+
+/// The counter block of a nonce with the count `n` (1 for the tag, 2 for the first data).
+fn counterBlock(nonce: [byte], n: int) -> [byte] {
+    assert(nonce.len() == 12)
+    var out: [byte] = copy nonce
+    out.push!(0)
+    out.push!(0)
+    out.push!(0)
+    out.push!(n.wrapToByte())
+    out
+}
+
+//~ AES-GCM: the ciphertext of `plain` followed by a 16-byte tag over it and `aad`. `nonce` is 12 bytes and
+//~ must never repeat under one key.
+pub fn seal(key: [byte], nonce: [byte], plain: [byte], aad: [byte]) -> [byte] {
+    const c = cipher.new(key)
+    var out = c.ctr(counterBlock(nonce, 2), plain)
+    const t = tag(c, counterBlock(nonce, 1), aad, out)
+    out.extend!(t)
+    out
+}
+
+//~ The plain bytes of what `seal` made, or `none` when the tag does not match.
+pub fn open(key: [byte], nonce: [byte], sealed: [byte], aad: [byte]) -> [byte]? {
+    if sealed.len() < 16 { return none }
+    var body: [byte] = []
+    var given: [byte] = []
+    for i of 0..sealed.len() {
+        if i < sealed.len() - 16 { body.push!(sealed[i]) } else { given.push!(sealed[i]) }
+    }
+    const c = cipher.new(key)
+    if !hash.equalConstTime(tag(c, counterBlock(nonce, 1), aad, body), given) { return none }
+    c.ctr(counterBlock(nonce, 2), body)
+}

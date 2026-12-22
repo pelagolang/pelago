@@ -71,6 +71,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("chacha", include_str!("../std/chacha.pel")),
     ("poly1305", include_str!("../std/poly1305.pel")),
     ("aead", include_str!("../std/aead.pel")),
+    ("aes", include_str!("../std/aes.pel")),
     ("csprng", include_str!("../std/csprng.pel")),
     ("password", include_str!("../std/password.pel")),
     ("bcrypt", include_str!("../std/bcrypt.pel")),
@@ -116,7 +117,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "ciphers",
         "Ciphers and AEAD",
         "stream ciphers and authenticated encryption",
-        &["chacha", "aead"],
+        &["chacha", "aead", "aes"],
     ),
     (
         "io",

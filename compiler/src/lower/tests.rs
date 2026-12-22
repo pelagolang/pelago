@@ -4518,6 +4518,7 @@ fn secret_code_takes_one_path_for_every_key() {
         ("compare", "import std.hash", "    assert(hash.equalConstTime(key, key))"),
         ("wipe", "import std.secret", "    secret.wipe(key!)"),
         ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
+        ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
         ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
     ];
     for (name, imports, body) in cases {
