@@ -42,6 +42,11 @@ thread_local! {
 }
 
 /// Tells the pass which function of the module grows a list (none: push loops are left alone).
+/// The function `set_grow` found.
+pub(crate) fn grow() -> Option<u32> {
+    GROW.with(|g| g.get())
+}
+
 pub fn set_grow(m: Option<&Module>) {
     let id = m.and_then(|m| {
         m.funcs

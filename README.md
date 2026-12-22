@@ -110,7 +110,7 @@ pelago test src                     # run the tests of a package: the `tests/` f
 pelago fmt --check .                # check formatting; drop --check to format in place
 ```
 
-`pelago run` and `pelago build` take a file or a directory, and both take `--no-opt`, `--leak-check` (report memory that was never freed) and `--timings` (milliseconds per phase). `pelago run --cache` keeps the executable and runs it again while nothing has changed. The [run and build guide](https://pelagolang.github.io/en-US/docs/getting-started/run-and-build/) has the details.
+`pelago run` and `pelago build` take a file or a directory, and both take `--no-opt`, `--leak-check` (report memory that was never freed) and `--timings` (milliseconds per phase). `pelago run --cache` keeps the executable and runs it again while nothing has changed. With `--cache`, `run` and `build` also reuse the optimiser's work on every function that did not change. The [run and build guide](https://pelagolang.github.io/en-US/docs/getting-started/run-and-build/) has the details.
 
 | Command | What it does |
 |---|---|

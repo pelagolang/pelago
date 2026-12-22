@@ -932,7 +932,12 @@ fn the_run_cache_runs_an_unchanged_program_again() {
             out.status.code(),
         )
     };
-    let entries = || std::fs::read_dir(&cache).unwrap().count();
+    // Executables only: the `.pmir` files of the module cache are in a folder of their own.
+    let entries = || {
+        let read = std::fs::read_dir(&cache).unwrap();
+        read.filter(|e| e.as_ref().unwrap().path().is_file())
+            .count()
+    };
     let first = "fn main() {\n  print(\"one\")\n}\n";
     let (out, err, code) = run(first, &[]);
     assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");
