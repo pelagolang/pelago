@@ -1161,13 +1161,23 @@ impl<'a> Lowerer<'a> {
             _ => return self.unsupported(iter.span, "looping over this"),
         };
         self.push_scope();
-        let Res::Val(h) = self.expr(iter) else {
+        let braid = self.braid_walk(iter, elem);
+        let source = braid.map_or(iter, |b| b.base);
+        let Res::Val(mut h) = self.expr(source) else {
             self.f.scopes.pop();
             return Res::Never;
         };
         let esize = self.layout(elem).size as i64;
         let mut stride = None;
+        if let Some(b) = braid {
+            // The loop sees the braid as it was when it started, whatever the body does to the original.
+            let slot = self.slot_for(b.ty);
+            self.clone_into(h, slot, b.ty);
+            h = self.at(slot, b.offset);
+            stride = Some(self.i64c(b.stride));
+        }
         let (len, data) = match array_len {
+            _ if braid.is_some() => (self.i64c(braid.map_or(0, |b| b.count)), h),
             Some(n) => (self.i64c(n), h),
             None if strand => {
                 let fs = self.struct_fields(it);
@@ -1318,6 +1328,16 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// Where `braid_walk` found the slots of a braid loop.
+#[derive(Clone, Copy)]
+struct BraidWalk<'a> {
+    base: &'a Expr,
+    ty: Ty,
+    offset: u32,
+    stride: i64,
+    count: i64,
+}
+
 /// A producer a `for` loop pulls from in place, without building a list.
 #[derive(Clone, Copy)]
 pub(crate) enum Fused<'a> {
@@ -1330,6 +1350,47 @@ pub(crate) enum Fused<'a> {
 }
 
 impl<'a> Lowerer<'a> {
+    /// `x.pairIter()`, `x.evens()` or `x.odds()` on a braid of two plain types: the loop can read the slots where they
+    /// lie in one copy of the braid, instead of building a list of them first.
+    fn braid_walk(&mut self, e: &'a Expr, elem: Ty) -> Option<BraidWalk<'a>> {
+        let ExprKind::Call { callee, args, .. } = &strip_parens(e).kind else {
+            return None;
+        };
+        let ExprKind::Field {
+            base,
+            name,
+            optional: false,
+        } = &strip_parens(callee).kind
+        else {
+            return None;
+        };
+        let ty = self.ty_of(base)?;
+        let TyKind::AltTuple(cycle, _) = self.kind(ty) else {
+            return None;
+        };
+        if !args.is_empty() || cycle.len() != 2 || self.needs_drop(elem) {
+            return None;
+        }
+        let fs = self.struct_fields(ty);
+        if fs.len() < 3 || fs.iter().any(|f| self.needs_drop(f.ty)) {
+            return None;
+        }
+        let n = fs.len() as i64;
+        let (offset, count) = match self.src_text(name.span) {
+            "pairIter" => (0, n / 2),
+            "evens" => (0, (n + 1) / 2),
+            "odds" => (fs[1].off, n / 2),
+            _ => return None,
+        };
+        Some(BraidWalk {
+            base,
+            ty,
+            offset,
+            stride: (fs[2].off - fs[0].off) as i64,
+            count,
+        })
+    }
+
     /// `s.chars()`, `s.bytes()` or `s.split(sep)` on a `str` or `string`.
     fn fused_source(&mut self, e: &'a Expr) -> Option<Fused<'a>> {
         let ExprKind::Call { callee, args, .. } = &e.kind else {
