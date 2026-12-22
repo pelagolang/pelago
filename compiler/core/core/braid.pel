@@ -14,11 +14,17 @@ pub struct zip_error {
 }
 
 //~ The pair number for `p`, counting from the end when negative; stops when there is no such pair.
+@inline_always
 pub fn rtPairAt(p: int, pairs: int) -> int {
     var at = p
     if at < 0 { at += pairs }
-    if at < 0 || at >= pairs { panic("pair #p out of range: #pairs pairs") }
+    if at < 0 || at >= pairs { rtPairFail(p, pairs) }
     return at
+}
+
+//~ The failing path of `rtPairAt`, kept apart so that the check itself is small enough to inline.
+fn rtPairFail(p: int, pairs: int) {
+    panic("pair #p out of range: #pairs pairs")
 }
 
 //~ A read-only view of one strand of a braid: every other slot, seen in place, without copying the braid.
