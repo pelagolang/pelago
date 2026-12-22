@@ -4,6 +4,7 @@
 //! that the lowering calls by name.
 
 use super::call::ArgSource;
+use super::consume::LoopItem;
 use super::expr::strip_parens;
 use super::*;
 
@@ -1116,6 +1117,14 @@ impl<'a> Lowerer<'a> {
             ([_], false) => self.peel_adapters(iter),
             _ => (iter, Vec::new()),
         };
+        // An iterator ending that may read the list in place says which `.iter()` to leave out.
+        let iter = match (self.f.borrow_source.take(), &iter.kind) {
+            (Some(at), ExprKind::Call { callee, .. }) => match &callee.kind {
+                ExprKind::Field { base, .. } if (base.span.start, base.span.end) == at => base,
+                _ => iter,
+            },
+            _ => iter,
+        };
         if let ([p], false) = (pats, keys_only) {
             if let Some(src) = self.fused_source(iter) {
                 return self.for_fused(label, p, src, adapters, iter.span, body);
@@ -1245,6 +1254,7 @@ impl<'a> Lowerer<'a> {
                 let Some((ep, elem)) = self.apply_adapters(&fns, ep, elem, step, iter.span) else {
                     return Res::Never;
                 };
+                self.f.item = Some(LoopItem::At(ep, elem));
                 if !self.pat_test(p, ep, elem, bind_fail) {
                     return Res::Never;
                 }
@@ -1331,7 +1341,7 @@ pub(crate) enum Fused<'a> {
 
 impl<'a> Lowerer<'a> {
     /// `s.chars()`, `s.bytes()` or `s.split(sep)` on a `str` or `string`.
-    fn fused_source(&mut self, e: &'a Expr) -> Option<Fused<'a>> {
+    pub(crate) fn fused_source(&mut self, e: &'a Expr) -> Option<Fused<'a>> {
         let ExprKind::Call { callee, args, .. } = &e.kind else {
             return None;
         };
@@ -1534,6 +1544,7 @@ impl<'a> Lowerer<'a> {
         let Some((eslot, elem_ty)) = self.apply_adapters(&fns, eslot, elem_ty, step, span) else {
             return Res::Never;
         };
+        self.f.item = Some(LoopItem::At(eslot, elem_ty));
         if !self.pat_test(pat, eslot, elem_ty, bind_fail) {
             return Res::Never;
         }
@@ -1570,14 +1581,14 @@ pub(crate) enum Adapter<'a> {
 /// An adapter whose function value has been made once, before the loop.
 pub(crate) struct AdapterFn {
     map: bool,
-    ft: Ty,
-    fv: Value,
+    pub ft: Ty,
+    pub fv: Value,
 }
 
 impl<'a> Lowerer<'a> {
     /// `src.map(f).filter(p)...` over an iterator of plain values (no drop glue, so no element needs an owner):
     /// the source and the steps in the order they apply. Anything else is the source itself.
-    fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
+    pub(crate) fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
         let mut steps = Vec::new();
         let mut cur = e;
         while let ExprKind::Call { callee, args, .. } = &strip_parens(cur).kind {
@@ -1628,7 +1639,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Makes the function value of each step once, before the loop (so a closure is built once, as in the eager chain).
-    fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
+    pub(crate) fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
         let mut out = Vec::new();
         for s in steps {
             let (map, f) = match s {
@@ -1659,7 +1670,7 @@ impl<'a> Lowerer<'a> {
 
     /// Runs the steps on the element at `ep` (type `elem`): a `filter` that says no goes to `step`; a `map`
     /// replaces the element with its result. Returns where the final element is and its type.
-    fn apply_adapters(
+    pub(crate) fn apply_adapters(
         &mut self,
         fns: &[AdapterFn],
         mut ep: Value,
