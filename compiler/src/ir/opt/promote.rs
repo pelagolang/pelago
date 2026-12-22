@@ -330,15 +330,20 @@ impl<'f> Promoter<'f> {
             if map.is_empty() {
                 return;
             }
-            // Remove the parameters (highest index first per block) and their arguments.
+            // Remove the parameters (highest index first per block) and their arguments, in one
+            // pass over the terminators: a pass per parameter made this quadratic.
             changed.sort_by(|a, b| b.cmp(a));
-            for (bi, pi) in &changed {
-                self.f.blocks[*bi].params.remove(*pi);
-                for b in &mut self.f.blocks {
-                    if let Some(t) = &mut b.term {
-                        for tg in t.targets_mut() {
-                            if tg.block.0 as usize == *bi && pi < &tg.args.len() {
-                                tg.args.remove(*pi);
+            let mut gone: Vec<Vec<usize>> = vec![Vec::new(); self.f.blocks.len()];
+            for &(bi, pi) in &changed {
+                self.f.blocks[bi].params.remove(pi);
+                gone[bi].push(pi);
+            }
+            for b in &mut self.f.blocks {
+                if let Some(t) = &mut b.term {
+                    for tg in t.targets_mut() {
+                        for &pi in &gone[tg.block.0 as usize] {
+                            if pi < tg.args.len() {
+                                tg.args.remove(pi);
                             }
                         }
                     }
