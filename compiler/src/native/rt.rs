@@ -32,7 +32,15 @@ use super::elf::Blob;
 use super::x86::*;
 use super::{CThreads, Os, Uses};
 
-pub const STATE_SIZE: usize = 272;
+pub const STATE_SIZE: usize = 320;
+/// Fault domain (prototype, Linux x86-64, one at a time): the slot's base and length (length 0 means no domain is
+/// running), its heap's bump position and end, the saved stack pointer of whoever entered it, and a fault flag.
+const DOM_BASE: u32 = 272;
+const DOM_SIZE: u32 = 280;
+const DOM_BUMP: u32 = 288;
+const DOM_END: u32 = 296;
+const DOM_PARENT: u32 = 304;
+const DOM_FAULT: u32 = 312;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -1109,6 +1117,22 @@ pub fn emit_for(
     a.bind(rt.stop);
     a.alu_rr(Alu::Xor, RDX, RDX, 4);
     a.bind(rt.stop_at);
+    if uses.state && uses.ctx && !win {
+        // Inside a domain a stop abandons it: no frame of it runs again. Switch to whoever entered it.
+        let fatal = a.new_label();
+        state(a, RAX, DOM_SIZE);
+        a.load(RCX, mem(RAX, 0), 8);
+        a.test_rr(RCX, RCX, 8);
+        a.jcc(Cc::E, fatal);
+        a.store_imm(mem(RAX, 0), 0, 8);
+        a.store_imm(mem(RAX, (DOM_FAULT - DOM_SIZE) as i32), 1, 8);
+        a.load(RSP, mem(RAX, (DOM_PARENT - DOM_SIZE) as i32), 8);
+        for r in [R15, R14, R13, R12, RBP, RBX] {
+            a.pop(r);
+        }
+        a.ret();
+        a.bind(fatal);
+    }
     a.mov_rr(R12, RDI, 8);
     a.mov_rr(R13, RSI, 8);
     a.mov_rr(R14, RDX, 8);
@@ -1449,6 +1473,37 @@ pub fn emit_for(
 
         // ---- rtAlloc ----------------------------------------------------------------------------------
         a.bind(rt.alloc);
+        if uses.state && !win {
+            let global = a.new_label();
+            state(a, RSI, DOM_SIZE);
+            a.load(RAX, mem(RSI, 0), 8);
+            a.test_rr(RAX, RAX, 8);
+            a.jcc(Cc::E, global);
+            state(a, RSI, DOM_BUMP);
+            a.load(RDX, mem(RSI, 0), 8);
+            a.lea(RCX, mem(RDI, 31));
+            a.alu_ri(Alu::And, RCX, -16, 8);
+            a.lea(RAX, mem_idx(RDX, RCX, 1, 0));
+            a.alu_rm(Alu::Cmp, RAX, mem(RSI, (DOM_END - DOM_BUMP) as i32), 8);
+            a.jcc(Cc::A, oom);
+            a.store(mem(RSI, 0), RAX, 8);
+            a.store(mem(RDX, 0), RDI, 8); // the size, for realloc
+                                          // Clear the payload 16 bytes at a time, as the region allocator does: `rep stos` is slow to start.
+            let (zero, done) = (a.new_label(), a.new_label());
+            a.lea(RAX, mem(RDX, 16));
+            a.alu_ri(Alu::Sub, RCX, 16, 8);
+            a.jcc(Cc::E, done);
+            a.lea(RDX, mem(RAX, 0));
+            a.bind(zero);
+            a.store_imm(mem(RDX, 0), 0, 8);
+            a.store_imm(mem(RDX, 8), 0, 8);
+            a.alu_ri(Alu::Add, RDX, 16, 8);
+            a.alu_ri(Alu::Sub, RCX, 16, 8);
+            a.jcc(Cc::Ne, zero);
+            a.bind(done);
+            a.ret();
+            a.bind(global);
+        }
         a.push(RBX);
         a.push(R12);
         a.lea(RBX, mem(RDI, 16)); // header plus payload
@@ -1664,6 +1719,14 @@ pub fn emit_for(
         let (fdone, flarge) = (a.new_label(), a.new_label());
         a.test_rr(RDI, RDI, 8);
         a.jcc(Cc::E, fdone);
+        if uses.state && !win {
+            // A domain's block goes with its slot. With no domain the length is 0, so nothing matches.
+            state(a, RSI, DOM_BASE);
+            a.mov_rr(RAX, RDI, 8);
+            a.alu_rm(Alu::Sub, RAX, mem(RSI, 0), 8);
+            a.alu_rm(Alu::Cmp, RAX, mem(RSI, (DOM_SIZE - DOM_BASE) as i32), 8);
+            a.jcc(Cc::B, fdone);
+        }
         if win {
             a.lea(RDX, mem(RDI, -16));
             a.load(RAX, mem(RDX, 0), 8);
@@ -1738,6 +1801,60 @@ pub fn emit_for(
         // pages as it grows, which is the same in-place growth.
         a.bind(rt.realloc);
         let (generic, rdone) = (a.new_label(), a.new_label());
+        if uses.state && !win {
+            let (global, keep) = (a.new_label(), a.new_label());
+            state(a, RDX, DOM_BASE);
+            a.mov_rr(RAX, RDI, 8);
+            a.alu_rm(Alu::Sub, RAX, mem(RDX, 0), 8);
+            a.alu_rm(Alu::Cmp, RAX, mem(RDX, (DOM_SIZE - DOM_BASE) as i32), 8);
+            a.jcc(Cc::Ae, global);
+            let moved = a.new_label();
+            a.load(RCX, mem(RDI, -16), 8); // the old size
+            a.lea(RAX, mem(RCX, 15));
+            a.alu_ri(Alu::And, RAX, -16, 8);
+            a.alu_rr(Alu::Add, RAX, RDI, 8); // where the old block ends
+            state(a, RDX, DOM_BUMP);
+            a.alu_rm(Alu::Cmp, RAX, mem(RDX, 0), 8);
+            a.jcc(Cc::Ne, moved);
+            a.alu_rr(Alu::Cmp, RSI, RCX, 8);
+            a.jcc(Cc::B, moved);
+            a.lea(RCX, mem(RSI, 15));
+            a.alu_ri(Alu::And, RCX, -16, 8);
+            a.alu_rr(Alu::Add, RCX, RDI, 8); // where the new block ends
+            a.alu_rm(Alu::Cmp, RCX, mem(RDX, (DOM_END - DOM_BUMP) as i32), 8);
+            a.jcc(Cc::A, oom);
+            a.store(mem(RDX, 0), RCX, 8);
+            a.store(mem(RDI, -16), RSI, 8);
+            // Clear the new tail.
+            let (tail, ready) = (a.new_label(), a.new_label());
+            a.bind(tail);
+            a.alu_rr(Alu::Cmp, RAX, RCX, 8);
+            a.jcc(Cc::Ae, ready);
+            a.store_imm(mem(RAX, 0), 0, 8);
+            a.store_imm(mem(RAX, 8), 0, 8);
+            a.alu_ri(Alu::Add, RAX, 16, 8);
+            a.jmp(tail);
+            a.bind(ready);
+            a.mov_rr(RAX, RDI, 8);
+            a.ret();
+            a.bind(moved);
+            state(a, RDX, DOM_BASE);
+            a.push(RDI);
+            a.push(RSI);
+            a.mov_rr(RDI, RSI, 8);
+            a.call(rt.alloc);
+            a.pop(RCX); // the new size
+            a.pop(RSI); // the old block
+            a.load(RDX, mem(RSI, -16), 8);
+            a.alu_rr(Alu::Cmp, RDX, RCX, 8);
+            a.jcc(Cc::Ae, keep);
+            a.mov_rr(RCX, RDX, 8);
+            a.bind(keep);
+            a.mov_rr(RDI, RAX, 8);
+            a.rep_movsb();
+            a.ret();
+            a.bind(global);
+        }
         a.push(RBX);
         a.push(R12);
         a.push(R13);

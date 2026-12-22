@@ -1,0 +1,39 @@
+import std.time
+
+fn handle(seed: int, headers: int) -> int {
+    var names: [string] = []
+    var sum2 = 0
+    var values: map<int, int> = {:}
+    for i in 0..headers {
+        const name = "x-header-#i"
+        const k = i
+        const v = seed
+        const old = values.insert!(sink k, sink v)
+        names.push!(sink name)
+    }
+    var reply: string = "HTTP/1.1 200 OK\r\n"
+    for n of names {
+        reply.pushStr!(n)
+        reply.pushStr!(": ")
+        reply.pushStr!("v")
+        reply.pushStr!("\r\n")
+    }
+    var i = 0
+    while i < headers {
+        sum2 += values[i]
+        i += 1
+    }
+    reply.len() + sum2
+}
+
+fn main() -> void ! error {
+    const sizes = [0, 8, 40, 400]
+    for headers of sizes {
+        const n = 4000000 / (headers + 4)
+        var sum = 0
+        const t = time.now()?
+        for i in 0..n { sum += isolate([sink headers, sink i] () ~> handle(i % 10, headers)) ?? 0 }
+        const u = time.now()?
+        print("headers=#headers ns_per_request=#(u.since(t).asNanos() / n) check=#sum")
+    }
+}

@@ -1846,3 +1846,40 @@ impl clone for condvar {
         condvar { p: self.p }
     }
 }
+
+/// ---- Fault domains (prototype: Linux x86-64, one at a time, `int` results, no doors, no ledger) --------
+
+/// The slot: 1 MiB of stack, then the heap.
+const RT_DOM_STACK: int = 1048576
+const RT_DOM_SLOT: int = 67108864
+
+fn rtDomainEntry() {
+    const f = rtRead<once fn() -> int>(rtDataWord(56))
+    const r = f!!()
+    rtStoreInt(rtDataWord(58), r)
+    const s = rtIntAddr(rtOsState() & -16)
+    rtCtxSwitch(rtDataWord(59), rtLoadPtr(rtOffset(s, 304)))
+}
+
+//~ Runs `f` in a domain of its own. `none` when it stopped: its stack and heap are thrown away without running
+//~ any more of its code. `f` must not change or grow anything that was made outside.
+pub fn isolate(sink f: once fn() -> int) -> int? {
+    var slot = rtLoadInt(rtDataWord(60))
+    if slot == 0 {
+        slot = rtOsReserve(RT_DOM_SLOT)
+        if slot <= 0 || rtOsCommit(rtIntAddr(slot), RT_DOM_SLOT) != 0 { panic("out of memory for a domain") }
+        rtStoreInt(rtDataWord(60), slot)
+    }
+    rtWrite<once fn() -> int>(rtDataWord(56), sink f)
+    const s = rtIntAddr(rtOsState() & -16)
+    const start = rtCtxInit(rtIntAddr(slot), RT_DOM_STACK, rtFnAddr(rtDomainEntry), rtNull())
+    rtStoreInt(rtOffset(s, 272), slot)
+    rtStoreInt(rtOffset(s, 288), slot + RT_DOM_STACK)
+    rtStoreInt(rtOffset(s, 296), slot + RT_DOM_SLOT)
+    rtStoreInt(rtOffset(s, 312), 0)
+    rtStoreInt(rtOffset(s, 280), RT_DOM_SLOT)
+    rtCtxSwitch(rtOffset(s, 304), start)
+    rtStoreInt(rtOffset(s, 280), 0)
+    if rtLoadInt(rtOffset(s, 312)) != 0 { return none }
+    rtLoadInt(rtDataWord(58))
+}

@@ -1,0 +1,35 @@
+fn work(seed: int) -> int {
+    var names: [string] = []
+    for i in 0..20 {
+        var line = "header-"
+        line.pushStr!("x")
+        names.push!("#line#i: value #seed")
+    }
+    var total = 0
+    for n of names { total += n.len() }
+    total
+}
+fn bad(i: int) -> int {
+    var xs = [1, 2, 3]
+    xs.push!(4)
+    xs[i]
+}
+fn main() {
+    switch isolate(() ~> work(7)) {
+        case some(v): print("ok #v")
+        case none: print("fault")
+    }
+    switch isolate(() ~> bad(10)) {
+        case some(v): print("ok #v")
+        case none: print("fault contained")
+    }
+    var faults = 0
+    var sum = 0
+    for i in 0..1000000 {
+        switch isolate(() ~> bad(i % 8)) {
+            case some(v): sum += v
+            case none: faults += 1
+        }
+    }
+    print("#faults #sum #(work(7))")
+}
