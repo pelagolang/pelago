@@ -4532,6 +4532,8 @@ fn secret_code_takes_one_path_for_every_key() {
         ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
         ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
         ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
+        ("montgomery", "import std.montgomery", "    var odd: [byte] = copy key\n    odd[0] = odd[0] | 128\n    odd[31] = odd[31] | 1\n    const m = montgomery.new(odd)\n    const x = montgomery.enter(m, montgomery.fromBytes(key, montgomery.size(m)))\n    assert(montgomery.toBytes(montgomery.pow(m, x, key), 32).len() == 32)"),
+        ("p256", "import std.p256", "    assert(!(p256.publicKey(key) is none))"),
     ];
     for (name, imports, body) in cases {
         let [a, b] = paths(imports, body);
