@@ -585,3 +585,30 @@ fn a_type_parameter_is_copied_only_when_the_code_says_so() {
     clean("fn keep<T>(sink a: T) -> T = a");
     clean("fn same<T: eq>(a: T, b: T) -> bool = a == b");
 }
+
+#[test]
+fn a_closure_or_view_does_not_outlive_what_it_points_into() {
+    const N: &str = "const n = \"a\" + \"b\"";
+    flagged(
+        &format!("fn t() {{ var fs: [fn(int) -> string] = []\n {{ {N}\n fs.push!(x ~> n + \"#x\") }}\n print(fs.len()) }}"),
+        "gone before `fs`",
+    );
+    flagged(
+        &format!("fn make() -> [fn(int) -> string] {{ {N}\n [x ~> n + \"#x\"] }}"),
+        "gone when the function ends",
+    );
+    flagged(
+        &format!("fn fill(inout out: [fn(int) -> string]) {{ {N}\n out.push!(x ~> n + \"#x\") }}"),
+        "gone before `out`",
+    );
+    flagged(
+        &format!("fn t() {{ var s: str = \"x\"\n {{ {N}\n s = n[0..] }}\n print(s) }}"),
+        "gone before `s`",
+    );
+    // Moved in, plain data, or all in one block.
+    clean(&format!(
+        "fn make() -> [fn(int) -> string] {{ {N}\n [[sink n] x ~> n + \"#x\"] }}"
+    ));
+    clean("fn make(k: int) -> [fn(int) -> int] { const m = k + 1\n [x ~> x + m] }");
+    clean(&format!("fn t() {{ var fs: [fn(int) -> string] = []\n {N}\n fs.push!(x ~> n + \"#x\")\n print(fs.len()) }}"));
+}
