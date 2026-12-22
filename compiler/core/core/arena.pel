@@ -11,13 +11,18 @@ pub var rtArenaEpoch: int = 0
 
 const rtArenaMax: int = 4294967296
 
-//~ A block of memory (its first 8 bytes are never handed out, so a handle is never zero) where allocating is a bump of `top` and `reset!` frees every value with one store.
-//~ Values must not need dropping (numbers, `bool`, `char`, structs and enums of those, other `aref`s).
+//~ A block of memory (its first 8 bytes are never handed out, so a handle is never zero) where allocating is a bump of `top` and `reset!` forgets every value at once.
+//~ A value that needs dropping (a `string`, a list, a type with `deinit`) costs 16 bytes more: a record in the block, so that
+//~ `reset!` and the arena's own release can drop such values, the newest first. An arena of plain values pays nothing.
+//~ `linear` values are rejected (a reset would forget them), and `get` is rejected for a type holding a `deinit`, an
+//~ object, a function value or an `any` value, because the copy would release it a second time.
 pub struct arena {
     base: ptr
     top: int
     cap: int
     epoch: int
+    /// The newest drop record (two words before its value: the older record, the drop function), 0 for none, -1 while dropping.
+    last: int
 
     init() {
         rtArenaEpoch = rtArenaEpoch + 1
@@ -25,9 +30,16 @@ pub struct arena {
         self.top = 8
         self.cap = 0
         self.epoch = rtArenaEpoch & 2147483647
+        self.last = 0
     }
 
     deinit {
+        if self.last > 0 {
+            /// A new epoch first: a `deinit` cannot follow a handle to a value that may be gone.
+            rtArenaEpoch = rtArenaEpoch + 1
+            self.epoch = rtArenaEpoch & 2147483647
+            rtArenaDrop(inout self)
+        }
         if self.cap > 0 { rtFree(self.base) }
     }
 }
@@ -35,11 +47,16 @@ pub struct arena {
 impl arena {
     //~ Puts `value` in the arena and gives its handle. The block may move (handles are offsets, so they survive).
     fn new<T>(inout self, sink value: T) -> aref<T> {
-        if rtNeedsDrop<T>() { panic("an arena holds only types without drop glue") }
-        const at = self.top
+        var at = self.top
+        if rtNeedsDrop<T>() { at = at + 16 }
         const end = at + ((rtSizeOf<T>() + 7) / 8) * 8
         if end > self.cap { rtArenaGrowSlow(inout self, end) }
         self.top = end
+        if rtNeedsDrop<T>() {
+            rtWrite<int>(rtOffset(self.base, at - 16), self.last)
+            rtWrite<ptr>(rtOffset(self.base, at - 8), rtDropFn<T>())
+            self.last = at - 16
+        }
         rtWrite<T>(rtOffset(self.base, at), sink value)
         aref<T> { bits: (self.epoch << 32) | at }
     }
@@ -50,22 +67,34 @@ impl arena {
         r.bits & 4294967295
     }
 
-    //~ The value `r` names (a plain value, so this is a bit-for-bit copy).
+    //~ A copy of the value `r` names (deep for a `string`, a list and so on; bit for bit for a plain value).
     fn get<T>(self, r: aref<T>) -> T = rtClone<T>(rtOffset(self.base, self.offsetOf(r)))
 
-    //~ Overwrites the value `r` names.
+    //~ The same as `new`.
+    fn alloc<T>(inout self, sink value: T) -> aref<T> = self.new!(sink value)
+
+    //~ Overwrites the value `r` names, dropping the old one.
     fn set<T>(inout self, r: aref<T>, sink value: T) {
-        rtWrite<T>(rtOffset(self.base, self.offsetOf(r)), sink value)
+        const p = rtOffset(self.base, self.offsetOf(r))
+        if rtNeedsDrop<T>() {
+            /// The new value is in place before the old one's `deinit` runs.
+            const old = rtRead<T>(p)
+            rtWrite<T>(p, sink value)
+        } else {
+            rtWrite<T>(p, sink value)
+        }
     }
 
-    //~ Forgets every value at once; all handles made so far are stale.
+    //~ Forgets every value at once; all handles made so far are stale. Values that need dropping are dropped, the
+    //~ newest first. A `deinit` run here must not allocate in this arena or reset it.
     fn reset(inout self) {
         rtArenaEpoch = rtArenaEpoch + 1
         self.epoch = rtArenaEpoch & 2147483647
+        if self.last != 0 { rtArenaDrop(inout self) }
         self.top = 8
     }
 
-    //~ Bytes handed out since the last reset.
+    //~ Bytes handed out since the last reset, drop records included.
     fn used(self) -> int = self.top - 8
 
     //~ A handle that names nothing (zero bits: the first 8 bytes of an arena are never handed out). Smaller than `aref<T>?`: 8 bytes, not 16.
@@ -74,8 +103,27 @@ impl arena {
     fn isNone<T>(self, r: aref<T>) -> bool = r.bits == 0
 }
 
+//~ Runs the drop list, newest first. Meanwhile `last` is -1 and `cap` 0, so an allocation or a reset from a `deinit`
+//~ stops the program without `new` paying for a test of its own.
+pub fn rtArenaDrop(inout a: arena) {
+    if a.last < 0 { panic("an arena cannot be reset while it is dropping its values") }
+    const cap = a.cap
+    var at = a.last
+    a.last = -1
+    a.cap = 0
+    while at > 0 {
+        const older = rtRead<int>(rtOffset(a.base, at))
+        const drop = rtRead<ptr>(rtOffset(a.base, at + 8))
+        rtCallVoid1(drop, rtOffset(a.base, at + 16))
+        at = older
+    }
+    a.last = 0
+    a.cap = cap
+}
+
 //~ Makes room for `needed` bytes. The rarely taken half of `arena.new` (`_slow`: the optimiser keeps it a call), so `new` stays small enough to be inlined.
 pub fn rtArenaGrowSlow(inout a: arena, needed: int) {
+    if a.last < 0 { panic("an arena cannot be allocated in while it is dropping its values") }
     if needed > rtArenaMax { panic("arena full") }
     var ncap = a.cap * 2
     if ncap < 4096 { ncap = 4096 }
