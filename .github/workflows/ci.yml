@@ -61,11 +61,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all
 
-  # GitHub's Mac runners cost nothing here but sometimes none is free. The `macos-blacksmith` label runs the job on a
-  # Blacksmith Mac instead, which is paid by the minute.
   macos:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci') || contains(github.event.pull_request.labels.*.name, 'macos-blacksmith')
-    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'macos-blacksmith') && 'blacksmith-6vcpu-macos-latest' || 'macos-latest' }}
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all
+
+  # GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends as cancelled without
+  # having run. Only then the same steps run on a Blacksmith Mac, which is paid by the minute. A run that a newer
+  # push cancels starts nothing, and neither does a test that fails.
+  macos-fallback:
+    needs: macos
+    if: ${{ !cancelled() && needs.macos.result == 'cancelled' }}
+    runs-on: blacksmith-6vcpu-macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
