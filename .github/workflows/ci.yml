@@ -64,6 +64,7 @@ jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
     runs-on: macos-latest
+    timeout-minutes: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
