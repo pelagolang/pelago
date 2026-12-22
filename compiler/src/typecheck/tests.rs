@@ -88,6 +88,46 @@ fn probe(body: &str) -> String {
 }
 
 #[test]
+fn what_an_arena_rejects() {
+    let decls = "struct held { n: int\n deinit { print(\"gone\") } }\n\
+                 struct wrap { h: [held] }\n\
+                 linear struct tok { n: int }\n\
+                 struct store<T> { a: arena }\n\
+                 impl<T> store<T> {\n fn read(self, r: aref<T>) -> T = self.a.get(r)\n }\n\
+                 fn peek<T>(a: arena, r: aref<T>) -> T = a.get(r)\n\
+                 fn twice<U>(a: arena, r: aref<U>) -> U = peek(a, r)\n";
+    let body = |line: &str| format!("{decls}fn t() {{\n var a = arena()\n {line}\n }}");
+    for ok in [
+        "const r = a.new!(\"s\")\n const v = a.get(r)",
+        "const r = a.alloc!([[1], [2]])\n const v = twice(a, r)",
+        "const r = a.new!(held { n: 1 })\n a.set!(r, held { n: 2 })\n a.reset!()",
+    ] {
+        clean(&body(ok));
+    }
+    flagged(
+        &body("const r = a.new!(tok { n: 1 })"),
+        "is `linear`, so it cannot go in an arena",
+    );
+    for bad in ["held { n: 1 }", "wrap { h: [] }"] {
+        let line = format!("const r = a.new!({bad})\n const v = a.get(r)");
+        flagged(&body(&line), "an arena cannot hand out a copy of");
+    }
+    let held = "const r = a.new!(held { n: 1 })\n const v = ";
+    flagged(
+        &body(&format!("{held}peek(a, r)")),
+        "`peek` copies its `T` out of an arena",
+    );
+    flagged(
+        &body(&format!("{held}twice(a, r)")),
+        "`twice` copies its `U` out of an arena",
+    );
+    flagged(
+        &body("var s = store<held> { a: arena() }\n const v = s.read(s.a.new!(held { n: 1 }))"),
+        "`read` copies its `T` out of an arena",
+    );
+}
+
+#[test]
 fn the_core_library_checks_cleanly() {
     let program = Program::with_core();
     let res = resolve(&program);

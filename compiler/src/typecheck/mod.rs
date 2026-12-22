@@ -23,6 +23,7 @@ mod iface;
 mod inherit;
 mod once;
 mod pat;
+mod plain;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -172,6 +173,7 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     c.check_entry();
     c.check_declarations();
     c.check_all();
+    c.check_arena_types();
     c.finish()
 }
 

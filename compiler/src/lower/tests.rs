@@ -3838,7 +3838,7 @@ fn arena_native_agrees() {
 }
 
 #[test]
-fn arena_stale_handle_and_drop_glue_stop() {
+fn arena_stale_handle_stops() {
     let stale =
         "fn main() {\n var a = arena()\n const p = a.new!(1)\n a.reset!()\n print(a.get(p)) }\n";
     let o = run_main(stale);
@@ -3850,10 +3850,6 @@ fn arena_stale_handle_and_drop_glue_stop() {
     );
     let other = "fn main() {\n var a = arena()\n var b = arena()\n const p = a.new!(1)\n print(b.get(p)) }\n";
     assert!(run_main(other).result.is_err());
-    let glue = "fn main() {\n var a = arena()\n a.new!(\"hi\") }\n";
-    let o = run_main(glue);
-    assert!(o.result.is_err());
-    assert!(o.output.contains("without drop glue"), "{}", o.output);
 }
 
 #[test]

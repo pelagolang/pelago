@@ -1,0 +1,17 @@
+/// A `deinit` run by an arena cannot allocate in that arena.
+
+var shared: arena = arena()
+
+struct again {
+    n: int
+    deinit {
+        print("dropping")
+        const r = shared.new!(self.n)
+    }
+}
+
+fn main() {
+    const a = shared.new!(again { n: 1 })
+    shared.reset!()
+    print("not reached")
+}
