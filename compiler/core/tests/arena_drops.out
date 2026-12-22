@@ -1,0 +1,10 @@
+kept [1, 2, 3] 41
+drop h2
+reset
+drop h3
+drop h1
+after 0
+item 199
+end
+drop h5
+drop h4

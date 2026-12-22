@@ -1,0 +1,32 @@
+fn main() {
+    const f: float32 = 2.0
+    print(f.sqrt(), (0.0 - 2.5).toFloat32().round(), f.max(3.0.toFloat32()), (0.0 - 1.5).toFloat32().trunc())
+    print(0.1.toFloat32(), 1e40.toFloat32(), 1.5.toFloat16(), 70000.0.toFloat16())
+    const q: float128 = 0.1
+    print(q.toFloat32(), q.toFloat16(), q.toFloat())
+    const o: float256 = 1.0
+    print((o / 3.0).toFloat128(), (o / 3.0).toFloat32())
+
+    const w: int128 = 100
+    print(w.toIntChecked(), w.wrapToInt(), w.toUint128Checked(), w.toUint64Checked())
+    const big: int128 = 9223372036854775807
+    const more = big + 1
+    print(more.toIntChecked(), more.wrapToInt(), more.toUint64Checked())
+    const neg: int128 = 0 - 5
+    print(neg.toIntChecked(), neg.toUint64Checked(), neg.toUint256Checked())
+    const u: uint128 = 340282366920938463463374607431768211455
+    print(u.toInt128Checked(), u.wrapToInt128(), u.toUint64Checked(), u.wrapToUint64())
+    const h: int256 = 0 - 170141183460469231731687303715884105727 - 1
+    print(h.toInt128Checked())
+    const g = h - 1
+    print(g.toInt128Checked(), g.wrapToInt128())
+
+    print(1.9.toInt128Checked(), (0.0 - 1.9).toInt128Checked(), 1e30.toInt128Checked(), 1e40.toInt128Checked())
+    print((0.0 - 0.5).toUint128Checked(), (0.0 - 1.0).toUint128Checked(), 1e38.toUint128Checked())
+    print((0.0 / 0.0).toInt256Checked(), 1e20.toUint64Checked(), 18446744073709549568.0.toUint64Checked())
+    print((0.0 - 170141183460469231731687303715884105728.0).toInt128Checked(), 170141183460469231731687303715884105728.0.toInt128Checked())
+
+    print(255.toRadix(16), (0 - 10).toRadix(2), 0.toRadix(36), 35.toRadix(36), int.MIN.toRadix(16))
+    print((0 - 7).divEuclid(2), (0 - 7).remEuclid(2), 7.divEuclid(0 - 2), 7.remEuclid(0 - 2), (0 - 7) / 2)
+    print((2,), [(1,)], (1, (2,)))
+}

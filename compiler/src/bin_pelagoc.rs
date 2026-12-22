@@ -59,13 +59,24 @@ fn real_main() {
             "--check" => mode = "check",
             "--emit=ir" => mode = "ir",
             "--emit=exe" => mode = "build",
-            f if f.starts_with("--") => flags.push(f),
+            f if f.len() > 1 && f.starts_with('-') => flags.push(f),
             _ if path.is_none() => path = Some(a),
             _ => {
                 eprintln!("pelagoc: only one input is accepted\n{USAGE}");
                 std::process::exit(2);
             }
         }
+    }
+    let checked = if mode == "check" {
+        flags.first().map_or(Ok(()), |f| {
+            Err(format!("unknown option `{f}` with `--check`"))
+        })
+    } else {
+        pelago::cli::check_flags(mode, &flags)
+    };
+    if let Err(message) = checked {
+        eprintln!("pelagoc: {message}");
+        std::process::exit(2);
     }
     let Some(path) = path else {
         eprintln!("{USAGE}");

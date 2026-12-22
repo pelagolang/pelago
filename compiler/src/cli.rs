@@ -2,6 +2,108 @@
 
 use crate::span::{LineIndex, Span};
 
+/// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
+const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
+    (
+        "ir",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--heap=",
+            "--target=",
+            "--arch=",
+        ],
+    ),
+    (
+        "build",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--leak-check",
+            "--symbols",
+            "--heap=",
+            "--target=",
+            "--arch=",
+        ],
+    ),
+    (
+        "run",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--leak-check",
+            "--symbols",
+            "--heap=",
+            "--target=",
+            "--arch=",
+            "--interp",
+            "--stats",
+            "--native",
+            "--spawn",
+            "--cache",
+            "--sandbox",
+            "--sandbox-child",
+            "--fuel=",
+            "--tier=",
+            "--outcome",
+            "--timeout-ms=",
+            "--cpu-secs=",
+            "--memory-mb=",
+            "--max-output=",
+        ],
+    ),
+];
+
+/// The first thing wrong with the options of `cmd` (`ir`, `run` or `build`): a name it does not have, or a value it
+/// cannot use. A silently ignored typo such as `--no-opts` would build something else than was asked for.
+pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
+    let Some((_, known)) = CHECKED_FLAGS.iter().find(|c| c.0 == cmd) else {
+        return Ok(());
+    };
+    for flag in flags {
+        let (name, value) = match flag.split_once('=') {
+            Some((n, v)) => (format!("{n}="), Some(v)),
+            None => (flag.to_string(), None),
+        };
+        if !known.contains(&name.as_str()) {
+            let mut msg = format!("unknown option `{flag}`");
+            if known.contains(&format!("{name}=").as_str()) {
+                msg = format!("option `{name}` needs a value: `{name}=...`");
+            } else if let Some(s) = crate::check::closest(&name, known.iter().copied()) {
+                msg.push_str(&format!("; did you mean `{s}`?"));
+            } else if CHECKED_FLAGS.iter().any(|c| c.1.contains(&name.as_str())) {
+                msg = format!("option `{flag}` does not apply to `{cmd}`");
+            }
+            return Err(msg);
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        let expected: &[&str] = match name.as_str() {
+            "--target=" => &["linux", "windows", "macos"],
+            "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
+            "--tier=" => &["1", "auto"],
+            "--heap=" => &["pelago"],
+            _ => {
+                if value.parse::<u64>().is_err() {
+                    return Err(format!("`{name}` takes a whole number, not `{value}`"));
+                }
+                continue;
+            }
+        };
+        if !expected.contains(&value) {
+            return Err(format!(
+                "unknown value `{value}` for `{name}` (use {})",
+                expected.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_path(path: &str) {
     let mut program = crate::package::Program::with_core();
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
@@ -48,16 +150,35 @@ pub fn ir_or_run(
     out_name: Option<String>,
     prog_args: Vec<String>,
 ) {
+    // `run --sandbox` checks and runs the program in a child process, so that the time and output limits can
+    // be enforced by killing it.
+    if cmd == "run" && flags.contains(&"--sandbox") {
+        sandbox_parent(path, flags, &prog_args);
+    }
+    let sandboxed = flags.contains(&"--sandbox-child");
+    let sandbox_memory = flag_number(flags, "--memory-mb=")
+        .unwrap_or(1024)
+        .saturating_mul(1 << 20)
+        .try_into()
+        .unwrap_or(usize::MAX);
+    if sandboxed {
+        // `meta` code runs while compiling, so it is held to the same rules.
+        crate::ir::restrict_compile_time(sandbox_memory);
+    }
     let run = cmd == "run";
     let build = cmd == "build";
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
     // step count only the interpreter has) ask for the interpreter.
-    let interp = flags.contains(&"--interp") || flags.contains(&"--stats");
+    let interp = sandboxed || flags.contains(&"--interp") || flags.contains(&"--stats");
     let can_native = matches!(
         crate::native::Os::host(),
         Some(crate::native::Os::Linux | crate::native::Os::Windows)
     ) && crate::native::Arch::host().is_some();
-    let native = build || flags.contains(&"--native") || (run && !interp && can_native);
+    // An outcome is that of a built program, so `--outcome` asks for native code on every host.
+    let outcome = flags.contains(&"--outcome");
+    let native = build
+        || (!sandboxed && flags.contains(&"--native"))
+        || (run && !interp && (can_native || outcome));
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::package::Program::with_core();
     set_build_target(&mut program, flags);
@@ -232,12 +353,25 @@ pub fn ir_or_run(
             argv: std::iter::once(path.to_string())
                 .chain(prog_args.iter().cloned())
                 .collect(),
-            env: std::env::vars().map(|(k, v)| format!("{k}={v}")).collect(),
+            env: if sandboxed {
+                Vec::new()
+            } else {
+                std::env::vars().map(|(k, v)| format!("{k}={v}")).collect()
+            },
             stdin: Vec::new(),
-            live_stdin: true,
+            live_stdin: !sandboxed,
+            read_only_files: false,
+            sandbox: sandboxed.then(|| crate::ir::Sandbox {
+                fuel: flag_number(flags, "--fuel="),
+                memory: sandbox_memory,
+                live_output: true,
+            }),
         };
         let out = crate::ir::run_os(&module, "main", &[], env);
-        print!("{}", out.output);
+        // A sandboxed run has written its output already.
+        if !sandboxed {
+            print!("{}", out.output);
+        }
         eprint!("{}", out.err);
         if flags.contains(&"--stats") {
             eprintln!("steps: {}", out.steps);
@@ -544,14 +678,66 @@ fn run_built(target: &std::path::Path, flags: &[&str], prog_args: &[String], rem
     }
 }
 
+fn flag_number(flags: &[&str], name: &str) -> Option<u64> {
+    flags
+        .iter()
+        .find_map(|f| f.strip_prefix(name))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Runs this same compiler again on the program, as a sandboxed child, and prints what happened as one JSON
+/// object. A number that cannot be read is refused rather than dropped, since it was meant as a limit.
+fn sandbox_parent(path: &str, flags: &[&str], prog_args: &[String]) -> ! {
+    let mut args = vec!["run".to_string(), "--sandbox-child".to_string()];
+    for f in flags {
+        // A flag that is not understood may be a limit spelled wrong, so it is refused.
+        match f.split_once('=') {
+            Some((
+                "--fuel" | "--memory-mb" | "--timeout-ms" | "--cpu-secs" | "--max-output",
+                value,
+            )) => {
+                if value.parse::<u64>().is_err() {
+                    eprintln!("`{f}` is not a number");
+                    std::process::exit(2);
+                }
+            }
+            None if matches!(*f, "--sandbox" | "--interp" | "--opt" | "--timings") => {}
+            _ => {
+                eprintln!("`{f}` is not a flag of `run --sandbox`");
+                std::process::exit(2);
+            }
+        }
+        if f.starts_with("--fuel=") || f.starts_with("--memory-mb=") || *f == "--opt" {
+            args.push(f.to_string());
+        }
+    }
+    args.push(path.to_string());
+    args.push("--".to_string());
+    args.extend(prog_args.iter().cloned());
+    let mut limits = outcome_limits(flags);
+    // Memory is capped inside the child: its address space is mostly the interpreter's own stack.
+    limits.address_space = None;
+    let result = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|exe| crate::native::outcome::run_exe(&exe, &args, &limits));
+    match result {
+        Ok(o) => {
+            println!("{}", o.to_json());
+            std::process::exit(match o.status {
+                crate::native::outcome::Status::Exited(c) => c,
+                _ => 1,
+            });
+        }
+        Err(e) => {
+            eprintln!("cannot run the sandbox: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// The limits `--timeout-ms=`, `--cpu-secs=`, `--memory-mb=` and `--max-output=` ask for.
 fn outcome_limits(flags: &[&str]) -> crate::native::outcome::Limits {
-    let num = |name: &str| -> Option<u64> {
-        flags
-            .iter()
-            .find_map(|f| f.strip_prefix(name))
-            .and_then(|v| v.parse().ok())
-    };
+    let num = |name: &str| flag_number(flags, name);
     let d = crate::native::outcome::Limits::default();
     crate::native::outcome::Limits {
         wall_ms: num("--timeout-ms=").or(d.wall_ms),
@@ -600,5 +786,32 @@ impl PhaseTimer {
             "{:>9.3} ms  total (inside main)",
             self.start.elapsed().as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::check_flags;
+
+    #[test]
+    fn a_typo_is_reported_with_the_option_meant() {
+        assert_eq!(
+            check_flags("build", &["--no-opts"]).unwrap_err(),
+            "unknown option `--no-opts`; did you mean `--no-opt`?"
+        );
+        assert!(check_flags("build", &["--interp"])
+            .unwrap_err()
+            .contains("does not apply"));
+        assert!(check_flags("run", &["--tier=2"])
+            .unwrap_err()
+            .contains("unknown value"));
+        assert!(check_flags("run", &["--cpu-secs=x"])
+            .unwrap_err()
+            .contains("whole number"));
+        assert!(check_flags("run", &["--target"])
+            .unwrap_err()
+            .contains("needs a value"));
+        assert!(check_flags("run", &["--interp", "--stats", "--opt", "--cache"]).is_ok());
+        assert!(check_flags("ir", &["--arch=arm64"]).is_ok());
     }
 }

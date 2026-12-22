@@ -725,20 +725,24 @@ fn vectors_agree_with_integers_natively() {
 
 #[test]
 fn foreign_calls_are_checked_against_the_table() {
-    use crate::ir::ForeignFn;
+    use crate::ir::{AbiLoc, ForeignFn};
     let mut m = Module::default();
     let cos = m.add_foreign(ForeignFn {
         lib: Some("m".into()),
         symbol: "cos".into(),
         params: vec![IrTy::F64],
+        locs: vec![AbiLoc::Float(0)],
         ret: IrTy::F64,
+        ret_regs: vec![],
         variadic: false,
     });
     let printf = m.add_foreign(ForeignFn {
         lib: None,
         symbol: "printf".into(),
-        params: vec![IrTy::Ptr],
+        params: vec![IrTy::Ptr, IrTy::F64],
+        locs: vec![AbiLoc::Int(0), AbiLoc::Float(0)],
         ret: IrTy::Int(32),
+        ret_regs: vec![],
         variadic: true,
     });
     // The same declaration twice is one entry.

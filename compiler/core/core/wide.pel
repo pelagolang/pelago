@@ -439,3 +439,226 @@ impl uint256 {
         result
     }
 }
+
+/// ---- Converting down -------------------------------------------------------------------------------------------
+
+/// Whether the value of `n` words at `a` fits a number of `bits` bits, signed or not.
+fn wFits(a: ptr, n: int, signed: bool, bits: int, toSigned: bool) -> bool {
+    const neg = signed && wGet(a, n - 1) < 0
+    if neg && !toSigned { return false }
+    var i = toSigned ? bits - 1 : bits
+    while i < n * 64 {
+        if (wBit(a, i) == 1) != neg { return false }
+        i += 1
+    }
+    /// A signed value moved into a wider unsigned one is fine when it is not negative; an unsigned value into a signed
+    /// one of the same width must leave the top bit clear, which the loop checked.
+    true
+}
+
+/// The low bits of the value of `n` words at `a` as a `T`, sign or zero extended when `T` is wider.
+fn wInto<T>(a: ptr, n: int, signed: bool) -> T {
+    const buf = rtAlloc(32)
+    const fill = signed && wGet(a, n - 1) < 0 ? 0 - 1 : 0
+    var i = 0
+    while i < 4 {
+        wPut(buf, i, i < n ? wGet(a, i) : fill)
+        i += 1
+    }
+    const r = rtRead<T>(buf)
+    rtFree(buf)
+    r
+}
+
+/// The whole part of `f` (toward zero) as a number of `bits` bits, or `false` for NaN, infinities and what does not fit.
+/// The result is left in the four words at `out`.
+fn wFromFloat(out: ptr, f: float, bits: int, toSigned: bool) -> bool {
+    const raw = rtAlloc(8)
+    rtStoreFloat(raw, f)
+    const x = rtLoadInt(raw)
+    rtFree(raw)
+    const e = rtUShr(x, 52) & 2047
+    wZero(out, 4)
+    if e == 2047 { return false }
+    if e < 1023 { return true }
+    const shift = e - 1023
+    if shift >= 256 { return false }
+    const mant = (x & 4503599627370495) | 4503599627370496
+    var i = 0
+    while i <= 52 {
+        const at = shift - 52 + i
+        if at >= 0 && (rtUShr(mant, i) & 1) == 1 {
+            wPut(out, at / 64, wGet(out, at / 64) | (1 << (at % 64)))
+        }
+        i += 1
+    }
+    const neg = x < 0
+    /// The magnitude may use `bits` bits (`bits - 1` when signed); `-2^(bits - 1)` is the one extra negative value.
+    var top = toSigned ? bits - 1 : bits
+    var high = 0
+    var lows = 0
+    var k = 0
+    while k < 256 {
+        if wBit(out, k) == 1 {
+            if k >= top { high += 1 }
+            if k < top { lows += 1 }
+        }
+        k += 1
+    }
+    if neg && !toSigned { return high + lows == 0 }
+    if high > 0 && !(neg && high == 1 && lows == 0 && wBit(out, top) == 1) { return false }
+    if neg { wNeg(out, 4) }
+    true
+}
+
+impl float {
+    //~ The whole part of `self` (toward zero) as a `int128`, or `none` for NaN, infinities and what does not fit.
+    fn toInt128Checked(self) -> int128? {
+        const buf = rtAlloc(32)
+        var r: int128? = none
+        if wFromFloat(buf, self, 128, true) { r = rtRead<int128>(buf) }
+        rtFree(buf)
+        r
+    }
+
+    //~ The whole part of `self` (toward zero) as a `uint128`, or `none` for NaN, infinities and what does not fit.
+    fn toUint128Checked(self) -> uint128? {
+        const buf = rtAlloc(32)
+        var r: uint128? = none
+        if wFromFloat(buf, self, 128, false) { r = rtRead<uint128>(buf) }
+        rtFree(buf)
+        r
+    }
+
+    //~ The whole part of `self` (toward zero) as a `int256`, or `none` for NaN, infinities and what does not fit.
+    fn toInt256Checked(self) -> int256? {
+        const buf = rtAlloc(32)
+        var r: int256? = none
+        if wFromFloat(buf, self, 256, true) { r = rtRead<int256>(buf) }
+        rtFree(buf)
+        r
+    }
+
+    //~ The whole part of `self` (toward zero) as a `uint256`, or `none` for NaN, infinities and what does not fit.
+    fn toUint256Checked(self) -> uint256? {
+        const buf = rtAlloc(32)
+        var r: uint256? = none
+        if wFromFloat(buf, self, 256, false) { r = rtRead<uint256>(buf) }
+        rtFree(buf)
+        r
+    }
+
+    //~ The whole part of `self` (toward zero) as a `uint64`, or `none` for NaN, infinities and what does not fit.
+    fn toUint64Checked(self) -> uint64? {
+        const buf = rtAlloc(32)
+        var r: uint64? = none
+        if wFromFloat(buf, self, 64, false) { r = rtRead<uint64>(buf) }
+        rtFree(buf)
+        r
+    }
+}
+
+/// Conversions out of `int128` that can lose something: `Checked` answers `none` when the value does not fit, `wrapTo`
+/// keeps the low bits.
+impl int128 {
+    fn toIntChecked(self) -> int? {
+        if !wFits(rtAddrOf(self), 2, true, 64, true) { return none }
+        wInto<int>(rtAddrOf(self), 2, true)
+    }
+    fn wrapToInt(self) -> int = wInto<int>(rtAddrOf(self), 2, true)
+    fn toUint64Checked(self) -> uint64? {
+        if !wFits(rtAddrOf(self), 2, true, 64, false) { return none }
+        wInto<uint64>(rtAddrOf(self), 2, true)
+    }
+    fn wrapToUint64(self) -> uint64 = wInto<uint64>(rtAddrOf(self), 2, true)
+    fn toUint128Checked(self) -> uint128? {
+        if !wFits(rtAddrOf(self), 2, true, 128, false) { return none }
+        wInto<uint128>(rtAddrOf(self), 2, true)
+    }
+    fn wrapToUint128(self) -> uint128 = wInto<uint128>(rtAddrOf(self), 2, true)
+    fn toUint256Checked(self) -> uint256? {
+        if !wFits(rtAddrOf(self), 2, true, 256, false) { return none }
+        wInto<uint256>(rtAddrOf(self), 2, true)
+    }
+    fn wrapToUint256(self) -> uint256 = wInto<uint256>(rtAddrOf(self), 2, true)
+}
+
+/// Conversions out of `uint128` that can lose something: `Checked` answers `none` when the value does not fit, `wrapTo`
+/// keeps the low bits.
+impl uint128 {
+    fn toIntChecked(self) -> int? {
+        if !wFits(rtAddrOf(self), 2, false, 64, true) { return none }
+        wInto<int>(rtAddrOf(self), 2, false)
+    }
+    fn wrapToInt(self) -> int = wInto<int>(rtAddrOf(self), 2, false)
+    fn toUint64Checked(self) -> uint64? {
+        if !wFits(rtAddrOf(self), 2, false, 64, false) { return none }
+        wInto<uint64>(rtAddrOf(self), 2, false)
+    }
+    fn wrapToUint64(self) -> uint64 = wInto<uint64>(rtAddrOf(self), 2, false)
+    fn toInt128Checked(self) -> int128? {
+        if !wFits(rtAddrOf(self), 2, false, 128, true) { return none }
+        wInto<int128>(rtAddrOf(self), 2, false)
+    }
+    fn wrapToInt128(self) -> int128 = wInto<int128>(rtAddrOf(self), 2, false)
+}
+
+/// Conversions out of `int256` that can lose something: `Checked` answers `none` when the value does not fit, `wrapTo`
+/// keeps the low bits.
+impl int256 {
+    fn toIntChecked(self) -> int? {
+        if !wFits(rtAddrOf(self), 4, true, 64, true) { return none }
+        wInto<int>(rtAddrOf(self), 4, true)
+    }
+    fn wrapToInt(self) -> int = wInto<int>(rtAddrOf(self), 4, true)
+    fn toUint64Checked(self) -> uint64? {
+        if !wFits(rtAddrOf(self), 4, true, 64, false) { return none }
+        wInto<uint64>(rtAddrOf(self), 4, true)
+    }
+    fn wrapToUint64(self) -> uint64 = wInto<uint64>(rtAddrOf(self), 4, true)
+    fn toInt128Checked(self) -> int128? {
+        if !wFits(rtAddrOf(self), 4, true, 128, true) { return none }
+        wInto<int128>(rtAddrOf(self), 4, true)
+    }
+    fn wrapToInt128(self) -> int128 = wInto<int128>(rtAddrOf(self), 4, true)
+    fn toUint128Checked(self) -> uint128? {
+        if !wFits(rtAddrOf(self), 4, true, 128, false) { return none }
+        wInto<uint128>(rtAddrOf(self), 4, true)
+    }
+    fn wrapToUint128(self) -> uint128 = wInto<uint128>(rtAddrOf(self), 4, true)
+    fn toUint256Checked(self) -> uint256? {
+        if !wFits(rtAddrOf(self), 4, true, 256, false) { return none }
+        wInto<uint256>(rtAddrOf(self), 4, true)
+    }
+    fn wrapToUint256(self) -> uint256 = wInto<uint256>(rtAddrOf(self), 4, true)
+}
+
+/// Conversions out of `uint256` that can lose something: `Checked` answers `none` when the value does not fit, `wrapTo`
+/// keeps the low bits.
+impl uint256 {
+    fn toIntChecked(self) -> int? {
+        if !wFits(rtAddrOf(self), 4, false, 64, true) { return none }
+        wInto<int>(rtAddrOf(self), 4, false)
+    }
+    fn wrapToInt(self) -> int = wInto<int>(rtAddrOf(self), 4, false)
+    fn toUint64Checked(self) -> uint64? {
+        if !wFits(rtAddrOf(self), 4, false, 64, false) { return none }
+        wInto<uint64>(rtAddrOf(self), 4, false)
+    }
+    fn wrapToUint64(self) -> uint64 = wInto<uint64>(rtAddrOf(self), 4, false)
+    fn toInt128Checked(self) -> int128? {
+        if !wFits(rtAddrOf(self), 4, false, 128, true) { return none }
+        wInto<int128>(rtAddrOf(self), 4, false)
+    }
+    fn wrapToInt128(self) -> int128 = wInto<int128>(rtAddrOf(self), 4, false)
+    fn toUint128Checked(self) -> uint128? {
+        if !wFits(rtAddrOf(self), 4, false, 128, false) { return none }
+        wInto<uint128>(rtAddrOf(self), 4, false)
+    }
+    fn wrapToUint128(self) -> uint128 = wInto<uint128>(rtAddrOf(self), 4, false)
+    fn toInt256Checked(self) -> int256? {
+        if !wFits(rtAddrOf(self), 4, false, 256, true) { return none }
+        wInto<int256>(rtAddrOf(self), 4, false)
+    }
+    fn wrapToInt256(self) -> int256 = wInto<int256>(rtAddrOf(self), 4, false)
+}
