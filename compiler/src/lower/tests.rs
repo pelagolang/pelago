@@ -598,7 +598,11 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             gen::REG_LIMIT.with(|l| l.set(usize::MAX));
             let r = exec::run_image(os, &image).unwrap();
             let how = format!("{what}, {os:?}, {limit} registers");
-            assert_eq!(r.out, want, "native output ({how}) differs in {src}");
+            assert_eq!(
+                r.out, want,
+                "native output ({how}) differs, status {}, stderr {:?}, in {src}",
+                r.code, r.err
+            );
             assert_eq!(
                 (r.err.as_str(), r.code),
                 ("", 0),
