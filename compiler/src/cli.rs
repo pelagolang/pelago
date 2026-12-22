@@ -72,8 +72,11 @@ pub fn ir_or_run(
         crate::native::Os::host(),
         Some(crate::native::Os::Linux | crate::native::Os::Windows)
     ) && crate::native::Arch::host().is_some();
-    let native =
-        build || (!sandboxed && flags.contains(&"--native")) || (run && !interp && can_native);
+    // An outcome is that of a built program, so `--outcome` asks for native code on every host.
+    let outcome = flags.contains(&"--outcome");
+    let native = build
+        || (!sandboxed && flags.contains(&"--native"))
+        || (run && !interp && (can_native || outcome));
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::package::Program::with_core();
     set_build_target(&mut program, flags);
