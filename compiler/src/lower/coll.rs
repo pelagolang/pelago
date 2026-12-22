@@ -111,7 +111,12 @@ impl<'a> Lowerer<'a> {
 
     pub(crate) fn show_collection(&mut self, v: Value, out: Value, ty: Ty) {
         if let Some((is_map, tys)) = self.collection_args(ty) {
-            let name = if is_map { "rtMapShow" } else { "rtSetShow" };
+            let name = match (is_map, self.f.debug) {
+                (true, false) => "rtMapShow",
+                (true, true) => "rtMapDebug",
+                (false, false) => "rtSetShow",
+                (false, true) => "rtSetDebug",
+            };
             self.call_core_g(name, &tys, vec![v, out]);
         }
     }

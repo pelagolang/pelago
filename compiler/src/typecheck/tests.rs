@@ -1858,3 +1858,16 @@ fn type_arguments_on_a_constructor_are_kept() {
     );
     clean(&format!("{s}fn main() {{\n    var a = s<list<any show>>([])\n    a.v.push!(\"x\")\n    a.v.push!(1)\n}}\n"));
 }
+
+#[test]
+fn the_debug_format_needs_debug() {
+    flagged(
+        "struct s { n: int }\nfn main() { print(\"#(s { n: 1 }.n:?) #([1]:?)\")\n    const v = s { n: 1 }\n    print(\"#(v:?)\") }\n",
+        "add `@derive(debug)`",
+    );
+    flagged(
+        "fn main() { print(\"#(1.5:.2?)\") }\n",
+        "`?` takes only a fill",
+    );
+    clean("@derive(debug)\nstruct s { n: int }\nfn main() { print(\"#(s { n: 1 }.n:?) #([1]:>5?)\") }\n");
+}
