@@ -24,13 +24,13 @@ use super::rt::{
     CHUNK_BYTES, CHUNK_TABLE, CHUNK_TABLE_ENTRIES, IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE,
     IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_CREATE_THREAD, IMP_DELETE_FILE,
     IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE,
-    IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR, IMP_GET_PID,
-    IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE, IMP_IOCTL, IMP_LOAD_LIBRARY, IMP_MOVE_FILE,
-    IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY, IMP_READ_FILE, IMP_REMOVE_DIRECTORY,
-    IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SLEEP,
-    IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME,
-    IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE,
-    THREAD_WORD, WAIT_ON_ADDRESS,
+    IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR,
+    IMP_GET_OUTPUT_CP, IMP_GET_PID, IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE, IMP_IOCTL,
+    IMP_LOAD_LIBRARY, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY,
+    IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO,
+    IMP_SET_FILE_POINTER, IMP_SET_OUTPUT_CP, IMP_SLEEP, IMP_SYMLINK, IMP_VIRTUAL_ALLOC,
+    IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE,
+    REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE, THREAD_WORD, WAIT_ON_ADDRESS,
 };
 use super::{Os, Uses};
 
@@ -738,6 +738,14 @@ pub fn emit_for(
         a.bind(piped);
     }
 
+    if win && (uses.print || uses.os) {
+        // As on x86-64: a console shows the program's UTF-8 as text for the run.
+        win_call(a, IMP_GET_OUTPUT_CP);
+        state(a, X9, 248);
+        a.str(X0, X9, 0, 4);
+        a.mov_ri(X0, 65001); // CP_UTF8
+        win_call(a, IMP_SET_OUTPUT_CP);
+    }
     // Guard against running off the stack, and report stray addresses as stops.
     let noguard = a.new_label();
     state(a, X9, 144);
@@ -863,6 +871,14 @@ pub fn emit_for(
     a.mov_rr(X19, X0);
     if uses.print {
         a.bl(flush);
+    }
+    if win && (uses.print || uses.os) {
+        let none = a.new_label();
+        state(a, X9, 248);
+        a.ldr(X0, X9, 0, 4);
+        a.cbz(X0, none);
+        win_call(a, IMP_SET_OUTPUT_CP);
+        a.bind(none);
     }
     a.mov_rr(X0, X19);
     if let Some(slot) = uses.c_exit {

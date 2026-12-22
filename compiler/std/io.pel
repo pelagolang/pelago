@@ -577,6 +577,56 @@ pub fn readAll() -> string ! io_error = stdinFile.readAll!()
 //~ Everything left on standard input, as bytes.
 pub fn readBytes() -> [byte] ! io_error = stdinFile.readBytes!()
 
+//~ The line ending text files usually have on the target system (`\r\n` on Windows). Nothing adds it for you:
+//~ writes are never translated, and `readLine` removes either ending.
+meta if target.os == windows {
+    pub const lineEnding: str = "\r\n"
+} else {
+    pub const lineEnding: str = "\n"
+}
+
+//~ The first `n` bytes of another reader, then the end. It takes the reader over.
+pub struct take_reader<R: reader> {
+    inner: R
+    left: int
+}
+
+pub fn take<R: reader>(sink inner: R, n: int) -> take_reader<R> = take_reader { inner: inner, left: if n > 0 { n } else { 0 } }
+
+impl<R: reader> reader for take_reader<R> {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const n = buf.len()
+        const want = if self.left < n { self.left } else { n }
+        if want == 0 { return ok(0) }
+        const k = self.inner.read!(buf[..want]!)?
+        self.left -= k
+        ok(k)
+    }
+}
+
+//~ A `buf_writer` that also passes the bytes on each time a line ends, for output a person or another program
+//~ follows as it comes.
+pub struct line_writer<W: writer> {
+    out: buf_writer<W>
+}
+
+pub fn lineWriter<W: writer>(sink inner: W) -> line_writer<W> = line_writer { out: buf_writer(inner) }
+
+impl<W: writer> writer for line_writer<W> {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        var end = n
+        while end > 0 && data[end - 1] != 10 { end -= 1 }
+        if end > 0 {
+            writeAll(self.out!, data[..end])?
+            self.out.flush!()?
+        }
+        if end < n { writeAll(self.out!, data[end..])? }
+        ok(n)
+    }
+    fn flush(inout self) -> void ! io_error = self.out.flush!()
+}
+
 //~ A byte buffer in memory with a position, read, written and seeked like a file: for tests, and for code that is
 //~ written over `reader` and `writer`. Writing at the end grows it; writing past the end after a seek fills the gap
 //~ with zero bytes; reading at the end gives 0.

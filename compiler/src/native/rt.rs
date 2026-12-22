@@ -23,13 +23,14 @@
 //! | 184 | that lock (0 free, 1 held) |
 //! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
 //! | 232, 240 | the two words of the main thread's own (`OsKind::ThreadWord`) when the program starts no thread; Windows: of every thread that has no block of its own |
+//! | 248 | Windows: the console's output code page as it was at start, put back at exit (0: no console) |
 //! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
 use super::x86::*;
 use super::{Os, Uses};
 
-pub const STATE_SIZE: usize = 248;
+pub const STATE_SIZE: usize = 256;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -60,7 +61,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 39] = [
+pub const IMPORTS: [&str; 41] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -99,6 +100,8 @@ pub const IMPORTS: [&str; 39] = [
     "CreateThread",
     "LoadLibraryA",
     "GetProcAddress",
+    "GetConsoleOutputCP",
+    "SetConsoleOutputCP",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -127,7 +130,9 @@ pub(super) const IMP_IOCTL: usize = 34;
 pub(super) const IMP_CREATE_THREAD: usize = 35;
 pub(super) const IMP_LOAD_LIBRARY: usize = 36;
 pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 38;
+pub(super) const IMP_GET_OUTPUT_CP: usize = 38;
+pub(super) const IMP_SET_OUTPUT_CP: usize = 39;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 40;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -657,6 +662,15 @@ pub fn emit_for(
         a.store_imm(mem(RSI, 0), 0, 8);
         a.bind(piped);
     }
+    if win && (uses.print || uses.os) {
+        // The program's text is UTF-8: a console shows it as such for the run. Without a console both calls
+        // fail and the saved page stays 0.
+        win_call(a, IMP_GET_OUTPUT_CP, |_| {});
+        state(a, RCX, 248);
+        a.store(mem(RCX, 0), RAX, 4);
+        a.mov_ri(RCX, 65001); // CP_UTF8
+        win_call(a, IMP_SET_OUTPUT_CP, |_| {});
+    }
     // Guard against running off the stack, and report stray addresses as stops.
     let noguard = a.new_label();
     if win {
@@ -761,6 +775,17 @@ pub fn emit_for(
         a.push(RDI);
         a.call(flush);
         a.pop(RDI);
+    }
+    if win && (uses.print || uses.os) {
+        let none = a.new_label();
+        state(a, RCX, 248);
+        a.load(RCX, mem(RCX, 0), 4);
+        a.test_rr(RCX, RCX, 4);
+        a.jcc(Cc::E, none);
+        a.push(RDI);
+        win_call(a, IMP_SET_OUTPUT_CP, |_| {});
+        a.pop(RDI);
+        a.bind(none);
     }
     if let Some(slot) = uses.c_exit {
         // The C library's `exit` flushes its streams; it needs an aligned stack (and on Windows the
