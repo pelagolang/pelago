@@ -13,6 +13,7 @@ time (median of M builds), binary size and peak memory. The goal row is Pelago a
 
 Contestants (a missing compiler just drops its rows; override a command with CC, CXX, CLANG, CLANGXX, TCC, RUSTC):
     pelago       target/release/pelago build --opt            (PELAGO_BUILD_FLAGS is added)
+    pelago-reg8 pelago-reg6                           the same with PELAGO_REG_LIMIT=8 and =6: what a register-poor chip costs
     gcc-O0 gcc-O2 gcc-O2-trapv clang-O2 tcc          c.c
     g++-O2 clang++-O2                                 cpp.cpp
     g++-O2-expert                                     cpp-expert.cpp (arena, flat tables; only where the program has one)
@@ -43,6 +44,11 @@ def tool(env, *names):
     return None
 
 
+# Pelago built as for a register-poor chip: the allocator may use only this many registers of each kind. The rows are not
+# rivals, so they are left out of "best other"; a table of their own compares them with the full build.
+REG_POOR = {"pelago-reg8": 8, "pelago-reg6": 6}
+
+
 def contestants():
     """(label, source file name in a program directory, command builder or None when the tool is missing, checked)"""
     cc, clang, tcc = tool("CC", "gcc"), tool("CLANG", "clang"), tool("TCC", "tcc")
@@ -56,8 +62,12 @@ def contestants():
     def rs(*opts):
         return (lambda src, out: [rustc, *opts, "-o", out, src]) if rustc else None
 
+    def pelago(src, out):
+        return [pel, "build", "--opt", *flags, "-o", out, src]
+
     return [
-        ("pelago", "pelago.pel", lambda src, out: [pel, "build", "--opt", *flags, "-o", out, src], True),
+        ("pelago", "pelago.pel", pelago, True),
+        *((label, "pelago.pel", pelago, True) for label in REG_POOR),
         ("gcc-O0", "c.c", c(cc, "-O0"), False),
         ("gcc-O2", "c.c", c(cc, "-O2"), False),
         ("gcc-O2-trapv", "c.c", c(cc, "-O2", "-ftrapv"), True),
@@ -191,14 +201,15 @@ def measure(path, runs, warmups, timeout, pin):
             "text": text}
 
 
-def build(cmd, out, compile_runs):
-    """Build `compile_runs` times; returns the median compile seconds, or an error string."""
+def build(cmd, out, compile_runs, env=None):
+    """Build `compile_runs` times; returns the median compile seconds, or an error string. `env` adds to the environment."""
+    env = {**os.environ, **env} if env else None
     times = []
     for _ in range(compile_runs):
         if os.path.exists(out):
             os.remove(out)
         t = time.perf_counter()
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
         times.append(time.perf_counter() - t)
         if r.returncode != 0:
             return r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "build failed"
@@ -256,7 +267,8 @@ def run_size(size, names, cons, repl, a, tmp):
                 break
             out = os.path.join(tmp, f"{name}.{size}.{label}{EXE}")
             print(f"building {name} {size} [{label}]", file=sys.stderr, flush=True)
-            ct = build(mk(src, out), out, a.compile_runs)
+            env = {"PELAGO_REG_LIMIT": str(REG_POOR[label])} if label in REG_POOR else None
+            ct = build(mk(src, out), out, a.compile_runs, env)
             if isinstance(ct, str):
                 row[label] = {"error": ct}
                 continue
@@ -301,7 +313,7 @@ def startup_bound(row):
 
 
 def report(results, labels, a, size):
-    others = [l for l in labels if l != "pelago"]
+    others = [l for l in labels if l != "pelago" and l not in REG_POOR]
     lines = []
     emit = lines.append
     emit(f"### Size: {size}\n")
@@ -341,6 +353,20 @@ def report(results, labels, a, size):
     for name, row in results.items():
         emit(f"| {name} | {rat(row, 'gcc-O2-trapv', 'gcc-O2')} | {rat(row, 'rustc-O-checked', 'rustc-O')} | "
              f"{rat(row, 'pelago', 'gcc-O2-trapv')} | {rat(row, 'pelago', 'rustc-O-checked')} |")
+    poor = [l for l in REG_POOR if l in labels]
+    if poor:
+        emit("\nRegister-poor builds (slow-down against the full build, then against gcc -O2, which keeps all its registers)\n")
+        emit("| program | " + " | ".join(f"{l} / pelago" for l in poor) + " | " + " | ".join(f"{l} / gcc -O2" for l in poor) + " |")
+        emit("|---|" + "---:|" * (2 * len(poor)))
+        for name, row in results.items():
+            if not startup_bound(row):
+                emit(f"| {name} | " + " | ".join([rat(row, l, "pelago") for l in poor] + [rat(row, l, "gcc-O2") for l in poor]) + " |")
+        for l in poor:
+            for base in ("pelago", "gcc-O2"):
+                gm2 = geomean([row[l]["median"] / row[base]["median"] for row in results.values()
+                               if not startup_bound(row) and "median" in row.get(l, {}) and "median" in row.get(base, {})])
+                if gm2:
+                    emit(f"\nGeometric mean of {l} / {base}: {gm2:.2f}x.")
     for title, key in [("Compile time, median seconds", "compile"), ("Binary size, KiB", "size"), ("Peak memory, MiB", "rss_kib")]:
         emit(f"\n{title}\n")
         emit("| program | " + " | ".join(labels) + " |")
