@@ -1049,6 +1049,56 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// The names a pattern binds view `source`: replacing or changing it leaves them pointing at freed memory.
+    fn view_pattern(&mut self, p: &Pattern, source: &Expr) {
+        let Some(place) = self.place_of(source) else {
+            return;
+        };
+        let mut names = Vec::new();
+        self.pattern_defs(p, &mut names);
+        for d in names {
+            self.state.stale.remove(&d);
+            if self.local_owns(d) {
+                self.views.insert(d, place.clone());
+            }
+        }
+    }
+
+    fn pattern_defs(&self, p: &Pattern, out: &mut Vec<DefId>) {
+        let mut name = |n: &Ident| {
+            out.extend(self.res.decls.get(&(self.file, n.span.start)).copied());
+        };
+        match &p.kind {
+            PatternKind::Binding { name: n, .. } => name(n),
+            PatternKind::As { name: n, pattern } => {
+                name(n);
+                self.pattern_defs(pattern, out);
+            }
+            PatternKind::Tuple(ps) => {
+                for s in ps {
+                    self.pattern_defs(s, out);
+                }
+            }
+            PatternKind::List(items) => {
+                for it in items {
+                    match it {
+                        ListPatItem::Pattern(s) => self.pattern_defs(s, out),
+                        ListPatItem::Rest { name: Some(n), .. } => {
+                            out.extend(self.res.decls.get(&(self.file, n.span.start)).copied());
+                        }
+                        ListPatItem::Rest { .. } => {}
+                    }
+                }
+            }
+            PatternKind::Variant { args, .. } => {
+                for a in args.iter().flatten() {
+                    self.pattern_defs(&a.pattern, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The text at `changed` is being changed or moved: views of it are no longer safe to use.
     fn invalidate(&mut self, changed: &PlaceKey, span: Span) {
         let hit: Vec<DefId> = self
@@ -1403,6 +1453,7 @@ impl<'a> Walker<'a> {
             ExprKind::Is { value, pattern } => {
                 self.place_read(value);
                 self.bind_pattern(pattern, Bind::View);
+                self.view_pattern(pattern, value);
             }
             ExprKind::Closure(c) => self.closure(e, c),
             ExprKind::If(i) | ExprKind::Unless(i) => self.if_expr(i, ctx),
@@ -1473,9 +1524,9 @@ impl<'a> Walker<'a> {
             ExprKind::Return(v) | ExprKind::Yield(v) => {
                 if let Some(v) = v {
                     self.expr(v, Ctx::Consume);
-                    if matches!(e.kind, ExprKind::Return(_)) {
-                        self.check_escape(v);
-                    }
+                    // A collected generator keeps what it yields, so a view may not leave either way.
+                    self.check_escape(v);
+                    if matches!(e.kind, ExprKind::Return(_)) {}
                 }
                 if matches!(e.kind, ExprKind::Return(_)) {
                     self.exit_scopes(0, e.span, "this `return`");
@@ -1648,6 +1699,9 @@ impl<'a> Walker<'a> {
                     Bind::View
                 };
                 self.bind_pattern(p, b);
+                if s.mode != Some(Mode::Sink) {
+                    self.view_pattern(p, &s.scrutinee);
+                }
             }
             if let Some(g) = &arm.guard {
                 self.expr(g, Ctx::Read);

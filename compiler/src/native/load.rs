@@ -117,7 +117,38 @@ pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), String> {
     if unsafe { mprotect(addr as *mut c_void, len as usize, prot) } != 0 {
         return Err("cannot change the protection of the program's memory".into());
     }
+    // AArch64 does not keep the instruction cache in step with writes by itself, and the kernel only
+    // does it for a page's first use as code, which need not be this one.
+    #[cfg(target_arch = "aarch64")]
+    if prot & 4 != 0 {
+        flush_instructions(addr, len);
+    }
     Ok(())
+}
+
+/// Makes what was written to `addr..addr + len` what the processor runs.
+#[cfg(target_arch = "aarch64")]
+fn flush_instructions(addr: u64, len: u64) {
+    // SAFETY: cache maintenance by address on pages that are mapped and readable; `ctr_el0` is readable
+    // from user code on Linux and gives the line sizes.
+    unsafe {
+        let ctr: u64;
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let data = 4u64 << ((ctr >> 16) & 15);
+        let code = 4u64 << (ctr & 15);
+        let mut at = addr & !(data - 1);
+        while at < addr + len {
+            std::arch::asm!("dc cvau, {}", in(reg) at);
+            at += data;
+        }
+        std::arch::asm!("dsb ish");
+        at = addr & !(code - 1);
+        while at < addr + len {
+            std::arch::asm!("ic ivau, {}", in(reg) at);
+            at += code;
+        }
+        std::arch::asm!("dsb ish", "isb");
+    }
 }
 
 /// Gives back what [`reserve`] took, when the program cannot run after all.

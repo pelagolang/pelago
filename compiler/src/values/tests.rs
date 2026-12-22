@@ -667,3 +667,18 @@ fn a_loop_holds_what_it_walks() {
         "fn t() {{ {XS}\n for x of copy xs {{ xs.push!(copy x) }} }}"
     ));
 }
+
+#[test]
+fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
+    const E: &str = "enum e { a(s: string), b }\n";
+    flagged(
+        &format!("{E}fn t() {{ var v: e = .a(s: \"a\" + \"1\")\n switch v {{ case .a(s): {{ v = .b\n print(s) }}\n case .b: {{}} }} }}"),
+        "`s`",
+    );
+    flagged(
+        "fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { v = none\n print(s) } }",
+        "`s`",
+    );
+    clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
+    clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
+}

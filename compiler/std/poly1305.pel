@@ -15,6 +15,7 @@
 /// (`poly.new(key)`, `update!`, `finish`) takes the message in pieces. Conventional: the standard algorithm with five
 /// 26-bit limbs; constant time (no branch or index depends on the data). Checked against `cryptography`'s Poly1305.
 
+import std.secret
 import std.hash
 
 fn le32(data: [byte], at: int) -> uint64 {
@@ -62,6 +63,13 @@ pub struct poly {
     h: [uint64]
     buf: [byte]
 
+    deinit {
+        secret.wipe(self.r!)
+        secret.wipe(self.pad!)
+        secret.wipe(self.h!)
+        secret.wipe(self.buf!)
+    }
+
     //~ Starts a tag with a 32-byte one-time `key`.
     fn new(key: [byte]) -> poly {
         assert(key.len() == 32)
@@ -82,6 +90,7 @@ pub struct poly {
             self.buf.push!(b)
             if self.buf.len() == 16 {
                 blockStep(self.h!, self.r, self.buf, 1)
+                secret.wipe(self.buf!)
                 self.buf = []
             }
         }
@@ -142,4 +151,12 @@ pub fn sign(key: [byte], msg: [byte]) -> [byte] {
 }
 
 //~ True when `tag` is the Poly1305 tag of `msg` under `key`; compares in constant time.
-pub fn verify(key: [byte], msg: [byte], tag: [byte]) -> bool = hash.equalConstTime(sign(key, msg), tag)
+pub fn verify(key: [byte], msg: [byte], tag: [byte]) -> bool = hash.equalConstTime(
+    sign(key, msg),
+    tag,
+)
+
+impl clone for poly {
+    fn clone(self) -> poly =
+        poly { r: copy self.r, pad: copy self.pad, h: copy self.h, buf: copy self.buf }
+}
