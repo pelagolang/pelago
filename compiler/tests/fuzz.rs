@@ -84,7 +84,7 @@ fn statement(r: &mut Rng) -> String {
     let names = ["i", "j", "a", "b", "acc", "n"];
     let e = expr(r, &names, 2);
     let ix = index(r);
-    match r.below(16) {
+    match r.below(22) {
         0 => format!("acc += xs[{ix}]"),
         1 => format!("ys[{ix}] = {e}"),
         2 => format!("ys[{ix}] += xs[{}]", index(r)),
@@ -100,6 +100,28 @@ fn statement(r: &mut Rng) -> String {
         12 => format!("u8 += ({e} & 7).wrapToByte()"),
         13 => format!("ys[{}..].sort!()", r.below(6)),
         14 => format!("bump(ys[..{}]!, i)", r.below(14)),
+        // A count that may be too large, behind the test that keeps the shift from running.
+        15 => format!(
+            "if j < 64 && j >= 0 {{ acc ^= {e} {} j }}",
+            r.pick(&["<<", ">>"])
+        ),
+        16 => "acc += (j >= 64 || j < 0) ? 1 : ((i & 1023) << j) & 255".to_string(),
+        // Small functions the optimiser inlines, with shifts and conditionals inside.
+        17 => format!(
+            "acc ^= ({e}) & top({} - {})",
+            expr(r, &names, 1),
+            r.below(70)
+        ),
+        18 => format!("acc += shl({e}, {}) & 1023", expr(r, &names, 1)),
+        19 => format!(
+            "acc += shr({e}, {}) & 1023",
+            r.pick(&["j", "i - 1", "0 - 1", "64", "63"])
+        ),
+        20 => format!(
+            "for k in {}..{} {{ acc += k + pick(xs, k) }}",
+            r.pick(&["0 - 1", "0 - 3", "0", "i"]),
+            r.pick(&["0", "3", "n"])
+        ),
         _ => format!("print(i, acc, {e})"),
     }
 }
@@ -137,6 +159,10 @@ fn program(seed: u64) -> String {
     let mut src = String::from(
         "fn bump(w!: [int..], by: int) {\n    for inout x of w { x += by % 16 }\n}\n\n",
     );
+    src += "fn top(n: int) -> int = n <= 0 ? 0 : (n >= 63 ? -1 : -1 << (63 - n))\n";
+    src += "fn shl(x: int, s: int) -> int = s >= 0 && s < 64 ? x << s : 7\n";
+    src += "fn shr(x: int, s: int) -> int {\n    if s < 0 || s > 63 { return 3 }\n    x >> s\n}\n";
+    src += "fn pick(xs: [int], k: int) -> int = k < 0 ? k : (k < xs.len() ? xs[k] : -1)\n\n";
     src += "fn kernel(xs: [int], ys!: [int], a: int, b: int, n: int) -> int {\n";
     src += "    var arr: [int; 8] = [1; 8]\n    var acc = 0\n    var j = 0\n";
     src += "    var w32: int32 = 2147000000\n    var u8: byte = 200\n";
@@ -300,6 +326,16 @@ fn what_the_fuzzer_found_stays_fixed() {
         // An overflow of a narrow integer did not say where it was in native builds.
         "fn add(n: int) {\n    var w: int32 = 2147000000\n    w += n.wrapToInt32()\n    print(w)\n}\n\n\
          fn main() {\n    add(2000000)\n}\n",
+        // The optimiser ran a shift by 64 or more ahead of the test that guarded it.
+        "fn top(n: int) -> uint64 {\n    const all: uint64 = 18446744073709551615\n    \
+         n <= 0 ? 0 : (n >= 64 ? all : all << (64 - n))\n}\n\n\
+         fn f(a: int, s: int, n: int) {\n    var acc = 0\n    for i in 0..n { if s < 64 { acc += a << s } }\n    \
+         print(acc)\n}\n\nfn main(args: [string]) {\n    const p = 32 + args.len() - args.len()\n    \
+         print(top(p), top(p - 64))\n    f(1, p + 40, 5)\n}\n",
+        // A folded `-1` was read as the largest number, and a whole loop and its stop disappeared.
+        "fn f(xs: [int], a: int, b: int, n: int) {\n    var j = 0\n    for i in a..=n { j += 0 }\n    \
+         var q = 0\n    for i in a..b {\n        q += 2\n        j += xs[a - 1]\n    }\n    print(j, q)\n}\n\n\
+         fn main() {\n    var xs: [int] = [1, 2, 3]\n    f(xs, -1, 41, 100)\n}\n",
     ];
     for (i, src) in found.iter().enumerate() {
         let failure = compare(&format!("program {i}"), src, &dir, false);
