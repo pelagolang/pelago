@@ -3839,6 +3839,37 @@ fn checkfree_functions_are_judged_after_optimising() {
     assert!(kept(loose, "pick") > 0);
 }
 
+/// An index like `row * n + j`, the row part made outside the loop, is settled in front of the loop.
+/// Out of range, the loop still stops at the same pass, after the same output.
+#[test]
+fn row_major_index_tests_are_hoisted() {
+    let src = "@checkfree
+        fn walk(a: [int], row: int, n: int) -> int {
+            var s = 0
+            const base = row * n
+            for k in 0..n { s += a[base + k] + a[k * 20 + row] }
+            return s
+        }
+        fn show(a: [int], at: int, n: int) {
+            for k in 0..n { print(k, a[at + k]) }
+        }
+        fn main() {
+            var a: [int] = []
+            for i in 0..400 { a.push!(i) }
+            print(walk(a, 3, 20), walk(a, 19, 20))
+            show(a, 380, 30)
+        }";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    let f = m.funcs.iter().find(|f| f.name == "walk").unwrap();
+    assert_eq!(crate::ir::opt::kept_checks(f), 0);
+    agree(src);
+    for at in ["-1", "-9223372036854775807", "9223372036854775800"] {
+        agree(&src.replace("show(a, 380, 30)", &format!("show(a, {at}, 30)")));
+    }
+}
+
 // ---- Arenas ------------------------------------------------------------------------------------
 
 #[test]

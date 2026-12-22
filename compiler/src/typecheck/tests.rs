@@ -1796,3 +1796,17 @@ fn an_operator_bound_takes_no_type_arguments_yet() {
         "takes no type arguments yet",
     );
 }
+
+#[test]
+fn a_constant_index_outside_an_array_is_an_error() {
+    flagged(
+        "fn t() { const a: [int; 3] = [1, 2, 3]\n print(a[3]) }",
+        "there is no element 3",
+    );
+    flagged(
+        "fn t() { var a: [int; 3] = [1, 2, 3]\n a[-1] = 0 }",
+        "there is no element -1",
+    );
+    clean("fn t() { const a: [int; 3] = [1, 2, 3]\n print(a[0], a[0x2]) }");
+    clean("fn t() { const a = [1, 2, 3]\n var i = 3\n print(a[i]) }");
+}

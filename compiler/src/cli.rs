@@ -606,7 +606,7 @@ fn native_build(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
-        all(windows, target_arch = "x86_64"),
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     if in_process

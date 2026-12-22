@@ -1,0 +1,54 @@
+/// A value with a `deinit` and `impl clone` counts its copies: `clone` runs for every copy, so call sites stay as
+/// they are and `deinit` runs once for each. Without `impl clone` a value with a `deinit` has one owner.
+var live: int = 0
+
+struct handle {
+    n: int,
+    deinit { live -= 1 }
+}
+
+impl clone for handle {
+    fn clone(self) -> handle {
+        live += 1
+        handle { n: self.n }
+    }
+}
+
+fn open(n: int) -> handle {
+    live += 1
+    handle { n: n }
+}
+
+struct pair { a: handle, b: int }
+
+struct once_only {
+    n: int,
+    deinit { print("drop #(self.n)") }
+}
+
+fn look(sink h: handle) -> int = h.n
+fn keep(h: handle) -> handle = h
+fn take(sink o: once_only) { print("took #(o.n)") }
+
+fn run() {
+    const a = open(1)
+    const b = a
+    print("#(a.n) #(b.n) #live")
+    print("#(look(a)) #(a.n)")
+    print("#(keep(a).n) #live")
+    const p = pair { a: a, b: 2 }
+    const q = p
+    var xs: [handle] = []
+    xs.push!(sink open(3))
+    const c = xs[0]
+    print("#(q.a.n) #(c.n) #live")
+    const d = open(4)
+    print(look(sink d))
+    const o = once_only { n: 5 }
+    take(o)
+}
+
+fn main() {
+    run()
+    print(live)
+}

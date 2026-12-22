@@ -105,6 +105,12 @@ pub struct Typed {
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
+    /// Structs and enums that hold a value whose copy runs code: a type with a `deinit` and `impl clone`.
+    pub hooked: std::collections::HashSet<DefId>,
+    /// Arguments that move a one-owner value into a `sink` parameter without the word `sink`.
+    pub implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
+    /// Expressions the code gives away by name: `sink x` and the receiver of `!!`.
+    pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -133,6 +139,20 @@ impl Typed {
         linear_in(&self.types, &self.linear, t)
     }
 
+    /// Is copying a value of this type more than copying its bytes: does it hold something that counts its copies?
+    pub fn is_hooked(&self, t: Ty) -> bool {
+        let t = self.types.shallow(t);
+        match self.types.kind(t) {
+            TyKind::Adt(d, args) => {
+                self.hooked.contains(d) || args.iter().any(|x| self.is_hooked(*x))
+            }
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.is_hooked(*e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.is_hooked(*x)),
+            TyKind::Result(a, b) => self.is_hooked(*a) || self.is_hooked(*b),
+            _ => false,
+        }
+    }
+
     /// Does a value of this type own something, so that it moves instead of being copied?
     /// Type parameters count as plain for now: generic code cannot say yet whether `T` copies.
     pub fn is_owning(&self, t: Ty) -> bool {
@@ -152,7 +172,8 @@ impl Typed {
             TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.is_owning(*x)),
             TyKind::Result(a, b) => self.is_owning(*a) || self.is_owning(*b),
             TyKind::Adt(d, args) => {
-                self.owning.contains(d) || args.iter().any(|x| self.is_owning(*x))
+                self.owning.contains(d)
+                    || (!self.hooked.contains(d) && args.iter().any(|x| self.is_owning(*x)))
             }
             _ => false,
         }
@@ -403,6 +424,8 @@ pub(crate) struct Checker<'p> {
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
+    given: std::collections::HashSet<(ModuleId, u32, u32)>,
+    implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
     calls: Vec<RawCall>,
     member_uses: HashMap<(ModuleId, u32), DefId>,
@@ -503,6 +526,8 @@ impl<'p> Checker<'p> {
             pat_ctors: HashMap::new(),
             pending_matches: Vec::new(),
             pending_sinks: Vec::new(),
+            implicit_moves: Default::default(),
+            given: Default::default(),
             calls: Vec::new(),
             member_uses: HashMap::new(),
             owning_cache: None,
@@ -648,10 +673,15 @@ impl<'p> Checker<'p> {
                 }
             }
         }
+        let hooked = self.compute_hooked();
+        let implicit_moves = std::mem::take(&mut self.implicit_moves);
         let mut diagnostics = self.res.diagnostics.clone();
         diagnostics.extend(self.diags);
         Typed {
             owning,
+            hooked,
+            implicit_moves,
+            given: self.given,
             linear,
             async_fns: {
                 let inner: Vec<(DefId, Ty)> =

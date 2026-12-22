@@ -212,7 +212,7 @@ impl Shared {
         {
             g.a.pad_jumps = true;
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, target_arch = "x86_64"))]
         {
             g.win = true;
         }
@@ -313,7 +313,7 @@ impl Jit {
             .position(|f| f.name == "main")
             .ok_or("no function `main`")?;
         let mut g = Gen::new(m);
-        #[cfg(windows)]
+        #[cfg(all(windows, target_arch = "x86_64"))]
         {
             g.win = true;
         }

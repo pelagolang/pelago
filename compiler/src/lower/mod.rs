@@ -282,10 +282,11 @@ fn lower_inner(
     lw.exports();
     lw.run_jobs();
     if language_heap {
-        for name in crate::ir::opt::HEAP_FNS
-            .into_iter()
-            .chain(["heap_threads_on", "heap_alloc_dirty"])
-        {
+        for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
+            "heap_threads_on",
+            "heap_alloc_dirty",
+            "heap_alloc_dirty_raw",
+        ]) {
             if let Some(def) = lw.core_fn(name) {
                 lw.request_fn(def, &HashMap::new());
             }

@@ -481,6 +481,27 @@ fn the_language_heap_serves_huge_blocks() {
     assert!(err.contains("unknown value"), "{err}");
 }
 
+/// A program that starts no thread keeps none of the language heap's locked code.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_without_threads_keeps_no_locked_heap_code() {
+    let dir = std::env::temp_dir().join(format!("pelago-heap-unlocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("boxes.pel"), dir.join("boxes"));
+    std::fs::write(&src, "fn main() {\n    const b = box(1)\n    var xs: [box<int>] = []\n    for i of 0..3 { xs.push!(box(i)) }\n    print(b.get(), xs.len())\n}\n").unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--heap=pelago", "--symbols", "-o"])
+        .args([&exe, &src])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let bytes = std::fs::read(&exe).unwrap();
+    let has = |name: &str| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(has("heap_get"));
+    assert!(!has("heap_shared_get") && !has("heap_lock_slow"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
 /// lists held (it reads `VmRSS`, so Linux only).
 #[cfg(target_os = "linux")]
@@ -836,7 +857,7 @@ fn main() {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64"),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn the_tiered_runtime_agrees_with_a_plain_run() {
@@ -1032,11 +1053,10 @@ fn compile_time_code_may_read_files_and_not_change_them() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The library's test programs print under the tiered runtime what they are expected to print. Apple
-/// Silicon only: the other hosts with the engine also check it program by program in the compiler's
-/// own tests, which run built programs through `fork` or on Linux.
+/// The library's test programs print under the tiered runtime what they are expected to print. On the
+/// hosts other than Linux, whose engine the compiler's own tests check program by program.
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn the_library_tests_agree_under_the_tiered_runtime() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut failed = Vec::new();
