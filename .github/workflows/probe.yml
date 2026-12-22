@@ -1,0 +1,19 @@
+name: probe
+on:
+  push:
+    branches: [claude/chore/probe-fs-windows]
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - shell: pwsh
+        run: |
+          foreach ($n in "b","a") {
+            ./target/release/pelago build -o "$n.exe" ".probe/$n.pel"
+            & "./$n.exe"; "exit $LASTEXITCODE"
+            ./target/release/pelago build --no-opt --leak-check -o "$n-n.exe" ".probe/$n.pel"
+            & "./$n-n.exe"; "exit $LASTEXITCODE"
+          }
+          exit 0

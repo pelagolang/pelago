@@ -1,0 +1,16 @@
+import std.fs
+import std.path
+
+fn main() -> void ! io_error {
+    print("start")
+    var d = fs.tempDir("pelago-probe")?
+    print("tempdir", d.path)
+    fs.createDirs(path.join(d.path, "b/inner"))?
+    print("made")
+    fs.writeText(path.join(d.path, "a.txt"), "a")?
+    print("wrote")
+    print(fs.symlinkKind(path.join(d.path, "a.txt"))? is fs.file_kind.file)
+    print("kind")
+    for e of fs.walk(d.path)? { print(e.name) }
+    print("end")
+}
