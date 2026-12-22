@@ -7,6 +7,7 @@
 
 use super::call::ArgSource;
 use super::expr::{strip_parens, Incl, LoopBody};
+use super::generator::{Link, TurnBody};
 use super::seq::{Adapter, AdapterFn};
 use super::*;
 
@@ -26,7 +27,7 @@ static WILD: Pattern = Pattern {
 };
 
 #[derive(Clone, Copy, PartialEq)]
-enum End {
+pub(crate) enum End {
     Count,
     Sum,
     Each,
@@ -66,12 +67,16 @@ impl<'a> Lowerer<'a> {
         if !in_core {
             return None;
         }
+        // A generator is walked in place (`generator.rs`), so an ending can stop it early.
+        let (source, links) = self.peel_links(recv);
+        let generator = self.generator_source(source);
+        let walked = generator.is_some();
         let rt = self.ty_of(recv)?;
         let TyKind::Iter(elem) = self.kind(rt) else {
             return None;
         };
         let result = self.ty_of(e)?;
-        if self.needs_drop(elem)
+        if self.needs_drop(elem) && (!walked || matches!(end, End::Sum | End::ToList))
             || self.layout(elem).size == 0
             || self.needs_drop(result) && end != End::ToList
         {
@@ -100,7 +105,11 @@ impl<'a> Lowerer<'a> {
         }) {
             return None;
         }
-        let (source, adapters) = self.peel_adapters(recv);
+        let (source, adapters) = if walked {
+            (source, Vec::new())
+        } else {
+            self.peel_adapters(recv)
+        };
         let fns: Vec<&'a Expr> = adapters
             .iter()
             .map(|a| match a {
@@ -109,7 +118,17 @@ impl<'a> Lowerer<'a> {
             .chain(f)
             .collect();
         // The consumer's own arguments are made before the source, which must not be able to change them.
-        if f.is_some() && !quiet_source(source) {
+        let quiet = match &strip_parens(source).kind {
+            ExprKind::Call { args, .. } if walked => {
+                args.iter().all(|a| quiet_source(&a.value))
+                    && links.iter().all(|l| match l {
+                        Link::Take(n) => quiet_source(n),
+                        Link::Adapter(_) => true,
+                    })
+            }
+            _ => quiet_source(source),
+        };
+        if f.is_some() && !quiet {
             return None;
         }
         if let Some(i) = init {
@@ -125,7 +144,8 @@ impl<'a> Lowerer<'a> {
         let range = self.range_of_iter(source);
         let borrow = self.borrowable_list(source, &fns);
         // A receiver that is a list already has nothing to fuse.
-        if adapters.is_empty()
+        if !walked
+            && adapters.is_empty()
             && range.is_none()
             && borrow.is_none()
             && self.fused_source(source).is_none()
@@ -187,7 +207,10 @@ impl<'a> Lowerer<'a> {
             None => None,
         };
         let span = e.span;
-        let r = if let Some((start, stop, inclusive)) = range {
+        let r = if let Some(call) = generator {
+            let body = TurnBody::End { end, acc, own };
+            self.inline_generator(None, call, links, body)
+        } else if let Some((start, stop, inclusive)) = range {
             let ety = self.ty_of(start)?;
             let ty = self.scalar_of(ety)?;
             let signed = self.is_signed(ety);
@@ -262,7 +285,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// One element reaches the end of the chain.
-    fn consume_item(
+    pub(crate) fn consume_item(
         &mut self,
         end: End,
         acc: Value,
@@ -324,7 +347,8 @@ impl<'a> Lowerer<'a> {
                 else {
                     return Res::Never;
                 };
-                let Some(exit) = self.f.loops.last().map(|c| c.exit) else {
+                let Some((exit, depth)) = self.f.loops.last().map(|c| (c.exit, c.break_depth))
+                else {
                     return Res::Never;
                 };
                 let found = self.new_block(&[]);
@@ -337,6 +361,10 @@ impl<'a> Lowerer<'a> {
                 self.start(found);
                 let answer = self.konst(IrTy::Bool, Const::Bool(end == End::Any), span);
                 self.store_scalar_ty(acc, answer);
+                // Out of a generator: its drops and `defer`s run.
+                if let Some(depth) = depth {
+                    self.exit_scopes(depth);
+                }
                 self.jump(exit, vec![]);
                 self.start(next);
             }
