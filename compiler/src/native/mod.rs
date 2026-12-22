@@ -211,10 +211,17 @@ impl Uses {
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
+    ///
+    /// On Linux such a program also keeps one thread: the thread register belongs to the C library, which
+    /// sets it up only for threads it made itself, so ours would break the first call that reads it
+    /// (`printf`, `errno`). `workers(n)` then gives 1.
     pub fn of_for(m: &crate::ir::Module, os: Os) -> Uses {
         let mut u = Uses::of(m);
         if uses_foreign(m) {
             u.c_exit = foreign_slots(m, os).last().copied();
+            if os == Os::Linux {
+                u.threads = false;
+            }
         }
         u
     }

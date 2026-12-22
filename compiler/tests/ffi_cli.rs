@@ -129,6 +129,26 @@ fn main() {
 
 const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
 
+/// `workers(n)` beside calls that need the C library's own thread data (`printf`, `errno`).
+const WORKERS: &str = r#"
+import std.ffi
+
+ext "C" fn abs(x: int32) -> int32
+ext "C" fn printf(fmt: ptr, ...) -> int32
+
+fn main() {
+    const w = workers(4)
+    print(w >= 1)
+    print(unsafe { abs(-5) })
+    print(ffi.errno())
+    if ffi.cstr("from C\n") is some(s) {
+        unsafe { printf(s.ptr()) }
+    }
+}
+"#;
+
+const WORKERS_OUT: &str = "true\n5\n0\nfrom C\n";
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
@@ -154,6 +174,13 @@ mod linux_x86_64 {
     fn inout_parameters_are_copied_in_and_out() {
         let (out, err, code, _) = pelago(&["run"], OUTPARAMS);
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn workers_do_not_take_the_c_librarys_thread_register() {
+        let (out, err, code, _) = pelago(&["run"], WORKERS);
+        assert_eq!(out, WORKERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
@@ -246,6 +273,15 @@ mod linux_aarch64 {
             return;
         };
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn workers_do_not_take_the_c_librarys_thread_register() {
+        let Some((out, err, code)) = run_built(WORKERS) else {
+            return;
+        };
+        assert_eq!(out, WORKERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
