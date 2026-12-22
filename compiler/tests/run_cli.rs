@@ -478,7 +478,7 @@ fn the_language_heap_serves_huge_blocks() {
     }
     let (_, err, code) = run(&["--heap=nope"], src);
     assert_eq!(code, 2);
-    assert!(err.contains("unknown heap"), "{err}");
+    assert!(err.contains("unknown value"), "{err}");
 }
 
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
@@ -836,7 +836,8 @@ fn main() {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64")
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn the_tiered_runtime_agrees_with_a_plain_run() {
     let (want, _, code) = run(&[], HOT);
@@ -1029,4 +1030,45 @@ fn compile_time_code_may_read_files_and_not_change_them() {
     left.sort();
     assert_eq!(left, ["data.txt", "prog.pel"]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The library's test programs print under the tiered runtime what they are expected to print. Apple
+/// Silicon only: the other hosts with the engine also check it program by program in the compiler's
+/// own tests, which run built programs through `fork` or on Linux.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn the_library_tests_agree_under_the_tiered_runtime() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut failed = Vec::new();
+    for dir in ["core/tests", "std/tests"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().is_none_or(|e| e != "pel") {
+                continue;
+            }
+            let want = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
+            let stops = file.with_extension("stops").exists();
+            for tier in ["--tier=1", "--tier=auto"] {
+                let o = Command::new(env!("CARGO_BIN_EXE_pelago"))
+                    .args(["run", tier])
+                    .arg(&file)
+                    .env("PELAGO_TIER2_AFTER", "2")
+                    .env("PELAGO_OSR_AFTER", "100")
+                    // Another test of this process sets it, and `env_set.pel` starts without it.
+                    .env_remove("PELAGO_ENV_TEST_A")
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&o.stdout);
+                if out != want || o.status.success() == stops {
+                    failed.push(format!(
+                        "{} {tier}: {:?}\n{out}{}",
+                        file.display(),
+                        o.status,
+                        String::from_utf8_lossy(&o.stderr)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -416,13 +416,17 @@ pub mod gen_a64;
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64")
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub mod jit;
 #[cfg(target_os = "linux")]
 pub mod load;
 #[cfg(windows)]
 #[path = "load_win.rs"]
+pub mod load;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "load_mac.rs"]
 pub mod load;
 pub mod macho;
 pub mod mir;
