@@ -1389,6 +1389,12 @@ impl Machine<'_> {
                     }
                     _ => o.append(true).create(true),
                 };
+                // Windows opens a directory (to list it) only with `FILE_FLAG_BACKUP_SEMANTICS`.
+                #[cfg(windows)]
+                if b == 0 {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    o.custom_flags(0x0200_0000);
+                }
                 match o.open(&path) {
                     Ok(f) => {
                         self.os.files.push(Some(f));
