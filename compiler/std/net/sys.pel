@@ -1,0 +1,654 @@
+/// What `std.net.tcp` and `std.net.udp` are built on: the socket calls of each operating system behind one set of
+/// functions. A program has no reason to import it. A result of 0 or more is the answer; a negative one is an
+/// error number as Linux and macOS count it, negated (Windows' numbers are translated where `std.net` tells them
+/// apart).
+///
+/// Linux and macOS are called directly (no C library); Windows through `ws2_32.dll`, which is part of the system.
+
+import std.net.ip
+
+meta if target.os == linux {
+    import std.os.linux
+}
+meta if target.os == macos {
+    import std.os.macos
+}
+
+//~ The error numbers `std.net` acts on, under one name per system.
+meta if target.os == macos {
+    pub const eAgain = 35
+    pub const eInProgress = 36
+    pub const eTimedOut = 60
+} else {
+    pub const eAgain = 11
+    pub const eInProgress = 115
+    pub const eTimedOut = 110
+}
+pub const eInterrupted = 4
+
+/// The bytes of a socket address: 28 hold either family.
+const addressRoom = 28
+
+meta if target.os == linux {
+    const familyV6 = 10
+    const solSocket = 1
+    const soReuseAddress = 2
+    const soError = 4
+}
+meta if target.os == macos {
+    const familyV6 = 30
+    const solSocket = 65535
+    const soReuseAddress = 4
+    const soError = 4103
+}
+meta if target.os == windows {
+    const familyV6 = 23
+}
+
+fn zeroed(n: int) -> ptr {
+    const p = rtAlloc(n)
+    for i of 0..n { rtStoreByte(rtOffset(p, i), 0) }
+    p
+}
+
+fn put(p: ptr, at: int, v: int) { rtStoreByte(rtOffset(p, at), (v & 255).wrapToByte()) }
+
+fn get(p: ptr, at: int) -> int = rtLoadByte(rtOffset(p, at)) to int
+
+/// Writes the system's `sockaddr` for the endpoint into `p` (zeroed, `addressRoom` long) and gives its length.
+fn encode(p: ptr, at: ip.endpoint) -> int {
+    var family = 2
+    var size = 16
+    switch at.address {
+        case .v4(v): {
+            const n = v to int
+            for i of 0..4 { put(p, 4 + i, n >> (24 - 8 * i)) }
+        }
+        case .v6(hi, lo): {
+            family = familyV6
+            size = 28
+            for i of 0..8 {
+                put(p, 8 + i, rtCast<uint64, int>(hi >> (56 - 8 * i)))
+                put(p, 16 + i, rtCast<uint64, int>(lo >> (56 - 8 * i)))
+            }
+        }
+    }
+    meta if target.os == macos {
+        put(p, 0, size)
+        put(p, 1, family)
+    } else {
+        put(p, 0, family)
+    }
+    const port = at.port to int
+    put(p, 2, port >> 8)
+    put(p, 3, port)
+    size
+}
+
+/// The endpoint in a `sockaddr` the system wrote.
+fn decode(p: ptr) -> ip.endpoint {
+    var family = 0
+    meta if target.os == macos {
+        family = get(p, 1)
+    } else {
+        family = get(p, 0)
+    }
+    const port = (get(p, 2) * 256 + get(p, 3)).wrapToUint16()
+    if family == 2 {
+        const a = ip.v4(
+            get(p, 4).wrapToByte(),
+            get(p, 5).wrapToByte(),
+            get(p, 6).wrapToByte(),
+            get(p, 7).wrapToByte(),
+        )
+        return ip.endpoint { address: a, port: port }
+    }
+    var hi: uint64 = 0
+    var lo: uint64 = 0
+    for i of 0..8 {
+        hi = (hi << 8) | (get(p, 8 + i).wrapToByte() to uint64)
+        lo = (lo << 8) | (get(p, 16 + i).wrapToByte() to uint64)
+    }
+    ip.endpoint { address: ip.address.v6(hi, lo), port: port }
+}
+
+meta if target.os == linux {
+    meta if target.arch == x86_64 {
+        const sysSendto = 44
+        const sysRecvfrom = 45
+        const sysShutdown = 48
+        const sysGetsockname = 51
+        const sysGetpeername = 52
+        const sysSetsockopt = 54
+        const sysGetsockopt = 55
+        const sysPpoll = 271
+    } else {
+        const sysSendto = 206
+        const sysRecvfrom = 207
+        const sysShutdown = 210
+        const sysGetsockname = 204
+        const sysGetpeername = 205
+        const sysSetsockopt = 208
+        const sysGetsockopt = 209
+        const sysPpoll = 73
+    }
+
+    //~ Nothing to set up on this system.
+    pub fn startUp() -> int = 0
+
+    //~ A new non-blocking socket for the family of `at` (`datagram`: UDP, otherwise TCP).
+    pub fn open(at: ip.endpoint, datagram: bool) -> int {
+        const family = at.address.bits() == 32 ? 2 : familyV6
+        /// Non-blocking and closed in a program that is run from this one.
+        const kind = (datagram ? 2 : 1) | 2048 | 524288
+        unsafe { linux.syscall3(linux.sysSocket, family, kind, 0) }
+    }
+
+    pub fn close(fd: int) {
+        unsafe { linux.syscall1(linux.sysClose, fd) }
+    }
+
+    fn call3(
+        number: int,
+        fd: int,
+        p: ptr,
+        n: int,
+    ) -> int = unsafe { linux.syscall3(number, fd, rtAddrInt(p), n) }
+
+    pub fn bind(fd: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const n = encode(p, at)
+        const r = call3(linux.sysBind, fd, p, n)
+        rtFree(p)
+        r
+    }
+
+    pub fn connect(fd: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const n = encode(p, at)
+        const r = call3(linux.sysConnect, fd, p, n)
+        rtFree(p)
+        r
+    }
+
+    pub fn listen(
+        fd: int,
+        backlog: int,
+    ) -> int = unsafe { linux.syscall2(linux.sysListen, fd, backlog) }
+
+    //~ The next connection waiting on a listening socket, non-blocking too.
+    pub fn accept(fd: int) -> int = unsafe { linux.syscall4(linux.sysAccept4, fd, 0, 0, 2048 | 524288) }
+
+    pub fn send(fd: int, data: ptr, n: int) -> int {
+        /// No `SIGPIPE` when the peer is gone: the error says it.
+        unsafe { linux.syscall6(sysSendto, fd, rtAddrInt(data), n, 16384, 0, 0) }
+    }
+
+    pub fn receive(
+        fd: int,
+        data: ptr,
+        n: int,
+    ) -> int = unsafe { linux.syscall6(sysRecvfrom, fd, rtAddrInt(data), n, 0, 0, 0) }
+
+    pub fn sendTo(fd: int, data: ptr, n: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = encode(p, at)
+        const r = unsafe { linux.syscall6(sysSendto, fd, rtAddrInt(data), n, 16384, rtAddrInt(p), size) }
+        rtFree(p)
+        r
+    }
+
+    //~ A datagram and who sent it (`from` is left as it is on an error).
+    pub fn receiveFrom(fd: int, data: ptr, n: int, inout from: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        const r = unsafe { linux.syscall6(sysRecvfrom, fd, rtAddrInt(data), n, 0, rtAddrInt(p), rtAddrInt(size)) }
+        if r >= 0 { from = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    fn nameCall(number: int, fd: int, inout at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        const r = unsafe { linux.syscall3(number, fd, rtAddrInt(p), rtAddrInt(size)) }
+        if r >= 0 { at = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    pub fn localEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetsockname, fd, inout at)
+
+    pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetpeername, fd, inout at)
+
+    pub fn reuseAddress(fd: int) {
+        const one = zeroed(8)
+        put(one, 0, 1)
+        unsafe { linux.syscall5(sysSetsockopt, fd, solSocket, soReuseAddress, rtAddrInt(one), 4) }
+        rtFree(one)
+    }
+
+    //~ The error a socket is holding (how a connection that was under way ended): 0 when there is none.
+    pub fn pending(fd: int) -> int {
+        const value = zeroed(8)
+        const size = zeroed(8)
+        put(size, 0, 4)
+        const r = unsafe { linux.syscall5(sysGetsockopt, fd, solSocket, soError, rtAddrInt(value), rtAddrInt(size)) }
+        const e = get(value, 0) + 256 * get(value, 1)
+        rtFree(size)
+        rtFree(value)
+        r < 0 ? r : 0 - e
+    }
+
+    //~ Says that nothing more will be sent.
+    pub fn finishSending(fd: int) -> int = unsafe { linux.syscall2(sysShutdown, fd, 1) }
+
+    //~ Waits up to `millis` (-1: for ever) until the socket can be read, or written: 1 when it can (or holds an
+    //~ error that the next call reports), 0 when the time passed.
+    pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
+        /// `struct pollfd`: the descriptor, then the events asked and found.
+        const p = zeroed(8)
+        for i of 0..4 { put(p, i, fd >> (8 * i)) }
+        put(p, 4, forWrite ? 4 : 1)
+        const time = rtAlloc(16)
+        rtStoreInt(time, millis < 0 ? 0 : millis / 1000)
+        rtStoreInt(rtOffset(time, 8), millis < 0 ? 0 : (millis % 1000) * 1000000)
+        const limit = millis < 0 ? 0 : rtAddrInt(time)
+        const r = unsafe { linux.syscall5(sysPpoll, rtAddrInt(p), 1, limit, 0, 8) }
+        rtFree(time)
+        rtFree(p)
+        r
+    }
+}
+
+meta if target.os == macos {
+    const sysRecvfrom = 29
+    const sysAccept = 30
+    const sysGetpeername = 31
+    const sysGetsockname = 32
+    const sysSetsockopt = 105
+    const sysGetsockopt = 118
+    const sysSendto = 133
+    const sysShutdown = 134
+    const sysPoll = 230
+
+    pub fn startUp() -> int = 0
+
+    pub fn close(fd: int) {
+        unsafe { macos.syscall1(macos.sysClose, fd) }
+    }
+
+    fn setOption(fd: int, level: int, name: int) {
+        const one = zeroed(8)
+        put(one, 0, 1)
+        unsafe { macos.syscall5(sysSetsockopt, fd, level, name, rtAddrInt(one), 4) }
+        rtFree(one)
+    }
+
+    /// Non-blocking, closed in a program that is run from this one, and no `SIGPIPE` when the peer is gone.
+    fn prepare(fd: int) {
+        unsafe {
+            macos.syscall3(macos.sysFcntl, fd, 4, 4)
+            macos.syscall3(macos.sysFcntl, fd, 2, 1)
+        }
+        /// `SO_NOSIGPIPE`
+        setOption(fd, solSocket, 4130)
+    }
+
+    pub fn open(at: ip.endpoint, datagram: bool) -> int {
+        const family = at.address.bits() == 32 ? 2 : familyV6
+        const fd = unsafe { macos.syscall3(macos.sysSocket, family, datagram ? 2 : 1, 0) }
+        if fd >= 0 { prepare(fd) }
+        fd
+    }
+
+    fn withAddress(number: int, fd: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const n = encode(p, at)
+        const r = unsafe { macos.syscall3(number, fd, rtAddrInt(p), n) }
+        rtFree(p)
+        r
+    }
+
+    pub fn bind(fd: int, at: ip.endpoint) -> int = withAddress(macos.sysBind, fd, at)
+
+    pub fn connect(fd: int, at: ip.endpoint) -> int = withAddress(macos.sysConnect, fd, at)
+
+    pub fn listen(
+        fd: int,
+        backlog: int,
+    ) -> int = unsafe { macos.syscall2(macos.sysListen, fd, backlog) }
+
+    pub fn accept(fd: int) -> int {
+        const made = unsafe { macos.syscall3(sysAccept, fd, 0, 0) }
+        if made >= 0 { prepare(made) }
+        made
+    }
+
+    pub fn send(
+        fd: int,
+        data: ptr,
+        n: int,
+    ) -> int = unsafe { macos.syscall6(sysSendto, fd, rtAddrInt(data), n, 0, 0, 0) }
+
+    pub fn receive(
+        fd: int,
+        data: ptr,
+        n: int,
+    ) -> int = unsafe { macos.syscall6(sysRecvfrom, fd, rtAddrInt(data), n, 0, 0, 0) }
+
+    pub fn sendTo(fd: int, data: ptr, n: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = encode(p, at)
+        const r = unsafe { macos.syscall6(sysSendto, fd, rtAddrInt(data), n, 0, rtAddrInt(p), size) }
+        rtFree(p)
+        r
+    }
+
+    pub fn receiveFrom(fd: int, data: ptr, n: int, inout from: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        const r = unsafe { macos.syscall6(sysRecvfrom, fd, rtAddrInt(data), n, 0, rtAddrInt(p), rtAddrInt(size)) }
+        if r >= 0 { from = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    fn nameCall(number: int, fd: int, inout at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        const r = unsafe { macos.syscall3(number, fd, rtAddrInt(p), rtAddrInt(size)) }
+        if r >= 0 { at = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    pub fn localEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetsockname, fd, inout at)
+
+    pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetpeername, fd, inout at)
+
+    pub fn reuseAddress(fd: int) { setOption(fd, solSocket, soReuseAddress) }
+
+    pub fn pending(fd: int) -> int {
+        const value = zeroed(8)
+        const size = zeroed(8)
+        put(size, 0, 4)
+        const r = unsafe { macos.syscall5(sysGetsockopt, fd, solSocket, soError, rtAddrInt(value), rtAddrInt(size)) }
+        const e = get(value, 0) + 256 * get(value, 1)
+        rtFree(size)
+        rtFree(value)
+        r < 0 ? r : 0 - e
+    }
+
+    pub fn finishSending(fd: int) -> int = unsafe { macos.syscall2(sysShutdown, fd, 1) }
+
+    pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
+        const p = zeroed(8)
+        for i of 0..4 { put(p, i, fd >> (8 * i)) }
+        put(p, 4, forWrite ? 4 : 1)
+        const r = unsafe { macos.syscall3(sysPoll, rtAddrInt(p), 1, millis) }
+        rtFree(p)
+        r
+    }
+}
+
+meta if target.os == windows {
+    @link("ws2_32")
+    @symbol("WSAStartup")
+    ext "C" fn wsaStartup(version: uint16, data: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("WSAGetLastError")
+    ext "C" fn wsaLastError() -> int32
+
+    @link("ws2_32")
+    @symbol("socket")
+    ext "C" fn winSocket(family: int32, kind: int32, protocol: int32) -> int
+
+    @link("ws2_32")
+    @symbol("closesocket")
+    ext "C" fn winClose(s: int) -> int32
+
+    @link("ws2_32")
+    @symbol("bind")
+    ext "C" fn winBind(s: int, name: ptr, size: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("connect")
+    ext "C" fn winConnect(s: int, name: ptr, size: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("listen")
+    ext "C" fn winListen(s: int, backlog: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("accept")
+    ext "C" fn winAccept(s: int, name: ptr, size: ptr) -> int
+
+    @link("ws2_32")
+    @symbol("send")
+    ext "C" fn winSend(s: int, data: ptr, n: int32, flags: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("recv")
+    ext "C" fn winReceive(s: int, data: ptr, n: int32, flags: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("sendto")
+    ext "C" fn winSendTo(s: int, data: ptr, n: int32, flags: int32, name: ptr, size: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("recvfrom")
+    ext "C" fn winReceiveFrom(
+        s: int,
+        data: ptr,
+        n: int32,
+        flags: int32,
+        name: ptr,
+        size: ptr,
+    ) -> int32
+
+    @link("ws2_32")
+    @symbol("getsockname")
+    ext "C" fn winLocal(s: int, name: ptr, size: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("getpeername")
+    ext "C" fn winPeer(s: int, name: ptr, size: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("getsockopt")
+    ext "C" fn winGetOption(s: int, level: int32, name: int32, value: ptr, size: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("shutdown")
+    ext "C" fn winShutdown(s: int, how: int32) -> int32
+
+    @link("ws2_32")
+    @symbol("ioctlsocket")
+    ext "C" fn winControl(s: int, command: int32, value: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("WSAPoll")
+    ext "C" fn winPoll(fds: ptr, count: uint32, millis: int32) -> int32
+
+    /// The last error of a call, under the number Linux uses where `std.net` or `std.io` tells it apart.
+    fn lastError() -> int {
+        const e = (unsafe { wsaLastError() }) to int
+        if e == 10035 { return 0 - eAgain }
+        if e == 10004 { return 0 - eInterrupted }
+        if e == 10013 { return -13 }
+        if e == 10048 { return -98 }
+        if e == 10054 { return -104 }
+        if e == 10060 { return 0 - eTimedOut }
+        if e == 10061 { return -111 }
+        0 - e
+    }
+
+    fn answer(r: int32) -> int = r < 0 ? lastError() : r to int
+
+    pub fn startUp() -> int {
+        /// `WSADATA`, which is filled and never read.
+        const data = zeroed(512)
+        const r = (unsafe { wsaStartup(514, data) }) to int
+        rtFree(data)
+        0 - r
+    }
+
+    pub fn close(fd: int) {
+        unsafe { winClose(fd) }
+    }
+
+    /// Non-blocking.
+    fn prepare(fd: int) {
+        const on = zeroed(8)
+        put(on, 0, 1)
+        /// `FIONBIO`
+        unsafe { winControl(fd, -2147195266, on) }
+        rtFree(on)
+    }
+
+    pub fn open(at: ip.endpoint, datagram: bool) -> int {
+        const family: int32 = at.address.bits() == 32 ? 2 : 23
+        const kind: int32 = datagram ? 2 : 1
+        const fd = unsafe { winSocket(family, kind, 0) }
+        if fd == -1 { return lastError() }
+        prepare(fd)
+        fd
+    }
+
+    pub fn bind(fd: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const n = encode(p, at).wrapToInt32()
+        const r = answer(unsafe { winBind(fd, p, n) })
+        rtFree(p)
+        r
+    }
+
+    pub fn connect(fd: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const n = encode(p, at).wrapToInt32()
+        const r = answer(unsafe { winConnect(fd, p, n) })
+        rtFree(p)
+        r
+    }
+
+    pub fn listen(
+        fd: int,
+        backlog: int,
+    ) -> int = answer(unsafe { winListen(fd, backlog.wrapToInt32()) })
+
+    pub fn accept(fd: int) -> int {
+        const made = unsafe { winAccept(fd, rtIntAddr(0), rtIntAddr(0)) }
+        if made == -1 { return lastError() }
+        prepare(made)
+        made
+    }
+
+    fn atMost(n: int) -> int32 = (n > 1073741824 ? 1073741824 : n).wrapToInt32()
+
+    pub fn send(
+        fd: int,
+        data: ptr,
+        n: int,
+    ) -> int = answer(unsafe { winSend(fd, data, atMost(n), 0) })
+
+    pub fn receive(
+        fd: int,
+        data: ptr,
+        n: int,
+    ) -> int = answer(unsafe { winReceive(fd, data, atMost(n), 0) })
+
+    pub fn sendTo(fd: int, data: ptr, n: int, at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = encode(p, at).wrapToInt32()
+        const r = answer(unsafe { winSendTo(fd, data, atMost(n), 0, p, size) })
+        rtFree(p)
+        r
+    }
+
+    pub fn receiveFrom(fd: int, data: ptr, n: int, inout from: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        var r = answer(unsafe { winReceiveFrom(fd, data, atMost(n), 0, p, size) })
+        /// `WSAEMSGSIZE`: the buffer holds the start of a longer datagram, as on the other systems.
+        if r == -10040 { r = n }
+        if r >= 0 { from = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    fn nameCall(peer: bool, fd: int, inout at: ip.endpoint) -> int {
+        const p = zeroed(addressRoom)
+        const size = zeroed(8)
+        put(size, 0, addressRoom)
+        const r = answer(peer ? unsafe { winPeer(fd, p, size) } : unsafe { winLocal(fd, p, size) })
+        if r >= 0 { at = decode(p) }
+        rtFree(size)
+        rtFree(p)
+        r
+    }
+
+    pub fn localEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(false, fd, inout at)
+
+    pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(true, fd, inout at)
+
+    //~ Windows lets a port be taken again without asking, and its option of the same name means something else.
+    pub fn reuseAddress(fd: int) {}
+
+    pub fn pending(fd: int) -> int {
+        const value = zeroed(8)
+        const size = zeroed(8)
+        put(size, 0, 4)
+        const r = answer(unsafe { winGetOption(fd, 65535, 4103, value, size) })
+        const e = get(value, 0) + 256 * get(value, 1)
+        rtFree(size)
+        rtFree(value)
+        if r < 0 { return r }
+        if e == 10061 { return -111 }
+        if e == 10060 { return 0 - eTimedOut }
+        0 - e
+    }
+
+    pub fn finishSending(fd: int) -> int = answer(unsafe { winShutdown(fd, 1) })
+
+    pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
+        /// `WSAPOLLFD`: the socket (8 bytes), then the events asked and found.
+        const p = zeroed(16)
+        for i of 0..8 { put(p, i, fd >> (8 * i)) }
+        if forWrite {
+            put(p, 8, 16)
+        } else {
+            put(p, 9, 1)
+        }
+        const r = answer(unsafe { winPoll(p, 1, millis.wrapToInt32()) })
+        rtFree(p)
+        r
+    }
+}
+
+//~ Waits until the socket is ready, letting other tasks go on meanwhile. `deadline` is on the monotonic clock in
+//~ nanoseconds (0: none). 0 when ready, `-eTimedOut` when the time passed first.
+pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
+    var nap = 0
+    while true {
+        const ready = poll(fd, forWrite, nap)
+        if ready > 0 { return 0 }
+        if ready < 0 && ready != 0 - eInterrupted { return ready }
+        if deadline != 0 && rtNow() >= deadline { return 0 - eTimedOut }
+        /// Other tasks run; with none to run, the next look sleeps in the system, a little longer each time.
+        yield_now()
+        if nap < 10 { nap += 1 }
+    }
+    unreachable()
+}

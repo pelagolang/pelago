@@ -1,0 +1,208 @@
+/// TCP: connections that carry a stream of bytes each way, in order.
+///
+/// ```
+/// import std.io
+/// import std.net.ip
+/// import std.net.tcp
+///
+/// fn main() -> void ! io_error {
+///     var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+///     var client = tcp.connect(server.local()?)?
+///     var peer = server.accept!()?
+///     io.writeAll(inout client, "hello".bytes().toList())?
+///     var got: [byte; 5] = [0; 5]
+///     io.readExact(inout peer, got[..]!)?
+/// }
+/// ```
+///
+/// A `listener` and a `stream` own their socket: it is closed when the value goes out of scope. A call that has
+/// to wait lets the program's other tasks run. A time limit is set with `timeout!`, and applies to each call that
+/// follows. Sockets work in native programs; the interpreter has none.
+
+import std.io
+import std.net.ip
+import std.net.sys
+
+fn anywhere() -> ip.endpoint = ip.endpoint { address: ip.any(), port: 0 }
+
+fn failed(code: int, verb: str, what: str) -> io_error {
+    /// Where the system has no sockets for Pelago yet.
+    if code == -3 {
+        return io_error { kind: io_kind.other, code: 0, message: "#verb #what: sockets are not supported here" }
+    }
+    io.failure(code, verb, what)
+}
+
+fn deadlineAfter(millis: int) -> int = millis <= 0 ? 0 : rtNow() + millis * 1000000
+
+//~ A socket that takes connections.
+pub struct listener {
+    fd: int
+    limit: int
+
+    init(fd: int) {
+        self.fd = fd
+        self.limit = 0
+    }
+
+    deinit {
+        sys.close(self.fd)
+    }
+}
+
+//~ One connection. It is an `io.reader` and an `io.writer`.
+pub struct stream {
+    fd: int
+    limit: int
+
+    init(fd: int) {
+        self.fd = fd
+        self.limit = 0
+    }
+
+    deinit {
+        sys.close(self.fd)
+    }
+}
+
+//~ Listens on the address, port 0 for one the system picks (`local` tells which). `ip.any()` takes connections
+//~ from every interface, `ip.localhost()` only from this machine.
+pub fn listen(at: ip.endpoint) -> listener ! io_error {
+    const up = sys.startUp()
+    if up < 0 { return err(failed(up, "listening on", "#at")) }
+    const fd = sys.open(at, false)
+    if fd < 0 { return err(failed(fd, "listening on", "#at")) }
+    const made = listener(fd)
+    sys.reuseAddress(fd)
+    var rc = sys.bind(fd, at)
+    if rc >= 0 { rc = sys.listen(fd, 1024) }
+    if rc < 0 { return err(failed(rc, "listening on", "#at")) }
+    ok(sink made)
+}
+
+fn dial(at: ip.endpoint, millis: int) -> stream ! io_error {
+    const up = sys.startUp()
+    if up < 0 { return err(failed(up, "connecting to", "#at")) }
+    const fd = sys.open(at, false)
+    if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
+    const made = stream(fd)
+    var rc = sys.connect(fd, at)
+    if rc == 0 - sys.eInProgress || rc == 0 - sys.eAgain || rc == 0 - sys.eInterrupted {
+        rc = sys.wait(fd, true, deadlineAfter(millis))
+        if rc == 0 { rc = sys.pending(fd) }
+    }
+    if rc < 0 { return err(failed(rc, "connecting to", "#at")) }
+    ok(sink made)
+}
+
+//~ Connects to a listener, waiting as long as the system does.
+pub fn connect(at: ip.endpoint) -> stream ! io_error = dial(at, 0)
+
+//~ Connects to a listener, giving up after `millis` milliseconds with a `timedOut` error.
+pub fn connectWithin(
+    at: ip.endpoint,
+    millis: int,
+) -> stream ! io_error = dial(at, millis < 1 ? 1 : millis)
+
+impl listener {
+    //~ The next connection; waits for one.
+    pub fn accept(inout self) -> stream ! io_error {
+        const deadline = deadlineAfter(self.limit)
+        while true {
+            const fd = sys.accept(self.fd)
+            if fd >= 0 { return ok(stream(fd)) }
+            if fd == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, false, deadline)
+                if rc < 0 { return err(failed(rc, "accepting on", "a socket")) }
+            } else if fd != 0 - sys.eInterrupted {
+                return err(failed(fd, "accepting on", "a socket"))
+            }
+        }
+        unreachable()
+    }
+
+    //~ The address it listens on.
+    pub fn local(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.localEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ Each later `accept` gives up after `millis` milliseconds; 0 takes the limit away.
+    pub fn timeout(inout self, millis: int) {
+        self.limit = millis
+    }
+}
+
+impl stream {
+    //~ The address of this end.
+    pub fn local(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.localEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ The address of the other end.
+    pub fn peer(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.peerEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ Each later read or write gives up after `millis` milliseconds with a `timedOut` error; 0 takes the limit
+    //~ away.
+    pub fn timeout(inout self, millis: int) {
+        self.limit = millis
+    }
+
+    //~ Says that nothing more will be written: the other end reads to the end, and can still answer.
+    pub fn finish(inout self) -> void ! io_error {
+        const rc = sys.finishSending(self.fd)
+        if rc < 0 { return err(failed(rc, "closing", "the sending side of a connection")) }
+    }
+}
+
+impl io.reader for stream {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        const want = buf.len()
+        if want == 0 { return ok(0) }
+        const dst = rtHdrData(rtAddrOf(buf))
+        const deadline = deadlineAfter(self.limit)
+        while true {
+            const n = sys.receive(self.fd, dst, want)
+            if n >= 0 { return ok(n) }
+            if n == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, false, deadline)
+                if rc < 0 { return err(failed(rc, "reading", "a connection")) }
+            } else if n != 0 - sys.eInterrupted {
+                return err(failed(n, "reading", "a connection"))
+            }
+        }
+        unreachable()
+    }
+}
+
+impl io.writer for stream {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        const want = data.len()
+        if want == 0 { return ok(0) }
+        const src = rtHdrData(rtAddrOf(data))
+        const deadline = deadlineAfter(self.limit)
+        while true {
+            const n = sys.send(self.fd, src, want)
+            if n >= 0 { return ok(n) }
+            if n == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, true, deadline)
+                if rc < 0 { return err(failed(rc, "writing", "a connection")) }
+            } else if n != 0 - sys.eInterrupted {
+                return err(failed(n, "writing", "a connection"))
+            }
+        }
+        unreachable()
+    }
+
+    fn flush(inout self) -> void ! io_error {}
+}

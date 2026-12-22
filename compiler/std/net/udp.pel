@@ -1,0 +1,109 @@
+/// UDP: single datagrams, which may be lost, repeated or arrive out of order.
+///
+/// ```
+/// import std.net.ip
+/// import std.net.udp
+///
+/// fn main() -> void ! io_error {
+///     var a = udp.bind(ip.endpoint { address: ip.localhost(), port: 0 })?
+///     var b = udp.bind(ip.endpoint { address: ip.localhost(), port: 0 })?
+///     a.sendTo!("ping".bytes().toList(), b.local()?)?
+///     var got: [byte; 1500] = [0; 1500]
+///     const (n, from) = b.receiveFrom!(got[..]!)?
+///     print(n, from)
+/// }
+/// ```
+///
+/// A `socket` is closed when it goes out of scope. A call that has to wait lets the program's other tasks run.
+
+import std.io
+import std.net.ip
+import std.net.sys
+
+fn failed(code: int, verb: str, what: str) -> io_error {
+    if code == -3 {
+        return io_error { kind: io_kind.other, code: 0, message: "#verb #what: sockets are not supported here" }
+    }
+    io.failure(code, verb, what)
+}
+
+//~ A bound datagram socket.
+pub struct socket {
+    fd: int
+    limit: int
+
+    init(fd: int) {
+        self.fd = fd
+        self.limit = 0
+    }
+
+    deinit {
+        sys.close(self.fd)
+    }
+}
+
+//~ A socket on the address; port 0 lets the system pick one.
+pub fn bind(at: ip.endpoint) -> socket ! io_error {
+    const up = sys.startUp()
+    if up < 0 { return err(failed(up, "binding", "#at")) }
+    const fd = sys.open(at, true)
+    if fd < 0 { return err(failed(fd, "binding", "#at")) }
+    const made = socket(fd)
+    const rc = sys.bind(fd, at)
+    if rc < 0 { return err(failed(rc, "binding", "#at")) }
+    ok(sink made)
+}
+
+impl socket {
+    //~ Sends one datagram holding all of `data`, and gives its length.
+    pub fn sendTo(inout self, data: [byte..], to_: ip.endpoint) -> int ! io_error {
+        const n = data.len()
+        const src = rtHdrData(rtAddrOf(data))
+        const deadline = self.deadline()
+        while true {
+            const k = sys.sendTo(self.fd, src, n, to_)
+            if k >= 0 { return ok(k) }
+            if k == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, true, deadline)
+                if rc < 0 { return err(failed(rc, "sending to", "#to_")) }
+            } else if k != 0 - sys.eInterrupted {
+                return err(failed(k, "sending to", "#to_"))
+            }
+        }
+        unreachable()
+    }
+
+    //~ The next datagram: how many bytes of it are in `buf`, and who sent it. What does not fit is dropped.
+    pub fn receiveFrom(inout self, buf!: [byte..]) -> (int, ip.endpoint) ! io_error {
+        const dst = rtHdrData(rtAddrOf(buf))
+        const deadline = self.deadline()
+        var from = ip.endpoint { address: ip.any(), port: 0 }
+        while true {
+            const n = sys.receiveFrom(self.fd, dst, buf.len(), inout from)
+            if n >= 0 { return ok((n, from)) }
+            if n == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, false, deadline)
+                if rc < 0 { return err(failed(rc, "receiving on", "a socket")) }
+            } else if n != 0 - sys.eInterrupted {
+                return err(failed(n, "receiving on", "a socket"))
+            }
+        }
+        unreachable()
+    }
+
+    //~ The address it is bound to.
+    pub fn local(self) -> ip.endpoint ! io_error {
+        var at = ip.endpoint { address: ip.any(), port: 0 }
+        const rc = sys.localEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ Each later send or receive gives up after `millis` milliseconds with a `timedOut` error; 0 takes the limit
+    //~ away.
+    pub fn timeout(inout self, millis: int) {
+        self.limit = millis
+    }
+
+    fn deadline(self) -> int = self.limit <= 0 ? 0 : rtNow() + self.limit * 1000000
+}
