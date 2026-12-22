@@ -15,7 +15,7 @@ use super::mir::*;
 use super::regs::{folds, fused_cmp, small_copy, Base, Fold};
 use crate::ir::Target as JumpTarget;
 use crate::ir::{
-    BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Term, Test, VBin, VUn, Value,
+    BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin, VUn, Value,
 };
 use std::collections::HashMap;
 
@@ -1053,6 +1053,15 @@ impl<'m> Sel<'m> {
                         dbl,
                     ],
                 ));
+            }
+            Op::Scan(k, a) => {
+                let d = self.reg_of(res.unwrap());
+                let p = self.vr(*a);
+                let kind = Operand::Imm(i64::from(*k == Scan::Space));
+                self.emit(
+                    MInst::new(op::SCAN, vec![Operand::def(d), Operand::use_(p), kind])
+                        .clobbering(RegSet::of(&[x::v(29), x::v(30), x::v(31)])),
+                );
             }
             Op::FUn(o, a) => {
                 let d = self.reg_of(res.unwrap());

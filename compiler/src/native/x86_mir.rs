@@ -188,7 +188,9 @@ pub mod op {
     pub const FBITS: u16 = B + 63;
     /// A call through the loader's table: `[Imm foreign function, ...]`, the argument registers as uses (`rax` too for a variadic).
     pub const CALLGOT: u16 = B + 64;
-    pub const COUNT: u16 = B + 65;
+    /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `rax` and `xmm13` to `xmm15`.
+    pub const SCAN: u16 = B + 65;
+    pub const COUNT: u16 = B + 66;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.
@@ -318,7 +320,7 @@ impl Target for X86 {
     }
 
     fn op_name(&self, o: u16) -> &'static str {
-        const NAMES: [&str; 64] = [
+        const NAMES: [&str; 66] = [
             "add",
             "sub",
             "and",
@@ -383,6 +385,8 @@ impl Target for X86 {
             "rep_stos",
             "fun",
             "fbits",
+            "callgot",
+            "scan",
         ];
         NAMES
             .get(o.wrapping_sub(op::ADD) as usize)

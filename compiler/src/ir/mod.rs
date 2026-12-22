@@ -289,6 +289,31 @@ impl VBin {
     }
 }
 
+/// What `Op::Scan` looks for. SSE2 and NEON are part of their base instruction sets, so every program can use them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scan {
+    /// A quote, a backslash or a byte below 32: where a JSON string stops being plain.
+    Text,
+    /// Any byte other than a space, tab, line feed or carriage return.
+    Space,
+}
+
+impl Scan {
+    pub fn name(self) -> &'static str {
+        match self {
+            Scan::Text => "scantext",
+            Scan::Space => "scanspace",
+        }
+    }
+
+    pub fn picks(self, b: u8) -> bool {
+        match self {
+            Scan::Text => b == b'"' || b == b'\\' || b < 32,
+            Scan::Space => !matches!(b, b' ' | b'\t' | b'\n' | b'\r'),
+        }
+    }
+}
+
 /// One-operand float operations that the hardware does exactly: the result is the correctly rounded
 /// (square root) or exact (rounding to a whole number) value, the same on every target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -554,6 +579,8 @@ pub enum Op {
     Neg(Value),
     /// A float square root or rounding to a whole number (see `FUn`).
     FUn(FUn, Value),
+    /// Looks at the 16 bytes at a pointer together and gives the number of the first one that `Scan` picks, or 16.
+    Scan(Scan, Value),
     Not(Value),
     VUn(VUn, Value),
     VBin(VBin, Value, Value),

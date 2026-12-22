@@ -907,6 +907,10 @@ impl Em<'_, '_> {
                     .a
                     .vshift(imm(&ops[1]) == 1, xr(phys(&ops[0])), imm(&ops[2]) as u8);
             }
+            op::SCAN => {
+                let (d, p) = (gpr(phys(&ops[0])), gpr(phys(&ops[1])));
+                self.env.a.scan16(d, p, imm(&ops[2]) == 1);
+            }
             op::VREDUCE => {
                 let (s, t) = (xr(phys(&ops[1])), x86::Xmm(15));
                 self.env.a.pshufd(t, s, 0xEE);

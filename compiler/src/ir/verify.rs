@@ -243,6 +243,7 @@ fn inputs(op: &Op) -> Vec<Value> {
         Op::Os(k, a, b, c) => [*a, *b, *c][..k.arity()].to_vec(),
         Op::Neg(a)
         | Op::FUn(_, a)
+        | Op::Scan(_, a)
         | Op::Not(a)
         | Op::VUn(_, a)
         | Op::Cast(_, a, _)
@@ -376,6 +377,11 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
         Op::Neg(a) => {
             if !t(*a).is_some_and(|x| x.is_int() || x.is_float()) {
                 e.push("`neg` needs a number".to_string());
+            }
+        }
+        Op::Scan(_, a) => {
+            if t(*a) != Some(IrTy::Ptr) || result_ty != Some(IrTy::I64) {
+                e.push("a scan needs a pointer and makes an int".to_string());
             }
         }
         Op::FUn(_, a) => {

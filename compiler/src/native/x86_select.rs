@@ -20,7 +20,7 @@ use super::x86_mir::{self as x, call_clobbers, cc_num, op, Cc, INT_ARGS, SYM_FUN
 use super::x86_mir::{RAX, RCX, RDX, RSI};
 use crate::ir::Target as JumpTarget;
 use crate::ir::{
-    BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Term, Test, VBin, VUn, Value,
+    BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin, VUn, Value,
 };
 use std::collections::HashMap;
 
@@ -1102,6 +1102,15 @@ impl<'m> Sel<'m> {
                         dbl,
                     ],
                 ));
+            }
+            Op::Scan(k, a) => {
+                let d = self.reg_of(res.unwrap());
+                let p = self.vr(*a);
+                let kind = Operand::Imm(i64::from(*k == Scan::Space));
+                self.emit(
+                    MInst::new(op::SCAN, vec![Operand::def(d), Operand::use_(p), kind])
+                        .clobbering(RegSet::of(&[x::RAX, x::xmm(13), x::xmm(14), x::xmm(15)])),
+                );
             }
             Op::FUn(o, a) => {
                 let d = self.reg_of(res.unwrap());

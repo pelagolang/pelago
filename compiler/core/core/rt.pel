@@ -116,6 +116,10 @@ pub ext fn rtFma(a: float, b: float, c: float) -> float
 pub ext fn rtSqrt(a: float) -> float
 //~ The static table of powers of five behind the fast float parsing, and the `float` with these bits.
 pub ext fn rtPow5Table() -> ptr
+//~ The number of the first of the 16 bytes at `p` that ends plain string text (a quote, a backslash, a control
+//~ character) or that is not white space; 16 when none is. One vector instruction sequence on every target.
+pub ext fn rtScanText(p: ptr) -> int
+pub ext fn rtScanSpace(p: ptr) -> int
 pub ext fn rtFloatFromBits(bits: int) -> float
 pub ext fn rtFloatToBits(x: float) -> int
 pub ext fn rtFloor(a: float) -> float
