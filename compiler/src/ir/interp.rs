@@ -195,6 +195,22 @@ pub struct Sandbox {
     pub fuel: Option<u64>,
     /// Bytes of program memory. Freed blocks are not reused here, so every allocation counts.
     pub memory: usize,
+    /// Write output as the program makes it; `false` for compile-time code, whose output is not shown.
+    pub live_output: bool,
+}
+
+/// Output a sandboxed run holds before writing it out.
+const LIVE_BUFFER: usize = 64 << 10;
+/// Tasks a sandboxed run may start: each keeps a host thread until the run ends.
+const SANDBOX_TASKS: usize = 4096;
+
+/// The memory cap for compile-time code when it is restricted, 0 when it is not.
+static COMPILE_TIME_MEMORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes all later compile-time code (`meta`) in this process run as sandboxed: no files, and no more than
+/// `memory` bytes. The sandbox calls it before it looks at a program, since `meta` runs while compiling.
+pub fn restrict_compile_time(memory: usize) {
+    COMPILE_TIME_MEMORY.store(memory.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A local variable as a debugger shows it.
@@ -262,8 +278,6 @@ struct Machine<'m> {
     steps: u64,
     max_steps: u64,
     sandbox: Option<Sandbox>,
-    /// How much of `out` a sandboxed run has already written to standard output.
-    flushed: usize,
     depth: u32,
     max_depth: u32,
     /// The lowest address of the host thread's stack the interpreter may use (0: no limit). The depth limit
@@ -344,8 +358,16 @@ pub struct Capture {
 /// and its address is the only argument (the function writes its result there, as functions
 /// returning memory values do); the block does not count as a leak.
 pub fn run_capture(m: &Module, name: &str, ret_size: Option<usize>, max_steps: u64) -> Capture {
-    let (outcome, image, ret_addr) =
-        run_inner(m, name, &[], max_steps, ret_size, OsEnv::default(), None);
+    let memory = COMPILE_TIME_MEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    let os = OsEnv {
+        sandbox: (memory > 0).then_some(Sandbox {
+            fuel: Some(max_steps),
+            memory,
+            live_output: false,
+        }),
+        ..OsEnv::default()
+    };
+    let (outcome, image, ret_addr) = run_inner(m, name, &[], max_steps, ret_size, os, None);
     Capture {
         outcome,
         image,
@@ -421,7 +443,6 @@ fn run_inner(
         steps: 0,
         max_steps: os.sandbox.map_or(max_steps, |s| s.fuel.unwrap_or(u64::MAX)),
         sandbox: os.sandbox,
-        flushed: 0,
         depth: 0,
         max_depth: MAX_DEPTH,
         host_lo: 0,
@@ -527,15 +548,29 @@ impl Machine<'_> {
         }
     }
 
-    /// A sandboxed run writes its output as it goes, so that it is there when the run is killed.
+    /// A sandboxed run writes its output as it goes, so that it is there when the run is killed and does
+    /// not pile up in memory.
     #[inline(never)]
     fn flush_live(&mut self) {
-        if self.sandbox.is_some() && self.flushed < self.out.len() {
-            use std::io::Write;
+        if !self.sandbox.is_some_and(|s| s.live_output) {
+            return;
+        }
+        use std::io::Write;
+        if !self.out.is_empty() {
             let mut stdout = std::io::stdout();
-            let _ = stdout.write_all(&self.out[self.flushed..]);
+            let _ = stdout.write_all(&self.out);
             let _ = stdout.flush();
-            self.flushed = self.out.len();
+            self.out.clear();
+        }
+        if !self.os.err.is_empty() {
+            let _ = std::io::stderr().write_all(&self.os.err);
+            self.os.err.clear();
+        }
+    }
+
+    fn flush_if_full(&mut self) {
+        if self.out.len() + self.os.err.len() >= LIVE_BUFFER {
+            self.flush_live();
         }
     }
 
@@ -886,6 +921,10 @@ impl Machine<'_> {
         );
         let baton = self.baton.clone();
         if !self.ctxs[id].started {
+            let started = self.threads.len();
+            if self.sandbox.is_some() && started >= SANDBOX_TASKS {
+                return Err("too many tasks".to_string());
+            }
             self.ctxs[id].started = true;
             let info = &self.ctxs[id];
             let (lo, hi, code, env) = (info.lo, info.hi, info.code, info.env);
@@ -1226,6 +1265,7 @@ impl Machine<'_> {
                         }
                     }
                 }
+                self.flush_if_full();
                 n as i64
             }
             OsKind::Read => {
@@ -1893,6 +1933,7 @@ impl Machine<'_> {
                 self.check(a, n)?;
                 let bytes = self.mem[a..a + n].to_vec();
                 self.out.extend_from_slice(&bytes);
+                self.flush_if_full();
                 Val::Unit
             }
         })

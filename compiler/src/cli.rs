@@ -54,6 +54,15 @@ pub fn ir_or_run(
         sandbox_parent(path, flags, &prog_args);
     }
     let sandboxed = flags.contains(&"--sandbox-child");
+    let sandbox_memory = flag_number(flags, "--memory-mb=")
+        .unwrap_or(1024)
+        .saturating_mul(1 << 20)
+        .try_into()
+        .unwrap_or(usize::MAX);
+    if sandboxed {
+        // `meta` code runs while compiling, so it is held to the same rules.
+        crate::ir::restrict_compile_time(sandbox_memory);
+    }
     let run = cmd == "run";
     let build = cmd == "build";
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
@@ -248,7 +257,8 @@ pub fn ir_or_run(
             live_stdin: !sandboxed,
             sandbox: sandboxed.then(|| crate::ir::Sandbox {
                 fuel: flag_number(flags, "--fuel="),
-                memory: (flag_number(flags, "--memory-mb=").unwrap_or(1024) as usize) << 20,
+                memory: sandbox_memory,
+                live_output: true,
             }),
         };
         let out = crate::ir::run_os(&module, "main", &[], env);
@@ -574,16 +584,20 @@ fn flag_number(flags: &[&str], name: &str) -> Option<u64> {
 fn sandbox_parent(path: &str, flags: &[&str], prog_args: &[String]) -> ! {
     let mut args = vec!["run".to_string(), "--sandbox-child".to_string()];
     for f in flags {
-        if let Some((name, value)) = f.split_once('=') {
-            let limit = [
-                "--fuel",
-                "--memory-mb",
-                "--timeout-ms",
-                "--cpu-secs",
-                "--max-output",
-            ];
-            if limit.contains(&name) && value.parse::<u64>().is_err() {
-                eprintln!("`{f}` is not a number");
+        // A flag that is not understood may be a limit spelled wrong, so it is refused.
+        match f.split_once('=') {
+            Some((
+                "--fuel" | "--memory-mb" | "--timeout-ms" | "--cpu-secs" | "--max-output",
+                value,
+            )) => {
+                if value.parse::<u64>().is_err() {
+                    eprintln!("`{f}` is not a number");
+                    std::process::exit(2);
+                }
+            }
+            None if matches!(*f, "--sandbox" | "--interp" | "--opt" | "--timings") => {}
+            _ => {
+                eprintln!("`{f}` is not a flag of `run --sandbox`");
                 std::process::exit(2);
             }
         }

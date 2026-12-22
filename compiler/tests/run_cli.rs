@@ -917,3 +917,44 @@ fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
     assert!(out.contains("\"code\":1") && out.contains("error"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
+    let dir = std::env::temp_dir().join(format!("pelago-escape-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let target = dir.join("written");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // `meta` code runs while compiling: it may not touch files either.
+    let path = target.display().to_string().replace('\\', "/");
+    let meta = format!(
+        "import std.fs\n\nmeta fn steal() -> int {{\n  switch fs.writeText(\"{path}\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}\n}}\nconst X = meta steal()\nfn main() {{\n  print(X)\n}}\n"
+    );
+    let (out, _) = run(&meta, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    assert!(!target.exists());
+    // Standard error counts as output and does not pile up in the child.
+    let flood =
+        "fn main() {\n  const p = rtAlloc(100000)\n  while true { rtOsWrite(2, p, 100000) }\n}\n";
+    let (out, _) = run(flood, &["--max-output=1000"]);
+    assert!(out.contains("output_limit"), "{out}");
+    // A misspelled limit is refused, not ignored.
+    let (out, err) = run("fn main() {}\n", &["--fule=5"]);
+    assert!(
+        out.is_empty() && err.contains("is not a flag"),
+        "{out}{err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
