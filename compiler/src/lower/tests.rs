@@ -4474,3 +4474,22 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("zext"), "{text}");
     assert!(text.contains("trunc"), "{text}");
 }
+
+#[test]
+fn a_loop_over_two_arrays_that_stores_is_vectorised() {
+    // Lengths with and without a remainder, and the same array on both sides.
+    let src = "fn main() {\n var xs: list<int> = []\n var ys: list<int> = []\n for i in 0..1003 { xs.push!(i); ys.push!(0) }\n var t = 0\n for r in 0..3 { const n = xs.len()\n for i in 0..n { ys[i] = xs[i] +% r } }\n for i in 0..ys.len() { t += ys[i] * (i + 1) }\n print(t, ys[0], ys[1001], ys[1002])\n for i in 0..xs.len() { xs[i] = xs[i] +% 7 }\n print(xs[0], xs[1002]) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    let casts = main.blocks.iter().flat_map(|b| &b.insts).any(|&i| {
+        matches!(
+            main.insts[i].op,
+            crate::ir::Op::Cast(crate::ir::CastKind::PtrToInt, ..)
+        )
+    });
+    assert!(casts, "no overlap test, so the copy stayed scalar");
+}
