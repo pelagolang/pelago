@@ -294,7 +294,7 @@ fn run(name: &str, program: &str) -> (String, String) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prog.pel"), program).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
-        .args(["run", "prog.pel"])
+        .args(["run", "--native", "prog.pel"])
         .current_dir(&dir)
         .output()
         .unwrap();
