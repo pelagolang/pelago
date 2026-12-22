@@ -278,12 +278,6 @@ impl float {
 
 impl char {
     fn isDigit(self) -> bool = (self to int) >= 48 && (self to int) <= 57
-    fn isUpper(self) -> bool = (self to int) >= 65 && (self to int) <= 90
-    fn isLower(self) -> bool = (self to int) >= 97 && (self to int) <= 122
-    fn isAlpha(self) -> bool = self.isUpper() || self.isLower()
-    fn isSpace(self) -> bool = rtIsSpace(self to int)
-    fn toUpper(self) -> char = self.isLower() ? rtToChar((self to int) - 32) : self
-    fn toLower(self) -> char = self.isUpper() ? rtToChar((self to int) + 32) : self
 }
 
 impl int8 {
