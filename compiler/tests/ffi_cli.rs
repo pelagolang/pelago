@@ -547,7 +547,12 @@ fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     } else {
         "libcalc.so"
     };
-    let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
+    // One directory per build: the tests run side by side.
+    let dir = std::env::temp_dir().join(format!(
+        "pelago-export-{}-{}",
+        std::process::id(),
+        flags.join("")
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("calc.pel"), include_str!("ffi/exports.pel")).unwrap();
     std::fs::write(dir.join("main.c"), include_str!("ffi/exports.c")).unwrap();
