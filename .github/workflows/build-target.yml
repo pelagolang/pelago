@@ -35,6 +35,8 @@ jobs:
     outputs:
       started: ${{ steps.start.outputs.started }}
     steps:
+      - if: inputs.target == 'x86_64-macos' && inputs.os == 'macos-latest'
+        run: exit 1
       - id: start
         shell: bash
         run: echo "started=true" >> "$GITHUB_OUTPUT"
