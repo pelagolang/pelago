@@ -970,11 +970,21 @@ impl Machine<'_> {
             let (lo, hi, code, env) = (info.lo, info.hi, info.code, info.env);
             let mp = MachinePtr(self as *mut Machine<'_> as usize);
             let b = baton.clone();
-            baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
             let h = std::thread::Builder::new()
                 .stack_size(CTX_HOST_STACK)
                 .spawn(move || {
                     let mp = mp;
+                    // The spawner is still using the machine until it hands over the baton below.
+                    {
+                        let Ok(mut st) = b.baton.lock() else { return };
+                        while st.current != id {
+                            if st.done || st.fail.is_some() {
+                                return;
+                            }
+                            let Ok(next) = b.cv.wait(st) else { return };
+                            st = next;
+                        }
+                    }
                     // SAFETY: the machine outlives every context thread (`shutdown` joins them), and only
                     // the context holding the baton touches it; the spawner waits below.
                     let mc: &mut Machine<'_> = unsafe { &mut *(mp.0 as *mut Machine<'_>) };
@@ -999,9 +1009,8 @@ impl Machine<'_> {
                 })
                 .map_err(|_| "cannot start a context thread".to_string())?;
             self.threads.push(h);
-        } else {
-            baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
         }
+        baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
         baton.cv.notify_all();
         let mut st = baton.baton.lock().map_err(|_| "a context crashed")?;
         loop {
