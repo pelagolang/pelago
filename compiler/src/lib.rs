@@ -14,6 +14,7 @@ pub mod deps;
 pub mod derive;
 pub mod editors;
 pub mod fmt;
+pub mod generator;
 pub mod highlight;
 pub mod ir;
 pub mod keyword;

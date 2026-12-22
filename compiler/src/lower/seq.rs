@@ -1113,6 +1113,11 @@ impl<'a> Lowerer<'a> {
         body: &mut LoopBody<'a, '_>,
         keys_only: bool,
     ) -> Res {
+        if !keys_only {
+            if let Some(r) = self.for_generator(label.clone(), pats, iter, body) {
+                return r;
+            }
+        }
         let (iter, adapters) = match (pats, keys_only) {
             ([_], false) => self.peel_adapters(iter),
             _ => (iter, Vec::new()),
@@ -1296,6 +1301,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);
@@ -1555,6 +1561,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);

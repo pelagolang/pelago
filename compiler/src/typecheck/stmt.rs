@@ -404,7 +404,30 @@ impl<'p> Checker<'p> {
         self.tt.never
     }
 
+    pub(crate) fn yield_expr(&mut self, e: &'p Expr, v: &'p Option<Box<Expr>>) -> Ty {
+        let gen = self.fn_ctx.last().and_then(|c| c.gen);
+        match (gen, v) {
+            (Some(item), Some(x)) => {
+                self.check_coerce(x, item);
+            }
+            (Some(_), None) => self.err(e.span, "`yield` needs a value"),
+            (None, v) => {
+                if let Some(x) = v {
+                    self.check_expr(x, Exp::Any);
+                }
+                self.err(
+                    e.span,
+                    "`yield` belongs directly in a function that returns `iter<T>`, not in a closure or elsewhere",
+                );
+            }
+        }
+        self.tt.void
+    }
+
     pub(crate) fn become_expr(&mut self, e: &'p Expr, call: &'p Expr) -> Ty {
+        if self.fn_ctx.last().is_some_and(|c| c.gen.is_some()) {
+            self.err(e.span, "a generator cannot end with `become`");
+        }
         let ret = self.fn_ctx.last().map(|c| c.ret).unwrap_or(self.tt.void);
         let t = self.check_expr(call, Exp::Is(ret));
         self.coerce_at(t, ret, e.span, "the call after `become`");
@@ -488,7 +511,7 @@ impl<'p> Checker<'p> {
             },
         };
         let saved_loops = std::mem::take(&mut self.loops);
-        self.fn_ctx.push(FnCtx { ret });
+        self.fn_ctx.push(FnCtx { ret, gen: None });
         let body_exp = if matches!(self.tt.kind_of(ret), TyKind::Void) {
             Exp::Discard
         } else {

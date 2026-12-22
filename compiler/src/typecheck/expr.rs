@@ -407,12 +407,7 @@ impl<'p> Checker<'p> {
                 self.tt.void
             }
             ExprKind::Return(v) => self.return_expr(e, v),
-            ExprKind::Yield(v) => {
-                if let Some(x) = v {
-                    self.check_expr(x, Exp::Any);
-                }
-                self.tt.void
-            }
+            ExprKind::Yield(v) => self.yield_expr(e, v),
             ExprKind::Break { label, value } => {
                 self.break_expr(e, label.as_ref(), value.as_deref())
             }
