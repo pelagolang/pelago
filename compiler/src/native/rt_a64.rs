@@ -695,7 +695,8 @@ pub fn emit_for(
         for (k, (r, s)) in saved.into_iter().enumerate() {
             a.stp(r, s, SP, 16 + 16 * k as i32);
         }
-        if os == Os::Linux {
+        // The arguments, as the loader passes them (`argc`, `argv`, `envp`).
+        if !win {
             a.sub_ri(X9, X1, 8);
             state(a, X10, 168);
             a.str(X9, X10, 0, 8);
@@ -956,6 +957,9 @@ pub fn emit_for(
             let who = |a: &mut Asm| {
                 if win {
                     a.ldr(X9, Reg(18), 0x48, 8);
+                } else if mac {
+                    a.word(0xD53B_D069); // mrs x9, tpidrro_el0
+                    a.lsr_ri(X9, X9, 3); // the low bits are not the thread's
                 } else {
                     a.word(0xD53B_D049);
                 }
@@ -978,6 +982,10 @@ pub fn emit_for(
                 a.mov_ri(X0, 0);
                 win_call(a, super::rt::IMP_SLEEP);
                 a.ldp_post(FP, LR, SP, 16);
+            } else if mac {
+                a.mov_ri(X0, 0);
+                a.mov_ri(X16, -59); // swtch_pri
+                a.word(0xD400_1001); // svc #0x80
             } else {
                 a.mov_ri(X8, 124); // sched_yield
                 a.word(0xD400_0001); // svc #0

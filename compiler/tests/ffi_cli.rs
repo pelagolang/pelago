@@ -539,8 +539,13 @@ fn a_library_path_that_is_not_there_is_refused() {
 
 /// `build --lib`: a C program includes the header, links the library and calls it, also from several
 /// threads at once. `runner` is the emulator of a cross build.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
+    let library = if cfg!(target_os = "macos") {
+        "libcalc.dylib"
+    } else {
+        "libcalc.so"
+    };
     let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -576,7 +581,7 @@ return 0;
     let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
         .args(["build", "--lib"])
         .args(flags)
-        .args(["-o", "libcalc.so", "calc.pel"])
+        .args(["-o", library, "calc.pel"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -587,6 +592,7 @@ return 0;
     );
     let linked = Command::new(cc)
         .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -1075,6 +1081,11 @@ mod macos {
         if let Some(dir) = c_library(&["cc", "clang"], "libpelt.dylib") {
             find_own_library(&dir, "libpelt.dylib", &[], &[]);
         }
+    }
+
+    #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        run_exporting("cc", &[], &[]);
     }
 
     #[test]

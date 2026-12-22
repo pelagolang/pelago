@@ -16,7 +16,7 @@ const MAX_FLOAT_REGS: usize = 8;
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
     let library = opts.lib.is_some();
     if library {
-        super::check_library(m, opts.target)?;
+        super::check_library(m)?;
     }
     let main_fn = m.funcs.iter().position(|f| f.name == entry);
     if main_fn.is_none() && !library {
@@ -78,6 +78,21 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             };
             let imports = super::windows_imports(m);
             return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
+        if opts.target == Os::MacOs {
+            let dylib = super::macho::Dylib {
+                name: name.clone(),
+                exports: exported,
+            };
+            return super::macho::write_a64_dylib(
+                &g.a,
+                &g.ro,
+                &g.data,
+                0,
+                &super::macos_imports(m),
+                &super::search_dirs(m, Os::MacOs, &opts.lib_path, true),
+                &dylib,
+            );
         }
         let shared = elf::Shared {
             name: name.clone(),

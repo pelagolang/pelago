@@ -406,7 +406,7 @@ pub fn ir_or_run(
     }
 }
 
-/// The file name a library is built under: that of `-o`, else `lib<source>.so` or `<source>.dll`.
+/// The file name a library is built under: that of `-o`, else `lib<source>.so`, `<source>.dll` or `lib<source>.dylib`.
 fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String {
     let name = |p: &str| {
         std::path::Path::new(p)
@@ -419,6 +419,7 @@ fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String 
             .map_or("a".to_string(), |s| s.to_string_lossy().into_owned());
         match os {
             crate::native::Os::Windows => format!("{stem}.dll"),
+            crate::native::Os::MacOs => format!("lib{stem}.dylib"),
             _ => format!("lib{stem}.so"),
         }
     })

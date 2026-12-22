@@ -97,7 +97,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     let library = opts.lib.is_some();
     if library {
-        super::check_library(m, opts.target)?;
+        super::check_library(m)?;
     }
     let main_fn = m.funcs.iter().position(|f| f.name == entry);
     if main_fn.is_none() && !library {
