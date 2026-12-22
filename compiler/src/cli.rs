@@ -2,6 +2,104 @@
 
 use crate::span::{LineIndex, Span};
 
+/// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
+const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
+    (
+        "ir",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--heap=",
+            "--target=",
+            "--arch=",
+        ],
+    ),
+    (
+        "build",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--leak-check",
+            "--symbols",
+            "--heap=",
+            "--target=",
+            "--arch=",
+        ],
+    ),
+    (
+        "run",
+        &[
+            "--opt",
+            "--no-opt",
+            "--timings",
+            "--leak-check",
+            "--symbols",
+            "--heap=",
+            "--target=",
+            "--arch=",
+            "--interp",
+            "--stats",
+            "--native",
+            "--spawn",
+            "--tier=",
+            "--outcome",
+            "--timeout-ms=",
+            "--cpu-secs=",
+            "--memory-mb=",
+            "--max-output=",
+        ],
+    ),
+];
+
+/// The first thing wrong with the options of `cmd` (`ir`, `run` or `build`): a name it does not have, or a value it
+/// cannot use. A silently ignored typo such as `--no-opts` would build something else than was asked for.
+pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
+    let Some((_, known)) = CHECKED_FLAGS.iter().find(|c| c.0 == cmd) else {
+        return Ok(());
+    };
+    for flag in flags {
+        let (name, value) = match flag.split_once('=') {
+            Some((n, v)) => (format!("{n}="), Some(v)),
+            None => (flag.to_string(), None),
+        };
+        if !known.contains(&name.as_str()) {
+            let mut msg = format!("unknown option `{flag}`");
+            if known.contains(&format!("{name}=").as_str()) {
+                msg = format!("option `{name}` needs a value: `{name}=...`");
+            } else if let Some(s) = crate::check::closest(&name, known.iter().copied()) {
+                msg.push_str(&format!("; did you mean `{s}`?"));
+            } else if CHECKED_FLAGS.iter().any(|c| c.1.contains(&name.as_str())) {
+                msg = format!("option `{flag}` does not apply to `{cmd}`");
+            }
+            return Err(msg);
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        let expected: &[&str] = match name.as_str() {
+            "--target=" => &["linux", "windows", "macos"],
+            "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
+            "--tier=" => &["1", "auto"],
+            "--heap=" => &["pelago"],
+            _ => {
+                if value.parse::<u64>().is_err() {
+                    return Err(format!("`{name}` takes a whole number, not `{value}`"));
+                }
+                continue;
+            }
+        };
+        if !expected.contains(&value) {
+            return Err(format!(
+                "unknown value `{value}` for `{name}` (use {})",
+                expected.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_path(path: &str) {
     let mut program = crate::package::Program::with_core();
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
@@ -552,5 +650,32 @@ impl PhaseTimer {
             "{:>9.3} ms  total (inside main)",
             self.start.elapsed().as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::check_flags;
+
+    #[test]
+    fn a_typo_is_reported_with_the_option_meant() {
+        assert_eq!(
+            check_flags("build", &["--no-opts"]).unwrap_err(),
+            "unknown option `--no-opts`; did you mean `--no-opt`?"
+        );
+        assert!(check_flags("build", &["--interp"])
+            .unwrap_err()
+            .contains("does not apply"));
+        assert!(check_flags("run", &["--tier=2"])
+            .unwrap_err()
+            .contains("unknown value"));
+        assert!(check_flags("run", &["--cpu-secs=x"])
+            .unwrap_err()
+            .contains("whole number"));
+        assert!(check_flags("run", &["--target"])
+            .unwrap_err()
+            .contains("needs a value"));
+        assert!(check_flags("run", &["--interp", "--stats", "--opt"]).is_ok());
+        assert!(check_flags("ir", &["--arch=arm64"]).is_ok());
     }
 }
