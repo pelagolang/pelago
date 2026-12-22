@@ -294,7 +294,9 @@ impl<'a> Lowerer<'a> {
             "an `any` cannot be copied".to_string(),
             Span::default(),
         ));
-        self.f.cur = Some(self.f.func.entry());
+        // What the caller adds next is unreachable. It must not land in the block that stops.
+        let b = self.new_block(&[]);
+        self.start(b);
     }
 
     /// The glue that drops a heap copy of `ty` and frees it.

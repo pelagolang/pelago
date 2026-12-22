@@ -842,9 +842,9 @@ impl<'p> Checker<'p> {
                 }
                 ret
             }
-            DefKind::Struct | DefKind::Obj => self.construct(e, def, args, exp),
+            DefKind::Struct | DefKind::Obj => self.construct(e, def, args, exp, explicit),
             DefKind::Variant => self.variant_call(e, def, args, exp),
-            DefKind::BuiltinType if d.name == "box" => self.box_ctor(e, args, exp),
+            DefKind::BuiltinType if d.name == "box" => self.box_ctor(e, args, exp, explicit),
             DefKind::BuiltinFn if d.name == "ok" || d.name == "err" => {
                 let name = d.name.clone();
                 self.result_ctor(e, &name, args, exp)
@@ -926,8 +926,15 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `point(x: 1)` runs the type's `init`.
-    fn construct(&mut self, e: &'p Expr, def: DefId, args: &'p [Arg], exp: Exp) -> Ty {
+    /// `point(x: 1)` runs the type's `init`. `explicit` are the type's arguments, as in `stack<int>()`.
+    fn construct(
+        &mut self,
+        e: &'p Expr,
+        def: DefId,
+        args: &'p [Arg],
+        exp: Exp,
+        explicit: Option<&'p [GenericArg]>,
+    ) -> Ty {
         let tn = self.def(def).name.clone();
         let Some(init) = self
             .res
@@ -947,7 +954,22 @@ impl<'p> Checker<'p> {
             return self.tt.unknown;
         };
         let gens = self.adt_generics(def);
-        let mut map = self.fresh_map(&gens, e.span);
+        let mut map = match explicit {
+            Some(gargs) => {
+                let lowered = self.lower_generic_args(gargs);
+                if lowered.len() != gens.len() {
+                    let s = if gens.len() == 1 { "" } else { "s" };
+                    self.err(
+                        e.span,
+                        format!("`{tn}` takes {} type argument{s}", gens.len()),
+                    );
+                    self.fresh_map(&gens, e.span)
+                } else {
+                    gens.iter().copied().zip(lowered).collect()
+                }
+            }
+            None => self.fresh_map(&gens, e.span),
+        };
         let own = self.fresh_map(&sig.generics, e.span);
         map.extend(own);
         self.note_call(e.span, init, &map);
@@ -1092,7 +1114,13 @@ impl<'p> Checker<'p> {
     }
 
     /// `box(value)`: calls the library function `rtBoxNew`, which fixes the type to `box<T>`.
-    fn box_ctor(&mut self, e: &'p Expr, args: &'p [Arg], exp: Exp) -> Ty {
+    fn box_ctor(
+        &mut self,
+        e: &'p Expr,
+        args: &'p [Arg],
+        exp: Exp,
+        explicit: Option<&'p [GenericArg]>,
+    ) -> Ty {
         let found = (0..self.res.defs.len() as u32).map(DefId).find(|d| {
             let def = self.def(*d);
             def.kind == DefKind::Fn && def.name == "rtBoxNew" && self.is_core_def(*d)
@@ -1103,7 +1131,7 @@ impl<'p> Checker<'p> {
                     Some(TyKind::Box(_)) => exp,
                     _ => Exp::Any,
                 };
-                self.call_def(e, def, args, exp, None)
+                self.call_def(e, def, args, exp, explicit)
             }
             None => {
                 for a in args {
