@@ -602,7 +602,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 29],
+    pub os: [Label; 30],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -643,7 +643,7 @@ pub fn emit_for(
     let state_at = data.add_zero(STATE_SIZE, 16);
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
     let library = uses.library.then(|| (a.new_label(), a.new_label()));
-    let mut os_calls = [(); 29].map(|_| a.new_label());
+    let mut os_calls = [(); 30].map(|_| a.new_label());
     // The library's lock is called like the system calls.
     if let Some((enter, leave)) = library {
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
@@ -2850,6 +2850,26 @@ fn emit_os(
     a.xchg_mem(mem(RDI, 0), RSI);
     a.mov_rr(RAX, RSI, 8);
     a.ret();
+    // syscall(block = rdi): the number and six arguments from the block; Windows has none to offer.
+    a.bind(rt.os[27]);
+    if win {
+        a.mov_ri(RAX, -3);
+    } else {
+        a.mov_rr(R11, RDI, 8);
+        for (r, at) in [
+            (RAX, 0),
+            (RDI, 8),
+            (RSI, 16),
+            (RDX, 24),
+            (R10, 32),
+            (R8, 40),
+            (R9, 48),
+        ] {
+            a.load(r, mem(R11, at), 8);
+        }
+        a.syscall();
+    }
+    a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`). Linux with threads: the thread's
     // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the
     // block the thread routine put in the last thread-local slot of the thread's TEB (`gs:[0x1678]`, `TlsSlots[63]`; `ArbitraryUserPointer` is used by the loader), the static words
@@ -3554,7 +3574,15 @@ fn emit_os(
         // or -4 (no such file), -5 (denied), -3 (anything else). Without the allocator there is nothing to convert
         // with. `dents` (directory listing) has no Windows form yet.
         if !heap {
+            // The process id (8) converts no path, so a program without the allocator has it too.
+            let other = a.new_label();
             a.bind(rt.os[12]);
+            a.alu_ri(Alu::Cmp, RDI, 8, 8);
+            a.jcc(Cc::Ne, other);
+            win_call(a, IMP_GET_PID, |_| {});
+            a.mov_rr(RAX, RAX, 4);
+            a.ret();
+            a.bind(other);
             a.mov_ri(RAX, -3);
             a.ret();
         } else {

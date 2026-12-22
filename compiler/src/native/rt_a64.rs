@@ -213,7 +213,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 29],
+    pub os: [Label; 30],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -615,7 +615,7 @@ pub fn emit_for(
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
     let library = uses.library.then(|| (a.new_label(), a.new_label()));
-    let mut os_calls = [(); 29].map(|_| a.new_label());
+    let mut os_calls = [(); 30].map(|_| a.new_label());
     // The library's lock is called like the system calls.
     if let Some((enter, leave)) = library {
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
@@ -3527,7 +3527,14 @@ fn emit_os(
     let res = a.new_label();
     start(a, rt.os[12]);
     if win && !heap {
-        // No allocator in this program: nothing to convert the path with.
+        // No allocator in this program: nothing to convert the path with. The process id (8) has no path.
+        let other = a.new_label();
+        a.cmp_ri(X0, 8);
+        a.b_cond(Cond::Ne, other);
+        win_call(a, IMP_GET_PID);
+        a.uxt(X0, X0, 32);
+        finish(a);
+        a.bind(other);
         a.mov_ri(X0, -3);
         finish(a);
     } else if win {
@@ -4445,6 +4452,29 @@ fn emit_os(
     a.cbnz(X11, swap_loop);
     a.dmb_ish();
     a.mov_rr(X0, X9);
+    a.ret();
+    // syscall(block = x0): the number and six arguments from the block. macOS reports an error with the carry
+    // flag and a positive number; it is given negated, as Linux does. Windows has none to offer.
+    a.bind(rt.os[27]);
+    if win {
+        a.mov_ri(X0, -3);
+    } else {
+        let number = if mac { X16 } else { X8 };
+        a.mov_rr(X9, X0);
+        a.ldr(number, X9, 0, 8);
+        for (r, at) in [(X0, 8), (X1, 16), (X2, 24), (X3, 32), (X4, 40), (X5, 48)] {
+            a.ldr(r, X9, at, 8);
+        }
+        if mac {
+            let ok = a.new_label();
+            a.svc_imm(0x80);
+            a.b_cond(Cond::Lo, ok); // carry clear
+            a.neg(X0, X0);
+            a.bind(ok);
+        } else {
+            a.svc_imm(0);
+        }
+    }
     a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`): Linux with threads, the thread's
     // block (`tpidr_el0`) once a thread has started and the main thread's block in `.data` before; Windows, the block

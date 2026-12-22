@@ -443,6 +443,10 @@ pub enum OsKind {
     /// `(address, size)`: ask the system to use huge pages for a range that is being filled (only a hint; gives 0 and
     /// does nothing where there is no such call).
     AdviseHuge,
+    /// `(block)`: one system call (Linux and macOS). The block is seven 8-byte words: the call's number and its
+    /// six arguments. Gives what the kernel gives, with an error as the negated error number on both systems.
+    /// `OS_FAIL` on Windows, which has no stable system call numbers, and in the interpreter.
+    Syscall,
     /// `()`: in a shared library, take the lock an exported function runs under (the same thread may
     /// take it again).
     LibraryEnter,
@@ -451,7 +455,7 @@ pub enum OsKind {
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 29] = [
+    pub const ALL: [OsKind; 30] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -479,6 +483,7 @@ impl OsKind {
         OsKind::Io,
         OsKind::ThreadWord,
         OsKind::AdviseHuge,
+        OsKind::Syscall,
         OsKind::LibraryEnter,
         OsKind::LibraryLeave,
     ];
@@ -499,6 +504,7 @@ impl OsKind {
                 | OsKind::Random
                 | OsKind::Sleep
                 | OsKind::Io
+                | OsKind::Syscall
         )
     }
 
@@ -531,6 +537,7 @@ impl OsKind {
             OsKind::Io => "os_io",
             OsKind::ThreadWord => "os_thread_word",
             OsKind::AdviseHuge => "os_advise_huge",
+            OsKind::Syscall => "os_syscall",
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
         }
@@ -544,7 +551,7 @@ impl OsKind {
             | OsKind::ThreadWord
             | OsKind::LibraryEnter
             | OsKind::LibraryLeave => 0,
-            OsKind::Reserve | OsKind::Exit | OsKind::Close => 1,
+            OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge
