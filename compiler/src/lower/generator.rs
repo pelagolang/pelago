@@ -5,8 +5,12 @@
 //! generator stay open underneath the body, so a `break` or `return` there drops their values and runs
 //! their `defer`s through the ordinary scope exit. Everywhere else (and for a generator that walks
 //! itself, or a method picked at run time) the generator is a normal function that collects into a list.
+//!
+//! The endings of a chain (`sum`, `any`, ...; see `consume.rs`) walk a generator the same way, and `take(n)`
+//! leaves it after `n` values, so an endless generator can end in them.
 
 use super::call::ArgSource;
+use super::consume::End;
 use super::expr::{strip_parens, LoopBody};
 use super::seq::{Adapter, AdapterFn};
 use super::*;
@@ -24,15 +28,43 @@ pub(crate) struct YieldTo<'a> {
     /// Where in `FnState::parked` this loop keeps the context it is not in.
     slot: usize,
     elem: Ty,
-    pats: &'a [Pattern],
-    body: &'a Block,
-    adapters: Vec<AdapterFn>,
+    body: TurnBody<'a>,
+    steps: Vec<Step>,
     label: Option<String>,
     /// Where `break` and the generator's own `return` go, and how many scopes are open there.
     exit: BlockId,
     depth: usize,
     /// The turn number of `for i, x of`.
     count: Option<Value>,
+}
+
+/// What runs for each value.
+pub(crate) enum TurnBody<'a> {
+    /// The body of a `for`.
+    Block {
+        pats: &'a [Pattern],
+        body: &'a Block,
+    },
+    /// The ending of a chain, building up at `acc`.
+    End {
+        end: End,
+        acc: Value,
+        own: Option<AdapterFn>,
+    },
+}
+
+/// One link of the chain between the generator and what consumes it.
+pub(crate) enum Link<'a> {
+    Adapter(Adapter<'a>),
+    /// `take(n)`.
+    Take(&'a Expr),
+}
+
+/// A link with its function or count made.
+enum Step {
+    Adapter(AdapterFn),
+    /// Where the number of values still wanted is.
+    Take(Value),
 }
 
 /// The parts of `FnState` that belong to one function's source text. Swapped when the lowering goes from
@@ -217,15 +249,88 @@ impl<'a> Lowerer<'a> {
         Res::Unit
     }
 
-    /// One turn of the loop: the item at `slot` through the adapters and the pattern, then the body.
+    /// One turn of the loop: the value at `slot` through the links, then the pattern and body, or the ending.
     fn turn(&mut self, to: &YieldTo<'a>, slot: Value, item: usize, done: BlockId, span: Span) {
-        // `map` and `filter` work on the item; `continue` and a `filter` that says no skip the rest.
+        // `continue` and a `filter` that says no skip the rest.
         let skip = self.new_block(&[]);
-        let Some((ep, elem)) = self.apply_adapters(&to.adapters, slot, to.elem, skip, span) else {
+        let (mut ep, mut elem) = (slot, to.elem);
+        for step in &to.steps {
+            match step {
+                Step::Adapter(a) => {
+                    let one = std::slice::from_ref(a);
+                    let Some(next) = self.apply_adapters(one, ep, elem, skip, span) else {
+                        return;
+                    };
+                    (ep, elem) = next;
+                }
+                Step::Take(left) => {
+                    let n = self.load_at(*left, 0, IrTy::I64);
+                    let one = self.i64c(1);
+                    if let Some(n) = self.emit(Op::Bin(BinOp::Sub, n, one), Some(IrTy::I64), span) {
+                        self.store_at(*left, 0, n);
+                    }
+                }
+            }
+        }
+        self.f.loops.push(LoopCtx {
+            label: to.label.clone(),
+            cont: skip,
+            exit: to.exit,
+            break_ty: None,
+            break_dst: None,
+            scope_depth: item,
+            break_depth: Some(to.depth),
+        });
+        let r = match &to.body {
+            TurnBody::Block { pats, body } => self.turn_body(to.count, pats, body, ep, elem, span),
+            TurnBody::End { end, acc, own } => {
+                self.consume_item(*end, *acc, own.as_ref(), ep, elem, span)
+            }
+        };
+        self.f.loops.pop();
+        if !matches!(r, Res::Never) {
+            self.jump(skip, vec![]);
+        }
+        self.start(skip);
+        // A `take` that has its last value leaves before the generator makes another.
+        for step in &to.steps {
+            if let Step::Take(left) = step {
+                self.leave_if_taken(*left, to.depth, to.exit, span);
+            }
+        }
+        let items = std::mem::take(&mut self.f.scopes[item]);
+        self.run_scope_items(&items);
+        self.f.scopes[item] = items;
+        self.jump(done, vec![]);
+    }
+
+    /// Jumps out of the walk when the count at `left` has reached zero.
+    fn leave_if_taken(&mut self, left: Value, depth: usize, exit: BlockId, span: Span) {
+        let n = self.load_at(left, 0, IrTy::I64);
+        let zero = self.i64c(0);
+        let Some(more) = self.emit(Op::Cmp(CmpOp::Gt, n, zero), Some(IrTy::Bool), span) else {
             return;
         };
+        let out = self.new_block(&[]);
+        let on = self.new_block(&[]);
+        self.branch(more, on, out);
+        self.start(out);
+        self.exit_scopes(depth);
+        self.jump(exit, vec![]);
+        self.start(on);
+    }
+
+    fn turn_body(
+        &mut self,
+        count: Option<Value>,
+        pats: &'a [Pattern],
+        body: &'a Block,
+        ep: Value,
+        elem: Ty,
+        span: Span,
+    ) -> Res {
         let bind_fail = self.stop_block("pattern did not match");
-        let bound = match (to.pats, to.count) {
+        let bound = match (pats, count) {
             ([p], _) => self.pat_test(p, ep, elem, bind_fail),
             ([pi, pe], Some(count)) => {
                 let int = self.types.int;
@@ -241,33 +346,56 @@ impl<'a> Lowerer<'a> {
             _ => false,
         };
         if !bound {
-            return;
+            return Res::Never;
         }
-        self.f.loops.push(LoopCtx {
-            label: to.label.clone(),
-            cont: skip,
-            exit: to.exit,
-            break_ty: None,
-            break_dst: None,
-            scope_depth: item,
-            break_depth: Some(to.depth),
-        });
         let void = self.types.void;
-        let r = self.block(to.body, None, void);
-        self.f.loops.pop();
-        if !matches!(r, Res::Never) {
-            self.jump(skip, vec![]);
+        self.block(body, None, void)
+    }
+
+    /// The links of a chain down to its source: `map`, `filter` and `take`.
+    pub(crate) fn peel_links(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Link<'a>>) {
+        let mut links = Vec::new();
+        let mut cur = e;
+        loop {
+            let (source, adapters) = self.peel_adapters(cur);
+            links.splice(0..0, adapters.into_iter().map(Link::Adapter));
+            cur = source;
+            let ExprKind::Call { callee, args, .. } = &strip_parens(cur).kind else {
+                break;
+            };
+            let ExprKind::Field {
+                base,
+                name,
+                optional: false,
+            } = &strip_parens(callee).kind
+            else {
+                break;
+            };
+            let [a] = args.as_slice() else {
+                break;
+            };
+            if a.mode.is_some()
+                || a.label.is_some()
+                || a.spread
+                || self.src_text(name.span) != "take"
+            {
+                break;
+            }
+            let iter = self
+                .ty_of(base)
+                .is_some_and(|t| matches!(self.kind(t), TyKind::Iter(_)));
+            if !iter {
+                break;
+            }
+            links.insert(0, Link::Take(&a.value));
+            cur = base;
         }
-        self.start(skip);
-        let items = std::mem::take(&mut self.f.scopes[item]);
-        self.run_scope_items(&items);
-        self.f.scopes[item] = items;
-        self.jump(done, vec![]);
+        (cur, links)
     }
 
     /// The generator a `for` can walk in place: the function, its type arguments, the receiver and the
     /// arguments of the call. `for x of value` calls the value's `iter` method.
-    fn generator_source(&mut self, e: &'a Expr) -> Option<GenCall<'a>> {
+    pub(crate) fn generator_source(&mut self, e: &'a Expr) -> Option<GenCall<'a>> {
         let e = strip_parens(e);
         let (def, map) = self.call_target(e.span)?;
         let (def, map) = self.resolve_dispatch(def, map);
@@ -323,22 +451,23 @@ impl<'a> Lowerer<'a> {
         if pats.len() > 2 {
             return None;
         }
-        let (iter, adapters) = if pats.len() == 1 {
-            self.peel_adapters(iter)
+        let (iter, links) = if pats.len() == 1 {
+            self.peel_links(iter)
         } else {
             (iter, Vec::new())
         };
         let call = self.generator_source(iter)?;
-        Some(self.inline_generator(label, pats, call, adapters, body))
+        let body = TurnBody::Block { pats, body };
+        Some(self.inline_generator(label, call, links, body))
     }
 
-    fn inline_generator(
+    /// Walks the generator `call` in place, giving each value to `body` through `links`.
+    pub(crate) fn inline_generator(
         &mut self,
         label: Option<String>,
-        pats: &'a [Pattern],
         call: GenCall<'a>,
-        adapters: Vec<Adapter<'a>>,
-        body: &'a Block,
+        links: Vec<Link<'a>>,
+        body: TurnBody<'a>,
     ) -> Res {
         let GenCall {
             def,
@@ -380,8 +509,27 @@ impl<'a> Lowerer<'a> {
             }
             values.push(v);
         }
-        let adapters = self.eval_adapters(&adapters, span);
-        let count = (pats.len() == 2).then(|| {
+        let mut steps = Vec::new();
+        for link in links {
+            match link {
+                Link::Adapter(a) => {
+                    let made = self.eval_adapters(&[a], span);
+                    steps.extend(made.into_iter().map(Step::Adapter));
+                }
+                Link::Take(n) => {
+                    let Some(n) = self.scalar(n) else {
+                        self.f.scopes.pop();
+                        return Res::Never;
+                    };
+                    let int = self.types.int;
+                    let left = self.slot_for(int);
+                    self.store_scalar_ty(left, n);
+                    steps.push(Step::Take(left));
+                }
+            }
+        }
+        let numbered = matches!(&body, TurnBody::Block { pats, .. } if pats.len() == 2);
+        let count = numbered.then(|| {
             let int = self.types.int;
             let slot = self.slot_for(int);
             let z = self.i64c(0);
@@ -394,12 +542,16 @@ impl<'a> Lowerer<'a> {
         let Some(elem) = elem else {
             return self.unsupported(span, unsupported);
         };
+        for step in &steps {
+            if let Step::Take(left) = step {
+                self.leave_if_taken(*left, depth, exit, span);
+            }
+        }
         let to = Rc::new(YieldTo {
             slot: self.f.parked.len(),
             elem,
-            pats,
             body,
-            adapters,
+            steps,
             label,
             exit,
             depth,
@@ -445,7 +597,7 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-struct GenCall<'a> {
+pub(crate) struct GenCall<'a> {
     def: DefId,
     map: HashMap<DefId, Ty>,
     recv: Option<&'a Expr>,

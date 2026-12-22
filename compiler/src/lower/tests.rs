@@ -4475,6 +4475,58 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+// ---- Constant time -----------------------------------------------------------------------------------------
+
+/// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
+/// gives the hash of each run's branches, addresses and divisions (optimised IR). Equal hashes mean that
+/// nothing the run's time depends on came from the key. This checks the IR, not the machine code.
+fn paths(imports: &str, body: &str) -> [u64; 2] {
+    let src = format!(
+        "{imports}\nfn main(args: [string]) {{\n    const b = args[args.len() - 1].bytes().toList()[0]\n    \
+         var key: [byte] = []\n    for i of 0..32 {{ key.push!(b) }}\n{body}\n}}\n"
+    );
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    crate::ir::opt::prune(&mut m, &["main"]);
+    ["!", "~"].map(|secret| {
+        let os = crate::ir::OsEnv {
+            record_path: true,
+            argv: vec!["test".to_string(), secret.to_string()],
+            ..crate::ir::OsEnv::default()
+        };
+        let o = crate::ir::run_os(&m, "main", &[], os);
+        assert_eq!(o.result.map(|_| ()), Ok(()), "{src}");
+        o.path
+    })
+}
+
+#[test]
+fn a_branch_or_lookup_on_the_key_changes_the_path() {
+    let [a, b] = paths("", "    if key[0] > 50 { print(\"\") }");
+    assert_ne!(a, b);
+    let [a, b] = paths("", "    var t: [int] = []\n    for i of 0..256 { t.push!(0) }\n    assert(t[key[0] to int] == 0)");
+    assert_ne!(a, b);
+}
+
+#[test]
+fn secret_code_takes_one_path_for_every_key() {
+    let cases = [
+        ("chacha", "import std.chacha", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    const c = chacha.xor(key, n, 1, key)\n    assert(c.len() == 32)"),
+        ("poly1305", "import std.poly1305", "    var p = poly1305.poly.new(key)\n    p.update!(key)\n    assert(p.finish().len() == 16)"),
+        ("hmac", "import std.mac\nimport std.sha2", "    assert(mac.sign(sha2.sha256.new(), key, key).len() == 32)"),
+        ("compare", "import std.hash", "    assert(hash.equalConstTime(key, key))"),
+        ("wipe", "import std.secret", "    secret.wipe(key!)"),
+        ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
+        ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
+        ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
+    ];
+    for (name, imports, body) in cases {
+        let [a, b] = paths(imports, body);
+        assert_eq!(a, b, "{name} depends on the key");
+    }
+}
+
 #[test]
 fn iterator_endings_run_as_one_loop() {
     let src = r#"fn double(n: int) -> int = n * 2
@@ -4531,4 +4583,32 @@ fn one_word_values_move_in_registers() {
         (make.ret, make.params.as_slice()),
         (IrTy::I64, &[IrTy::I64][..])
     );
+}
+
+#[test]
+fn copying_an_any_through_a_type_parameter_stops() {
+    let src = "fn first<T>(q: list<T>) -> T = copy q[0]\nfn main() {\n    var l: list<any show> = []\n    l.push!(7)\n    print(first(l))\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("an `any` cannot be copied".to_string())
+    );
+}
+
+#[test]
+fn a_loop_over_two_arrays_that_stores_is_vectorised() {
+    // A constant length with a remainder, and the same array on both sides.
+    let src = "fn main() {\n var xs: list<int> = []\n var ys: list<int> = []\n for i in 0..1003 { xs.push!(i); ys.push!(0) }\n var t = 0\n for r in 0..3 { for i in 0..1003 { ys[i] = xs[i] +% r } }\n for i in 0..ys.len() { t += ys[i] * (i + 1) }\n print(t, ys[0], ys[1001], ys[1002])\n for i in 0..xs.len() { xs[i] = xs[i] +% 7 }\n print(xs[0], xs[1002]) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    let casts = main.blocks.iter().flat_map(|b| &b.insts).any(|&i| {
+        matches!(
+            main.insts[i].op,
+            crate::ir::Op::Cast(crate::ir::CastKind::PtrToInt, ..)
+        )
+    });
+    assert!(casts, "no overlap test, so the copy stayed scalar");
 }

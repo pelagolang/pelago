@@ -94,7 +94,12 @@ fn real_main() {
                     eprintln!("usage: pelago check <file or directory>...");
                     std::process::exit(2);
                 }
-                [one] => pelago::cli::check_path(one),
+                [one] => {
+                    if let Some(code) = pelago::driver::hand_off(&["--check", one]) {
+                        std::process::exit(code);
+                    }
+                    pelago::cli::check_path(one)
+                }
                 many => pelago::cli::check_paths(many),
             }
         }
@@ -133,11 +138,29 @@ fn real_main() {
                 std::process::exit(2);
             }
             match inputs.first() {
-                Some(path) => pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args),
+                Some(path) => {
+                    // `run` executes the program, so it stays here.
+                    if cmd != "run" {
+                        let mut pass: Vec<&str> = Vec::new();
+                        if cmd == "ir" {
+                            pass.push("--emit=ir");
+                        }
+                        pass.extend(&flags);
+                        if let Some(out) = &out_name {
+                            pass.extend(["-o", out]);
+                        }
+                        pass.push(path);
+                        if let Some(code) = pelago::driver::hand_off(&pass) {
+                            std::process::exit(code);
+                        }
+                    }
+                    pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args)
+                }
                 None => {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");
                     eprintln!("       pelago run [--no-opt] <path>    build natively and run (the default where supported)");
                     eprintln!("       pelago run --cache <path>       keep the executable and run it again while nothing changed");
+                    eprintln!("       pelago build --cache <path>     reuse the optimiser's work on functions that did not change");
                     eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
                     eprintln!("       --lib-path=<dir>                also look for the libraries of `ext \"C\"` functions here");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
