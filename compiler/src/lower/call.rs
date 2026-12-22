@@ -241,6 +241,9 @@ impl<'a> Lowerer<'a> {
         if let Some(r) = self.glue_method_call(e, def, &map, recv, args, dst) {
             return r;
         }
+        if let Some(r) = self.fused_consumer(e, def, recv, args, dst) {
+            return r;
+        }
         if self.is_intrinsic(def) {
             return self.intrinsic_call(e, def, &map, recv, args, dst);
         }

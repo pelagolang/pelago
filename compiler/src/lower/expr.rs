@@ -2497,6 +2497,7 @@ impl<'a> Lowerer<'a> {
         if let Some(c) = cond {
             self.branch(c, body_b, exit);
         }
+        self.f.item = Some(super::consume::LoopItem::Val(i));
         if let Some(d) = var {
             self.bind_local(d, Local::Val(i));
         }

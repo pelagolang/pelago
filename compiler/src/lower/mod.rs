@@ -21,6 +21,7 @@ mod call;
 mod closure;
 mod cmp;
 mod coll;
+mod consume;
 mod ctl;
 mod expr;
 mod foreign;

@@ -58,6 +58,10 @@ pub(crate) struct FnState<'a> {
     /// Names of the `scope s { ... }` blocks being lowered.
     /// A closure written right at a call that only reads its function parameter: it cannot outlive the call, so its environment may live on the stack.
     pub stack_env: Option<(u32, u32)>,
+    /// The element of the loop being entered, for the body of an iterator ending.
+    pub item: Option<super::consume::LoopItem>,
+    /// Where the `xs` of an `xs.iter()` is that the next loop reads in place.
+    pub borrow_source: Option<(u32, u32)>,
     /// Lowering the closure of an `async fn` body: everything it captures moves in.
     pub async_wrap: bool,
     /// Fresh owning scalars (an object, a box) nobody has taken yet, with the flag that says whether this scope still owes their drop.
@@ -102,6 +106,8 @@ impl<'a> FnState<'a> {
     pub fn empty(void: Ty) -> FnState<'a> {
         FnState {
             stack_env: None,
+            item: None,
+            borrow_source: None,
             async_wrap: false,
             owed: HashMap::new(),
             joins: HashMap::new(),
