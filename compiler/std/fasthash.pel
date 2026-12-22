@@ -1,5 +1,5 @@
 /// Fast hashes for hash tables, caches and deduplication, **not for security**: FNV-1 and FNV-1a (32 and 64 bit),
-/// xxHash32, xxHash64 and SipHash-2-4 / SipHash-1-3, as `hasher`s.
+/// xxHash32, xxHash64, XXH3 (64 bit), XXH128, MurmurHash3 and SipHash-2-4 / SipHash-1-3, as `hasher`s.
 ///
 /// ```
 /// import std.fasthash
@@ -18,10 +18,12 @@
 /// None of these resists an attacker who can choose the input, except **SipHash**, which is a keyed pseudorandom
 /// function made exactly so a hash table can survive adversarial keys (use it, with a random key from
 /// `random.bytes(16)`, when keys come from outside); it is still not a collision-resistant hash. The digest of FNV and
-/// xxHash is the number in big-endian bytes (xxHash's canonical form); SipHash's is little-endian as in the paper.
-/// `value()` gives the number as a `uint64`. xxHash is seedable. Checked against the published values and a Python port
-/// of each specification (`compiler/std/tests/fast_ref.py`). Not yet here: XXH3 and XXH128, MurmurHash3, wyhash,
-/// CityHash, HighwayHash.
+/// xxHash is the number in big-endian bytes (xxHash's canonical form); SipHash's and MurmurHash3's are little-endian,
+/// as their reference code writes them. `value()` gives the number as a `uint64`, or as `(high, low)` for `xxh128` and
+/// `(h1, h2)` for `murmur128`. xxHash and MurmurHash3 are seedable. `xxh3.new(seed)` and `xxh128.new(seed)` are the
+/// current xxHash family and the fastest on long input; `murmur32` is MurmurHash3 x86_32 and `murmur128` is x64_128.
+/// Checked against the published values, a Python port of each specification (`compiler/std/tests/fast_ref.py`) and,
+/// for XXH3 and MurmurHash3, the `xxhash` and `mmh3` libraries. Not yet here: wyhash, CityHash, HighwayHash.
 
 import std.hash
 import { hasher } = std.hash
@@ -383,5 +385,570 @@ impl siphash {
         v[2] = v[2] ^ 0xff
         for r of 0..self.d { sipRound(v!) }
         v[0] ^ v[1] ^ v[2] ^ v[3]
+    }
+}
+
+/// The 64 by 64 bit product as `(high, low)`.
+fn mul128(a: uint64, b: uint64) -> (uint64, uint64) {
+    const m: uint64 = 0xffffffff
+    const a0 = a & m
+    const a1 = a >> 32
+    const b0 = b & m
+    const b1 = b >> 32
+    const p00 = a0 *% b0
+    const p01 = a0 *% b1
+    const p10 = a1 *% b0
+    const mid = (p00 >> 32) +% (p01 & m) +% (p10 & m)
+    (a1 *% b1 +% (p01 >> 32) +% (p10 >> 32) +% (mid >> 32), (mid << 32) | (p00 & m))
+}
+
+fn fold64(a: uint64, b: uint64) -> uint64 {
+    const (hi, lo) = mul128(a, b)
+    hi ^ lo
+}
+
+fn swap32(x: uint32) -> uint32 = (x << 24) | ((x << 8) & 0x00ff0000) | ((x >> 8) & 0x0000ff00) | (x >> 24)
+
+fn swap64(x: uint64) -> uint64 {
+    var r: uint64 = 0
+    for i of 0..8 { r = (r << 8) | ((x >> (8 * i)) & 255) }
+    r
+}
+
+const mx1: uint64 = 0x165667919e3779f9
+const mx2: uint64 = 0x9fb21c651e98df25
+
+fn avalanche3(h0: uint64) -> uint64 {
+    const h = (h0 ^ (h0 >> 37)) *% mx1
+    h ^ (h >> 32)
+}
+
+fn avalanche64(h0: uint64) -> uint64 {
+    var h = (h0 ^ (h0 >> 33)) *% p64b
+    h = (h ^ (h >> 29)) *% p64c
+    h ^ (h >> 32)
+}
+
+/// The default secret of XXH3.
+fn xxh3Secret() -> [byte] =
+    hash.fromHex(
+        "b8fe6c3923a44bbe7c01812cf721ad1cded46de9839097db7240a4a4b7b3671f" +
+            "cb79e64eccc0e578825ad07dccff7221b8084674f743248ee03590e6813a264c" +
+            "3c2852bb91c300cb88d0658b1b532ea371644897a20df94e3819ef46a9deacd8" +
+            "a8fa763fe39c343ff9dcbbc7c70b4f1d8a51e04bcdb45931c89f7ec9d9787364" +
+            "eac5ac8334d3ebc3c581a0fffa1363eb170ddd51b7f0da49d316552629d4689e" +
+            "2b16be587d47a1fc8ff8b8d17ad031ce45cb3a8f95160428afd7fbcabb4b407e",
+    ) ?? []
+
+/// The secret that long inputs use: the default one shifted by the seed.
+fn seededSecret(s: [byte], seed: uint64) -> [byte] {
+    var out: [byte] = []
+    for i of 0..24 {
+        const v = i % 2 == 0 ? word64(s, 8 * i) +% seed : word64(s, 8 * i) -% seed
+        for k of 0..8 { out.push!(rtCast<uint64, int>(v >> (8 * k)).wrapToByte()) }
+    }
+    out
+}
+
+fn mix16(b: [byte], at: int, s: [byte], sat: int, seed: uint64) -> uint64 =
+    fold64(
+        word64(b, at) ^ (word64(s, sat) +% seed),
+        word64(b, at + 8) ^ (word64(s, sat + 8) -% seed),
+    )
+
+/// XXH3 64 of an input of at most 240 bytes (`s` is the default secret).
+fn xxh3Short(b: [byte], s: [byte], seed: uint64) -> uint64 {
+    const n = b.len()
+    const len = rtCast<int, uint64>(n)
+    if n == 0 { return avalanche64(seed ^ (word64(s, 56) ^ word64(s, 64))) }
+    if n <= 3 {
+        const c = ((b[0] to uint32) << 16) | ((b[n >> 1] to uint32) << 24) | (b[n - 1] to uint32) | (n.wrapToUint32() << 8)
+        const flip = ((word32(s, 0) ^ word32(s, 4)) to uint64) +% seed
+        return avalanche64((c to uint64) ^ flip)
+    }
+    if n <= 8 {
+        const sd = seed ^ ((swap32(rtCast<uint64, int>(seed & 0xffffffff).wrapToUint32()) to uint64) << 32)
+        const flip = (word64(s, 8) ^ word64(s, 16)) -% sd
+        var h = ((word32(b, n - 4) to uint64) +% ((word32(b, 0) to uint64) << 32)) ^ flip
+        h = h ^ rotl64(h, 49) ^ rotl64(h, 24)
+        h = h *% mx2
+        h = h ^ ((h >> 35) +% len)
+        h = h *% mx2
+        return h ^ (h >> 28)
+    }
+    if n <= 16 {
+        const lo = word64(b, 0) ^ ((word64(s, 24) ^ word64(s, 32)) +% seed)
+        const hi = word64(b, n - 8) ^ ((word64(s, 40) ^ word64(s, 48)) -% seed)
+        return avalanche3(len +% swap64(lo) +% hi +% fold64(lo, hi))
+    }
+    var acc = len *% p64a
+    if n <= 128 {
+        var i = (n - 1) / 32
+        while i >= 0 {
+            acc = acc +% mix16(b, 16 * i, s, 32 * i, seed)
+            acc = acc +% mix16(b, n - 16 * (i + 1), s, 32 * i + 16, seed)
+            i -= 1
+        }
+        return avalanche3(acc)
+    }
+    for i of 0..8 { acc = acc +% mix16(b, 16 * i, s, 16 * i, seed) }
+    acc = avalanche3(acc)
+    for i of 8..(n / 16) { acc = acc +% mix16(b, 16 * i, s, 16 * (i - 8) + 3, seed) }
+    acc = acc +% mix16(b, n - 16, s, 119, seed)
+    avalanche3(acc)
+}
+
+fn mix32(
+    inout lo: uint64,
+    inout hi: uint64,
+    b: [byte],
+    at1: int,
+    at2: int,
+    s: [byte],
+    sat: int,
+    seed: uint64,
+) {
+    lo = lo +% mix16(b, at1, s, sat, seed)
+    lo = lo ^ (word64(b, at2) +% word64(b, at2 + 8))
+    hi = hi +% mix16(b, at2, s, sat + 16, seed)
+    hi = hi ^ (word64(b, at1) +% word64(b, at1 + 8))
+}
+
+/// XXH128 of an input of at most 240 bytes, as `(high, low)`.
+fn xxh128Short(b: [byte], s: [byte], seed: uint64) -> (uint64, uint64) {
+    const n = b.len()
+    const len = rtCast<int, uint64>(n)
+    if n == 0 {
+        return (
+            avalanche64(seed ^ (word64(s, 80) ^ word64(s, 88))),
+            avalanche64(seed ^ (word64(s, 64) ^ word64(s, 72))),
+        )
+    }
+    if n <= 3 {
+        const low = ((b[0] to uint32) << 16) | ((b[n >> 1] to uint32) << 24) | (b[n - 1] to uint32) | (n.wrapToUint32() << 8)
+        const high = rotl32(swap32(low), 13)
+        const flipLow = ((word32(s, 0) ^ word32(s, 4)) to uint64) +% seed
+        const flipHigh = ((word32(s, 8) ^ word32(s, 12)) to uint64) -% seed
+        return (avalanche64((high to uint64) ^ flipHigh), avalanche64((low to uint64) ^ flipLow))
+    }
+    if n <= 8 {
+        const sd = seed ^ ((swap32(rtCast<uint64, int>(seed & 0xffffffff).wrapToUint32()) to uint64) << 32)
+        const input = (word32(b, 0) to uint64) +% ((word32(b, n - 4) to uint64) << 32)
+        const keyed = input ^ ((word64(s, 16) ^ word64(s, 24)) +% sd)
+        var (hi, lo) = mul128(keyed, p64a +% (len << 2))
+        hi = hi +% (lo << 1)
+        lo = lo ^ (hi >> 3)
+        lo = lo ^ (lo >> 35)
+        lo = lo *% mx2
+        lo = lo ^ (lo >> 28)
+        return (avalanche3(hi), lo)
+    }
+    if n <= 16 {
+        const flipLow = (word64(s, 32) ^ word64(s, 40)) -% seed
+        const flipHigh = (word64(s, 48) ^ word64(s, 56)) +% seed
+        const inLow = word64(b, 0)
+        var inHigh = word64(b, n - 8)
+        var (mh, ml) = mul128(inLow ^ inHigh ^ flipLow, p64a)
+        ml = ml +% ((len -% 1) << 54)
+        inHigh = inHigh ^ flipHigh
+        mh = mh +% inHigh +% (inHigh & 0xffffffff) *% ((p32b to uint64) -% 1)
+        ml = ml ^ swap64(mh)
+        var (hh, hl) = mul128(ml, p64b)
+        hh = hh +% mh *% p64b
+        return (avalanche3(hh), avalanche3(hl))
+    }
+    var lo = len *% p64a
+    var hi: uint64 = 0
+    if n <= 128 {
+        var i = (n - 1) / 32
+        while i >= 0 {
+            mix32(lo!, hi!, b, 16 * i, n - 16 * (i + 1), s, 32 * i, seed)
+            i -= 1
+        }
+    } else {
+        var i = 32
+        while i < 160 {
+            mix32(lo!, hi!, b, i - 32, i - 16, s, i - 32, seed)
+            i += 32
+        }
+        lo = avalanche3(lo)
+        hi = avalanche3(hi)
+        i = 160
+        while i <= n {
+            mix32(lo!, hi!, b, i - 32, i - 16, s, 3 + i - 160, seed)
+            i += 32
+        }
+        mix32(lo!, hi!, b, n - 16, n - 32, s, 103, 0 -% seed)
+    }
+    const low = lo +% hi
+    const high = lo *% p64a +% hi *% p64d +% (len -% seed) *% p64b
+    (0 -% avalanche3(high), avalanche3(low))
+}
+
+/// The running state shared by `xxh3` and `xxh128`. Input of 240 bytes or less is kept whole; beyond that, 64-byte
+/// stripes go into eight accumulators as soon as more input follows them.
+struct xxh3State {
+    seed: uint64
+    base: [byte]
+    secret: [byte]
+    acc: [uint64]
+    held: [byte]
+    prev: [byte]
+    inBlock: int
+    total: int
+}
+
+fn xxh3Acc() -> [uint64] =
+    [p32c to uint64, p64a, p64b, p64c, p64d, p32b to uint64, p64e, p32a to uint64]
+
+fn xxh3Begin(seed: int) -> xxh3State {
+    const sd = rtCast<int, uint64>(seed)
+    const base = xxh3Secret()
+    xxh3State {
+        seed: sd,
+        secret: seededSecret(base, sd),
+        base: base,
+        acc: xxh3Acc(),
+        held: [],
+        prev: [],
+        inBlock: 0,
+        total: 0,
+    }
+}
+
+fn accumulate(inout acc: [uint64], b: [byte], at: int, s: [byte], sat: int) {
+    for i of 0..8 {
+        const v = word64(b, at + 8 * i)
+        const k = v ^ word64(s, sat + 8 * i)
+        acc[i ^ 1] = acc[i ^ 1] +% v
+        acc[i] = acc[i] +% (k & 0xffffffff) *% (k >> 32)
+    }
+}
+
+fn xxh3Stripe(inout st: xxh3State, b: [byte], at: int) {
+    accumulate(st.acc!, b, at, st.secret, 8 * st.inBlock)
+    st.inBlock += 1
+    if st.inBlock == 16 {
+        for i of 0..8 {
+            var a = st.acc[i]
+            a = a ^ (a >> 47) ^ word64(st.secret, 128 + 8 * i)
+            st.acc[i] = a *% (p32a to uint64)
+        }
+        st.inBlock = 0
+    }
+}
+
+fn xxh3Keep(inout st: xxh3State, b: [byte], at: int) {
+    var last: [byte] = []
+    for i of at..(at + 64) { last.push!(b[i]) }
+    st.prev = last
+}
+
+fn xxh3Absorb(inout st: xxh3State, data: [byte]) {
+    st.total += data.len()
+    var i = 0
+    if st.total > 240 && st.held.len() > 0 {
+        while i < data.len() && st.held.len() % 64 != 0 {
+            st.held.push!(data[i])
+            i += 1
+        }
+        const held: [byte] = copy st.held
+        var off = 0
+        while held.len() - off > 64 || (held.len() - off == 64 && i < data.len()) {
+            xxh3Stripe(st!, held, off)
+            off += 64
+        }
+        if off > 0 {
+            xxh3Keep(st!, held, off - 64)
+            var rest: [byte] = []
+            for k of off..held.len() { rest.push!(held[k]) }
+            st.held = rest
+        }
+    }
+    if st.total > 240 && st.held.len() == 0 {
+        const first = i
+        while data.len() - i > 64 {
+            xxh3Stripe(st!, data, i)
+            i += 64
+        }
+        if i > first { xxh3Keep(st!, data, i - 64) }
+    }
+    while i < data.len() {
+        st.held.push!(data[i])
+        i += 1
+    }
+}
+
+fn xxh3Merge(acc: [uint64], s: [byte], sat: int, start: uint64) -> uint64 {
+    var r = start
+    for i of 0..4 {
+        r = r +% fold64(
+            acc[2 * i] ^ word64(s, sat + 16 * i),
+            acc[2 * i + 1] ^ word64(s, sat + 16 * i + 8),
+        )
+    }
+    avalanche3(r)
+}
+
+/// The accumulators after the last stripe, which is the last 64 bytes of the input.
+fn xxh3Last(st: xxh3State) -> [uint64] {
+    var acc: [uint64] = copy st.acc
+    var last: [byte] = []
+    for i of st.held.len()..64 { last.push!(st.prev[i]) }
+    for x of st.held { last.push!(x) }
+    accumulate(acc!, last, 0, st.secret, 121)
+    acc
+}
+
+fn xxh3Value(st: xxh3State) -> uint64 {
+    if st.total <= 240 { return xxh3Short(st.held, st.base, st.seed) }
+    xxh3Merge(xxh3Last(st), st.secret, 11, rtCast<int, uint64>(st.total) *% p64a)
+}
+
+fn xxh128Value(st: xxh3State) -> (uint64, uint64) {
+    if st.total <= 240 { return xxh128Short(st.held, st.base, st.seed) }
+    const acc = xxh3Last(st)
+    const len = rtCast<int, uint64>(st.total)
+    const low = xxh3Merge(acc, st.secret, 11, len *% p64a)
+    const high = xxh3Merge(acc, st.secret, 117, (len *% p64b) ^ 0xffffffffffffffff)
+    (high, low)
+}
+
+fn xxh3Reset(inout st: xxh3State) {
+    st.acc = xxh3Acc()
+    st.held = []
+    st.prev = []
+    st.inBlock = 0
+    st.total = 0
+}
+
+/// XXH3, 64 bit: the successor of xxHash64, much faster on long and on tiny input. `xxh3.new(0)` is the unseeded hash.
+pub struct xxh3 {
+    seed: int
+    st: xxh3State
+
+    //~ A new XXH3 with `seed`.
+    fn new(seed: int) -> xxh3 = xxh3 { seed: seed, st: xxh3Begin(seed) }
+}
+
+impl hasher for xxh3 {
+    fn update(inout self, data: [byte]) { xxh3Absorb(self.st!, data) }
+    fn finish(self) -> [byte] = bigEndian(self.value(), 8)
+    fn reset(inout self) { xxh3Reset(self.st!) }
+    fn fresh(self) -> xxh3 = xxh3.new(self.seed)
+    fn outputSize(self) -> int = 8
+    fn blockSize(self) -> int = 64
+}
+
+impl xxh3 {
+    //~ The hash as a number.
+    fn value(self) -> uint64 = xxh3Value(self.st)
+}
+
+/// XXH128: XXH3 with a 128-bit result.
+pub struct xxh128 {
+    seed: int
+    st: xxh3State
+
+    //~ A new XXH128 with `seed`.
+    fn new(seed: int) -> xxh128 = xxh128 { seed: seed, st: xxh3Begin(seed) }
+}
+
+impl hasher for xxh128 {
+    fn update(inout self, data: [byte]) { xxh3Absorb(self.st!, data) }
+    fn finish(self) -> [byte] {
+        const (high, low) = self.value()
+        var out = bigEndian(high, 8)
+        for b of bigEndian(low, 8) { out.push!(b) }
+        out
+    }
+    fn reset(inout self) { xxh3Reset(self.st!) }
+    fn fresh(self) -> xxh128 = xxh128.new(self.seed)
+    fn outputSize(self) -> int = 16
+    fn blockSize(self) -> int = 64
+}
+
+impl xxh128 {
+    //~ The hash as `(high, low)`.
+    fn value(self) -> (uint64, uint64) = xxh128Value(self.st)
+}
+
+fn fmix32(h0: uint32) -> uint32 {
+    var h = (h0 ^ (h0 >> 16)) *% 0x85ebca6b
+    h = (h ^ (h >> 13)) *% 0xc2b2ae35
+    h ^ (h >> 16)
+}
+
+fn fmix64(h0: uint64) -> uint64 {
+    var h = (h0 ^ (h0 >> 33)) *% 0xff51afd7ed558ccd
+    h = (h ^ (h >> 33)) *% 0xc4ceb9fe1a85ec53
+    h ^ (h >> 33)
+}
+
+fn scramble32(k: uint32) -> uint32 = rotl32(k *% 0xcc9e2d51, 15) *% 0x1b873593
+
+fn littleEndian(inout out: [byte], v: uint64, bytes: int) {
+    for i of 0..bytes { out.push!(rtCast<uint64, int>(v >> (8 * i)).wrapToByte()) }
+}
+
+/// MurmurHash3 x86_32. `murmur32.new(0)`; the seed is its low 32 bits.
+pub struct murmur32 {
+    seed: uint32
+    h: uint32
+    buf: [byte]
+    total: int
+
+    //~ A new MurmurHash3 x86_32 with `seed`.
+    fn new(seed: int) -> murmur32 {
+        const s = seed.wrapToUint32()
+        murmur32 { seed: s, h: s, buf: [], total: 0 }
+    }
+}
+
+fn murmur32Block(h: uint32, k: uint32) -> uint32 = rotl32(h ^ scramble32(k), 13) *% 5 +% 0xe6546b64
+
+impl hasher for murmur32 {
+    fn update(inout self, data: [byte]) {
+        self.total += data.len()
+        var i = 0
+        if self.buf.len() > 0 {
+            while i < data.len() && self.buf.len() < 4 {
+                self.buf.push!(data[i])
+                i += 1
+            }
+            if self.buf.len() < 4 { return }
+            self.h = murmur32Block(self.h, word32(self.buf, 0))
+            self.buf = []
+        }
+        var h = self.h
+        while i + 4 <= data.len() {
+            h = murmur32Block(h, word32(data, i))
+            i += 4
+        }
+        self.h = h
+        while i < data.len() {
+            self.buf.push!(data[i])
+            i += 1
+        }
+    }
+    fn finish(self) -> [byte] {
+        var out: [byte] = []
+        littleEndian(out!, self.value(), 4)
+        out
+    }
+    fn reset(inout self) {
+        self.h = self.seed
+        self.buf = []
+        self.total = 0
+    }
+    fn fresh(self) -> murmur32 = murmur32 { seed: self.seed, h: self.seed, buf: [], total: 0 }
+    fn outputSize(self) -> int = 4
+    fn blockSize(self) -> int = 4
+}
+
+impl murmur32 {
+    //~ The hash as a number.
+    fn value(self) -> uint64 {
+        var h = self.h
+        var k: uint32 = 0
+        for i of 0..self.buf.len() { k = k | ((self.buf[i] to uint32) << (8 * i)) }
+        if self.buf.len() > 0 { h = h ^ scramble32(k) }
+        fmix32(h ^ self.total.wrapToUint32()) to uint64
+    }
+}
+
+const mur1: uint64 = 0x87c37b91114253d5
+const mur2: uint64 = 0x4cf5ad432745937f
+
+/// MurmurHash3 x64_128. `murmur128.new(0)`; the seed is its low 32 bits.
+pub struct murmur128 {
+    seed: uint64
+    h: [uint64]
+    buf: [byte]
+    total: int
+
+    //~ A new MurmurHash3 x64_128 with `seed`.
+    fn new(seed: int) -> murmur128 {
+        const s = seed.wrapToUint32() to uint64
+        murmur128 { seed: s, h: [s, s], buf: [], total: 0 }
+    }
+}
+
+fn murmurK1(k: uint64) -> uint64 = rotl64(k *% mur1, 31) *% mur2
+
+fn murmurK2(k: uint64) -> uint64 = rotl64(k *% mur2, 33) *% mur1
+
+fn murmur128Block(inout h: [uint64], b: [byte], at: int) {
+    h[0] = h[0] ^ murmurK1(word64(b, at))
+    h[0] = (rotl64(h[0], 27) +% h[1]) *% 5 +% 0x52dce729
+    h[1] = h[1] ^ murmurK2(word64(b, at + 8))
+    h[1] = (rotl64(h[1], 31) +% h[0]) *% 5 +% 0x38495ab5
+}
+
+impl hasher for murmur128 {
+    fn update(inout self, data: [byte]) {
+        self.total += data.len()
+        var i = 0
+        if self.buf.len() > 0 {
+            while i < data.len() && self.buf.len() < 16 {
+                self.buf.push!(data[i])
+                i += 1
+            }
+            if self.buf.len() < 16 { return }
+            murmur128Block(self.h!, self.buf, 0)
+            self.buf = []
+        }
+        while i + 16 <= data.len() {
+            murmur128Block(self.h!, data, i)
+            i += 16
+        }
+        while i < data.len() {
+            self.buf.push!(data[i])
+            i += 1
+        }
+    }
+    fn finish(self) -> [byte] {
+        const (h1, h2) = self.value()
+        var out: [byte] = []
+        littleEndian(out!, h1, 8)
+        littleEndian(out!, h2, 8)
+        out
+    }
+    fn reset(inout self) {
+        self.h = [self.seed, self.seed]
+        self.buf = []
+        self.total = 0
+    }
+    fn fresh(self) -> murmur128 = murmur128 { seed: self.seed, h: [self.seed, self.seed], buf: [], total: 0 }
+    fn outputSize(self) -> int = 16
+    fn blockSize(self) -> int = 16
+}
+
+impl murmur128 {
+    //~ The hash as `(h1, h2)`.
+    fn value(self) -> (uint64, uint64) {
+        var h1 = self.h[0]
+        var h2 = self.h[1]
+        var k1: uint64 = 0
+        var k2: uint64 = 0
+        for i of 0..self.buf.len() {
+            const b = self.buf[i] to uint64
+            if i < 8 {
+                k1 = k1 | (b << (8 * i))
+            } else {
+                k2 = k2 | (b << (8 * (i - 8)))
+            }
+        }
+        if self.buf.len() > 8 { h2 = h2 ^ murmurK2(k2) }
+        if self.buf.len() > 0 { h1 = h1 ^ murmurK1(k1) }
+        const len = rtCast<int, uint64>(self.total)
+        h1 = h1 ^ len
+        h2 = h2 ^ len
+        h1 = h1 +% h2
+        h2 = h2 +% h1
+        h1 = fmix64(h1)
+        h2 = fmix64(h2)
+        h1 = h1 +% h2
+        (h1, h2 +% h1)
     }
 }

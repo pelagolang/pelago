@@ -25,7 +25,6 @@ pub fn expand_heap(m: &mut Module) -> bool {
         return false;
     };
     let on = find(m, "heap_threads_on");
-    let dirty = find(m, "heap_alloc_dirty");
     // A program that starts no thread needs no lock: it calls the routines under the three entry points, and the
     // entry points and their lock are pruned.
     let threaded = m.funcs.iter().any(|f| {
@@ -35,13 +34,17 @@ pub fn expand_heap(m: &mut Module) -> bool {
                 .any(|&i| matches!(f.insts[i].op, Op::Os(OsKind::ThreadStart, ..)))
         })
     });
+    let mut dirty = find(m, "heap_alloc_dirty");
     let (alloc, free, realloc) = match (
         threaded,
         find(m, "heap_alloc_raw"),
         find(m, "heap_free_raw"),
         find(m, "heap_realloc_raw"),
     ) {
-        (false, Some(a), Some(f), Some(r)) => (a, f, r),
+        (false, Some(a), Some(f), Some(r)) => {
+            dirty = find(m, "heap_alloc_dirty_raw");
+            (a, f, r)
+        }
         _ => (alloc, free, realloc),
     };
     let mut changed = false;
