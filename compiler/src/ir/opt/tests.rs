@@ -2134,12 +2134,12 @@ fn a_local_heap_block_moves_to_the_stack() {
     let q = f.emit(e, Op::PtrAdd(p, eight), Some(IrTy::Ptr)).unwrap();
     f.emit(e, Op::Store(q, c), None);
     let x = f.emit(e, Op::Load(IrTy::I64, q), Some(IrTy::I64)).unwrap();
-    f.emit(e, Op::Free(p), None);
+    f.emit(e, Op::Free(p, 0), None);
     f.terminate(e, Term::Return(Some(x)));
     let (o, before, after) = both(&module_of(f));
     assert_eq!((before, after), (Val::int(7), Val::int(7)));
     assert_eq!(
-        count(&o.funcs[0], |op| matches!(op, Op::Alloc(_) | Op::Free(_))),
+        count(&o.funcs[0], |op| matches!(op, Op::Alloc(_) | Op::Free(..))),
         0
     );
 }
