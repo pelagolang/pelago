@@ -170,6 +170,8 @@ struct Walker<'a> {
     binds: HashMap<DefId, Bind>,
     /// Names that hold a `str` view, with the place the text belongs to.
     views: HashMap<DefId, PlaceKey>,
+    /// Loop names that are elements of a container, which cannot be moved out.
+    elements: HashSet<DefId>,
     state: State,
     loops: Vec<LoopFrame>,
     closures: Vec<ClosureFrame>,
@@ -193,6 +195,7 @@ impl<'a> Walker<'a> {
             seen: HashSet::new(),
             binds: HashMap::new(),
             views: HashMap::new(),
+            elements: HashSet::new(),
             state: State::default(),
             loops: Vec::new(),
             closures: Vec::new(),
@@ -649,6 +652,21 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Binds a loop pattern, remembering which names are elements the container keeps.
+    fn bind_element(&mut self, p: &Pattern, lends: bool) {
+        let before: HashSet<DefId> = self.binds.keys().copied().collect();
+        self.bind_pattern(p, Bind::View);
+        if lends {
+            let new: Vec<DefId> = self
+                .binds
+                .keys()
+                .filter(|d| !before.contains(d))
+                .copied()
+                .collect();
+            self.elements.extend(new);
+        }
+    }
+
     fn bind_name(&mut self, name: &Ident, mode: Option<Mode>, default: Bind) {
         let Some(&d) = self.res.decls.get(&(self.file, name.span.start)) else {
             return;
@@ -790,8 +808,91 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A value whose copies are counted is copied wherever it goes, except where the code gives it away by name
+    /// (`sink x`, `x.close!!()`): then the name is used up like any other.
+    fn give_away_counted(&mut self, e: &Expr) {
+        let e = Self::strip(e);
+        let ExprKind::Name(id) = &e.kind else {
+            return;
+        };
+        let hooked = self
+            .typed
+            .tys
+            .get(&(self.file, e.span.start, e.span.end))
+            .is_some_and(|t| self.typed.is_hooked(*t) && !self.typed.is_owning(*t));
+        if !hooked {
+            return;
+        }
+        if let Some(d) = self.def_at_use(id.span.start) {
+            if let Some(&bind) = self.binds.get(&d) {
+                if matches!(bind, Bind::Var | Bind::Const | Bind::Sink | Bind::Owned) {
+                    self.take(d, bind, e.span);
+                }
+            }
+        }
+    }
+
+    fn report_element(&mut self, d: DefId, span: Span) {
+        let n = self.name_of(d);
+        self.report(
+            span,
+            "take",
+            format!("`{n}` is an element of what the loop goes over, so it cannot be moved out; write `copy {n}`"),
+        );
+    }
+
+    /// Does a loop over `iter` lend out elements that stay where they are? An iterator makes each value for the loop;
+    /// a list, array, map or set keeps its own.
+    fn lends_elements(&self, iter: &Expr) -> bool {
+        self.typed
+            .tys
+            .get(&(self.file, iter.span.start, iter.span.end))
+            .map(|t| self.typed.types.kind_of(*t))
+            .is_some_and(|k| {
+                matches!(
+                    k,
+                    TyKind::List(_)
+                        | TyKind::Slice(_)
+                        | TyKind::Array(..)
+                        | TyKind::Soa(..)
+                        | TyKind::Map(..)
+                        | TyKind::Set(_)
+                )
+            })
+    }
+
+    /// `!!` uses its receiver up, so the receiver cannot be an element that its list still holds.
+    fn check_consumed_element(&mut self, base: &Expr) {
+        let b = Self::strip(base);
+        match &b.kind {
+            ExprKind::Index { index, .. }
+                if !matches!(Self::strip(index).kind, ExprKind::Range { .. })
+                    && !self.ty_owning(b) =>
+            {
+                let text = self.text(b.span).to_string();
+                self.report(
+                    b.span,
+                    "part",
+                    format!("`{text}` stays where it is, so `!!` cannot use it up; take it out first (`pop!` or `remove!`)"),
+                );
+            }
+            ExprKind::Name(id) if !self.ty_owning(b) => {
+                if let Some(d) = self.def_at_use(id.span.start) {
+                    if self.elements.contains(&d) {
+                        self.report_element(d, b.span);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn take(&mut self, d: DefId, bind: Bind, span: Span) {
         let n = self.name_of(d);
+        if self.elements.contains(&d) {
+            self.report_element(d, span);
+            return;
+        }
         match bind {
             Bind::Let => self.report(
                 span,
@@ -1296,17 +1397,19 @@ impl<'a> Walker<'a> {
         match &f.head {
             ForHead::Of { pats, iter } => {
                 self.place_read(iter);
+                let lends = self.lends_elements(iter);
                 self.run_loop(false, label, |w| {
                     for p in pats {
-                        w.bind_pattern(p, Bind::View);
+                        w.bind_element(p, lends);
                     }
                     w.block(&f.body, Ctx::Read);
                 });
             }
             ForHead::In { pat, iter } => {
                 self.place_read(iter);
+                let lends = self.lends_elements(iter);
                 self.run_loop(false, label, |w| {
-                    w.bind_pattern(pat, Bind::View);
+                    w.bind_element(pat, lends);
                     w.block(&f.body, Ctx::Read);
                 });
             }
@@ -1645,7 +1748,9 @@ impl<'a> Walker<'a> {
                     self.access(base, true, &mut accesses);
                 }
                 CallMark::Consumes => {
+                    self.check_consumed_element(base);
                     self.expr(base, Ctx::Consume);
+                    self.give_away_counted(base);
                     self.access(base, true, &mut accesses);
                 }
                 CallMark::None => {
@@ -1666,9 +1771,19 @@ impl<'a> Walker<'a> {
                 }
                 Some(Mode::Sink) => {
                     self.expr(&a.value, Ctx::Consume);
+                    self.give_away_counted(&a.value);
                     self.access(&a.value, true, &mut accesses);
                 }
                 _ if ctor && !a.spread => self.expr(&a.value, Ctx::Consume),
+                _ if self.typed.implicit_moves.contains(&(
+                    self.file,
+                    a.value.span.start,
+                    a.value.span.end,
+                )) =>
+                {
+                    self.expr(&a.value, Ctx::Consume);
+                    self.access(&a.value, true, &mut accesses);
+                }
                 _ => {
                     self.expr(&a.value, Ctx::Read);
                     self.access(&a.value, false, &mut accesses);

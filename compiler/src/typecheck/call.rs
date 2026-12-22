@@ -276,7 +276,10 @@ impl<'p> Checker<'p> {
                     self.err(a.value.span, format!("{what} is changed in place, so it must be a variable, not a temporary value"));
                 }
             }
-            (Some(Mode::Sink), Some(Mode::Sink)) => {}
+            (Some(Mode::Sink), Some(Mode::Sink)) => {
+                self.given
+                    .insert((self.file, a.value.span.start, a.value.span.end));
+            }
             (Some(Mode::Inout), _) => self.err(
                 a.value.span,
                 format!("{what} is changed in place; write `inout ...` at the call"),
@@ -1132,6 +1135,10 @@ impl<'p> Checker<'p> {
         mark: CallMark,
     ) -> Ty {
         let bt = self.check_expr(base, Exp::Any);
+        if mark == CallMark::Consumes {
+            self.given
+                .insert((self.file, base.span.start, base.span.end));
+        }
         let (recv, wrap) = if optional {
             match self.kind_of(bt) {
                 TyKind::Option(inner) => (inner, true),

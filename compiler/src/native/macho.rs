@@ -95,6 +95,7 @@ pub fn write_a64(
     data: &Blob,
     bss: usize,
     imports: &[(String, String)],
+    rpaths: &[String],
 ) -> Result<Vec<u8>, String> {
     let ro_at = align_up(CODE_AT + asm.code.len() as u64, 16);
     let text_end = ro_at + rodata.bytes.len() as u64;
@@ -114,8 +115,14 @@ pub fn write_a64(
     let got_vm = data_vm + data_mem;
     let got_size = if got { PAGE } else { 0 };
     let dylib_cmds: u32 = libs.iter().map(|l| dylib_cmd_size(l)).sum();
-    let load_commands = LOAD_COMMANDS + if got { 1 } else { 0 } + libs.len() as u32;
-    let commands_size = COMMANDS_SIZE + if got { SEGMENT_SIZE } else { 0 } + dylib_cmds;
+    let rpath_cmds: u32 = rpaths.iter().map(|p| rpath_cmd_size(p)).sum();
+    let load_commands =
+        LOAD_COMMANDS + if got { 1 } else { 0 } + libs.len() as u32 + rpaths.len() as u32;
+    let commands_size =
+        COMMANDS_SIZE + if got { SEGMENT_SIZE } else { 0 } + dylib_cmds + rpath_cmds;
+    if u64::from(32 + commands_size) > CODE_AT {
+        return Err("the library search path is too long".to_string());
+    }
     let fixups = if got {
         fixups_with_imports(imports, &libs, got_vm)
     } else {
@@ -186,6 +193,16 @@ pub fn write_a64(
     for l in &libs {
         dylib_cmd(&mut w, l);
     }
+    // LC_RPATH: where `@rpath/` libraries are looked for, in order.
+    for p in rpaths {
+        let size = rpath_cmd_size(p);
+        let end = w.0.len() + size as usize;
+        w.u32(0x8000_001C);
+        w.u32(size);
+        w.u32(12);
+        w.0.extend_from_slice(p.as_bytes());
+        w.pad_to(end);
+    }
     // LC_BUILD_VERSION: macOS 14.0, SDK 14.5, one tool (ld).
     w.u32(0x32);
     w.u32(BUILD_CMD_SIZE);
@@ -226,6 +243,11 @@ pub fn write_a64(
     debug_assert_eq!(sig.len() as u64, sig_len);
     w.0.extend_from_slice(&sig);
     Ok(w.0)
+}
+
+/// The size of an `LC_RPATH` command for the directory `path`.
+fn rpath_cmd_size(path: &str) -> u32 {
+    (12 + path.len() as u32 + 1).div_ceil(8) * 8
 }
 
 /// The size of an `LC_LOAD_DYLIB` command for the library `name`.

@@ -34,13 +34,17 @@ pub fn expand_heap(m: &mut Module) -> bool {
                 .any(|&i| matches!(f.insts[i].op, Op::Os(OsKind::ThreadStart, ..)))
         })
     });
+    let mut dirty = find(m, "heap_alloc_dirty");
     let (alloc, free, realloc) = match (
         threaded,
         find(m, "heap_alloc_raw"),
         find(m, "heap_free_raw"),
         find(m, "heap_realloc_raw"),
     ) {
-        (false, Some(a), Some(f), Some(r)) => (a, f, r),
+        (false, Some(a), Some(f), Some(r)) => {
+            dirty = find(m, "heap_alloc_dirty_raw");
+            (a, f, r)
+        }
         _ => (alloc, free, realloc),
     };
     let mut changed = false;
@@ -48,7 +52,7 @@ pub fn expand_heap(m: &mut Module) -> bool {
         if f.name.starts_with("heap_") {
             continue;
         }
-        changed |= expand_func(f, alloc, free, realloc, on);
+        changed |= expand_func(f, alloc, dirty, free, realloc, on);
     }
     changed
 }
@@ -56,18 +60,25 @@ pub fn expand_heap(m: &mut Module) -> bool {
 fn expand_func(
     f: &mut Func,
     alloc: FuncId,
+    dirty: Option<FuncId>,
     free: FuncId,
     realloc: FuncId,
     threads_on: Option<FuncId>,
 ) -> bool {
+    let defs = f.defs();
     let mut changed = false;
     for bi in 0..f.blocks.len() {
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut out = Vec::with_capacity(old.len());
-        for i in old {
+        for (pos, &i) in old.iter().enumerate() {
             let span = f.insts[i].span;
             match f.insts[i].op.clone() {
                 Op::Alloc(n) => {
+                    // A block that is wholly written before it can be read is not cleared first.
+                    let alloc = match dirty {
+                        Some(d) if super::initproof::written_before_read(f, &defs, &old, pos) => d,
+                        _ => alloc,
+                    };
                     let t = f.new_value(IrTy::I64);
                     out.push(push(f, Some(t), Op::Call(alloc, vec![n]), span));
                     f.insts[i].op = Op::Cast(CastKind::IntToPtr, t, IrTy::Ptr);

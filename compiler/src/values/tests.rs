@@ -111,6 +111,24 @@ fn moves_of_owning_values() {
 }
 
 #[test]
+fn a_value_with_a_deinit_has_one_owner() {
+    // All fields are plain data, but a second bitwise copy would run `deinit` again.
+    let r = "struct res { n: int\n deinit { } }\n";
+    flagged(
+        &format!("{r}fn t(xs: list<res>) {{ const y = xs[0] }}"),
+        "cannot be taken out",
+    );
+    flagged(
+        &format!("{r}fn t() {{ const a = res {{ n: 1 }}\n const b = a\n const c = a }}"),
+        "a",
+    );
+    clean(&format!(
+        "{r}fn t(xs: list<res>) {{ const y = copy xs[0] }}"
+    ));
+    clean(&format!("{r}fn t(xs: list<res>) -> int = xs[0].n"));
+}
+
+#[test]
 fn moves_through_branches_and_loops() {
     flagged(
         "fn t(c: bool) { const a = \"x\"\n if c { const b = a }\n print(a) }",
@@ -539,4 +557,22 @@ fn a_fixed_array_cannot_change_its_length() {
         "a fixed array has a fixed size",
     );
     clean("fn t() { var a: [int; 3] = [3, 1, 2]\n a.sort!()\n a.reverse!()\n a.swap!(0, 2) }");
+}
+
+#[test]
+fn an_element_of_a_loop_stays_where_it_is() {
+    flagged(
+        "fn t(xs: [string]) -> string { for s of xs { return s }\n \"\" }",
+        "`s` is an element",
+    );
+    flagged(
+        "fn t(xs: [string]) { var z = \"\"\n for s of xs { z = s }\n print(z) }",
+        "`s` is an element",
+    );
+    flagged(
+        "fn take(sink s: string) {}\nfn t(xs: [string]) { for s of xs { take(sink s) } }",
+        "`s` is an element",
+    );
+    clean("fn t(xs: [string]) { var z = \"\"\n for s of xs { z = copy s }\n print(z) }");
+    clean("fn t(xs: [int]) { var z = 0\n for x of xs { z = x }\n print(z) }");
 }

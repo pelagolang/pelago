@@ -324,6 +324,10 @@ impl<'a> Lowerer<'a> {
             // A name that is not a variable (a unit case of an enum, ...).
             return self.build_mem(e, dst, t);
         };
+        if self.copies_this(e, t) {
+            self.clone_into(p, dst, t);
+            return Res::Unit;
+        }
         self.copy_mem(dst, p, t);
         if self.needs_drop(t) {
             self.mark_moved(e);
@@ -346,10 +350,29 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Is taking the value of `e` a counted copy, leaving `e` as it was?
+    fn copies_this(&self, e: &Expr, t: Ty) -> bool {
+        self.copies_by_clone(t)
+            && !self
+                .typed
+                .given
+                .contains(&(self.f.file, e.span.start, e.span.end))
+    }
+
     /// A scalar value that is handed to a new owner (a box moves; a number is just copied).
     pub(crate) fn consume_scalar(&mut self, e: &'a Expr) -> Option<Value> {
         let t = self.ty_of(e)?;
         let v = self.scalar(e)?;
+        if self.copies_this(e, t) && is_place(e) {
+            let from = self.slot_for(t);
+            self.store_scalar_ty(from, v);
+            let to = self.slot_for(t);
+            self.clone_into(from, to, t);
+            let Repr::Scalar(s) = self.repr(t) else {
+                return Some(v);
+            };
+            return Some(self.load_at(to, 0, s));
+        }
         if self.needs_drop(t) {
             self.mark_moved(e);
             self.settle(v);
@@ -2621,5 +2644,17 @@ pub(crate) fn strip_parens(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Paren(i) => strip_parens(i),
         _ => e,
+    }
+}
+
+/// Does `e` name a value that stays where it is after being read?
+fn is_place(e: &Expr) -> bool {
+    match &strip_parens(e).kind {
+        ExprKind::Name(_)
+        | ExprKind::SelfValue
+        | ExprKind::Field { .. }
+        | ExprKind::TupleIndex { .. } => true,
+        ExprKind::Index { index, .. } => !matches!(index.kind, ExprKind::Range { .. }),
+        _ => false,
     }
 }

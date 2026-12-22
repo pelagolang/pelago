@@ -277,20 +277,6 @@ impl float {
 
     //~ The nearest whole number, halves away from zero, as an `int`.
     fn roundInt(self) -> int = self.round().truncInt()
-
-    //~ `self` to the power of a whole `exponent`.
-    fn pow(self, exponent: float) -> float {
-        const n = rtToInt(exponent)
-        if (n to float) != exponent { panic("pow: only whole exponents are supported") }
-        var result = 1.0
-        var i = 0
-        const count = n < 0 ? 0 - n : n
-        while i < count {
-            result *= self
-            i += 1
-        }
-        n < 0 ? 1.0 / result : result
-    }
 }
 
 impl char {

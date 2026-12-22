@@ -411,6 +411,8 @@ fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native
         target: Os::Linux,
         symbols: false,
         base: Some(base),
+        lib_path: Vec::new(),
+        beside: false,
     };
     let image = match Arch::host() {
         Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
@@ -586,6 +588,8 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
                 target: os,
                 symbols: false,
                 base: None,
+                lib_path: Vec::new(),
+                beside: false,
             };
             let image = match gen::compile(m, "main", &opts) {
                 Ok(i) => i,
@@ -1032,7 +1036,8 @@ fn program_task_cancel_is_cooperative() {
 #[test]
 fn program_scope_cancel_reaches_its_tasks_and_a_select_arm() {
     let src = "fn main() {\n const (tx, rx) = chan<int>()\n scope s {\n  s.spawn([sink rx] () ~> { select {\n   case v = rx.recv() { print(\"got\") }\n   case cancelled() { print(\"cancelled\") }\n  } })\n  s.spawn(() ~> { while !cancelled() { yield_now() }\n   print(\"second\") })\n  yield_now()\n  yield_now()\n  s.cancel()\n  s.spawn(() ~> print(cancelled()))\n }\n print(\"end\")\n}\n";
-    assert_eq!(output_of(src), "cancelled\nsecond\ntrue\nend\n");
+    // Tasks run in the order they became able to: the second one was ready when the cancel queued the first.
+    assert_eq!(output_of(src), "second\ncancelled\ntrue\nend\n");
 }
 
 #[test]
@@ -1804,6 +1809,8 @@ fn native_clock_on_macos() {
         target: Os::MacOs,
         symbols: false,
         base: None,
+        lib_path: Vec::new(),
+        beside: false,
     };
     let image = crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap();
     let r = exec::run_image_arch(Arch::Aarch64, Os::MacOs, &image).unwrap();
@@ -1832,6 +1839,8 @@ fn native_sleep_waits() {
             target: os,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1876,6 +1885,8 @@ fn native_stop_names_its_place() {
             target: os,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = gen::compile(&l.module, "main", &opts).unwrap();
         let r = exec::run_image(os, &image).unwrap();
@@ -1968,6 +1979,8 @@ fn native_args_and_environment() {
             target: os,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2025,6 +2038,8 @@ fn native_file_system_calls() {
             target: os,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2072,6 +2087,8 @@ fn agree(src: &str) {
             target: os,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         gen::REG_LIMIT.with(|l| l.set(limit));
         let image = gen::compile(m, "main", &opts).unwrap();
@@ -3093,6 +3110,8 @@ fn native_runaway_recursion_stops_cleanly() {
                 target: os,
                 symbols: false,
                 base: None,
+                lib_path: Vec::new(),
+                beside: false,
             };
             let image = gen::compile(&l.module, "main", &opts).unwrap();
             let r = exec::run_image(os, &image).unwrap();
@@ -3811,6 +3830,37 @@ fn checkfree_functions_are_judged_after_optimising() {
     assert!(kept(loose, "pick") > 0);
 }
 
+/// An index like `row * n + j`, the row part made outside the loop, is settled in front of the loop.
+/// Out of range, the loop still stops at the same pass, after the same output.
+#[test]
+fn row_major_index_tests_are_hoisted() {
+    let src = "@checkfree
+        fn walk(a: [int], row: int, n: int) -> int {
+            var s = 0
+            const base = row * n
+            for k in 0..n { s += a[base + k] + a[k * 20 + row] }
+            return s
+        }
+        fn show(a: [int], at: int, n: int) {
+            for k in 0..n { print(k, a[at + k]) }
+        }
+        fn main() {
+            var a: [int] = []
+            for i in 0..400 { a.push!(i) }
+            print(walk(a, 3, 20), walk(a, 19, 20))
+            show(a, 380, 30)
+        }";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    let f = m.funcs.iter().find(|f| f.name == "walk").unwrap();
+    assert_eq!(crate::ir::opt::kept_checks(f), 0);
+    agree(src);
+    for at in ["-1", "-9223372036854775807", "9223372036854775800"] {
+        agree(&src.replace("show(a, 380, 30)", &format!("show(a, {at}, 30)")));
+    }
+}
+
 // ---- Arenas ------------------------------------------------------------------------------------
 
 #[test]
@@ -4348,6 +4398,8 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
                 target: Os::Linux,
                 symbols: false,
                 base: None,
+                lib_path: Vec::new(),
+                beside: false,
             };
             let x86 = gen::compile(m, "main", &opts);
             let a64 = gen_a64::compile(m, "main", &opts);
