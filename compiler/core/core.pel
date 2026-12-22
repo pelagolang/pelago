@@ -119,6 +119,7 @@ pub enum io_kind {
     isDirectory
     invalid
     invalidUtf8
+    invalidData
     unexpectedEof
     writeZero
     outOfSpace

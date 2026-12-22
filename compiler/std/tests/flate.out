@@ -1,0 +1,44 @@
+empty   true
+stored   true
+fixed   true
+dynamic   true
+huffman only   true
+run   true
+far match   true
+sync flush   true
+reserved block type :  reserved block type at input byte 1
+stored length :  stored block length does not match its complement at input byte 5
+distance before start :  distance reaches before the start at input byte 3
+cut :  the stream is cut short at input byte 20
+trailing byte :  bytes after the end of the stream at input byte 46
+over the limit :  the output is over the limit at input byte 46
+gzip plain   true
+gzip all fields   true
+gzip two members   true
+gzip empty   true
+zlib plain   true
+gzip not gzip :  not a gzip stream at input byte 1
+   true   false
+gzip checksum :  the checksum does not match at input byte 70
+   true   false
+gzip length :  the length does not match at input byte 70
+   true   false
+gzip header checksum :  the header checksum does not match at input byte 29
+   true   false
+gzip cut :  the stream is cut short at input byte 67
+   false   true
+gzip trailing :  bytes after the end of the stream at input byte 70
+   true   false
+zlib not zlib :  not a zlib stream at input byte 2
+   true   false
+zlib checksum :  the checksum does not match at input byte 52
+   true   false
+zlib needs a dictionary :  the stream needs a preset dictionary at input byte 6
+   true   false
+zlib trailing :  bytes after the end of the stream at input byte 52
+   true   false
+true   true
+67305985   3   some([110, 97, 109, 101])   some([97, 32, 110, 111, 116, 101])   [120, 121, 122]
+504   true
+reading compressed data: the output is over the limit at input byte 83
+true
