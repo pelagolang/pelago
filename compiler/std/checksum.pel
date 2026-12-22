@@ -18,14 +18,15 @@
 /// CRC in the catalogue can be had with `crc.custom(...)`; the common ones are ready: `crc.crc32()` (zip, PNG, gzip),
 /// `crc.crc32c()` (Castagnoli: iSCSI, ext4, SSE4.2), `crc.crc64xz()` (xz), `crc.crc64ecma()` (ECMA-182), `crc.crc16arc()`,
 /// `crc.crc16ccitt()` (CCITT-FALSE), `crc.crc16xmodem()`, `crc.crc8()`. The digest is the checksum in big-endian
-/// bytes; `value()` is the number. Table-driven, one lookup per byte: fine because nothing here is secret.
+/// bytes; `value()` is the number. Table-driven (eight bytes at a time for reflected CRCs): fine because nothing here is secret.
 /// Checked against Python's `zlib` and an independent bit-by-bit implementation (`gen_crypto.py`). Not yet here:
 /// Fletcher, CRC widths that are not whole bytes (CRC-5, CRC-12, CRC-24 ...).
 
 import std.hash
 import { hasher } = std.hash
 
-/// A CRC in the Rocksoft model. `table` is built from the parameters by `crc.custom`.
+/// A CRC in the Rocksoft model. `table` is built from the parameters by `crc.custom`
+/// and grows to eight tables the first time a reflected CRC is given 64 bytes or more.
 pub struct crc {
     width: int
     poly: uint64
@@ -96,11 +97,33 @@ fn reverseBits(x: uint64, width: int) -> uint64 {
     r
 }
 
-impl hasher for crc {
-    fn update(inout self, data: [byte]) {
+impl crc {
+        //~ The same as `update!` for a part of a list.
+    pub fn feed(inout self, data: [byte..]) {
         var r = self.reg
         if self.reflect {
-            for b of data { r = self.table[rtCast<uint64, int>((r ^ (b to uint64)) & 255)] ^ (r >> 8) }
+            /// Eight bytes at a time (slicing-by-8). The seven further tables are built on the first long input.
+            var at = 0
+            const n = data.len()
+            if n >= 64 {
+                if self.table.len() == 256 { self.slice!() }
+                const p = rtHdrData(rtAddrOf(data))
+                while at + 8 <= n {
+                    const x = r ^ rtCast<int, uint64>(rtLoadInt(rtOffset(p, at)))
+                    r = self.table[1792 + rtCast<uint64, int>(x & 255)] ^
+                        self.table[1536 + rtCast<uint64, int>((x >> 8) & 255)] ^
+                        self.table[1280 + rtCast<uint64, int>((x >> 16) & 255)] ^
+                        self.table[1024 + rtCast<uint64, int>((x >> 24) & 255)] ^
+                        self.table[768 + rtCast<uint64, int>((x >> 32) & 255)] ^
+                        self.table[512 + rtCast<uint64, int>((x >> 40) & 255)] ^
+                        self.table[256 + rtCast<uint64, int>((x >> 48) & 255)] ^
+                        self.table[rtCast<uint64, int>(x >> 56)]
+                    at += 8
+                }
+            }
+            for i of at..n {
+                r = self.table[rtCast<uint64, int>((r ^ (data[i] to uint64)) & 255)] ^ (r >> 8)
+            }
         } else {
             const shift = self.width - 8
             const mask = widthMask(self.width)
@@ -111,6 +134,10 @@ impl hasher for crc {
         }
         self.reg = r
     }
+}
+
+impl hasher for crc {
+    fn update(inout self, data: [byte]) { self.feed!(data[..]) }
     fn finish(self) -> [byte] {
         const v = self.value()
         var out: [byte] = []
@@ -132,6 +159,14 @@ impl hasher for crc {
 }
 
 impl crc {
+    /// Appends the tables for bytes that are 1 to 7 places ahead: table `k` is table `k - 1` moved on by one zero byte.
+    fn slice(inout self) {
+        for i of 0..1792 {
+            const c = self.table[i]
+            self.table.push!(self.table[rtCast<uint64, int>(c & 255)] ^ (c >> 8))
+        }
+    }
+
     //~ The checksum as a number.
     fn value(self) -> uint64 = (self.reg ^ self.finalXor) & widthMask(self.width)
 }
@@ -145,13 +180,32 @@ pub struct adler32 {
     fn new() -> adler32 = adler32 { a: 1, b: 0 }
 }
 
-impl hasher for adler32 {
-    fn update(inout self, data: [byte]) {
-        for x of data {
-            self.a = (self.a + (x to int)) % 65521
-            self.b = (self.b + self.a) % 65521
+impl adler32 {
+        //~ The same as `update!` for a part of a list.
+    pub fn feed(inout self, data: [byte..]) {
+        /// The remainder is taken once per block: a block of 5552 bytes is the longest for which the sums stay
+        /// below 2^32 (zlib's `NMAX`).
+        var a = self.a
+        var b = self.b
+        var at = 0
+        const n = data.len()
+        while at < n {
+            const end = if n - at < 5552 { n } else { at + 5552 }
+            for i of at..end {
+                a += data[i] to int
+                b += a
+            }
+            a %= 65521
+            b %= 65521
+            at = end
         }
+        self.a = a
+        self.b = b
     }
+}
+
+impl hasher for adler32 {
+    fn update(inout self, data: [byte]) { self.feed!(data[..]) }
     fn finish(self) -> [byte] {
         const v = (self.b << 16) | self.a
         [

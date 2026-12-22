@@ -34,7 +34,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         &super::gen::used_files(m),
     );
     g.rt = Some(rt);
-    let (offs, bss) = super::place_module_data(&m.data, &mut g.data, opts.target == Os::Linux);
+    let (offs, bss) =
+        super::place_module_data(&super::used_data(m), &mut g.data, opts.target == Os::Linux);
     g.data_off = offs;
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.

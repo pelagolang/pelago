@@ -43,11 +43,11 @@ pub fn hostname() -> string ! io_error {
 }
 
 //~ Gives the pages of freed memory back to the system, for a program that holds on for a long time after a burst of work.
-//~ Returns the bytes handed back (0 where there is nothing to give back, in the interpreter, and with `--heap=pelago`). Nothing a
+//~ Returns the bytes handed back (0 where there is nothing to give back, and in the interpreter). Nothing a
 //~ program can see changes except how much memory the system counts for it, and the page faults when the memory is used again.
 pub fn trimMemory() -> int = trim_memory()
 
 //~ Gives back the pages of the stack below the function that calls it (a deep call that has returned leaves them behind).
-//~ Returns the bytes of address space it advised, most of which were never touched; 0 where it cannot (a task's stack,
-//~ or a target that cannot yet).
+//~ Returns the bytes of address space it advised, most of which were never touched; 0 where there is nothing to give back,
+//~ on the stack of a task or thread, and in the interpreter.
 pub fn trimStack() -> int = trim_stack()

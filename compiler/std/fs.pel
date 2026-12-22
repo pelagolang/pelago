@@ -1,5 +1,5 @@
 /// Files by path: whole-file helpers, `open`, `create` and `append` for reading or writing in pieces, and the
-/// path calls (`exists`, `metadata`, `createDirs`, `rename`, `removeFile`, `readDir`, ...).
+/// path calls (`exists`, `metadata`, `createDirs`, `rename`, `removeFile`, `readDir`, `walk`, `removeAll`, `tempDir`, ...).
 ///
 /// ```
 /// import std.fs
@@ -125,7 +125,8 @@ fn modeOf(o: open_options) -> int {
     if o.reads { win = win | 0x80000000 }
     if o.appends { win = win | 4 } else if o.writes { win = win | 0x40000000 }
     var disp = 3
-    if o.createsNew { disp = 1 } else if make && o.truncates { disp = 2 } else if make { disp = 4 } else if o.truncates { disp = 5 }
+    if o.createsNew { disp = 1 } else if make &&
+        o.truncates { disp = 2 } else if make { disp = 4 } else if o.truncates { disp = 5 }
     0x40 | disp | (linux << 8) | (mac << 20) | (win << 32)
 }
 
@@ -135,7 +136,8 @@ pub fn openWith(path: str, how: open_options) -> io.file ! io_error {
     const w = how.writes || how.appends
     var why = ""
     if !how.reads && !w { why = "no access was asked for" }
-    else if how.truncates && (!how.writes || how.appends) { why = "truncate needs write, and not append" }
+    else if how.truncates &&
+        (!how.writes || how.appends) { why = "truncate needs write, and not append" }
     else if (how.creates || how.createsNew) && !w { why = "create needs write or append" }
     if !why.isEmpty() {
         return err(io_error { kind: io_kind.invalid, code: 0, message: "opening #path: #why" })
@@ -464,6 +466,8 @@ pub enum file_kind {
     file
     dir
     other
+    //~ A symbolic link (on Windows also a junction). Only `walk` and `symlinkKind` report it: `metadata` follows.
+    symlink
 }
 
 //~ The facts `metadata` reports: the size in bytes and what the path names (a link is followed).
@@ -522,4 +526,125 @@ pub fn readDir(dir: str) -> [string] ! io_error {
     if code < 0 { return err(io.failure(code, "reading", dir)) }
     names.sort!()
     ok(names)
+}
+
+//~ What the path itself names: a link is reported as `file_kind.symlink` and not followed.
+pub fn symlinkKind(path: str) -> file_kind ! io_error {
+    if readLink(path) is ok(_) { return ok(file_kind.symlink) }
+    const info = metadata(path)?
+    ok(info.kind)
+}
+
+//~ One thing `walk` found: its path (the walked directory joined with the names below it), its own name and what
+//~ it is.
+pub struct walk_entry {
+    pub path: string
+    pub name: string
+    pub kind: file_kind
+}
+
+fn walkInto(dir: str, inout out: [walk_entry]) -> void ! io_error {
+    for name of readDir(dir)? {
+        const at = path.join(dir, name)
+        const kind = symlinkKind(at)?
+        out.push!(sink walk_entry { path: copy at, name: copy name, kind: kind })
+        if kind is file_kind.dir { walkInto(at, out!)? }
+    }
+}
+
+//~ Everything below a directory, depth first: the names of each directory sorted, and a directory before what is
+//~ in it. Links are listed and never followed, so a loop of links cannot make it run for ever.
+pub fn walk(dir: str) -> [walk_entry] ! io_error {
+    var out: [walk_entry] = []
+    walkInto(dir, out!)?
+    ok(out)
+}
+
+//~ Deletes the path and, when it is a directory, everything in it. A link is deleted itself, never what it points
+//~ to. It stops at the first thing that cannot be deleted. It is not safe against another program swapping a folder
+//~ for a link while it runs.
+pub fn removeAll(target: str) -> void ! io_error {
+    const kind = symlinkKind(target)?
+    if !(kind is file_kind.dir) { return removeFile(target) }
+    for name of readDir(target)? { removeAll(path.join(target, name))? }
+    removeDir(target)
+}
+
+/// Eight random hex digits for a temporary name.
+fn randomTag() -> string {
+    var words = [0]
+    if rtOsRandom(rtHdrData(rtAddrOf(words)), 8) < 0 { words[0] = 0 }
+    const bits = words[0]
+    const digits = "0123456789abcdef"
+    var out = ""
+    for i of 0..8 { out.pushByte!(digits.byteAt((bits >> (4 * i)) & 15)) }
+    out
+}
+
+//~ A temporary directory: it is deleted, with everything in it, when this value goes away. `keep!()` leaves it.
+pub struct temp_dir {
+    pub path: string
+    kept: bool
+
+    deinit {
+        if !self.kept { removeAll(self.path) is ok(_) }
+    }
+}
+
+impl temp_dir {
+    //~ Leaves the directory on the disk and gives its path.
+    pub fn keep(inout self) -> string {
+        self.kept = true
+        copy self.path
+    }
+}
+
+//~ A temporary file: it is deleted when this value goes away. `keep!()` leaves it.
+pub struct temp_file {
+    pub path: string
+    kept: bool
+
+    deinit {
+        if !self.kept { removeFile(self.path) is ok(_) }
+    }
+}
+
+impl temp_file {
+    //~ Leaves the file on the disk and gives its path.
+    pub fn keep(inout self) -> string {
+        self.kept = true
+        copy self.path
+    }
+}
+
+//~ A new, empty directory in the system's temporary folder (`env.tempDir()`), named `prefix` and random digits.
+pub fn tempDir(prefix: str) -> temp_dir ! io_error {
+    var tries = 0
+    while true {
+        const at = path.join(env.tempDir(), "#prefix-#(randomTag())")
+        switch createDir(at) {
+            case ok(_): return ok(temp_dir { path: copy at, kept: false })
+            case err(e): {
+                tries += 1
+                if e.kind != io_kind.alreadyExists || tries > 100 { return err(copy e) }
+            }
+        }
+    }
+    err(io_error { kind: io_kind.other, code: 0, message: "no temporary directory" })
+}
+
+//~ A new, empty file in the system's temporary folder, named `prefix`, random digits and `suffix`.
+pub fn tempFile(prefix: str, suffix: str) -> temp_file ! io_error {
+    var tries = 0
+    while true {
+        const at = path.join(env.tempDir(), "#prefix-#(randomTag())#suffix")
+        switch openWith(at, options().write(true).createNew(true)) {
+            case ok(_): return ok(temp_file { path: copy at, kept: false })
+            case err(e): {
+                tries += 1
+                if e.kind != io_kind.alreadyExists || tries > 100 { return err(copy e) }
+            }
+        }
+    }
+    err(io_error { kind: io_kind.other, code: 0, message: "no temporary file" })
 }

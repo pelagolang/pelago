@@ -386,6 +386,7 @@ pub mod a64_emit;
 pub mod a64_mir;
 pub mod a64_select;
 pub mod clobber;
+pub mod confine;
 pub mod elf;
 pub mod exec;
 pub mod gen;
@@ -430,6 +431,23 @@ mod ralloc_tests;
 mod tests;
 #[cfg(test)]
 mod x86_golden;
+
+/// The module's data blocks with those no function takes the address of emptied: pruning removes functions after their
+/// strings were added. The numbers of the blocks stay. Only for a whole program; the JIT adds functions later.
+pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
+    let mut used = vec![false; m.data.len()];
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for &i in &b.insts {
+                if let crate::ir::Op::DataAddr(d) = f.insts[i].op {
+                    used[d as usize] = true;
+                }
+            }
+        }
+    }
+    let keep = |(b, &u): (&Vec<u8>, &bool)| if u { b.clone() } else { Vec::new() };
+    m.data.iter().zip(&used).map(keep).collect()
+}
 
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the
