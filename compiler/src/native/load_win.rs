@@ -12,6 +12,8 @@ extern "system" {
     fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
     fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn FlushInstructionCache(process: isize, addr: *const c_void, size: usize) -> i32;
 }
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -63,6 +65,12 @@ pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), String> {
         let mut old = 0u32;
         if VirtualProtect(addr as *mut c_void, len as usize, flag, &mut old) == 0 {
             return Err("cannot change the protection of the program's memory".into());
+        }
+        // AArch64 does not keep the instruction cache in step with writes by itself.
+        if prot & 4 != 0
+            && FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, len as usize) == 0
+        {
+            return Err("cannot flush the instruction cache".into());
         }
     }
     Ok(())

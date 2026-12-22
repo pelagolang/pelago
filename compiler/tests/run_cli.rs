@@ -836,7 +836,7 @@ fn main() {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64"),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn the_tiered_runtime_agrees_with_a_plain_run() {
@@ -1032,11 +1032,10 @@ fn compile_time_code_may_read_files_and_not_change_them() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The library's test programs print under the tiered runtime what they are expected to print. Apple
-/// Silicon only: the other hosts with the engine also check it program by program in the compiler's
-/// own tests, which run built programs through `fork` or on Linux.
+/// The library's test programs print under the tiered runtime what they are expected to print. On the
+/// hosts other than Linux, whose engine the compiler's own tests check program by program.
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn the_library_tests_agree_under_the_tiered_runtime() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut failed = Vec::new();
