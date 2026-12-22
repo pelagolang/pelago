@@ -16,6 +16,11 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Nearly all of a job's time is `cargo test` running the compiler and interpreter, so they are built optimised. Debug
+# assertions and overflow checks stay on.
+env:
+  CARGO_PROFILE_DEV_OPT_LEVEL: 2
+
 jobs:
   check:
     runs-on: ubuntu-latest
