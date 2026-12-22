@@ -992,7 +992,7 @@ fn pel_scale(x: float64, n: int32) -> float64 = x * (n to float64)
 
 @export
 fn pel_hello(times: int) {
-    print("hello from pelago ", times)
+    print("hello from pelago", times)
 }
 "#;
 
