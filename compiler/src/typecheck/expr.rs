@@ -1091,6 +1091,9 @@ impl<'p> Checker<'p> {
                     return self.tt.list(elem);
                 }
                 self.check_coerce(index, self.tt.int);
+                if let TyKind::Array(_, ArrayLen::Known(len)) = k {
+                    self.check_constant_index(e, index, len);
+                }
                 elem
             }
             TyKind::Soa(elem, _) => {
@@ -1125,6 +1128,29 @@ impl<'p> Checker<'p> {
                 self.err(e.span, format!("`{s}` cannot be indexed"));
                 self.tt.unknown
             }
+        }
+    }
+
+    /// An array's length is part of its type, so a constant position outside it is known to be wrong here.
+    fn check_constant_index(&mut self, e: &'p Expr, index: &'p Expr, len: u64) {
+        let (number, negative) = match &index.kind {
+            ExprKind::Unary { op, operand } if *op == Punct::Minus => (operand.as_ref(), true),
+            _ => (index, false),
+        };
+        if !matches!(number.kind, ExprKind::Int) {
+            return;
+        }
+        let src = &self.program.module(self.file).src;
+        let Some(value) = literal_value(&src[number.span.start as usize..number.span.end as usize])
+        else {
+            return;
+        };
+        if value >= u128::from(len) || (negative && value > 0) {
+            let sign = if negative { "-" } else { "" };
+            self.err(
+                e.span,
+                format!("this array has {len} elements; there is no element {sign}{value}"),
+            );
         }
     }
 

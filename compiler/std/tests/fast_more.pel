@@ -1,0 +1,88 @@
+import std.hash
+import std.fasthash
+import { murmur128, murmur32, xxh128, xxh3 } = std.fasthash
+
+/// XXH3, XXH128 and MurmurHash3 against the `xxhash` and `mmh3` libraries (the expected lines come from them), then the
+/// same hashes fed in uneven pieces.
+
+fn data(n: int) -> [byte] {
+    var d: [byte] = []
+    for i of 0..n { d.push!(((i * 131 + 7 + (i >> 5)) & 255).wrapToByte()) }
+    d
+}
+
+fn line(d: [byte], seed: int) -> (string, string, string, string) {
+    var a = xxh3.new(seed)
+    var b = xxh128.new(seed)
+    var c = murmur32.new(seed)
+    var e = murmur128.new(seed)
+    a.update!(d)
+    b.update!(d)
+    c.update!(d)
+    e.update!(d)
+    (hash.hex(a.finish()), hash.hex(b.finish()), hash.hex(c.finish()), hash.hex(e.finish()))
+}
+
+fn pieces(d: [byte], seed: int, step: int) -> (string, string, string, string) {
+    var a = xxh3.new(seed)
+    var b = xxh128.new(seed)
+    var c = murmur32.new(seed)
+    var e = murmur128.new(seed)
+    var i = 0
+    var k = step
+    while i < d.len() {
+        var part: [byte] = []
+        while part.len() < k && i < d.len() {
+            part.push!(d[i])
+            i += 1
+        }
+        a.update!(part)
+        b.update!(part)
+        c.update!(part)
+        e.update!(part)
+        k = k * 3 % 331 + 1
+    }
+    (hash.hex(a.finish()), hash.hex(b.finish()), hash.hex(c.finish()), hash.hex(e.finish()))
+}
+
+fn main() {
+    const lens = [
+        0,
+        1,
+        3,
+        4,
+        8,
+        9,
+        16,
+        17,
+        32,
+        33,
+        65,
+        97,
+        128,
+        129,
+        161,
+        240,
+        241,
+        256,
+        257,
+        512,
+        1024,
+        1025,
+        1088,
+        2049,
+    ]
+    var same = true
+    for seed of [0, -7] {
+        for n of lens {
+            const d = data(n)
+            const (a, b, c, e) = line(d, seed)
+            print("#n #a #b #c #e")
+            for step of [1, 65] {
+                const (pa, pb, pc, pe) = pieces(d, seed, step)
+                same = same && pa == a && pb == b && pc == c && pe == e
+            }
+        }
+    }
+    print(same)
+}

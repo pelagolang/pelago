@@ -13,6 +13,7 @@ time (median of M builds), binary size and peak memory. The goal row is Pelago a
 
 Contestants (a missing compiler just drops its rows; override a command with CC, CXX, CLANG, CLANGXX, TCC, RUSTC):
     pelago       target/release/pelago build --opt            (PELAGO_BUILD_FLAGS is added)
+    pelago-arena gcc-O2-arena rustc-O-arena           pelago_arena.pel, c_arena.c, rs_arena.rs (checked; only where present)
     pelago-reg8 pelago-reg6                           the same with PELAGO_REG_LIMIT=8 and =6: what a register-poor chip costs
     gcc-O0 gcc-O2 gcc-O2-trapv clang-O2 tcc          c.c
     g++-O2 clang++-O2                                 cpp.cpp
@@ -47,6 +48,8 @@ def tool(env, *names):
 # Pelago built as for a register-poor chip: the allocator may use only this many registers of each kind. The rows are not
 # rivals, so they are left out of "best other"; a table of their own compares them with the full build.
 REG_POOR = {"pelago-reg8": 8, "pelago-reg6": 6}
+# Arena versions of a program. They are compared with each other, so they are not rivals of the plain rows.
+ARENA = ("pelago-arena", "gcc-O2-arena", "rustc-O-arena")
 
 
 def contestants():
@@ -78,6 +81,9 @@ def contestants():
         ("g++-O2-expert", "cpp-expert.cpp", c(cxx, "-O2", "-std=c++17"), False),
         ("rustc-O", "rs.rs", rs("-O", "-C", "codegen-units=1", "-C", "overflow-checks=off"), False),
         ("rustc-O-checked", "rs.rs", rs("-O", "-C", "codegen-units=1", "-C", "overflow-checks=on"), True),
+        ("pelago-arena", "pelago_arena.pel", pelago, True),
+        ("gcc-O2-arena", "c_arena.c", c(cc, "-O2"), False),
+        ("rustc-O-arena", "rs_arena.rs", rs("-O", "-C", "codegen-units=1", "-C", "overflow-checks=on"), True),
     ]
 
 
@@ -152,6 +158,22 @@ def peak_rss_kib(path, timeout):
     p.kill()
     p.wait()
     return best or None
+
+
+def instructions(path, timeout, tmp):
+    """Instructions one run executes, counted by callgrind; None without valgrind or when the run takes too long."""
+    if not shutil.which("valgrind"):
+        return None
+    out = os.path.join(tmp, "callgrind.out")
+    try:
+        r = subprocess.run(["valgrind", "--tool=callgrind", f"--callgrind-out-file={out}", path], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    for line in r.stderr.splitlines():
+        if "Collected :" in line:
+            return int(line.split("Collected :")[1].split()[0])
+    return None
 
 
 STARTUP_BOUND = 0.002  # seconds: below this a run is mostly process start-up, so a ratio between rows says nothing
@@ -279,6 +301,10 @@ def run_size(size, names, cons, repl, a, tmp):
                 row[label] = {"error": "timeout"}
                 continue
             m["compile"] = ct
+            if a.instructions:
+                count = instructions(out, a.timeout, tmp)
+                if count is not None:
+                    m["instructions"] = count
             m["size"] = os.path.getsize(out)
             row[label] = m
         if not row:
@@ -313,7 +339,7 @@ def startup_bound(row):
 
 
 def report(results, labels, a, size):
-    others = [l for l in labels if l != "pelago" and l not in REG_POOR]
+    others = [l for l in labels if l != "pelago" and l not in REG_POOR and l not in ARENA]
     lines = []
     emit = lines.append
     emit(f"### Size: {size}\n")
@@ -367,6 +393,22 @@ def report(results, labels, a, size):
                                if not startup_bound(row) and "median" in row.get(l, {}) and "median" in row.get(base, {})])
                 if gm2:
                     emit(f"\nGeometric mean of {l} / {base}: {gm2:.2f}x.")
+    arena = [n for n, row in results.items() if "median" in row.get("pelago-arena", {})]
+    if arena:
+        rivals = ["gcc-O2-arena", "rustc-O-arena", "g++-O2-expert"]
+        emit("\nArenas: pelago-arena against the C, Rust and C++ arena versions (run time)\n")
+        emit("| program | pelago / pelago-arena | " + " | ".join(f"pelago-arena / {l}" for l in rivals) + " |")
+        emit("|---|" + "---:|" * (len(rivals) + 1))
+        for n in arena:
+            row = results[n]
+            emit(f"| {n} | {rat(row, 'pelago', 'pelago-arena')} | " + " | ".join(rat(row, "pelago-arena", l) for l in rivals) + " |")
+    if any("instructions" in m for row in results.values() for m in row.values()):
+        emit("\nInstructions executed, millions (callgrind, one run)\n")
+        emit("| program | " + " | ".join(labels) + " |")
+        emit("|---|" + "---:|" * len(labels))
+        for name, row in results.items():
+            cells = [row.get(l, {}).get("instructions") for l in labels]
+            emit(f"| {name} | " + " | ".join("-" if v is None else f"{v / 1e6:.1f}" for v in cells) + " |")
     for title, key in [("Compile time, median seconds", "compile"), ("Binary size, KiB", "size"), ("Peak memory, MiB", "rss_kib")]:
         emit(f"\n{title}\n")
         emit("| program | " + " | ".join(labels) + " |")
@@ -407,6 +449,7 @@ def main():
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--compile-runs", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=120)
+    ap.add_argument("--instructions", action="store_true", help="also count instructions executed (needs valgrind; slow)")
     ap.add_argument("--pin", type=int, default=None, help="run on this CPU with taskset (Linux)")
     ap.add_argument("--size", default="medium", help="comma list of small, medium, large (default medium)")
     ap.add_argument("--heavy", action="store_true", help="include programs marked with a `heavy` file (several seconds per run)")
