@@ -1,0 +1,62 @@
+import std.json
+
+fn check(sink text: string) {
+    const whole = json.parse(text)
+    const small = json.scan("#text")
+    switch small {
+        case ok(d):
+            const back = d.toValue(d.root()).encode()
+            switch whole {
+                case ok(v): print(back == v.encode(), back)
+                case err(_): print("only scan accepts", text)
+            }
+        case err(e):
+            switch whole {
+                case ok(_): print("only parse accepts", text)
+                case err(w): print(e.message == w.message, e.message)
+            }
+    }
+}
+
+fn main() {
+    const texts = [
+        "1", " \"a\" ", "[]", "{}", "[[],{},[{}]]", "[1,2.5,-3e2,true,false,null]", "{\"a\":{\"b\":[1,{\"c\":\"d\"}]},\"e\":0}",
+        "\"long string with more than eight bytes and an \\n escape\"", "{\"k\\u00e9y\":\"\\ud83d\\ude00\"}",
+        "\n            {\n                \"a\": 1\n            }\n", "18446744073709551616",
+        "", "[", "[1,]", "[1 2]", "{\"a\"}", "{\"a\":}", "{,}", "{\"a\":1,}", "[}", "{]", "tru", "1 2", "\"abc", "\"a\tb\"", "01", "-", "\"\\x\"",
+    ]
+    for t in texts { check("#t") }
+    switch json.scan("{\"name\": \"Pelago\", \"tags\": [1, 2.5], \"ok\": true}") {
+        case ok(d):
+            const r = d.root()
+            print(
+                d.size(r),
+                d.asText(d.get(r, "name") ?? 0),
+                d.asBool(d.get(r, "ok") ?? 0),
+                d.get(r, "none"),
+            )
+            const tags = d.get(r, "tags") ?? 0
+            print(d.asInt(d.at(tags, 0) ?? 0), d.asNumber(d.at(tags, 1) ?? 0), d.at(tags, 2))
+        case err(e): print(e.message)
+    }
+    var deep = ""
+    for i in 0..600 { deep.pushStr!("[") }
+    switch json.scan(sink deep) {
+        case ok(_): print("accepted")
+        case err(e): print(e.message)
+    }
+    /// Digits are read eight at a time: every length around that must agree with `parseFloat`.
+    var wrong = 0
+    var digits = "1"
+    for i in 0..30 {
+        for t in ["#digits.5", "0.#digits", "#digits.#digits", "-#(digits)e-7"] {
+            switch json.scan("#t") {
+                case ok(d):
+                    if (d.asNumber(d.root()) ?? 0.0) != t.parseFloat().or(1.0) { wrong += 1 }
+                case err(_): wrong += 1
+            }
+        }
+        digits.pushStr!("#((i * 7 + 3) % 10)")
+    }
+    print(wrong)
+}
