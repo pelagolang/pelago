@@ -565,50 +565,57 @@ fn native_build(
     {
         let base = opts.base.unwrap_or(0);
         let jopts = crate::native::jit::JitOptions {
-            limit: 0,
+            limit: usize::MAX,
             tiered: flags.contains(&"--tier=auto"),
         };
-        let jit = match crate::native::jit::Jit::start(module, base, jopts) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("cannot start the tiered runtime: {e}");
-                std::process::exit(1);
-            }
-        };
-        timer.lap("native code generation (tier 1)");
-        timer.report();
-        #[cfg(target_os = "linux")]
-        if flags.contains(&"--outcome") {
-            let limits = outcome_limits(flags);
-            let entry = jit.entry;
-            match crate::native::outcome::run_entry_with(entry, &limits, move || jit.watch()) {
-                Ok(o) => {
-                    println!("{}", o.to_json());
-                    std::process::exit(0);
+        // What the engine cannot compile, or a bug in it, must not stop a program that builds: it is
+        // built and run the ordinary way instead.
+        let started =
+            std::panic::catch_unwind(|| crate::native::jit::Jit::start(module, base, jopts));
+        match started {
+            Ok(Ok(jit)) => {
+                timer.lap("native code generation (tier 1)");
+                timer.report();
+                #[cfg(target_os = "linux")]
+                if flags.contains(&"--outcome") {
+                    let limits = outcome_limits(flags);
+                    let entry = jit.entry;
+                    match crate::native::outcome::run_entry_with(entry, &limits, move || {
+                        jit.watch()
+                    }) {
+                        Ok(o) => {
+                            println!("{}", o.to_json());
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("cannot run the program: {e}");
+                            std::process::exit(2);
+                        }
+                    }
                 }
-                Err(e) => {
-                    eprintln!("cannot run the program: {e}");
-                    std::process::exit(2);
+                let entry = jit.entry;
+                jit.watch();
+                // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
+                #[cfg(not(target_os = "macos"))]
+                unsafe {
+                    let main: extern "C" fn() -> ! = std::mem::transmute(entry);
+                    main()
+                }
+                // On macOS the start code is called as `dyld` calls it: the argument count and the argument
+                // pointers (none, with no environment), and it writes the count in the word before them.
+                // SAFETY: as above; the block lives as long as the program, which never returns here.
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    let mut block = [0u64; 3];
+                    let main: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
+                    main(0, block.as_mut_ptr().add(1))
                 }
             }
+            Ok(Err(e)) => eprintln!("note: not using the tiered runtime: {e}"),
+            Err(_) => eprintln!("note: not using the tiered runtime"),
         }
-        let entry = jit.entry;
-        jit.watch();
-        // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
-        #[cfg(not(target_os = "macos"))]
-        unsafe {
-            let main: extern "C" fn() -> ! = std::mem::transmute(entry);
-            main()
-        }
-        // On macOS the start code is called as `dyld` calls it: the argument count and the argument
-        // pointers (none, with no environment), and it writes the count in the word before them.
-        // SAFETY: as above; the block lives as long as the program, which never returns here.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            let mut block = [0u64; 3];
-            let main: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
-            main(0, block.as_mut_ptr().add(1))
-        }
+        crate::native::load::release(base);
+        opts.base = None;
     }
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut image = match compile(module, "main", &opts) {
