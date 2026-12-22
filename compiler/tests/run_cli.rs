@@ -907,7 +907,8 @@ fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
     );
     let out = run(spin, &["--timeout-ms=2000"]);
     assert!(out.contains("timed_out") && out.contains("start"), "{out}");
-    let big = "fn main() {\n  var v = [0]\n  while true {\n    v.push!(v.len())\n  }\n}\n";
+    // Large blocks reach the cap in a few steps; a slow build must not hit the time limit first.
+    let big = "fn main() {\n  while true {\n    const p = rtAlloc(1000000)\n  }\n}\n";
     let out = run(big, &["--memory-mb=32"]);
     assert!(out.contains("out of memory"), "{out}");
     let files = "import std.fs\n\nfn main() {\n  print(fs.exists(\"prog.pel\"))\n}\n";
