@@ -24,13 +24,15 @@
 //! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
 //! | 232, 240 | the two words of the main thread's own (`OsKind::ThreadWord`) when the program starts no thread; Windows: of every thread that has no block of its own |
 //! | 248 | Windows: the console's output code page as it was at start, put back at exit (0: no console) |
+//! | 256 | Windows: the block typed console input is converted in (0 until the first read) |
+//! | 264, 268 | Windows: how many UTF-8 bytes that block holds and how many were handed out (4 bytes each) |
 //! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
 use super::x86::*;
 use super::{Os, Uses};
 
-pub const STATE_SIZE: usize = 256;
+pub const STATE_SIZE: usize = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -61,7 +63,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 41] = [
+pub const IMPORTS: [&str; 42] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -102,6 +104,7 @@ pub const IMPORTS: [&str; 41] = [
     "GetProcAddress",
     "GetConsoleOutputCP",
     "SetConsoleOutputCP",
+    "ReadConsoleW",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -132,7 +135,8 @@ pub(super) const IMP_LOAD_LIBRARY: usize = 36;
 pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
 pub(super) const IMP_GET_OUTPUT_CP: usize = 38;
 pub(super) const IMP_SET_OUTPUT_CP: usize = 39;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 40;
+pub(super) const IMP_READ_CONSOLE: usize = 40;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 41;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -181,6 +185,129 @@ fn win_call7(a: &mut Asm, import: usize, setup: impl FnOnce(&mut Asm)) {
     a.mov_rr(RSP, RBP, 8);
     a.pop(RBP);
 }
+/// Reading what is typed at a console (descriptor 0): `rbx` the handle, `r12` the destination, `r13` how many bytes
+/// it takes, and the frame of the read routine (three pushes and 16 bytes), which this ends. `ReadConsoleW` gives
+/// UTF-16, converted to UTF-8 in a block of its own (bytes at 0, UTF-16 at 1024, counts at 2048); what does not
+/// fit the destination waits there for the next read. A line that starts with Ctrl+Z is the end of the input.
+fn emit_console_read(a: &mut Asm, entry: Label) {
+    let (have_block, deliver, whole, copy, copied) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    let (eof, fail, out) = (a.new_label(), a.new_label(), a.new_label());
+    a.bind(entry);
+    a.push(R14);
+    a.push(RSI);
+    a.test_rr(R13, R13, 8);
+    a.jcc(Cc::E, eof);
+    state(a, RAX, 256);
+    a.load(R14, mem(RAX, 0), 8);
+    a.test_rr(R14, R14, 8);
+    a.jcc(Cc::Ne, have_block);
+    a.alu_rr(Alu::Xor, RCX, RCX, 4);
+    a.mov_ri(RDX, 4096);
+    a.mov_ri(R8, 0x3000);
+    a.mov_ri(R9, 4);
+    win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::E, fail);
+    a.mov_rr(R14, RAX, 8);
+    state(a, RCX, 256);
+    a.store(mem(RCX, 0), R14, 8);
+    a.bind(have_block);
+    state(a, RSI, 264);
+    a.load(RAX, mem(RSI, 4), 4);
+    a.load(RCX, mem(RSI, 0), 4);
+    a.alu_rr(Alu::Cmp, RAX, RCX, 4);
+    a.jcc(Cc::B, deliver);
+    // ReadConsoleW(handle, wide, 128, &count, 0)
+    a.mov_rr(RCX, RBX, 8);
+    a.lea(RDX, mem(R14, 1024));
+    a.mov_ri(R8, 128);
+    a.lea(R9, mem(R14, 2048));
+    win_call(a, IMP_READ_CONSOLE, |a| {
+        a.store_imm(mem(RSP, 32), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.load(RAX, mem(R14, 2048), 4);
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, eof);
+    a.load_ext(RCX, mem(R14, 1024), 2, false, false);
+    a.alu_ri(Alu::Cmp, RCX, 26, 4);
+    a.jcc(Cc::E, eof);
+    // A high surrogate at the end: its other half is one more unit.
+    a.load_ext(RCX, mem_idx(R14, RAX, 2, 1022), 2, false, false);
+    a.alu_ri(Alu::And, RCX, 0xFC00, 4);
+    a.alu_ri(Alu::Cmp, RCX, 0xD800, 4);
+    a.jcc(Cc::Ne, whole);
+    a.mov_rr(RCX, RBX, 8);
+    a.lea(RDX, mem_idx(R14, RAX, 2, 1024));
+    a.mov_ri(R8, 1);
+    a.lea(R9, mem(R14, 2052));
+    win_call(a, IMP_READ_CONSOLE, |a| {
+        a.store_imm(mem(RSP, 32), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.load(RAX, mem(R14, 2048), 4);
+    a.load(RCX, mem(R14, 2052), 4);
+    a.alu_rr(Alu::Add, RAX, RCX, 4);
+    a.store(mem(R14, 2048), RAX, 4);
+    a.bind(whole);
+    // WideCharToMultiByte(CP_UTF8, 0, wide, units, bytes, 1024, 0, 0)
+    a.mov_ri(RCX, 65001);
+    a.alu_rr(Alu::Xor, RDX, RDX, 4);
+    a.lea(R8, mem(R14, 1024));
+    a.load(R9, mem(R14, 2048), 4);
+    win_call7(a, IMP_WIDE_CHAR, |a| {
+        a.store(mem(RSP, 32), R14, 8);
+        a.store_imm(mem(RSP, 40), 1024, 8);
+        a.store_imm(mem(RSP, 48), 0, 8);
+        a.store_imm(mem(RSP, 56), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.store(mem(RSI, 0), RAX, 4);
+    a.store_imm(mem(RSI, 4), 0, 4);
+    a.bind(deliver);
+    // n = min(len - pos, count); copy from pos, then move pos on.
+    a.load(RCX, mem(RSI, 4), 4);
+    a.load(RAX, mem(RSI, 0), 4);
+    a.alu_rr(Alu::Sub, RAX, RCX, 8);
+    a.alu_rr(Alu::Cmp, RAX, R13, 8);
+    a.cmov(Cc::A, RAX, R13, 8);
+    a.lea(RDX, mem_idx(RCX, RAX, 1, 0));
+    a.store(mem(RSI, 4), RDX, 4);
+    a.alu_rr(Alu::Add, RCX, R14, 8);
+    a.alu_rr(Alu::Xor, RDX, RDX, 4);
+    a.bind(copy);
+    a.alu_rr(Alu::Cmp, RDX, RAX, 8);
+    a.jcc(Cc::Ae, copied);
+    a.load_ext(R8, mem_idx(RCX, RDX, 1, 0), 1, false, false);
+    a.store(mem_idx(R12, RDX, 1, 0), R8, 1);
+    a.alu_ri(Alu::Add, RDX, 1, 8);
+    a.jmp(copy);
+    a.bind(copied);
+    a.jmp(out);
+    a.bind(eof);
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.jmp(out);
+    a.bind(fail);
+    a.mov_ri(RAX, -3);
+    a.bind(out);
+    a.pop(RSI);
+    a.pop(R14);
+    a.alu_ri(Alu::Add, RSP, 16, 8);
+    a.pop(R13);
+    a.pop(R12);
+    a.pop(RBX);
+    a.ret();
+}
+
 /// The largest block served from the free lists: header plus payload.
 const SMALL_MAX: i32 = 64 * 1024;
 const LARGE_CLASS: i32 = 255;
@@ -2749,6 +2876,7 @@ fn emit_os(
             a.pop(RSI);
             a.pop(RDI);
         }
+        let console = a.new_label();
         for (slot, import) in [(5, IMP_WRITE_FILE), (6, IMP_READ_FILE)] {
             if slot == 6 {
                 a.bind(rt.os[6]);
@@ -2760,6 +2888,20 @@ fn emit_os(
             a.mov_rr(R12, RSI, 8);
             a.mov_rr(R13, RDX, 8);
             std_handle(a);
+            if slot == 6 {
+                // Typed input is read as UTF-16 and converted: `ReadFile` gives a console's own code page.
+                let plain = a.new_label();
+                a.mov_rr(RBX, RAX, 8);
+                a.test_rr(RDI, RDI, 8);
+                a.jcc(Cc::Ne, plain);
+                a.mov_rr(RCX, RBX, 8);
+                a.lea(RDX, mem(RSP, 0));
+                win_call(a, IMP_GET_CONSOLE_MODE, |_| {});
+                a.test_rr(RAX, RAX, 4);
+                a.jcc(Cc::Ne, console);
+                a.bind(plain);
+                a.mov_rr(RAX, RBX, 8);
+            }
             a.mov_rr(RCX, RAX, 8);
             a.mov_rr(RDX, R12, 8);
             a.mov_rr(R8, R13, 4);
@@ -2794,6 +2936,7 @@ fn emit_os(
             a.pop(RBX);
             a.ret();
         }
+        emit_console_read(a, console);
         if io {
             // io(op = rdi, fd = rsi, arg = rdx): the calls of `OsKind::Io` through kernel32: 0 to 2 `SetFilePointerEx`
             // (the op is the move method), 3 `GetConsoleMode` (1 for a console), 4 `FlushFileBuffers`, 5

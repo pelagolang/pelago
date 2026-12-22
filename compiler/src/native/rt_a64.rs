@@ -27,10 +27,11 @@ use super::rt::{
     IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR,
     IMP_GET_OUTPUT_CP, IMP_GET_PID, IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE, IMP_IOCTL,
     IMP_LOAD_LIBRARY, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY,
-    IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD, IMP_SET_FILE_INFO,
-    IMP_SET_FILE_POINTER, IMP_SET_OUTPUT_CP, IMP_SLEEP, IMP_SYMLINK, IMP_VIRTUAL_ALLOC,
-    IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR, IMP_WRITE_FILE,
-    REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE, THREAD_WORD, WAIT_ON_ADDRESS,
+    IMP_READ_CONSOLE, IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD,
+    IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SET_OUTPUT_CP, IMP_SLEEP, IMP_SYMLINK,
+    IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR,
+    IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE, THREAD_WORD,
+    WAIT_ON_ADDRESS,
 };
 use super::{Os, Uses};
 
@@ -1823,6 +1824,7 @@ fn win_std_io(a: &mut Asm, import: usize, read: bool) {
     a.sub_ri(SP, SP, 16);
     a.mov_rr(X20, X1);
     a.mov_rr(X21, X2);
+    a.mov_rr(X22, X0); // the descriptor
     a.cmp_ri(X0, 3);
     a.b_cond(Cond::Ge, raw);
     a.mov_ri(X9, -10);
@@ -1831,6 +1833,19 @@ fn win_std_io(a: &mut Asm, import: usize, read: bool) {
     a.b(have);
     a.bind(raw);
     a.bind(have);
+    let console = a.new_label();
+    if read {
+        // As on x86-64: typed input is read as UTF-16 and converted.
+        let plain = a.new_label();
+        a.mov_rr(X19, X0);
+        a.cbnz(X22, plain);
+        a.mov_from_sp(X1);
+        win_call(a, IMP_GET_CONSOLE_MODE);
+        a.uxt(X0, X0, 32);
+        a.cbnz(X0, console);
+        a.bind(plain);
+        a.mov_rr(X0, X19);
+    }
     a.mov_rr(X1, X20);
     a.mov_rr(X2, X21);
     a.mov_from_sp(X3);
@@ -1850,6 +1865,8 @@ fn win_std_io(a: &mut Asm, import: usize, read: bool) {
         a.b(out);
         a.bind(eof);
         a.mov_ri(X0, 0);
+        a.b(out);
+        emit_console_read(a, console, out);
     } else {
         a.mov_ri(X0, -3);
     }
@@ -1857,6 +1874,111 @@ fn win_std_io(a: &mut Asm, import: usize, read: bool) {
     a.add_ri(SP, SP, 16);
     leave(a);
     a.ret();
+}
+
+/// The console half of [`win_std_io`]'s read: `x19` the handle, `x20` the destination, `x21` how many bytes it
+/// takes; ends at `out` with the count. The block is laid out as in `rt.rs` (`emit_console_read`).
+fn emit_console_read(a: &mut Asm, entry: Label, out: Label) {
+    let (have_block, deliver, whole, copy) =
+        (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    let (eof, fail) = (a.new_label(), a.new_label());
+    a.bind(entry);
+    a.cbz(X21, eof);
+    state(a, X9, 256);
+    a.ldr(X22, X9, 0, 8);
+    a.cbnz(X22, have_block);
+    a.mov_ri(X0, 0);
+    a.mov_ri(X1, 4096);
+    a.mov_ri(X2, 0x3000);
+    a.mov_ri(X3, 4);
+    win_call(a, IMP_VIRTUAL_ALLOC);
+    a.cbz(X0, fail);
+    a.mov_rr(X22, X0);
+    state(a, X9, 256);
+    a.str(X22, X9, 0, 8);
+    a.bind(have_block);
+    state(a, X9, 256);
+    a.ldr(X10, X9, 8, 4);
+    a.ldr(X11, X9, 12, 4);
+    a.cmp_rr(X11, X10);
+    a.b_cond(Cond::Lo, deliver);
+    // ReadConsoleW(handle, wide, 128, &count, 0)
+    a.mov_rr(X0, X19);
+    a.add_ri(X1, X22, 1024);
+    a.mov_ri(X2, 128);
+    a.add_ri(X3, X22, 2048);
+    a.mov_ri(X4, 0);
+    win_call(a, IMP_READ_CONSOLE);
+    a.uxt(X0, X0, 32);
+    a.cbz(X0, fail);
+    a.ldr(X9, X22, 2048, 4);
+    a.cbz(X9, eof);
+    a.ldr(X10, X22, 1024, 2);
+    a.cmp_ri(X10, 26);
+    a.b_cond(Cond::Eq, eof);
+    // A high surrogate at the end: its other half is one more unit.
+    a.add_rr(X11, X22, X9);
+    a.add_rr(X11, X11, X9);
+    a.ldr(X10, X11, 1022, 2);
+    a.and_ri(X10, X10, 0xFC00);
+    a.mov_ri(X12, 0xD800);
+    a.cmp_rr(X10, X12);
+    a.b_cond(Cond::Ne, whole);
+    a.mov_rr(X0, X19);
+    a.add_ri(X1, X11, 1024);
+    a.mov_ri(X2, 1);
+    a.add_ri(X3, X22, 2052);
+    a.mov_ri(X4, 0);
+    win_call(a, IMP_READ_CONSOLE);
+    a.uxt(X0, X0, 32);
+    a.cbz(X0, fail);
+    a.ldr(X9, X22, 2048, 4);
+    a.ldr(X10, X22, 2052, 4);
+    a.add_rr(X9, X9, X10);
+    a.str(X9, X22, 2048, 4);
+    a.bind(whole);
+    // WideCharToMultiByte(CP_UTF8, 0, wide, units, bytes, 1024, 0, 0)
+    a.mov_ri(X0, 65001);
+    a.mov_ri(X1, 0);
+    a.add_ri(X2, X22, 1024);
+    a.ldr(X3, X22, 2048, 4);
+    a.mov_rr(X4, X22);
+    a.mov_ri(X5, 1024);
+    a.mov_ri(X6, 0);
+    a.mov_ri(X7, 0);
+    win_call(a, IMP_WIDE_CHAR);
+    a.uxt(X0, X0, 32);
+    a.cbz(X0, fail);
+    state(a, X9, 256);
+    a.str(X0, X9, 8, 4);
+    a.str(XZR, X9, 12, 4);
+    a.bind(deliver);
+    // n = min(len - pos, count); copy from pos, then move pos on.
+    state(a, X9, 256);
+    a.ldr(X10, X9, 8, 4);
+    a.ldr(X11, X9, 12, 4);
+    a.sub_rr(X0, X10, X11);
+    a.cmp_rr(X0, X21);
+    a.csel(X0, X0, X21, Cond::Lo);
+    a.add_rr(X12, X11, X0);
+    a.str(X12, X9, 12, 4);
+    a.add_rr(X12, X22, X11);
+    a.mov_ri(X13, 0);
+    a.bind(copy);
+    a.cmp_rr(X13, X0);
+    a.b_cond(Cond::Hs, out);
+    a.add_rr(X14, X12, X13);
+    a.ldr(X15, X14, 0, 1);
+    a.add_rr(X14, X20, X13);
+    a.str(X15, X14, 0, 1);
+    a.add_ri(X13, X13, 1);
+    a.b(copy);
+    a.bind(eof);
+    a.mov_ri(X0, 0);
+    a.b(out);
+    a.bind(fail);
+    a.mov_ri(X0, -3);
+    a.b(out);
 }
 
 /// Windows `open(path = x0, mode = x1)` with the frame entered: the zero-terminated UTF-8 path becomes UTF-16
