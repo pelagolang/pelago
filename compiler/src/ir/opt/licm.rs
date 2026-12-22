@@ -73,7 +73,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                         | Op::Alloc(_)
                         | Op::Realloc(..)
                         | Op::Os(..)
-                        | Op::Free(_)
+                        | Op::Free(..)
                         | Op::CtxInit(..)
                         | Op::CtxSwitch(..)
                 );
