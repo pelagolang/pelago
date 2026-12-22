@@ -93,6 +93,24 @@ fn heap_init_slow() {
 }
 
 fn heap_alloc_raw(n: int) -> int {
+    const r = heap_get(n)
+    if r & 1 == 0 { return r }
+    heap_clear(r -% 1, n)
+    r -% 1
+}
+
+//~ Zeroes the whole block of the lane for `n` bytes at `p`.
+fn heap_clear(p: int, n: int) {
+    const size = 16 << (heap_class(n) & 63)
+    var i = 0
+    while i < size {
+        heap_st(p +% i, 0)
+        i = i +% 8
+    }
+}
+
+//~ A block for `n` bytes as it is; the low bit is set when it was used before and so may not be zero.
+fn heap_get(n: int) -> int {
     if n > HEAP_SMALL_MAX { return heap_large_slow(n) }
     const w = heap_words()
     if heap_ld(w +% 480) == 0 { heap_init_slow() }
@@ -106,12 +124,7 @@ fn heap_alloc_raw(n: int) -> int {
     const head = heap_ld(e)
     if head != 0 {
         heap_st(e, heap_ld(head))
-        var i = 0
-        while i < size {
-            heap_st(head +% i, 0)
-            i = i +% 8
-        }
-        return head
+        return head | 1
     }
     const r = heap_ld(w +% 480)
     const shift = heap_ld(w +% 488)
@@ -244,6 +257,14 @@ fn heap_batch(k: int) -> int {
 }
 
 fn heap_alloc_shared_slow(n: int) -> int {
+    const r = heap_shared_get(n)
+    /// A block with a mapping of its own is fresh, and so zero.
+    if heap_in_lanes(r) { heap_clear(r, n) }
+    r
+}
+
+//~ Like `heap_alloc_shared_slow`, without the clearing.
+fn heap_shared_get(n: int) -> int {
     if n > HEAP_SMALL_MAX { return heap_large_slow(n) }
     const k = heap_class(n)
     const size = 16 << (k & 63)
@@ -274,11 +295,6 @@ fn heap_alloc_shared_slow(n: int) -> int {
     heap_st(e, heap_ld(head))
     heap_st(e +% 8, heap_ld(e +% 8) -% 1)
     heap_unlock(l)
-    var i = 0
-    while i < size {
-        heap_st(head +% i, 0)
-        i = i +% 8
-    }
     head
 }
 
@@ -319,6 +335,13 @@ fn heap_free_shared_slow(p: int) {
 pub fn heap_alloc(n: int) -> int {
     if heap_ld(heap_words() +% 504) == 0 { return heap_alloc_raw(n) }
     heap_alloc_shared_slow(n)
+}
+
+//~ `heap_alloc` for a block the compiler has proved is wholly written before anything reads it
+//~ (`ir/opt/initproof.rs`): the old bytes are left in place.
+pub fn heap_alloc_dirty(n: int) -> int {
+    if heap_ld(heap_words() +% 504) == 0 { return heap_get(n) & -2 }
+    heap_shared_get(n)
 }
 
 //~ Gives a block back (`p` is a block from `heap_alloc` or `0`).

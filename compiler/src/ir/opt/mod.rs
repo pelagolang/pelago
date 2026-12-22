@@ -28,6 +28,7 @@ mod fneg;
 pub mod frozen;
 pub(crate) mod fx;
 mod heapcalls;
+mod initproof;
 mod ifconv;
 mod inline;
 mod ivopt;
