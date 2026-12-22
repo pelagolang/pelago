@@ -34,6 +34,7 @@ use crate::token::{Punct, Token, TokenKind};
 
 /// How deeply constructs may nest. Stops runaway input from overflowing the stack.
 const MAX_DEPTH: u32 = 96;
+const TOO_DEEP: &str = "this is nested too deeply";
 
 /// A syntax error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,6 +466,10 @@ impl<'a> Parser<'a> {
     // ---- Errors --------------------------------------------------------------
 
     fn error(&mut self, span: Span, message: impl Into<String>) {
+        // Nothing after giving up on a file that is nested too deeply is worth saying.
+        if self.errors.last().is_some_and(|e| e.message == TOO_DEEP) {
+            return;
+        }
         // One error per position is enough; the second is usually a knock-on effect.
         if self.errors.last().map(|e| e.span.start) == Some(span.start) {
             return;
@@ -549,7 +554,12 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_DEPTH {
             let span = self.tok().span;
-            self.error(span, "this is nested too deeply");
+            self.error(span, TOO_DEEP);
+            // Give up on the file: recovering through thousands of open brackets takes quadratic
+            // time and reports nothing but knock-on errors.
+            self.pos = self.toks.len() - 1;
+            self.gt = 0;
+            self.refresh();
             return false;
         }
         self.depth += 1;
