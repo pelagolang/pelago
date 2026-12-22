@@ -46,6 +46,6 @@ feat(parser)!: reject the old `class` keyword
 
 ## How it is checked
 
-- `.github/workflows/conventional-commits.yml` lints the PR title and the subject of every non-merge commit in the PR.
+- The first step of the `check` job in `.github/workflows/ci.yml` lints the PR title and the subject of every non-merge commit in the PR (`tools/ci/check_subjects.sh`); `conventional-commits.yml` runs it again when only the title or description is edited.
 - Rename a PR to fix its title; the check runs again on its own. Reword a commit with `git commit --amend` (your own branch only) or fix the PR title and squash-merge.
 - Branch names are separate: `<author>/<type>/<short-name>`, for example `claude/perf/const-division`.
