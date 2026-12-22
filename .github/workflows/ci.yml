@@ -64,18 +64,22 @@ jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
     runs-on: macos-latest
-    timeout-minutes: 1
+    outputs:
+      started: ${{ steps.start.outputs.started }}
     steps:
+      # Tells `macos-fallback` that a runner took this job.
+      - id: start
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all
 
-  # GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends as cancelled without
-  # having run. Only then the same steps run on a Blacksmith Mac, which is paid by the minute. A run that a newer
-  # push cancels starts nothing, and neither does a test that fails.
+  # GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends after about an hour without
+  # having run. Only then the same tests run on a Blacksmith Mac, which is paid by the minute. A failing test does
+  # not start this, and neither does a run that a newer push cancels.
   macos-fallback:
     needs: macos
-    if: ${{ !cancelled() && needs.macos.result == 'cancelled' }}
+    if: ${{ !cancelled() && needs.macos.outputs.started != 'true' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')) }}
     runs-on: blacksmith-6vcpu-macos-latest
     steps:
       - uses: actions/checkout@v4
