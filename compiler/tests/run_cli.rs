@@ -478,7 +478,7 @@ fn the_language_heap_serves_huge_blocks() {
     }
     let (_, err, code) = run(&["--heap=nope"], src);
     assert_eq!(code, 2);
-    assert!(err.contains("unknown heap"), "{err}");
+    assert!(err.contains("unknown value"), "{err}");
 }
 
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the

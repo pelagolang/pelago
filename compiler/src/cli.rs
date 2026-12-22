@@ -86,7 +86,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--target=" => &["linux", "windows", "macos"],
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
             "--tier=" => &["1", "auto"],
-            "--heap=" => &["pelago"],
+            "--heap=" => &["pelago", "asm"],
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -397,14 +397,8 @@ pub fn ir_or_run(
 /// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
-        match name {
-            "pelago" => return true,
-            "asm" => return false,
-            other => {
-                eprintln!("unknown heap `{other}` (use --heap=pelago or --heap=asm)");
-                std::process::exit(2);
-            }
-        }
+        // `check_flags` has already refused any other name.
+        return name == "pelago";
     }
     native
         && target_os != "linux"
