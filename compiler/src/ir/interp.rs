@@ -189,6 +189,8 @@ pub struct OsEnv {
     pub sandbox: Option<Sandbox>,
     /// Refuse whatever would change the file system; reading stays allowed.
     pub read_only_files: bool,
+    /// Count the calls between functions (see `Outcome::calls`), for a profile.
+    pub count_calls: bool,
 }
 
 /// What a sandboxed run may use. It may not touch files, and it gets no more than this. Time and the amount
@@ -306,6 +308,8 @@ struct Machine<'m> {
     threads: Vec<std::thread::JoinHandle<()>>,
     hook: Option<Box<dyn DebugHook>>,
     frames: Vec<DebugFrame>,
+    /// With `OsEnv::count_calls`: times each function (by its address) called each other one.
+    calls: Option<std::collections::HashMap<(usize, u32), u64>>,
 }
 
 /// What a run gave: the result (or the message of a stop), the text written, and the bytes of heap
@@ -325,6 +329,8 @@ pub struct Outcome {
     /// every operand of a division, in order. Two runs that differ only in a secret must give the same
     /// one. Otherwise 0.
     pub path: u64,
+    /// With `OsEnv::count_calls`: caller, callee and how often, for every call by name that ran.
+    pub calls: Vec<crate::profile::Call>,
     /// When the run stopped with an error: the functions that were running, innermost first (at most 12).
     pub trace: Vec<String>,
     /// When the run stopped with an error: the file and line of the instruction that stopped it, when the
@@ -411,6 +417,7 @@ fn run_inner(
                 leaked: 0,
                 steps: 0,
                 path: 0,
+                calls: Vec::new(),
                 trace: Vec::new(),
                 stop_at: None,
             },
@@ -480,6 +487,7 @@ fn run_inner(
         me: 0,
         hook,
         frames: Vec::new(),
+        calls: os.count_calls.then(Default::default),
         baton: std::sync::Arc::new(Ctxs {
             baton: std::sync::Mutex::new(Baton {
                 current: 0,
@@ -541,6 +549,21 @@ fn run_inner(
         .filter(|(_, live)| *live && mc.os.exit.is_none())
         .map(|(s, _)| *s)
         .sum();
+    // The counts are by the caller's address, which names it again here.
+    let calls = mc.calls.take().map_or_else(Vec::new, |counts| {
+        let names: std::collections::HashMap<usize, &str> = m
+            .funcs
+            .iter()
+            .map(|f| (f as *const Func as usize, f.name.as_str()))
+            .collect();
+        counts
+            .into_iter()
+            .filter_map(|((from, to), times)| {
+                let caller = names.get(&from)?.to_string();
+                Some((caller, m.funcs[to as usize].name.clone(), times))
+            })
+            .collect()
+    });
     let outcome = Outcome {
         result,
         status,
@@ -549,6 +572,7 @@ fn run_inner(
         leaked,
         steps: mc.steps,
         path: mc.path,
+        calls,
         trace: std::mem::take(&mut mc.trace),
         stop_at: mc
             .stop_at
@@ -1896,6 +1920,11 @@ impl Machine<'_> {
             }
             Op::Cast(k, a, to) => cast(*k, get(a), bits_of(ty(a)), *to),
             Op::Call(callee, args) => {
+                if let Some(calls) = &mut self.calls {
+                    *calls
+                        .entry((f as *const Func as usize, callee.0))
+                        .or_insert(0) += 1;
+                }
                 let argv: Vec<Val> = args.iter().map(get).collect();
                 (if DBG {
                     self.call_watched(callee.0 as usize, &argv)

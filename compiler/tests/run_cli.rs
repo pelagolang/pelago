@@ -1184,3 +1184,42 @@ fn the_library_tests_agree_under_the_tiered_runtime() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// A measured run guides a build, which does what the plain one does.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_profile_guides_a_build() {
+    let dir = std::env::temp_dir().join(format!("pelago-pgo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "fn mix(a: int, b: int) -> int = (a * 31 + b) % 1000003\n\nfn main() {\n    var h = 1\n    \
+         for i in 0..5000 { h = mix(h, i) }\n    print(h)\n}\n",
+    )
+    .unwrap();
+    let pelago = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            o.status.code(),
+        )
+    };
+    let (measured, err, code) = pelago(&["run", "--profile-out=p.prof", "p.pel"]);
+    assert_eq!(code, Some(0), "{err}");
+    let profile = std::fs::read_to_string(dir.join("p.prof")).unwrap();
+    assert!(profile.contains("\tmain\tmix\n"), "{profile}");
+    let (_, err, code) = pelago(&["build", "--profile-use=p.prof", "-o", "p", "p.pel"]);
+    assert_eq!(code, Some(0), "{err}");
+    let built = std::process::Command::new(dir.join("p")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&built.stdout), measured);
+    std::fs::write(dir.join("bad.prof"), "nonsense\n").unwrap();
+    let (_, err, code) = pelago(&["build", "--profile-use=bad.prof", "-o", "p", "p.pel"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("not a profile"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

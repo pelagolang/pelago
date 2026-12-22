@@ -155,6 +155,8 @@ fn optimize_passes(m: &mut Module, opts: Options) {
     check_module(m, "the pipeline");
 }
 
+pub use inline::set_profile;
+
 /// The passes that work inside one function, repeated until nothing changes (at most a few rounds).
 pub fn optimize_func(f: &mut Func) {
     passes(f, true);

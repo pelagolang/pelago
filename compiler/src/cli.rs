@@ -28,6 +28,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--arch=",
             "--lib-path=",
             "--cache",
+            "--profile-use=",
         ],
     ),
     (
@@ -47,6 +48,8 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--native",
             "--spawn",
             "--cache",
+            "--profile-out=",
+            "--profile-use=",
             "--sandbox",
             "--sandbox-child",
             "--fuel=",
@@ -91,7 +94,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
             // Checked where it is used: it has to be a directory.
-            "--lib-path=" => continue,
+            "--lib-path=" | "--profile-out=" | "--profile-use=" => continue,
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -250,7 +253,12 @@ pub fn ir_or_run(
     }
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
     // step count only the interpreter has) ask for the interpreter.
-    let interp = sandboxed || flags.contains(&"--interp") || flags.contains(&"--stats");
+    let profile_out = flags.iter().find_map(|f| f.strip_prefix("--profile-out="));
+    // A profile is measured in the interpreter.
+    let interp = sandboxed
+        || profile_out.is_some()
+        || flags.contains(&"--interp")
+        || flags.contains(&"--stats");
     let can_native = matches!(
         crate::native::Os::host(),
         Some(crate::native::Os::Linux | crate::native::Os::Windows)
@@ -336,6 +344,18 @@ pub fn ir_or_run(
     };
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
+    }
+    if let Some(file) = flags.iter().find_map(|f| f.strip_prefix("--profile-use=")) {
+        let hot = std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| crate::profile::hot(&text));
+        match hot {
+            Ok(hot) => crate::ir::opt::set_profile(hot),
+            Err(e) => {
+                eprintln!("`--profile-use={file}`: {e}");
+                std::process::exit(2);
+            }
+        }
     }
     if optimise {
         if timer.on {
@@ -453,6 +473,7 @@ pub fn ir_or_run(
             stdin: Vec::new(),
             live_stdin: !sandboxed,
             read_only_files: false,
+            count_calls: profile_out.is_some(),
             sandbox: sandboxed.then(|| crate::ir::Sandbox {
                 fuel: flag_number(flags, "--fuel="),
                 memory: sandbox_memory,
@@ -460,6 +481,12 @@ pub fn ir_or_run(
             }),
         };
         let out = crate::ir::run_os(&module, "main", &[], env);
+        if let Some(file) = profile_out {
+            if let Err(e) = std::fs::write(file, crate::profile::write(out.calls.clone())) {
+                eprintln!("cannot write the profile {file}: {e}");
+                std::process::exit(2);
+            }
+        }
         // A sandboxed run has written its output already.
         if !sandboxed {
             print!("{}", out.output);
