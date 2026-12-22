@@ -4586,6 +4586,15 @@ fn one_word_values_move_in_registers() {
 }
 
 #[test]
+fn copying_an_any_through_a_type_parameter_stops() {
+    let src = "fn first<T>(q: list<T>) -> T = copy q[0]\nfn main() {\n    var l: list<any show> = []\n    l.push!(7)\n    print(first(l))\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("an `any` cannot be copied".to_string())
+    );
+}
+
+#[test]
 fn a_loop_over_two_arrays_that_stores_is_vectorised() {
     // A constant length with a remainder, and the same array on both sides.
     let src = "fn main() {\n var xs: list<int> = []\n var ys: list<int> = []\n for i in 0..1003 { xs.push!(i); ys.push!(0) }\n var t = 0\n for r in 0..3 { for i in 0..1003 { ys[i] = xs[i] +% r } }\n for i in 0..ys.len() { t += ys[i] * (i + 1) }\n print(t, ys[0], ys[1001], ys[1002])\n for i in 0..xs.len() { xs[i] = xs[i] +% 7 }\n print(xs[0], xs[1002]) }\n";
