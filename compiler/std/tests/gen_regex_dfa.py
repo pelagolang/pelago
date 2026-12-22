@@ -12,6 +12,11 @@ pats=[
  (r"(?<g>\w+)@(?<h>\w+)\.com", ["g","h"], "ab@.com "), (r"(?s)a.b", [], "ab\n"),
  (r"(?<g>a{2,4})(?<h>a{1,2})", ["g","h"], "aaaab"), (r"(?u)é+(?<g>.)", ["g"], "éeà x"),
  (r"(?<g1>a)(?<g2>b)(?<g3>c)(?<g4>d)(?<g5>a)(?<g6>b)(?<g7>c)(?<g8>d)", ["g%d"%i for i in range(1,9)], "abcd"),
+ # Matches of bounded length: found through the window filter.
+ (r"agggtaaa|tttaccct|[cgt]gggtaaa|tttaccc[acg]", [], ["a","c","g","t","agggt","aaa","tttac","cct"]),
+ (r"(?<g>ab{1,3})ab(?<h>c?)", ["g","h"], ["a","b","c","abbab","ab"]),
+ (r"\bhello\b", [], ["hello","h","e"," ","lo"]), (r"(?m)^abcde$", [], ["abcde","ab","\n","cde"]),
+ (r"abcab|cabca", [], ["a","b","c","abc","cab"]),
 ]
 def lit(s):
     return '"'+s.replace('\\','\\\\').replace('"','\\"').replace('#','\\#').replace('\n','\\n')+'"'

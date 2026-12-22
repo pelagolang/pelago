@@ -180,12 +180,110 @@ struct State {
     behind: Side,
 }
 
-/// Subset construction. Forward: unanchored, ordered by priority, a match cuts everything after it.
+/// The bytes of a window that are looked at, and the longest match a window filter is built for.
+const GRAM: usize = 4;
+const MAX_WINDOWED: usize = 64;
+/// The most byte sequences followed, and table entries that may stop the window, before a filter is no help.
+const MAX_GRAM_STEPS: usize = 40_000;
+const MAX_GRAM_ENTRIES: usize = 1000;
+
+/// A filter for patterns whose matches all have between `GRAM + 1` and `MAX_WINDOWED` bytes: a window as long as the
+/// shortest match moves over the text, and the last `GRAM` bytes in it say how far it can move without passing
+/// the start of a match. Each attempt at a match is bounded by the longest one, so the search stays linear.
+pub struct Window {
+    /// The length of the shortest match.
+    pub length: usize,
+    /// By the low three bits of each of the `GRAM` bytes, first byte highest: how far to move (0: try here).
+    pub shift: Vec<u32>,
+    /// The forward automaton that only finds a match starting where it is run.
+    pub anchored: Dfa,
+}
+
+fn take_step(code: &Code, set: &[usize]) -> Vec<usize> {
+    let seeds: Vec<usize> = set
+        .iter()
+        .filter(|&&pc| code.consumes(pc))
+        .map(|&pc| pc + 1)
+        .collect();
+    closure(code, &seeds, |_| true)
+}
+
+/// The hashes of the byte sequences of length `left` that can be read from `set`.
+fn grams(
+    code: &Code,
+    set: &[usize],
+    left: usize,
+    hash: usize,
+    steps: &mut usize,
+    out: &mut Vec<usize>,
+) -> Option<()> {
+    for &pc in set.iter().filter(|&&pc| code.consumes(pc)) {
+        let mut low = [false; 8];
+        for b in 0..=255u8 {
+            if code.accepts(pc, b) {
+                low[(b & 7) as usize] = true;
+            }
+        }
+        let next = closure(code, &[pc + 1], |_| true);
+        for (bits, _) in low.iter().enumerate().filter(|(_, &on)| on) {
+            *steps += 1;
+            if *steps > MAX_GRAM_STEPS {
+                return None;
+            }
+            let hash = hash * 8 + bits;
+            if left == 1 {
+                out.push(hash);
+            } else {
+                grams(code, &next, left - 1, hash, steps, out)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn window(forward: &Code, classes: &Classes, asserts: bool) -> Option<Window> {
+    // The sets of instructions after 0, 1, 2, ... bytes, until no match can go on.
+    let mut sets = vec![closure(forward, &[0], |_| true)];
+    while !sets[sets.len() - 1].is_empty() {
+        if sets.len() > MAX_WINDOWED + 1 {
+            return None;
+        }
+        sets.push(take_step(forward, &sets[sets.len() - 1]));
+    }
+    let length = sets
+        .iter()
+        .position(|s| s.iter().any(|&pc| forward.op[pc] == MATCH))?;
+    if length <= GRAM {
+        return None;
+    }
+    let most = length - GRAM + 1;
+    let mut shift = vec![most as u32; 1 << (3 * GRAM)];
+    let mut steps = 0;
+    for offset in 0..most {
+        let mut found = Vec::new();
+        grams(forward, &sets[offset], GRAM, 0, &mut steps, &mut found)?;
+        for hash in found {
+            shift[hash] = shift[hash].min((most - 1 - offset) as u32);
+        }
+    }
+    if shift.iter().filter(|&&s| s < most as u32).count() > MAX_GRAM_ENTRIES {
+        return None;
+    }
+    let anchored = determinise(forward, 0, true, true, classes, asserts)?;
+    Some(Window {
+        length,
+        shift,
+        anchored,
+    })
+}
+
+/// Subset construction. Forward: unanchored unless asked, ordered by priority, a match cuts everything after it.
 /// Backward: anchored where it starts and every thread kept, so the longest match wins.
 fn determinise(
     code: &Code,
     start_pc: usize,
     forward: bool,
+    anchored: bool,
     classes: &Classes,
     asserts: bool,
 ) -> Option<Dfa> {
@@ -208,8 +306,12 @@ fn determinise(
     for (i, behind) in SIDES.iter().enumerate() {
         let behind = if asserts { *behind } else { Side::Edge };
         let s = State {
-            pcs: if forward { Vec::new() } else { vec![start_pc] },
-            matched: !forward,
+            pcs: if forward && !anchored {
+                Vec::new()
+            } else {
+                vec![start_pc]
+            },
+            matched: !forward || anchored,
             behind,
         };
         start[i] = intern(s, &mut states);
@@ -398,6 +500,7 @@ pub struct Automata {
     pub forward: Dfa,
     pub backward: Dfa,
     pub captures: Option<OnePass>,
+    pub window: Option<Window>,
 }
 
 /// Builds the automata of `forward` (starting at instruction 0) and `backward`, its reversed program.
@@ -415,8 +518,9 @@ pub fn build(forward: &Code, backward: &Code, slots: usize) -> Option<Automata> 
     }
     let asserts = forward.op.contains(&ASSERT);
     let classes = byte_classes(&[forward, backward], asserts)?;
-    let fwd = determinise(forward, 0, true, &classes, asserts)?;
-    let bwd = determinise(backward, 0, false, &classes, asserts)?;
+    let fwd = determinise(forward, 0, true, false, &classes, asserts)?;
+    let bwd = determinise(backward, 0, false, false, &classes, asserts)?;
+    let window = window(forward, &classes, asserts);
     let captures = one_pass(forward, &classes, slots);
     Some(Automata {
         class_of: classes.of,
@@ -424,5 +528,6 @@ pub fn build(forward: &Code, backward: &Code, slots: usize) -> Option<Automata> 
         forward: fwd,
         backward: bwd,
         captures,
+        window,
     })
 }

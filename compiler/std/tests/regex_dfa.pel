@@ -587,6 +587,115 @@ fn check24(text: str) -> int ! parse_error {
     ok(bad)
 }
 
+@regex("(?<all>agggtaaa|tttaccct|[cgt]gggtaaa|tttaccc[acg])")
+struct p25 {
+    all: string
+}
+
+fn check25(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>agggtaaa|tttaccct|[cgt]gggtaaa|tttaccc[acg])")?
+    const want = re.findAll(text)
+    const got = p25FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p25IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?<all>(?<g>ab{1,3})ab(?<h>c?))")
+struct p26 {
+    all: string
+    g: string
+    h: string
+}
+
+fn check26(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>(?<g>ab{1,3})ab(?<h>c?))")?
+    const want = re.findAll(text)
+    const got = p26FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p26IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        if (w.named(re, text, "g") ?? "") != m.g { bad += 1 }
+        if (w.named(re, text, "h") ?? "") != m.h { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?<all>\\bhello\\b)")
+struct p27 {
+    all: string
+}
+
+fn check27(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>\\bhello\\b)")?
+    const want = re.findAll(text)
+    const got = p27FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p27IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?m)(?<all>^abcde$)")
+struct p28 {
+    all: string
+}
+
+fn check28(text: str) -> int ! parse_error {
+    const re = regex.compile("(?m)(?<all>^abcde$)")?
+    const want = re.findAll(text)
+    const got = p28FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p28IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?<all>abcab|cabca)")
+struct p29 {
+    all: string
+}
+
+fn check29(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>abcab|cabca)")?
+    const want = re.findAll(text)
+    const got = p29FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p29IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
 fn text(alphabet: [string], inout seed: int) -> string {
     var t = ""
     seed = (seed * 1103515245 + 12345) % 2147483648
@@ -824,5 +933,50 @@ fn main() -> void ! parse_error {
             bad += check24(t)?
         }
         print(24, bad)
+    }
+    {
+        const alphabet: [string] = ["a", "c", "g", "t", "agggt", "aaa", "tttac", "cct"]
+        var bad = 0
+        for _ in 0..25 {
+            const t = text(alphabet, seed!)
+            bad += check25(t)?
+        }
+        print(25, bad)
+    }
+    {
+        const alphabet: [string] = ["a", "b", "c", "abbab", "ab"]
+        var bad = 0
+        for _ in 0..25 {
+            const t = text(alphabet, seed!)
+            bad += check26(t)?
+        }
+        print(26, bad)
+    }
+    {
+        const alphabet: [string] = ["hello", "h", "e", " ", "lo"]
+        var bad = 0
+        for _ in 0..25 {
+            const t = text(alphabet, seed!)
+            bad += check27(t)?
+        }
+        print(27, bad)
+    }
+    {
+        const alphabet: [string] = ["abcde", "ab", "\n", "cde"]
+        var bad = 0
+        for _ in 0..25 {
+            const t = text(alphabet, seed!)
+            bad += check28(t)?
+        }
+        print(28, bad)
+    }
+    {
+        const alphabet: [string] = ["a", "b", "c", "abc", "cab"]
+        var bad = 0
+        for _ in 0..25 {
+            const t = text(alphabet, seed!)
+            bad += check29(t)?
+        }
+        print(29, bad)
     }
 }
