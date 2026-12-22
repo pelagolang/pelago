@@ -1068,7 +1068,7 @@ impl<'m> Sel<'m> {
                 let s = self.src(*n);
                 self.runtime(op::RT_ALLOC, vec![(x::RDI, s)], res);
             }
-            Op::Free(p) => {
+            Op::Free(p, _) => {
                 let s = self.src(*p);
                 self.runtime(op::RT_FREE, vec![(x::RDI, s)], None);
             }
@@ -1358,7 +1358,11 @@ impl<'m> Sel<'m> {
         }
         self.out_size = self.out_size.max(stack.div_ceil(8) * 8);
         if win {
-            // The 32 bytes of shadow space under the stack arguments.
+            // The 32 bytes of shadow space under the stack arguments. The callee may write there even when every
+            // argument travels in a register, so the area must exist at the bottom of the frame in every case.
+            if self.out_area.is_none() {
+                self.out_area = Some(self.mf.new_frame(0, 8, FrameKind::Outgoing));
+            }
             self.out_size = self.out_size.max(32);
         }
         if variadic && !win {

@@ -215,7 +215,7 @@ fn writes_memory(op: &Op) -> bool {
             | Op::Alloc(_)
             | Op::Realloc(..)
             | Op::Os(..)
-            | Op::Free(_)
+            | Op::Free(..)
             | Op::CtxInit(..)
             | Op::CtxSwitch(..)
             | Op::Print(..)

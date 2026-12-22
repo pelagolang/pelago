@@ -283,6 +283,7 @@ fn lower_inner(
             "heap_threads_on",
             "heap_alloc_dirty",
             "heap_alloc_dirty_raw",
+            "heap_free_lane_raw",
         ]) {
             if let Some(def) = lw.core_fn(name) {
                 lw.request_fn(def, &HashMap::new());
@@ -365,7 +366,7 @@ impl Lowerer<'_> {
         self.emit(Op::Call(user, call_args), None, sp);
         if let Some(slot) = args_slot {
             if let Some(buf) = self.emit(Op::Load(IrTy::Ptr, slot), Some(IrTy::Ptr), sp) {
-                self.emit(Op::Free(buf), None, sp);
+                self.emit(Op::Free(buf, 0), None, sp);
             }
         }
         if let Some((slot, off)) = result {
