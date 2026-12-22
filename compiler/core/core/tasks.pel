@@ -148,6 +148,14 @@ fn rtPushReady(t: int) {
 //~ The task that has waited longest in queue `w`, or 0.
 fn rtPopQueue(w: int) -> int {
     if rtReadyOut[w].len() == 0 {
+        /// The usual case when two tasks talk: one task queued, taken at once.
+        if rtReadyIn[w].len() == 1 {
+            const only = rtReadyIn[w][0]
+            rtReadyIn[w].pop!()
+            rtTaken[w] += 1
+            rtQueued -= 1
+            return only
+        }
         while rtReadyIn[w].len() > 0 {
             const last = rtReadyIn[w][rtReadyIn[w].len() - 1]
             rtReadyOut[w].push!(last)
