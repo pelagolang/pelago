@@ -1691,6 +1691,7 @@ impl<'a> Walker<'a> {
             .get(&(self.file, b.span.start, b.span.end))
             .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Slice(_)));
         if !is_range && !is_slice {
+            self.check_array_length(callee, b);
             return;
         }
         let ExprKind::Field { name, .. } = &Self::strip(callee).kind else {
@@ -1717,6 +1718,38 @@ impl<'a> Walker<'a> {
                 format!("`{m}!` changes the length, but a window (`xs[a..b]` or a `[T..]` parameter) only borrows part of a list; call it on the list itself"),
             );
         }
+    }
+
+    /// A fixed array borrows the methods of `list`, but it has no length to change: only the ones that move elements
+    /// around in place may change one.
+    fn check_array_length(&mut self, callee: &Expr, base: &Expr) {
+        let mut ty = match self
+            .typed
+            .tys
+            .get(&(self.file, base.span.start, base.span.end))
+        {
+            Some(t) => *t,
+            None => return,
+        };
+        while let TyKind::Box(inner) = self.typed.types.kind_of(ty) {
+            ty = *inner;
+        }
+        if !matches!(self.typed.types.kind_of(ty), TyKind::Array(..)) {
+            return;
+        }
+        let ExprKind::Field { name, .. } = &Self::strip(callee).kind else {
+            return;
+        };
+        let m = self.text(name.span);
+        if matches!(m, "sort" | "sortBy" | "sort_by" | "reverse" | "swap") {
+            return;
+        }
+        let m = m.to_string();
+        self.report(
+            base.span,
+            "window",
+            format!("`{m}!` may change the length, but a fixed array has a fixed size: only `sort!`, `sortBy!`, `reverse!`, `swap!` and `a[i] = v` change one; copy it into a list first with `a.toList()`"),
+        );
     }
 
     fn access(&self, e: &Expr, changes: bool, out: &mut Vec<Access>) {

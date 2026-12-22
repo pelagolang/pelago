@@ -70,6 +70,19 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
+        Some("api") => match args.next() {
+            Some(path) => match pelago::api::summary(std::path::Path::new(&path)) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("usage: pelago api <package directory>");
+                std::process::exit(2);
+            }
+        },
         Some("check") => match args.next() {
             Some(path) => pelago::cli::check_path(&path),
             None => {
