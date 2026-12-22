@@ -46,7 +46,7 @@ fn main() -> void ! io_error {
     switch make(gone!) {
         case ok(_): print("made")
         case err(e): { print("failed", e.message, e.code)
-            return ok() }
+            return err(copy e) }
     }
     print(fs.exists(gone[0]), fs.exists(gone[1]), fs.exists(gone[2]))
     fs.removeFile(gone[0])?
