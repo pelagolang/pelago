@@ -185,6 +185,8 @@ pub struct OsEnv {
     pub live_stdin: bool,
     /// Run as untrusted code (`pelago run --sandbox`).
     pub sandbox: Option<Sandbox>,
+    /// Refuse whatever would change the file system; reading stays allowed.
+    pub read_only_files: bool,
 }
 
 /// What a sandboxed run may use. It may not touch files, and it gets no more than this. Time and the amount
@@ -277,6 +279,7 @@ struct Machine<'m> {
     os: OsState,
     steps: u64,
     max_steps: u64,
+    read_only_files: bool,
     sandbox: Option<Sandbox>,
     depth: u32,
     max_depth: u32,
@@ -365,6 +368,8 @@ pub fn run_capture(m: &Module, name: &str, ret_size: Option<usize>, max_steps: u
             memory,
             live_output: false,
         }),
+        // Compiling a program must not change the machine it is compiled on.
+        read_only_files: true,
         ..OsEnv::default()
     };
     let (outcome, image, ret_addr) = run_inner(m, name, &[], max_steps, ret_size, os, None);
@@ -443,6 +448,7 @@ fn run_inner(
         steps: 0,
         max_steps: os.sandbox.map_or(max_steps, |s| s.fuel.unwrap_or(u64::MAX)),
         sandbox: os.sandbox,
+        read_only_files: os.read_only_files,
         depth: 0,
         max_depth: MAX_DEPTH,
         host_lo: 0,
@@ -539,6 +545,12 @@ fn run_inner(
 }
 
 impl Machine<'_> {
+    #[cold]
+    #[inline(never)]
+    fn no_writing() -> String {
+        "compile-time code may not change files".to_string()
+    }
+
     #[cold]
     #[inline(never)]
     fn out_of_steps(&self) -> String {
@@ -1316,6 +1328,11 @@ impl Machine<'_> {
                 self.check(a as usize, end - a as usize + 1)?;
                 let path = String::from_utf8_lossy(&self.mem[a as usize..end]).into_owned();
                 let path = self.os.resolve(&path);
+                // Mode 0, or the flag form asking for read access with neither create nor truncate.
+                let reads = b == 0 || (b & 0x40 != 0 && (b >> 8) & (3 | 0x40 | 0x200 | 0x400) == 0);
+                if self.read_only_files && !reads {
+                    return Err(Self::no_writing());
+                }
                 let mut o = std::fs::OpenOptions::new();
                 match b {
                     0 => o.read(true),
@@ -1519,6 +1536,10 @@ impl Machine<'_> {
                     std::io::ErrorKind::PermissionDenied => OS_ACCES,
                     _ => -os_errno(&e),
                 };
+                // Remove a file or directory, make a directory, rename, or make a link.
+                if self.read_only_files && matches!(a, 1..=4 | 10 | 13) {
+                    return Err(Self::no_writing());
+                }
                 let r = match a {
                     0 => std::fs::symlink_metadata(&path).map(|_| ()),
                     1 => std::fs::remove_file(&path),

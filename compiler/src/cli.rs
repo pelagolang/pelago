@@ -255,6 +255,7 @@ pub fn ir_or_run(
             },
             stdin: Vec::new(),
             live_stdin: !sandboxed,
+            read_only_files: false,
             sandbox: sandboxed.then(|| crate::ir::Sandbox {
                 fuel: flag_number(flags, "--fuel="),
                 memory: sandbox_memory,

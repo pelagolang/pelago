@@ -958,3 +958,47 @@ fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn compile_time_code_may_read_files_and_not_change_them() {
+    let dir = std::env::temp_dir().join(format!("pelago-meta-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.display().to_string().replace('\\', "/");
+    std::fs::write(dir.join("data.txt"), "hello").unwrap();
+    let src = dir.join("prog.pel");
+    let run = |body: &str| {
+        let text = format!(
+            "import std.fs\n\nmeta fn act() -> int {{\n  {body}\n}}\nconst X = meta act()\nfn main() {{\n  print(X)\n}}\n"
+        );
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--interp"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run(&format!(
+        "switch fs.readText(\"{at}/data.txt\") {{\n    case ok(s): s.len()\n    case err(_): -1\n  }}"
+    ));
+    assert_eq!(out, "5\n", "{err}");
+    for change in [
+        format!("switch fs.writeText(\"{at}/new.txt\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.removeFile(\"{at}/data.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.createDirs(\"{at}/sub\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.rename(\"{at}/data.txt\", \"{at}/moved.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+    ] {
+        let (_, err) = run(&change);
+        assert!(err.contains("may not change files"), "{change}: {err}");
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["data.txt", "prog.pel"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
