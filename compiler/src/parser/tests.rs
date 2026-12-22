@@ -284,6 +284,14 @@ fn strings_split_into_parts() {
 }
 
 #[test]
+fn strings_take_formats_after_a_colon() {
+    assert_eq!(one("\"#(x:08.3)\""), "(str (# x :08.3))");
+    assert_eq!(one("\"#(a ? b : c:>4)\""), "(str (# (?: a b c) :>4))");
+    assert!(!errors("const s = \"#(x:q)\"").is_empty());
+    assert!(!errors("const s = \"#(x:)\"").is_empty());
+}
+
+#[test]
 fn errors_inside_interpolation_are_reported() {
     assert!(!errors("const s = \"a #(1 + ) b\"").is_empty());
 }

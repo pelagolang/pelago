@@ -18,6 +18,7 @@
   (call
     print
     (str "Score: " (# score) ", next: " (# (+ score 1)) ", name: " (# name) ", hash: \\#"))
+  (call print (str (# score :08) " " (# score :>6x) " " (# 2.5 :.2)))
   (const whole 7)
   (const decimal (to whole float))
   (fn

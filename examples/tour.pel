@@ -28,6 +28,7 @@ const letter = 'a'
 const tab = '\t'
 
 print("Score: #score, next: #(score + 1), name: #(name), hash: \#")
+print("#(score:08) #(score:>6x) #(2.5:.2)")     /// formats after `:`
 const whole = 7
 const decimal = whole to float
 
