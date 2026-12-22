@@ -119,7 +119,7 @@ impl<'a> Lowerer<'a> {
             | "rtOsDiscard" | "rtOsState" | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv"
             | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep" | "rtAtomicCas"
             | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait" | "rtFutexWake"
-            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" => {
+            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" | "rtSyscall" => {
                 self.intr_os(&name, args, sp)
             }
             "rtPow5Table" => {
@@ -739,6 +739,7 @@ impl<'a> Lowerer<'a> {
             "rtOsDiscard" => crate::ir::OsKind::Discard,
             "rtOsState" => crate::ir::OsKind::State,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
+            "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };
         let mut vs = Vec::new();

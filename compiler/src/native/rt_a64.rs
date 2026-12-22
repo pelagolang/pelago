@@ -210,7 +210,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 26],
+    pub os: [Label; 27],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -629,7 +629,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 26].map(|_| a.new_label()),
+        os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -4151,6 +4151,29 @@ fn emit_os(
     a.cbnz(X11, swap_loop);
     a.dmb_ish();
     a.mov_rr(X0, X9);
+    a.ret();
+    // syscall(block = x0): the number and six arguments from the block. macOS reports an error with the carry
+    // flag and a positive number; it is given negated, as Linux does. Windows has none to offer.
+    a.bind(rt.os[26]);
+    if win {
+        a.mov_ri(X0, -3);
+    } else {
+        let number = if mac { X16 } else { X8 };
+        a.mov_rr(X9, X0);
+        a.ldr(number, X9, 0, 8);
+        for (r, at) in [(X0, 8), (X1, 16), (X2, 24), (X3, 32), (X4, 40), (X5, 48)] {
+            a.ldr(r, X9, at, 8);
+        }
+        if mac {
+            let ok = a.new_label();
+            a.svc_imm(0x80);
+            a.b_cond(Cond::Lo, ok); // carry clear
+            a.neg(X0, X0);
+            a.bind(ok);
+        } else {
+            a.svc_imm(0);
+        }
+    }
     a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`): Linux with threads, the thread's
     // block (`tpidr_el0`) once a thread has started and the main thread's block in `.data` before; Windows, the block

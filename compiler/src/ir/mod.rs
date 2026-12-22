@@ -415,10 +415,14 @@ pub enum OsKind {
     /// a different one in each thread. In the interpreter, which has one thread, it is a block it makes on the
     /// first call.
     ThreadWord,
+    /// `(block)`: one system call (Linux and macOS). The block is seven 8-byte words: the call's number and its
+    /// six arguments. Gives what the kernel gives, with an error as the negated error number on both systems.
+    /// `OS_FAIL` on Windows, which has no stable system call numbers, and in the interpreter.
+    Syscall,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 26] = [
+    pub const ALL: [OsKind; 27] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -445,6 +449,7 @@ impl OsKind {
         OsKind::State,
         OsKind::Io,
         OsKind::ThreadWord,
+        OsKind::Syscall,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -463,6 +468,7 @@ impl OsKind {
                 | OsKind::Random
                 | OsKind::Sleep
                 | OsKind::Io
+                | OsKind::Syscall
         )
     }
 
@@ -494,6 +500,7 @@ impl OsKind {
             OsKind::State => "os_state",
             OsKind::Io => "os_io",
             OsKind::ThreadWord => "os_thread_word",
+            OsKind::Syscall => "os_syscall",
         }
     }
 
@@ -501,7 +508,7 @@ impl OsKind {
     pub fn arity(self) -> usize {
         match self {
             OsKind::Argv | OsKind::State | OsKind::ThreadWord => 0,
-            OsKind::Reserve | OsKind::Exit | OsKind::Close => 1,
+            OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge

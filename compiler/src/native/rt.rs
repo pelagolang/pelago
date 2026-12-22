@@ -587,7 +587,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 26],
+    pub os: [Label; 27],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -643,7 +643,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 26].map(|_| a.new_label()),
+        os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -2649,6 +2649,26 @@ fn emit_os(
     a.bind(rt.os[18]);
     a.xchg_mem(mem(RDI, 0), RSI);
     a.mov_rr(RAX, RSI, 8);
+    a.ret();
+    // syscall(block = rdi): the number and six arguments from the block; Windows has none to offer.
+    a.bind(rt.os[26]);
+    if win {
+        a.mov_ri(RAX, -3);
+    } else {
+        a.mov_rr(R11, RDI, 8);
+        for (r, at) in [
+            (RAX, 0),
+            (RDI, 8),
+            (RSI, 16),
+            (RDX, 24),
+            (R10, 32),
+            (R8, 40),
+            (R9, 48),
+        ] {
+            a.load(r, mem(R11, at), 8);
+        }
+        a.syscall();
+    }
     a.ret();
     // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`). Linux with threads: the thread's
     // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the

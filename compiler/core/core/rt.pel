@@ -97,6 +97,10 @@ pub ext fn rtFutexWake(p: ptr, n: int) -> int
 //~ The address (as an int) of this thread's two words of its own, 16 bytes, zero when the thread starts: the library keeps
 //~ the running task and the running coroutine there. The same address on every call in a thread.
 pub ext fn rtThreadWord() -> int
+//~ One system call on Linux and macOS: `block` is seven 8-byte words, the call's number and its six arguments. Gives
+//~ the kernel's result, an error as the negated error number; -3 on Windows and in the interpreter. `std.os.linux` and
+//~ `std.os.macos` are the way to use it.
+pub ext fn rtSyscall(block: ptr) -> int
 pub ext fn rtOsFs(op: int, path: ptr, aux: int) -> int
 pub ext fn rtOsDents(fd: int, buf: ptr, n: int) -> int
 pub ext fn rtOsIo(op: int, fd: int, arg: int) -> int
