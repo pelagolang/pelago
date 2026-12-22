@@ -1,0 +1,36 @@
+good: ok
+extra and unordered: ok
+upper case and final dot: ok
+wildcard: ok
+wildcard one label only: nameMismatch
+wildcard needs a label: nameMismatch
+ipv4: ok
+ipv6: ok
+other ip: nameMismatch
+other name: nameMismatch
+common name is not a name: nameMismatch
+star as a host: nameMismatch
+missing intermediate: unknownIssuer
+no roots match: unknownIssuer
+wrong root key: badSignature
+bad signature: badSignature
+expired: expired
+not yet: notYetValid
+generalized time: ok
+expired intermediate: expired
+issuer is not a CA: badUsage
+path too long: badUsage
+client use of a server certificate: badUsage
+client: ok
+intermediate limited to clients: badUsage
+self signed, trusted itself: ok
+self signed, not trusted: unknownIssuer
+permitted: ok
+not permitted: nameMismatch
+permitted suffix is by label: nameMismatch
+excluded: nameMismatch
+wildcard over an excluded name: nameMismatch
+permitted range: ok
+outside the range: nameMismatch
+unknown critical extension: badCertificate
+true

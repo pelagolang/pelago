@@ -1,0 +1,780 @@
+/// X.509 certificates (RFC 5280): parsing, and checking a chain for a server or client name.
+///
+/// ```
+/// import std.x509
+/// import std.time
+///
+/// fn main() -> void ! io_error {
+///     const roots = x509.roots.system()?                  /// what this computer trusts
+///     print(roots.len() > 0)
+/// }
+/// ```
+///
+/// `verify` builds a path from the server's certificate to a trusted root, in whatever order the other
+/// certificates come, and checks each step: signature, dates, that the issuer is a certificate authority
+/// allowed this depth and use, name constraints, and unknown critical extensions (refused). Names come only
+/// from the subject alternative names. Revocation is **not** checked.
+///
+/// Signatures: only Ed25519 so far; a chain signed with RSA or ECDSA gives `unsupported`.
+
+import std.der
+import std.pem
+import std.ed25519
+import std.time
+import std.fs
+import std.env
+import std.net.ip
+
+const oidCommonName: [byte] = [0x55, 0x04, 0x03]
+const oidKeyUsage: [byte] = [0x55, 0x1d, 0x0f]
+const oidAltName: [byte] = [0x55, 0x1d, 0x11]
+const oidBasic: [byte] = [0x55, 0x1d, 0x13]
+const oidNameConstraints: [byte] = [0x55, 0x1d, 0x1e]
+const oidPolicies: [byte] = [0x55, 0x1d, 0x20]
+const oidExtendedUsage: [byte] = [0x55, 0x1d, 0x25]
+const oidAnyUsage: [byte] = [0x55, 0x1d, 0x25, 0x00]
+const oidServerAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 1]
+const oidClientAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 2]
+const oidEd25519: [byte] = [0x2b, 0x65, 0x70]
+const oidRsa: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]
+const oidEc: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
+const oidP256: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]
+const oidP384: [byte] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+
+/// The deepest path, and how many signatures one verification may check.
+const maxDepth = 8
+const maxSignatures = 64
+/// Name comparisons against constraints in one verification.
+const maxComparisons = 250000
+
+pub enum x509_kind {
+    malformed
+    unknownIssuer
+    expired
+    notYetValid
+    nameMismatch
+    badUsage
+    badSignature
+    unsupported
+    badCertificate
+}
+
+pub struct x509_error {
+    pub kind: x509_kind
+    pub message: string
+}
+
+impl show for x509_error {
+    fn show(self) -> string = copy self.message
+}
+
+fn fail(
+    kind: x509_kind,
+    sink message: string,
+) -> x509_error = x509_error { kind: kind, message: message }
+
+pub enum key_kind {
+    rsa
+    p256
+    p384
+    ed25519
+    other
+}
+
+//~ What the certificate is checked for.
+pub enum usage {
+    server
+    client
+}
+
+//~ A block of addresses a name constraint names.
+pub struct address_range {
+    pub base: [byte]
+    pub mask: [byte]
+}
+
+//~ A parsed certificate. `raw` is its DER.
+pub struct certificate {
+    pub raw: [byte]
+    /// The signed part, header included.
+    pub tbs: [byte]
+    /// The issuer's and subject's names as DER: two names are the same when their bytes are.
+    pub issuer: [byte]
+    pub subject: [byte]
+    pub commonName: string
+    /// Seconds since 1970.
+    pub notBefore: int
+    pub notAfter: int
+    pub keyKind: key_kind
+    /// Ed25519: the 32 bytes. EC: `04 x y`. RSA: the modulus.
+    pub publicKey: [byte]
+    /// RSA only.
+    pub exponent: [byte]
+    /// The object id of the signature algorithm, its parameters, and the signature.
+    pub signatureAlgorithm: [byte]
+    pub signatureParameters: [byte]
+    pub signature: [byte]
+    pub dnsNames: [string]
+    pub addresses: [[byte]]
+    /// A certificate authority (basic constraints), and how many may follow it (-1: any).
+    pub isCa: bool
+    pub pathLength: int
+    /// The key usage bits (bit 0 is digitalSignature, 5 keyCertSign), or -1 without the extension.
+    pub keyUsage: int
+    pub hasExtendedUsage: bool
+    pub serverAuth: bool
+    pub clientAuth: bool
+    pub permittedNames: [string]
+    pub excludedNames: [string]
+    pub permittedRanges: [address_range]
+    pub excludedRanges: [address_range]
+    /// A constraint on a kind of name this module cannot check.
+    pub otherConstraints: bool
+    pub version: int
+}
+
+fn broken() -> x509_error = fail(x509_kind.malformed, "not a well-formed certificate")
+
+/// The next element, which must have the tag `tag`.
+fn expect(data: [byte], at: int, limit: int, tag: int) -> der.part ! x509_error {
+    if der.read(data, at, limit) is some(p) {
+        if p.tag == tag { return ok(p) }
+    }
+    err(broken())
+}
+
+fn next(data: [byte], at: int, limit: int) -> der.part ! x509_error {
+    if der.read(data, at, limit) is some(p) { return ok(p) }
+    err(broken())
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+fn daysFromDate(year: int, month: int, day: int) -> int {
+    const y = month <= 2 ? year - 1 : year
+    const era = (y >= 0 ? y : y - 399) / 400
+    const yoe = y - era * 400
+    const mp = (month + 9) % 12
+    const doy = (153 * mp + 2) / 5 + day - 1
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// A UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as seconds since 1970.
+fn readTime(data: [byte], p: der.part) -> int ! x509_error {
+    const digits = p.tag == der.utcTime ? 12 : 14
+    if (p.tag != der.utcTime && p.tag != der.generalizedTime) ||
+        p.end - p.body != digits + 1 ||
+        data[p.end - 1] != 90 {
+        return err(broken())
+    }
+    var fields: [int] = []
+    var at = p.body
+    while at < p.end - 1 {
+        const a = (data[at] to int) - 48
+        const b = (data[at + 1] to int) - 48
+        if a < 0 || a > 9 || b < 0 || b > 9 { return err(broken()) }
+        fields.push!(a * 10 + b)
+        at += 2
+    }
+    var year = fields[0]
+    var k = 1
+    if digits == 14 {
+        year = fields[0] * 100 + fields[1]
+        k = 2
+    } else {
+        year += year < 50 ? 2000 : 1900
+    }
+    const month = fields[k]
+    const day = fields[k + 1]
+    if month < 1 ||
+        month > 12 ||
+        day < 1 ||
+        day > 31 ||
+        fields[k + 2] > 23 ||
+        fields[k + 3] > 59 ||
+        fields[k + 4] > 59 {
+        return err(broken())
+    }
+    ok(daysFromDate(year, month, day) * 86400 + fields[k + 2] * 3600 + fields[k + 3] * 60 + fields[k + 4])
+}
+
+/// The common name in a Name, for messages only; bytes that are not printable ASCII become `?`.
+fn commonNameOf(data: [byte], name: der.part) -> string ! x509_error {
+    var out = ""
+    var at = name.body
+    while at < name.end {
+        const set = expect(data, at, name.end, der.set)?
+        var inner = set.body
+        while inner < set.end {
+            const pair = expect(data, inner, set.end, der.sequence)?
+            const oid = expect(data, pair.body, pair.end, der.objectId)?
+            const value = next(data, oid.end, pair.end)?
+            if der.contents(data, oid) == oidCommonName {
+                out = ""
+                for i of value.body..value.end { out.pushChar!(data[i] >= 32 && data[i] < 127 ? (data[i] to int).toCharChecked() ?? '?' : '?') }
+            }
+            inner = pair.end
+        }
+        at = set.end
+    }
+    ok(out)
+}
+
+/// The text of a DNS name: printable ASCII only, so nothing can hide after a zero byte.
+fn dnsText(data: [byte], p: der.part) -> string ! x509_error {
+    var out = ""
+    for i of p.body..p.end {
+        if data[i] <= 32 || data[i] >= 127 { return err(broken()) }
+        out.pushByte!(data[i])
+    }
+    ok(out)
+}
+
+fn blank() -> certificate = certificate {
+    raw: [], tbs: [], issuer: [], subject: [], commonName: "", notBefore: 0, notAfter: 0,
+    keyKind: key_kind.other, publicKey: [], exponent: [], signatureAlgorithm: [], signatureParameters: [],
+    signature: [], dnsNames: [], addresses: [], isCa: false, pathLength: -1, keyUsage: -1,
+    hasExtendedUsage: false, serverAuth: false, clientAuth: false, permittedNames: [], excludedNames: [],
+    permittedRanges: [], excludedRanges: [], otherConstraints: false, version: 1
+}
+
+fn readKey(inout c: certificate, data: [byte], spki: der.part) -> void ! x509_error {
+    const algorithm = expect(data, spki.body, spki.end, der.sequence)?
+    const oid = expect(data, algorithm.body, algorithm.end, der.objectId)?
+    const bits = expect(data, algorithm.end, spki.end, der.bitString)?
+    if bits.end != spki.end ||
+        bits.end == bits.body ||
+        data[bits.body] != 0 { return err(broken()) }
+    const name = der.contents(data, oid)
+    const key = der.slice(data, bits.body + 1, bits.end)
+    if name == oidEd25519 {
+        if key.len() != 32 { return err(broken()) }
+        c.keyKind = key_kind.ed25519
+        c.publicKey = key
+    } else if name == oidEc {
+        const curve = expect(data, oid.end, algorithm.end, der.objectId)?
+        const which = der.contents(data, curve)
+        if which == oidP256 && key.len() == 65 && key[0] == 4 {
+            c.keyKind = key_kind.p256
+        } else if which == oidP384 && key.len() == 97 && key[0] == 4 {
+            c.keyKind = key_kind.p384
+        }
+        c.publicKey = key
+    } else if name == oidRsa {
+        const both = expect(key, 0, key.len(), der.sequence)?
+        const n = expect(key, both.body, both.end, der.integer)?
+        const e = expect(key, n.end, both.end, der.integer)?
+        if both.end != key.len() || e.end != both.end { return err(broken()) }
+        if der.unsigned(
+            key,
+            n,
+        ) is some(modulus) { c.publicKey = modulus } else { return err(broken()) }
+        if der.unsigned(
+            key,
+            e,
+        ) is some(exponent) { c.exponent = exponent } else { return err(broken()) }
+        c.keyKind = key_kind.rsa
+    }
+}
+
+fn readAltNames(inout c: certificate, data: [byte], value: der.part) -> void ! x509_error {
+    const all = expect(data, value.body, value.end, der.sequence)?
+    if all.end != value.end || all.body == all.end { return err(broken()) }
+    var at = all.body
+    while at < all.end {
+        const name = next(data, at, all.end)?
+        if name.tag == 0x82 {
+            c.dnsNames.push!(dnsText(data, name)?)
+        } else if name.tag == 0x87 {
+            const n = name.end - name.body
+            if n != 4 && n != 16 { return err(broken()) }
+            c.addresses.push!(der.contents(data, name))
+        }
+        at = name.end
+    }
+}
+
+fn readSubtrees(
+    inout c: certificate,
+    data: [byte],
+    list: der.part,
+    permitted: bool,
+) -> void ! x509_error {
+    var at = list.body
+    while at < list.end {
+        const subtree = expect(data, at, list.end, der.sequence)?
+        const name = next(data, subtree.body, subtree.end)?
+        /// `minimum` and `maximum` are never used in certificates (RFC 5280).
+        if name.end != subtree.end { return err(broken()) }
+        if name.tag == 0x82 {
+            const text = dnsText(data, name)?
+            if permitted { c.permittedNames.push!(sink text) } else { c.excludedNames.push!(sink text) }
+        } else if name.tag == 0x87 {
+            const n = name.end - name.body
+            if n != 8 && n != 32 { return err(broken()) }
+            const range = address_range {
+                base: der.slice(data, name.body, name.body + n / 2), mask: der.slice(
+                    data,
+                    name.body + n / 2,
+                    name.end,
+                )
+            }
+            if permitted { c.permittedRanges.push!(sink range) } else { c.excludedRanges.push!(sink range) }
+        } else if name.tag != 0x81 && name.tag != 0x86 {
+            /// Mail addresses and URIs are never used as identities here; other kinds are not understood.
+            c.otherConstraints = true
+        }
+        at = subtree.end
+    }
+}
+
+fn readExtension(
+    inout c: certificate,
+    data: [byte],
+    oid: [byte],
+    critical: bool,
+    value: der.part,
+) -> void ! x509_error {
+    if oid == oidBasic {
+        const all = expect(data, value.body, value.end, der.sequence)?
+        var at = all.body
+        if der.read(data, at, all.end) is some(flag) {
+            if flag.tag == der.boolean {
+                c.isCa = flag.end - flag.body == 1 && data[flag.body] != 0
+                at = flag.end
+            }
+        }
+        if at < all.end {
+            const n = expect(data, at, all.end, der.integer)?
+            if der.smallInt(data, n) is some(v) { c.pathLength = v } else { return err(broken()) }
+        }
+    } else if oid == oidKeyUsage {
+        const bits = expect(data, value.body, value.end, der.bitString)?
+        if bits.end - bits.body < 1 || bits.end - bits.body > 3 { return err(broken()) }
+        var mask = 0
+        for i of 0..(bits.end - bits.body - 1) * 8 {
+            if (data[bits.body + 1 + i / 8] to int) & (128 >> (i % 8)) != 0 { mask = mask | (1 << i) }
+        }
+        c.keyUsage = mask
+    } else if oid == oidExtendedUsage {
+        const all = expect(data, value.body, value.end, der.sequence)?
+        c.hasExtendedUsage = true
+        var at = all.body
+        while at < all.end {
+            const one = expect(data, at, all.end, der.objectId)?
+            const which = der.contents(data, one)
+            if which == oidServerAuth || which == oidAnyUsage { c.serverAuth = true }
+            if which == oidClientAuth || which == oidAnyUsage { c.clientAuth = true }
+            at = one.end
+        }
+    } else if oid == oidAltName {
+        readAltNames(c!, data, value)?
+    } else if oid == oidNameConstraints {
+        const all = expect(data, value.body, value.end, der.sequence)?
+        var at = all.body
+        while at < all.end {
+            const list = next(data, at, all.end)?
+            if list.tag != 0xa0 && list.tag != 0xa1 { return err(broken()) }
+            readSubtrees(c!, data, list, list.tag == 0xa0)?
+            at = list.end
+        }
+    } else if critical && oid != oidPolicies {
+        return err(fail(x509_kind.badCertificate, "the certificate has a critical extension that is not understood"))
+    }
+}
+
+//~ One certificate from its DER.
+pub fn parse(raw: [byte]) -> certificate ! x509_error {
+    const outer = expect(raw, 0, raw.len(), der.sequence)?
+    if outer.end != raw.len() { return err(broken()) }
+    const tbs = expect(raw, outer.body, outer.end, der.sequence)?
+    const algorithm = expect(raw, tbs.end, outer.end, der.sequence)?
+    const signature = expect(raw, algorithm.end, outer.end, der.bitString)?
+    if signature.end != outer.end ||
+        signature.end == signature.body ||
+        raw[signature.body] != 0 { return err(broken()) }
+    const oid = expect(raw, algorithm.body, algorithm.end, der.objectId)?
+
+    var c = blank()
+    c.raw = copy raw
+    c.tbs = der.slice(raw, tbs.at, tbs.end)
+    c.signatureAlgorithm = der.contents(raw, oid)
+    c.signatureParameters = der.slice(raw, oid.end, algorithm.end)
+    c.signature = der.slice(raw, signature.body + 1, signature.end)
+
+    var field = next(raw, tbs.body, tbs.end)?
+    if field.tag == 0xa0 {
+        const v = expect(raw, field.body, field.end, der.integer)?
+        if der.smallInt(raw, v) is some(n) { c.version = n + 1 } else { return err(broken()) }
+        if c.version > 3 { return err(broken()) }
+        field = next(raw, field.end, tbs.end)?
+    }
+    if field.tag != der.integer { return err(broken()) }
+    const inner = expect(raw, field.end, tbs.end, der.sequence)?
+    if der.contents(raw, inner) != der.contents(raw, algorithm) { return err(broken()) }
+    const issuer = expect(raw, inner.end, tbs.end, der.sequence)?
+    const validity = expect(raw, issuer.end, tbs.end, der.sequence)?
+    const from = next(raw, validity.body, validity.end)?
+    const until = next(raw, from.end, validity.end)?
+    const subject = expect(raw, validity.end, tbs.end, der.sequence)?
+    const spki = expect(raw, subject.end, tbs.end, der.sequence)?
+    c.issuer = der.slice(raw, issuer.at, issuer.end)
+    c.subject = der.slice(raw, subject.at, subject.end)
+    c.commonName = commonNameOf(raw, subject)?
+    c.notBefore = readTime(raw, from)?
+    c.notAfter = readTime(raw, until)?
+    readKey(c!, raw, spki)?
+
+    var at = spki.end
+    while at < tbs.end {
+        const extra = next(raw, at, tbs.end)?
+        at = extra.end
+        /// 0x81 and 0x82 are the old unique identifiers, skipped.
+        if extra.tag != 0xa3 { continue }
+        const list = expect(raw, extra.body, extra.end, der.sequence)?
+        var seen: [[byte]] = []
+        var item = list.body
+        while item < list.end {
+            const extension = expect(raw, item, list.end, der.sequence)?
+            const name = expect(raw, extension.body, extension.end, der.objectId)?
+            var value = next(raw, name.end, extension.end)?
+            var critical = false
+            if value.tag == der.boolean {
+                critical = value.end - value.body == 1 && raw[value.body] != 0
+                value = next(raw, value.end, extension.end)?
+            }
+            if value.tag != der.octetString || value.end != extension.end { return err(broken()) }
+            const id = der.contents(raw, name)
+            for other of seen {
+                if other == id { return err(broken()) }
+            }
+            seen.push!(copy id)
+            readExtension(c!, raw, id, critical, value)?
+            item = extension.end
+        }
+    }
+    ok(c)
+}
+
+//~ Every `CERTIFICATE` block of a PEM text, in order.
+pub fn parsePem(text: str) -> [certificate] ! x509_error {
+    if pem.decode(text) is some(blocks) {
+        var out: [certificate] = []
+        for b of blocks {
+            if b.label == "CERTIFICATE" { out.push!(parse(b.data)?) }
+        }
+        return ok(out)
+    }
+    err(fail(x509_kind.malformed, "not a well-formed PEM text"))
+}
+
+//~ The certificates a program trusts.
+pub struct roots {
+    list: [certificate]
+
+    //~ Nothing trusted yet.
+    fn empty() -> roots = roots { list: [] }
+
+    //~ Just this one, for a private authority or a self-signed test server.
+    fn only(sink c: certificate) -> roots = roots { list: [c] }
+
+    //~ What this computer trusts: `SSL_CERT_FILE` when set, else the system's certificate bundle (Linux and
+    //~ macOS; keychain additions on macOS are not seen). Certificates that do not parse are left out. Not
+    //~ yet on Windows.
+    fn system() -> roots ! io_error {
+        meta if target.os == windows {
+            return err(io_error { kind: io_kind.other, code: 0, message: "system root certificates: not supported on Windows yet" })
+        }
+        var places: [string] = []
+        if env.get("SSL_CERT_FILE") is some(path) {
+            places.push!(sink path)
+        } else {
+            places = [
+                "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
+            ]
+        }
+        for path of places {
+            if !fs.exists(path) { continue }
+            const text = fs.readText(path)?
+            var out = roots.empty()
+            out.addBundle!(text)
+            if out.list.len() > 0 { return ok(out) }
+        }
+        err(io_error { kind: io_kind.notFound, code: 0, message: "no system root certificates found" })
+    }
+
+    fn len(self) -> int = self.list.len()
+
+    fn add(inout self, sink c: certificate) { self.list.push!(sink c) }
+
+    //~ Adds every certificate of a PEM text, stopping at one that does not parse.
+    fn addPem(inout self, text: str) -> void ! x509_error {
+        for c of parsePem(text)? { self.list.push!(copy c) }
+    }
+
+    /// As `addPem` for a system bundle: an odd certificate there is skipped, not fatal.
+    fn addBundle(inout self, text: str) {
+        if pem.decode(text) is some(blocks) {
+            for b of blocks {
+                if b.label != "CERTIFICATE" { continue }
+                switch parse(b.data) {
+                    case ok(c): { self.list.push!(copy c) }
+                    case err(_): {}
+                }
+            }
+        }
+    }
+}
+
+/// Whether `signer`'s key made the signature on `c`.
+fn checkSignature(c: certificate, signer: certificate) -> void ! x509_error {
+    if c.signatureAlgorithm != oidEd25519 {
+        return err(fail(x509_kind.unsupported, "#(c.commonName): this signature algorithm is not supported yet"))
+    }
+    const good = signer.keyKind == key_kind.ed25519 && c.signature.len() == 64
+        && ed25519.verify(signer.publicKey, c.tbs, c.signature)
+    if !good { return err(fail(x509_kind.badSignature, "#(c.commonName): the signature does not match its issuer")) }
+}
+
+fn lower(text: str) -> string {
+    var out = ""
+    for i of 0..text.len() {
+        const b = text.byteAt(i)
+        out.pushByte!(b >= 65 && b <= 90 ? b + 32 : b)
+    }
+    out
+}
+
+/// Whether the certificate's name `pattern` covers the host `name` (both lower case). `*` is only a whole
+/// first label, stands for exactly one label, and needs two more after it.
+fn dnsMatches(pattern: str, name: str) -> bool {
+    if !pattern.startsWith("*.") { return pattern == name }
+    const rest = pattern[1..pattern.len()]
+    if !name.endsWith(rest) || name.len() == rest.len() { return false }
+    var dots = 0
+    for i of 1..rest.len() {
+        if rest.byteAt(i) == 46 { dots += 1 }
+    }
+    if dots == 0 { return false }
+    for i of 0..name.len() - rest.len() {
+        if name.byteAt(i) == 46 { return false }
+    }
+    true
+}
+
+/// Whether `name` is inside the constraint: the domain itself or below it; with a leading dot, only below.
+fn within(name: str, constraint: str) -> bool {
+    if constraint.isEmpty() { return true }
+    if constraint.startsWith(".") { return name.len() > constraint.len() && name.endsWith(constraint) }
+    if name == constraint { return true }
+    name.len() > constraint.len() && name.endsWith(constraint)
+        && name.byteAt(name.len() - constraint.len() - 1) == 46
+}
+
+fn inRange(address: [byte], range: address_range) -> bool {
+    if address.len() != range.base.len() { return false }
+    for i of 0..address.len() {
+        if address[i] & range.mask[i] != range.base[i] & range.mask[i] { return false }
+    }
+    true
+}
+
+/// Whether every name of `leaf` is allowed by the constraints of `authority`.
+fn allowed(leaf: certificate, authority: certificate, inout budget: int) -> bool {
+    if authority.otherConstraints { return false }
+    budget -= leaf.dnsNames.len() * (authority.permittedNames.len() + authority.excludedNames.len())
+    budget -= leaf.addresses.len() * (authority.permittedRanges.len() + authority.excludedRanges.len())
+    if budget < 0 { return false }
+    for given of leaf.dnsNames {
+        const name = lower(given)
+        for c of authority.excludedNames {
+            const out = lower(c)
+            if within(name, out) { return false }
+            /// A wildcard that could stand for an excluded name is excluded too.
+            if name.startsWith("*.") && within(out, name[2..name.len()]) { return false }
+        }
+        if authority.permittedNames.len() > 0 {
+            var found = false
+            for c of authority.permittedNames {
+                if within(name, lower(c)) { found = true }
+            }
+            if !found { return false }
+        }
+    }
+    for address of leaf.addresses {
+        for r of authority.excludedRanges {
+            if inRange(address, r) { return false }
+        }
+        if authority.permittedRanges.len() > 0 {
+            var found = false
+            for r of authority.permittedRanges {
+                if inRange(address, r) { found = true }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+fn checkDates(c: certificate, at: int) -> void ! x509_error {
+    if at < c.notBefore { return err(fail(x509_kind.notYetValid, "#(c.commonName): the certificate is not valid yet (the clock reads #(at) seconds)")) }
+    if at > c.notAfter { return err(fail(x509_kind.expired, "#(c.commonName): the certificate has expired (the clock reads #(at) seconds)")) }
+}
+
+fn usable(c: certificate, what: usage) -> bool {
+    if !c.hasExtendedUsage { return true }
+    what == usage.server ? c.serverAuth : c.clientAuth
+}
+
+/// Whether `signer` may have issued `c`, with `below` authorities already between `c` and the leaf.
+fn mayIssue(
+    leaf: certificate,
+    c: certificate,
+    signer: certificate,
+    below: int,
+    at: int,
+    what: usage,
+    inout budget: int,
+) -> void ! x509_error {
+    checkDates(signer, at)?
+    if (signer.version == 3 && !signer.isCa) ||
+        (signer.keyUsage >= 0 && signer.keyUsage & 32 == 0) {
+        return err(fail(x509_kind.badUsage, "#(signer.commonName): not a certificate authority"))
+    }
+    if signer.pathLength >= 0 && below > signer.pathLength {
+        return err(fail(x509_kind.badUsage, "#(signer.commonName): the path is longer than this authority allows"))
+    }
+    if !usable(
+        signer,
+        what,
+    ) { return err(fail(x509_kind.badUsage, "#(signer.commonName): not allowed for this use")) }
+    if !allowed(leaf, signer, budget!) {
+        return err(fail(x509_kind.nameMismatch, "#(signer.commonName): its name constraints do not allow this certificate"))
+    }
+    checkSignature(c, signer)?
+}
+
+struct search {
+    leaf: certificate
+    others: [certificate]
+    trusted: [certificate]
+    at: int
+    what: usage
+    signatures: int
+    comparisons: int
+    /// Indices of `others` already on the path.
+    used: [int]
+    /// Why the most promising path failed.
+    reason: x509_error
+}
+
+/// Extends the path upwards from `c`; true once it reaches a trusted certificate.
+fn climb(inout s: search, c: certificate, below: int) -> bool {
+    for root of s.trusted {
+        if root.subject != c.issuer || s.signatures <= 0 { continue }
+        s.signatures -= 1
+        switch mayIssue(s.leaf, c, root, below, s.at, s.what, s.comparisons!) {
+            case ok(_): { return true }
+            case err(e): { s.reason = fail(e.kind, copy e.message) }
+        }
+    }
+    if s.used.len() >= maxDepth - 2 { return false }
+    for i of 0..s.others.len() {
+        if s.others[i].subject != c.issuer || s.signatures <= 0 { continue }
+        var taken = false
+        for u of s.used {
+            if u == i { taken = true }
+        }
+        if taken { continue }
+        s.signatures -= 1
+        const signer = copy s.others[i]
+        switch mayIssue(s.leaf, c, signer, below, s.at, s.what, s.comparisons!) {
+            case ok(_): {
+                s.used.push!(i)
+                /// A certificate that an authority issued to itself does not count towards the depth.
+                if climb(
+                    s!,
+                    signer,
+                    signer.subject == signer.issuer ? below : below + 1,
+                ) { return true }
+                s.used.pop!()
+            }
+            case err(e): { s.reason = fail(e.kind, copy e.message) }
+        }
+    }
+    false
+}
+
+/// Whether the leaf is for `name`: a host name, or an IP address written as text.
+fn names(leaf: certificate, name: str) -> bool {
+    if ip.parse(name) is some(address) {
+        const want = addressBytes(address)
+        for have of leaf.addresses {
+            if have == want { return true }
+        }
+        return false
+    }
+    var host = lower(name)
+    if host.endsWith(".") { host = "#(host[0..host.len() - 1])" }
+    if host.isEmpty() { return false }
+    for i of 0..host.len() {
+        if host.byteAt(i) <= 32 || host.byteAt(i) >= 127 || host.byteAt(i) == 42 { return false }
+    }
+    for pattern of leaf.dnsNames {
+        if dnsMatches(lower(pattern), host) { return true }
+    }
+    false
+}
+
+fn addressBytes(a: ip.address) -> [byte] {
+    var out: [byte] = []
+    switch a {
+        case .v4(n): {
+            for i of 0..4 { out.push!((((n >> (24 - 8 * i)) & 255) to int).wrapToByte()) }
+        }
+        case .v6(high, low): {
+            for i of 0..8 { out.push!(rtCast<uint64, int>((high >> (56 - 8 * i)) & 255).wrapToByte()) }
+            for i of 0..8 { out.push!(rtCast<uint64, int>((low >> (56 - 8 * i)) & 255).wrapToByte()) }
+        }
+    }
+    out
+}
+
+//~ Checks that `chain[0]` (the peer's own certificate; the rest in any order) leads to one of `trusted`, is
+//~ for `name` (skipped when empty, as for a client certificate), and is valid at `at` for the use `what`.
+pub fn verify(
+    chain: [certificate],
+    trusted: roots,
+    name: str,
+    at: time.moment,
+    what: usage,
+) -> void ! x509_error {
+    if chain.len() == 0 { return err(fail(x509_kind.badCertificate, "no certificate was given")) }
+    const leaf = copy chain[0]
+    const now = at.unixSeconds()
+    checkDates(leaf, now)?
+    if !usable(
+        leaf,
+        what,
+    ) { return err(fail(x509_kind.badUsage, "#(leaf.commonName): not allowed for this use")) }
+    if !name.isEmpty() && !names(leaf, name) {
+        return err(fail(x509_kind.nameMismatch, "#name: the certificate is for another name (CN=#(leaf.commonName))"))
+    }
+    /// A certificate that is itself trusted needs no issuer.
+    var direct = false
+    for root of trusted.list {
+        if root.raw == leaf.raw { direct = true }
+    }
+    var others: [certificate] = []
+    for i of 1..chain.len() { others.push!(copy chain[i]) }
+    var s = search {
+        leaf: copy leaf, others: others, trusted: copy trusted.list, at: now, what: what,
+        signatures: maxSignatures, comparisons: maxComparisons, used: [],
+        reason: fail(
+            x509_kind.unknownIssuer,
+            "#(leaf.commonName): issued by an authority that is not trusted",
+        )
+    }
+    if !direct && !climb(s!, leaf, 0) { return err(fail(s.reason.kind, copy s.reason.message)) }
+}

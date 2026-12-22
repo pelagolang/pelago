@@ -1,0 +1,227 @@
+/// `std.x509` on chains made with `cryptography`. Written by `gen_x509.py`; do not edit.
+import std.x509
+import std.time
+
+fn p0() -> string = "-----BEGIN CERTIFICATE-----\nMIIBODCB66ADAgECAgEDMAUGAytlcDAQMQ4wDAYDVQQDDAVpbnRlcjAgFw0yMDAx\nMDEwMDAwMDBaGA8yMDYwMDEwMTAwMDAwMFowDzENMAsGA1UEAwwEbGVhZjAqMAUG\nAytlcAMhAO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRo2kwZzAMBgNV\nHRMBAf8EAjAAMEIGA1UdEQQ7MDmCC2V4YW1wbGUuY29tghIqLmFwcHMuZXhhbXBs\nZS5jb22HBMAAAgeHECABDbgAAAAAAAAAAAAAAAEwEwYDVR0lBAwwCgYIKwYBBQUH\nAwEwBQYDK2VwA0EAzrx4hHiha5+oeGTAM6JpQ2gdnC4O5o3n34Ed0AhvRpCe25/a\nKsRhG6mTeZWOSgrvbugk5p2dSDzQkc6zcUplDQ==\n-----END CERTIFICATE-----\n"
+
+fn p1() -> string = "-----BEGIN CERTIFICATE-----\nMIH1MIGooAMCAQICAQIwBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMBAxDjAMBgNVBAMMBWludGVyMCowBQYD\nK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5SjJjAkMBIGA1Ud\nEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAUGAytlcANBALdxCjoJ2hFj\nY3jqodmra+jVkzDPtoeJPcdIeebMne5yJWLve4uPsI+rAzMLni8HIjtF5igafUkO\ndzPLADWkIQI=\n-----END CERTIFICATE-----\n"
+
+fn p2() -> string = "-----BEGIN CERTIFICATE-----\nMIHxMIGkoAMCAQICAQEwBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHJvb3QwKjAFBgMr\nZXADIQCKiOPddAnxlf1S2y08ul1yymcJvx2UEhvzdIgBtA9vXKMjMCEwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwBQYDK2VwA0EALs6gE2BWAao4YQHH\nmbfbMLXBJy5/86aWoWOyNuwQ4iLQiAtDcjc1A/MpIZUKf68UsYliCNujKWNulfB6\n9L9FDw==\n-----END CERTIFICATE-----\n"
+
+fn p3() -> string = "-----BEGIN CERTIFICATE-----\nMIHzMIGmoAMCAQICAQQwBQYDK2VwMBAxDjAMBgNVBAMMBW90aGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVvdGhlcjAqMAUG\nAytlcAMhAMqTrBcFGHBx1nuDx/8O/oEI6OxFMFdddyaHkzPb2r58oyMwITAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAFBgMrZXADQQBGyIe9ueo+cjTq\nJwyZLKc/Tf1uW1BrNrCjMsKU2qGt8X3Dgn9ibTvoCEna/R1NPqUB/vdU0tAvHChM\noGGNvOYC\n-----END CERTIFICATE-----\n"
+
+fn p4() -> string = "-----BEGIN CERTIFICATE-----\nMIH7MIGuoAMCAQICAQUwBQYDK2VwMBQxEjAQBgNVBAMMCWVsc2V3aGVyZTAgFw0y\nMDAxMDEwMDAwMDBaGA8yMDYwMDEwMTAwMDAwMFowFDESMBAGA1UEAwwJZWxzZXdo\nZXJlMCowBQYDK2VwAyEAypOsFwUYcHHWe4PH/w7+gQjo7EUwV113JoeTM9vavnyj\nIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAUGAytlcANBAJl5\nStp6fivL8jguL52Ym//vX6PpNjvyEbBsNE+5uNs+cR5quQbShdp18v2O03rOoCrY\nuRy9TQdc3maLHo74uwo=\n-----END CERTIFICATE-----\n"
+
+fn p5() -> string = "-----BEGIN CERTIFICATE-----\nMIHxMIGkoAMCAQICAQYwBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHJvb3QwKjAFBgMr\nZXADIQDKk6wXBRhwcdZ7g8f/Dv6BCOjsRTBXXXcmh5Mz29q+fKMjMCEwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwBQYDK2VwA0EAOCaOCcHFAcoQnfpK\n13EgzdLxyfiVOig3g1qJap56w640gh4s+RrCnPhRg1LAORJkQF4OkB5RbEK/QefA\nMUHbBw==\n-----END CERTIFICATE-----\n"
+
+fn p6() -> string = "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICAQcwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKDAmMAwGA1Ud\nEwEB/wQCMAAwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EAkTEBg4tn\nBHrSbnFbxQUXiFoWqpGRESnyc8f0uAATOdnMAiEgwEjkFUg3j8ztkP7vF5r8u3aW\nTr4qJ0mDZx+vAw==\n-----END CERTIFICATE-----\n"
+
+fn p7() -> string = "-----BEGIN CERTIFICATE-----\nMIH1MIGooAMCAQICAQgwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMB4XDTIwMDEw\nMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowDzENMAsGA1UEAwwEbGVhZjAqMAUGAytl\ncAMhAO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRoygwJjAMBgNVHRMB\nAf8EAjAAMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBANOi9uAL+0iE\nY3FnLc2tnzOoQRJsTbl1RlKTWGkkKRB9aYS3sRGlH12RHtJ5CdqEE2afz6j9VOSQ\n4mN4CShhHwM=\n-----END CERTIFICATE-----\n"
+
+fn p8() -> string = "-----BEGIN CERTIFICATE-----\nMIH5MIGsoAMCAQICAQkwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCIYDzIwNTAw\nMTAxMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBGxlYWYwKjAF\nBgMrZXADIQDtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30aMoMCYwDAYD\nVR0TAQH/BAIwADAWBgNVHREEDzANggtleGFtcGxlLmNvbTAFBgMrZXADQQAnGsSf\n18v3eqiloxlegQefBrJ/5kpQhyV1jzXAaGFo5BeQNrvjxcI4i9BIoHkmEJ2h42QV\n6BB+Q8eo5TakgyYP\n-----END CERTIFICATE-----\n"
+
+fn p9() -> string = "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICAQowBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIxNTAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKDAmMAwGA1Ud\nEwEB/wQCMAAwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EAekakDiHA\nuN6T81QJZs9KFRjwgjqWsgnTO8LzT0+nMj3m7nxP1u92PEDOAiyjtsPXedB842k2\nYMfUqpOVLgDNDw==\n-----END CERTIFICATE-----\n"
+
+fn p10() -> string = "-----BEGIN CERTIFICATE-----\nMIHwMIGjoAMCAQICAQswBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwHhcNMjAwMTAx\nMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUGAytl\ncAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUoyMwITAPBgNVHRMB\nAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAFBgMrZXADQQBSLYazM6sP5onafKJ6\nmOn8evZ8TwBnKwacr/kaoHH87LL3S3xR0+BKe6ojkDTTuqfpRlDIePDxAOIkzXJS\n46UH\n-----END CERTIFICATE-----\n"
+
+fn p11() -> string = "-----BEGIN CERTIFICATE-----\nMIHfMIGSoAMCAQICAQwwBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMBAxDjAMBgNVBAMMBWludGVyMCowBQYD\nK2VwAyEAgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5SjEDAOMAwGA1Ud\nEwEB/wQCMAAwBQYDK2VwA0EAih+35t9p4tFIlT7pYn9a2FWsYngnwHkci+oafigh\n00CJbms613yxRqttnQ+zcB/l0tXlSCcMt+DOMBbqN3XADQ==\n-----END CERTIFICATE-----\n"
+
+fn p12() -> string = "-----BEGIN CERTIFICATE-----\nMIH0MIGnoAMCAQICAQ0wBQYDK2VwMA8xDTALBgNVBAMMBHJvb3QwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHJvb3QwKjAFBgMr\nZXADIQCKiOPddAnxlf1S2y08ul1yymcJvx2UEhvzdIgBtA9vXKMmMCQwEgYDVR0T\nAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwBQYDK2VwA0EA3xP3gw+SVm5L\n8UylswPMr88GiB2yJ0LAFOexEcLmjQsEZcp+Tqa+p2MTe20r4Vjzy0p28rUn1gdH\nweqF+VPHAw==\n-----END CERTIFICATE-----\n"
+
+fn p13() -> string = "-----BEGIN CERTIFICATE-----\nMIIBDDCBv6ADAgECAgEOMAUGAytlcDAQMQ4wDAYDVQQDDAVpbnRlcjAgFw0yMDAx\nMDEwMDAwMDBaGA8yMDYwMDEwMTAwMDAwMFowDzENMAsGA1UEAwwEbGVhZjAqMAUG\nAytlcAMhAO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRoz0wOzAMBgNV\nHRMBAf8EAjAAMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsG\nAQUFBwMCMAUGAytlcANBAPR7nmQ2L4+PFiHlPOssDiTxA0YZR2R5PuJ8lbezwN3X\nj6SA0WfJbF3jjx6nIqjZ8Q1ldPvSU7ItmwapvtaWygM=\n-----END CERTIFICATE-----\n"
+
+fn p14() -> string = "-----BEGIN CERTIFICATE-----\nMIIBBzCBuqADAgECAgEPMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUozgwNjAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjATBgNVHSUEDDAKBggrBgEFBQcD\nAjAFBgMrZXADQQDcSHnNwNTLsLjp2mFUWiLsPrLrviBvaqudBAgAP1rBDjJoAWMR\ngT6gIOalubtUyhsN7mSzxyDykSAjx9TlC3cN\n-----END CERTIFICATE-----\n"
+
+fn p15() -> string = "-----BEGIN CERTIFICATE-----\nMIH2MIGpoAMCAQICARAwBQYDK2VwMA8xDTALBgNVBAMMBHNlbGYwIBcNMjAwMTAx\nMDAwMDAwWhgPMjA2MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHNlbGYwKjAFBgMr\nZXADIQDtSSjGKNHCxurpAziQWZVhKVknOlxj+TY2wUYUrIc30aMoMCYwDAYDVR0T\nAQH/BAIwADAWBgNVHREEDzANggtleGFtcGxlLmNvbTAFBgMrZXADQQDtX0Aot/S0\nTGvCTcdj5p2M95dEcXbPOqIx5Iz7b0iGpBHHilTxZEt1I/qehls/ZARvgFYbtvjr\nD2E0Qg8qhnEE\n-----END CERTIFICATE-----\n"
+
+fn p16() -> string = "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICAREwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKDAmMAwGA1Ud\nEwEB/wQCMAAwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EADZ9LYHJY\n6YsF6Qf9F+ED7tSjjrLkwonWj+TJ9/CNbJUsFRhRHNVPFlUWz8QeQLByK986gDUP\nynNAkKzlEsWcCw==\n-----END CERTIFICATE-----\n"
+
+fn p17() -> string = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgESMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUo0IwQDAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHR4BAf8EEzARoA8wDYIL\nZXhhbXBsZS5jb20wBQYDK2VwA0EARJj/wPtatibn5H5+kBj3tG3MiBI8AqyeOsQQ\nM18Uo7G5qElh0zrScG/Y3bZGkxvlyUlMXhlkmFXDExUx1l9eDQ==\n-----END CERTIFICATE-----\n"
+
+fn p18() -> string = "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICARMwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKDAmMAwGA1Ud\nEwEB/wQCMAAwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EAIXdKfdxy\nDx8SSNOHf+5wcqNDm1vDsgSkJL4yah1xRe1wgiZKeFm2t9dPCBo+/1R/6du2uVoz\nP0kT2WbfVEFQCw==\n-----END CERTIFICATE-----\n"
+
+fn p19() -> string = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgEUMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUo0IwQDAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHR4BAf8EEzARoA8wDYIL\nZXhhbXBsZS5vcmcwBQYDK2VwA0EAQH+O8i4hA3Zi44WodXL6D+TK8lCr8JNzhFDY\nairNyfB1+pdZUx5rTraaYChrIeCdY7+ZXFKBhuvPjTC3w796Aw==\n-----END CERTIFICATE-----\n"
+
+fn p20() -> string = "-----BEGIN CERTIFICATE-----\nMIH6MIGtoAMCAQICARUwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKzApMAwGA1Ud\nEwEB/wQCMAAwGQYDVR0RBBIwEIIOYmFkZXhhbXBsZS5jb20wBQYDK2VwA0EAbgOF\nB77nS7Yhs62/wLsCmDCKIdKOake4vkVq2c7Ui/fLtVnboBHVIgopb8DuAIQPo9Ph\n8bjoNdgSBhfPf0BwBA==\n-----END CERTIFICATE-----\n"
+
+fn p21() -> string = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgEWMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUo0IwQDAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHR4BAf8EEzARoA8wDYIL\nZXhhbXBsZS5jb20wBQYDK2VwA0EAmWW3RdkapAyZzKMT3kf70hXhgcs5tOKeCMCl\nb9D2ESpIiKQYGzXeAouEGeL06d0wHszSoHH3YeElY7r72f70Ag==\n-----END CERTIFICATE-----\n"
+
+fn p22() -> string = "-----BEGIN CERTIFICATE-----\nMIH3MIGqoAMCAQICARcwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKDAmMAwGA1Ud\nEwEB/wQCMAAwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EAWNOgXRps\n4PzPDR5NdrglzKnxU/jfJvF8Eb8Z6MTgRjLSb0PkCqq54GUMIwPzH9fFRLAaoi4C\naJO/nSFyq5wYAw==\n-----END CERTIFICATE-----\n"
+
+fn p23() -> string = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgEYMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUo0IwQDAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHR4BAf8EEzARoQ8wDYIL\nZXhhbXBsZS5jb20wBQYDK2VwA0EAt3j/6uhO2C0yYOGsJvXUnXpbzRF2LXwOAo+L\nZpSJppk8Vxmv2BFFjfQKMJEG2iz9pHagCLtihO7w2ealVXJ5CQ==\n-----END CERTIFICATE-----\n"
+
+fn p24() -> string = "-----BEGIN CERTIFICATE-----\nMIH5MIGsoAMCAQICARkwBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjKjAoMAwGA1Ud\nEwEB/wQCMAAwGAYDVR0RBBEwD4INKi5leGFtcGxlLmNvbTAFBgMrZXADQQBMS3Gu\nXvK89dS7mYqfiPcbXeT6sYfd4t/n/TRoKUHxfXVJrfw3LkqgF/3d6BXOz2a6B9wj\nGnxoVChuDi3RlfcM\n-----END CERTIFICATE-----\n"
+
+fn p25() -> string = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEaMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUo0QwQjAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAfBgNVHR4BAf8EFTAToREwD4IN\nYS5leGFtcGxlLmNvbTAFBgMrZXADQQABPVQDPYds8lb4YxirpL4pJo/+Jq8uku0o\n8RWqQqKinYPENV6dBPaOa+3Xk2zlGB8doFUxk1E03stxg4BdGQoH\n-----END CERTIFICATE-----\n"
+
+fn p26() -> string = "-----BEGIN CERTIFICATE-----\nMIHwMIGjoAMCAQICARswBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjITAfMAwGA1Ud\nEwEB/wQCMAAwDwYDVR0RBAgwBocEwAACBzAFBgMrZXADQQDlR4mddGxXWuHln4qD\n4++LeO4IHBVbkR2jrM++70Io/Gxpu5g1ehHFjZ90wwoSSaBdpFber/E4CN0zVevI\nG/cK\n-----END CERTIFICATE-----\n"
+
+fn p27() -> string = "-----BEGIN CERTIFICATE-----\nMIIBDjCBwaADAgECAgEcMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUoz8wPTAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAaBgNVHR4BAf8EEDAOoAwwCocI\nwAACAP///wAwBQYDK2VwA0EA4hqiMrqkzLMyy2T530GnMy8K3SJaYXpzwX7d0hSG\n5vOe/VCtRD0Y4vnBUISaxKVhPXRbqNOntn9gYiushE/xDQ==\n-----END CERTIFICATE-----\n"
+
+fn p28() -> string = "-----BEGIN CERTIFICATE-----\nMIHwMIGjoAMCAQICAR0wBQYDK2VwMBAxDjAMBgNVBAMMBWludGVyMCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARsZWFmMCowBQYD\nK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GjITAfMAwGA1Ud\nEwEB/wQCMAAwDwYDVR0RBAgwBocExjNkATAFBgMrZXADQQChZEOjdhEArxoTARsa\nKm8hkHdvD2/25FHTyrJF8YvDlhr3FJhFQYAKadjwY/WuGvbieIsAwNKUBni4AvPZ\nXhgE\n-----END CERTIFICATE-----\n"
+
+fn p29() -> string = "-----BEGIN CERTIFICATE-----\nMIIBDjCBwaADAgECAgEeMAUGAytlcDAPMQ0wCwYDVQQDDARyb290MCAXDTIwMDEw\nMTAwMDAwMFoYDzIwNjAwMTAxMDAwMDAwWjAQMQ4wDAYDVQQDDAVpbnRlcjAqMAUG\nAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUoz8wPTAPBgNV\nHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAaBgNVHR4BAf8EEDAOoAwwCocI\nwAACAP///wAwBQYDK2VwA0EAYGUx860uufU7u0jxYZInLuN3Qiv6jzFbWB3t7ML9\n0sPTfXMbtoSkBBknmspr8yMKGIAfV9CKXCuK/H8yTshPCg==\n-----END CERTIFICATE-----\n"
+
+fn p30() -> string = "-----BEGIN CERTIFICATE-----\nMIIBBTCBuKADAgECAgEfMAUGAytlcDAQMQ4wDAYDVQQDDAVpbnRlcjAgFw0yMDAx\nMDEwMDAwMDBaGA8yMDYwMDEwMTAwMDAwMFowDzENMAsGA1UEAwwEbGVhZjAqMAUG\nAytlcAMhAO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRozYwNDAMBgNV\nHRMBAf8EAjAAMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAwGAyoDBAEB/wQCBQAw\nBQYDK2VwA0EAY7FMRLqA7BbxC7kDGRFPgRYLa8YF5YLn6Y7S7GY2FhKw32CybQzn\nChP11/USlvtKJBRukE3nvLipRVmaVeqfBw==\n-----END CERTIFICATE-----\n"
+
+fn kindName(k: x509.x509_kind) -> string {
+    switch k {
+        case .malformed: "malformed"
+        case .unknownIssuer: "unknownIssuer"
+        case .expired: "expired"
+        case .notYetValid: "notYetValid"
+        case .nameMismatch: "nameMismatch"
+        case .badUsage: "badUsage"
+        case .badSignature: "badSignature"
+        case .unsupported: "unsupported"
+        case .badCertificate: "badCertificate"
+    }
+}
+
+fn run(chain: str, trusted: str, host: str, what: x509.usage) -> void ! x509.x509_error {
+    var store = x509.roots.empty()
+    store.addPem!(trusted)?
+    x509.verify(x509.parsePem(chain)?, store, host, time.fromUnix(1800000000), what)?
+}
+
+fn check(label: str, chain: str, trusted: str, host: str, what: x509.usage, want: str) {
+    var got = "ok"
+    if run(chain, trusted, host, what) is err(e) { got = kindName(e.kind) }
+    print("#label: #got")
+    assert(got == want)
+}
+
+/// Every truncation and every changed byte of a certificate must give an answer, never stop the program.
+fn damage(pem: str) {
+    if x509.parsePem(pem) is ok(list) {
+        const raw = copy list[0].raw
+        var short: [byte] = []
+        for i of 0..raw.len() {
+            assert(x509.parse(copy short) is err(_))
+            short.push!(raw[i])
+        }
+        var parsed = 0
+        for i of 0..raw.len() {
+            var changed: [byte] = copy raw
+            changed[i] = changed[i] ^ 0x81
+            if x509.parse(changed) is ok(_) { parsed += 1 }
+        }
+        print(parsed < raw.len())
+    }
+}
+
+fn main() {
+    check("good", p0() + p1(), p2(), "example.com", x509.usage.server, "ok")
+    check(
+        "extra and unordered",
+        p0() + p2() + p3() + p1(),
+        p2(),
+        "example.com",
+        x509.usage.server,
+        "ok",
+    )
+    check("upper case and final dot", p0() + p1(), p2(), "EXAMPLE.com.", x509.usage.server, "ok")
+    check("wildcard", p0() + p1(), p2(), "a.apps.example.com", x509.usage.server, "ok")
+    check(
+        "wildcard one label only",
+        p0() + p1(),
+        p2(),
+        "a.b.apps.example.com",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check(
+        "wildcard needs a label",
+        p0() + p1(),
+        p2(),
+        "apps.example.com",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check("ipv4", p0() + p1(), p2(), "192.0.2.7", x509.usage.server, "ok")
+    check("ipv6", p0() + p1(), p2(), "2001:db8::1", x509.usage.server, "ok")
+    check("other ip", p0() + p1(), p2(), "192.0.2.8", x509.usage.server, "nameMismatch")
+    check("other name", p0() + p1(), p2(), "example.org", x509.usage.server, "nameMismatch")
+    check("common name is not a name", p0() + p1(), p2(), "leaf", x509.usage.server, "nameMismatch")
+    check(
+        "star as a host",
+        p0() + p1(),
+        p2(),
+        "*.apps.example.com",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check("missing intermediate", p0(), p2(), "example.com", x509.usage.server, "unknownIssuer")
+    check("no roots match", p0() + p1(), p4(), "example.com", x509.usage.server, "unknownIssuer")
+    check("wrong root key", p0() + p1(), p5(), "example.com", x509.usage.server, "badSignature")
+    check("bad signature", p6() + p1(), p2(), "example.com", x509.usage.server, "badSignature")
+    check("expired", p7() + p1(), p2(), "example.com", x509.usage.server, "expired")
+    check("not yet", p8() + p1(), p2(), "example.com", x509.usage.server, "notYetValid")
+    check("generalized time", p9() + p1(), p2(), "example.com", x509.usage.server, "ok")
+    check("expired intermediate", p0() + p10(), p2(), "example.com", x509.usage.server, "expired")
+    check("issuer is not a CA", p0() + p11(), p2(), "example.com", x509.usage.server, "badUsage")
+    check("path too long", p0() + p1(), p12(), "example.com", x509.usage.server, "badUsage")
+    check(
+        "client use of a server certificate",
+        p0() + p1(),
+        p2(),
+        "",
+        x509.usage.client,
+        "badUsage",
+    )
+    check("client", p13() + p1(), p2(), "", x509.usage.client, "ok")
+    check(
+        "intermediate limited to clients",
+        p0() + p14(),
+        p2(),
+        "example.com",
+        x509.usage.server,
+        "badUsage",
+    )
+    check("self signed, trusted itself", p15(), p15(), "example.com", x509.usage.server, "ok")
+    check(
+        "self signed, not trusted",
+        p15(),
+        p2(),
+        "example.com",
+        x509.usage.server,
+        "unknownIssuer",
+    )
+    check("permitted", p16() + p17(), p2(), "example.com", x509.usage.server, "ok")
+    check("not permitted", p18() + p19(), p2(), "example.com", x509.usage.server, "nameMismatch")
+    check(
+        "permitted suffix is by label",
+        p20() + p21(),
+        p2(),
+        "badexample.com",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check("excluded", p22() + p23(), p2(), "example.com", x509.usage.server, "nameMismatch")
+    check(
+        "wildcard over an excluded name",
+        p24() + p25(),
+        p2(),
+        "b.example.com",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check("permitted range", p26() + p27(), p2(), "192.0.2.7", x509.usage.server, "ok")
+    check(
+        "outside the range",
+        p28() + p29(),
+        p2(),
+        "198.51.100.1",
+        x509.usage.server,
+        "nameMismatch",
+    )
+    check(
+        "unknown critical extension",
+        p30() + p1(),
+        p2(),
+        "example.com",
+        x509.usage.server,
+        "badCertificate",
+    )
+    damage(p2())
+}
