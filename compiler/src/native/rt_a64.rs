@@ -206,7 +206,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 26],
+    pub os: [Label; 27],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -625,7 +625,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 26].map(|_| a.new_label()),
+        os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -2531,6 +2531,18 @@ fn emit_os(
         finish(a);
     } else {
         a.mov_ri(X2, 15); // MADV_NOHUGEPAGE
+        sys(a, os, Sys::Madvise);
+        a.b(os_error);
+    }
+    // advise_huge(addr, size)
+    start(a, rt.os[26]);
+    aligned(a, X0, bad);
+    size_ok(a, X1, bad);
+    if win || mac {
+        a.mov_ri(X0, 0);
+        finish(a);
+    } else {
+        a.mov_ri(X2, 14); // MADV_HUGEPAGE
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }

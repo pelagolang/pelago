@@ -415,10 +415,13 @@ pub enum OsKind {
     /// a different one in each thread. In the interpreter, which has one thread, it is a block it makes on the
     /// first call.
     ThreadWord,
+    /// `(address, size)`: ask the system to use huge pages for a range that is being filled (only a hint; gives 0 and
+    /// does nothing where there is no such call).
+    AdviseHuge,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 26] = [
+    pub const ALL: [OsKind; 27] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -445,6 +448,7 @@ impl OsKind {
         OsKind::State,
         OsKind::Io,
         OsKind::ThreadWord,
+        OsKind::AdviseHuge,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -494,6 +498,7 @@ impl OsKind {
             OsKind::State => "os_state",
             OsKind::Io => "os_io",
             OsKind::ThreadWord => "os_thread_word",
+            OsKind::AdviseHuge => "os_advise_huge",
         }
     }
 
@@ -505,6 +510,7 @@ impl OsKind {
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge
+            | OsKind::AdviseHuge
             | OsKind::Discard
             | OsKind::Open
             | OsKind::Clock

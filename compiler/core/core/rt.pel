@@ -22,6 +22,8 @@ pub ext fn rtOsRelease(p: ptr, size: int) -> int
 pub ext fn rtOsRemap(p: ptr, old: int, new: int) -> int
 //~ Asks the system not to use huge pages for a range (only a hint; does nothing where there are none).
 pub ext fn rtOsAdviseNohuge(p: ptr, size: int) -> int
+//~ Asks for huge pages for a range that is being filled (only a hint; does nothing where there are none).
+pub ext fn rtOsAdviseHuge(p: ptr, size: int) -> int
 //~ The contents of the whole pages of a range are dead: gives them back to the system and keeps the range mapped (they read as zero
 //~ afterwards). `0`, or a negative error.
 pub ext fn rtOsDiscard(p: ptr, size: int) -> int

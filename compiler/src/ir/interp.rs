@@ -1084,7 +1084,7 @@ impl Machine<'_> {
                 }
                 self.thread_word as i64
             }
-            OsKind::Commit | OsKind::AdviseNoHuge | OsKind::Discard => {
+            OsKind::Commit | OsKind::AdviseNoHuge | OsKind::AdviseHuge | OsKind::Discard => {
                 if !sized(b) || a % PAGE != 0 || a <= 0 || !inside(self, a, b) {
                     OS_BAD
                 } else {
