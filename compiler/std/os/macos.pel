@@ -1,0 +1,126 @@
+//~ Raw macOS system calls, for what the rest of `std` does not offer. `syscall0` to `syscall6` make the call with
+//~ the given number and arguments and give the kernel's answer: 0 or more, or a negated error number. A pointer
+//~ is passed as its address (`rtAddrInt`). Apple does not promise that these numbers stay; prefer `std` or a
+//~ function of the system library (`ext "C" fn`) where one does the job. On other systems this module is empty.
+
+meta if target.os == macos {
+    pub unsafe fn syscall0(number: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), 0)
+        rtStoreInt(rtOffset(block, 16), 0)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall1(number: int, a: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), 0)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall2(number: int, a: int, b: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), 0)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall3(number: int, a: int, b: int, c: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), 0)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall4(number: int, a: int, b: int, c: int, d: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), 0)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), e)
+        rtStoreInt(rtOffset(block, 48), 0)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub unsafe fn syscall6(number: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+        const block = rtAlloc(56)
+        rtStoreInt(rtOffset(block, 0), number)
+        rtStoreInt(rtOffset(block, 8), a)
+        rtStoreInt(rtOffset(block, 16), b)
+        rtStoreInt(rtOffset(block, 24), c)
+        rtStoreInt(rtOffset(block, 32), d)
+        rtStoreInt(rtOffset(block, 40), e)
+        rtStoreInt(rtOffset(block, 48), f)
+        const result = rtSyscall(block)
+        rtFree(block)
+        result
+    }
+
+    pub const sysExit = 1
+    pub const sysRead = 3
+    pub const sysWrite = 4
+    pub const sysOpen = 5
+    pub const sysClose = 6
+    pub const sysGetpid = 20
+    pub const sysKill = 37
+    pub const sysGetppid = 39
+    pub const sysDup = 41
+    pub const sysIoctl = 54
+    pub const sysMunmap = 73
+    pub const sysMprotect = 74
+    pub const sysFcntl = 92
+    pub const sysFsync = 95
+    pub const sysSocket = 97
+    pub const sysConnect = 98
+    pub const sysBind = 104
+    pub const sysListen = 106
+    pub const sysMmap = 197
+    pub const sysFtruncate = 201
+    pub const sysOpenat = 463
+}

@@ -284,6 +284,14 @@ fn strings_split_into_parts() {
 }
 
 #[test]
+fn strings_take_formats_after_a_colon() {
+    assert_eq!(one("\"#(x:08.3)\""), "(str (# x :08.3))");
+    assert_eq!(one("\"#(a ? b : c:>4)\""), "(str (# (?: a b c) :>4))");
+    assert!(!errors("const s = \"#(x:q)\"").is_empty());
+    assert!(!errors("const s = \"#(x:)\"").is_empty());
+}
+
+#[test]
 fn errors_inside_interpolation_are_reported() {
     assert!(!errors("const s = \"a #(1 + ) b\"").is_empty());
 }
@@ -1330,4 +1338,14 @@ fn foreign_functions_are_checked() {
         "ext \"C\" fn f(x: int, ...rest: int)",
         "written `...` alone",
     );
+}
+
+#[test]
+fn very_deep_nesting_is_one_error() {
+    for open in ["(", "["] {
+        let src = format!("fn main() {{\n  const x = {}1\n}}\n", open.repeat(100_000));
+        let errors = parse_source(&src).0.errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].message, "this is nested too deeply");
+    }
 }

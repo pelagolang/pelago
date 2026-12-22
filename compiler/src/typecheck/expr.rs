@@ -210,6 +210,43 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// What a format after `:` asks must make sense for the value's type.
+    /// Runs when every type is known: a literal's type may be settled only later.
+    pub(crate) fn flush_formats(&mut self) {
+        for (file, t, spec) in std::mem::take(&mut self.formats) {
+            self.file = file;
+            self.check_format(t, spec);
+        }
+    }
+
+    fn check_format(&mut self, t: Ty, spec: FmtSpec) {
+        let t = self.tt.shallow(t);
+        let (int, float, text, open) = match self.tt.kind(t) {
+            TyKind::Int(_) => (true, false, false, false),
+            TyKind::Float(_) => (false, true, false, false),
+            TyKind::String | TyKind::Str => (false, false, true, false),
+            TyKind::Var(_) => match self.tt.var_info(t) {
+                Some((VarKind::Int, _)) => (true, false, false, false),
+                Some((VarKind::Float, _)) => (false, true, false, false),
+                _ => (false, false, false, true),
+            },
+            TyKind::Unknown | TyKind::Error => (false, false, false, true),
+            _ => (false, false, false, false),
+        };
+        if open {
+            return;
+        }
+        if spec.radix.is_some() && !int {
+            self.err(spec.span, "`x`, `X`, `o` and `b` are for whole numbers");
+        }
+        if spec.precision.is_some() && !(float || text) {
+            self.err(spec.span, "`.precision` is for floats and text");
+        }
+        if (spec.plus || spec.zero) && !(int || float) {
+            self.err(spec.span, "`+` and `0` are for numbers");
+        }
+    }
+
     fn check_expr_inner(&mut self, e: &'p Expr, exp: Exp) -> Ty {
         match &e.kind {
             ExprKind::Int => self.int_literal(e, exp, false),
@@ -225,8 +262,11 @@ impl<'p> Checker<'p> {
             },
             ExprKind::Str(parts) => {
                 for p in parts {
-                    if let StrPart::Interp(inner) = p {
-                        self.check_expr(inner, Exp::Any);
+                    if let StrPart::Interp(inner, spec) = p {
+                        let t = self.check_expr(inner, Exp::Any);
+                        if let Some(spec) = spec {
+                            self.formats.push((self.file, t, *spec));
+                        }
                     }
                 }
                 self.tt.string
@@ -291,8 +331,11 @@ impl<'p> Checker<'p> {
                 if let TyKind::Slice(el) = self.kind_of(t) {
                     return self.tt.list(el);
                 }
+                // A type parameter may always be copied: each instance knows its type and copies the right way.
+                let generic =
+                    matches!(self.kind_of(t), TyKind::Param(g) if !self.linear.contains(&g));
                 if let Some(i) = self.core_iface("clone") {
-                    if !self.provides(t, i) {
+                    if !generic && !self.provides(t, i) {
                         let s = self.show(t);
                         self.err(
                             e.span,
@@ -404,12 +447,7 @@ impl<'p> Checker<'p> {
                 self.tt.void
             }
             ExprKind::Return(v) => self.return_expr(e, v),
-            ExprKind::Yield(v) => {
-                if let Some(x) = v {
-                    self.check_expr(x, Exp::Any);
-                }
-                self.tt.void
-            }
+            ExprKind::Yield(v) => self.yield_expr(e, v),
             ExprKind::Break { label, value } => {
                 self.break_expr(e, label.as_ref(), value.as_deref())
             }
@@ -1781,6 +1819,7 @@ impl<'p> Checker<'p> {
             (TyKind::Var(_), TyKind::Int(_)) => self.is_integer(vt),
             (TyKind::Var(_), TyKind::Float(_)) => self.is_numeric(vt),
             (TyKind::Int(_), TyKind::Float(_)) => true,
+            (TyKind::Int(_), TyKind::Param(d)) => self.tt.float_params.contains(&d),
             (TyKind::Float(a), TyKind::Float(b)) => a.bits() <= b.bits(),
             (TyKind::Char, TyKind::Int(b)) => b.bits() >= 32,
             (TyKind::Bool, TyKind::Int(_)) => true,

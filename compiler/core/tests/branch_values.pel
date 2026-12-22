@@ -1,0 +1,32 @@
+/// The value of a branch (`??`, `? :`, `if`, `switch`) read from a place: the place keeps its own.
+
+struct pair { g: string?, h: string }
+
+fn main() {
+    var x: string? = "a" + "b"
+    print("d" != (x ?? ""))
+    print(x ?? "-")
+
+    const m = pair { g: "e" + "f", h: "g" + "h" }
+    var z: string? = none
+    print((z ?? m.g ?? "") == "ef", m.g ?? "-")
+
+    const a = "i" + "j"
+    const c = a.len() == 2
+    print("z" != (c ? a : m.h), a)
+    const b = "m" + "n"
+    print("z" != (if c { b } else { "" }))
+    const d = "o" + "p"
+    const picked = switch d.len() {
+        case 2: d
+        case _: "none"
+    }
+    print(picked)
+
+    var all: [pair] = []
+    all.push!(sink pair { g: "k" + "l", h: "" })
+    for i of 0..all.len() {
+        const one = copy all[i]
+        if "d" != (one.g ?? "") { print(one.g ?? "-") }
+    }
+}
