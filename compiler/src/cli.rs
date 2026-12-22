@@ -27,6 +27,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--target=",
             "--arch=",
             "--lib-path=",
+            "--cache",
         ],
     ),
     (
@@ -340,7 +341,19 @@ pub fn ir_or_run(
         if timer.on {
             crate::ir::opt::time_passes();
         }
+        // The module cache: functions that go into the passes as before come out as before.
+        if wants_cache {
+            if let Some((dir, stamp)) = crate::runcache::module_cache() {
+                let root = std::path::absolute(path).unwrap_or_else(|_| path.into());
+                let program = format!("{} {}", root.display(), program.target.arch);
+                crate::mircache::begin(dir, stamp, &program);
+            }
+        }
         crate::ir::opt::optimize(&mut module, crate::ir::opt::Options::default());
+        let (hits, misses) = crate::mircache::finish();
+        if timer.on && hits + misses > 0 {
+            eprintln!("module cache: {hits} functions reused, {misses} optimised");
+        }
         if language_heap {
             crate::ir::opt::expand_heap(&mut module);
         }
