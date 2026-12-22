@@ -45,6 +45,11 @@ pub struct regex {
     /// The bytes the program cannot tell apart share a class: the class of every byte, and one byte of every class.
     classOf: [int]
     sample: [int]
+    /// The capture automaton of a one-pass pattern (empty otherwise), see `onePass`: for every node and byte class the
+    /// next node plus one and the slots to set, and for every node the slots to set where the match ends.
+    stepTo: [int]
+    stepSet: [int]
+    endSet: [int]
 }
 
 /// Instruction codes.
@@ -820,8 +825,14 @@ pub fn compileWithBackrefs(pattern: str) -> regex ! parse_error {
         back: back,
         classOf: [],
         sample: [],
+        stepTo: [],
+        stepSet: [],
+        endSet: [],
     }
-    if back >= 0 { byteClasses(inout built) }
+    if back >= 0 {
+        byteClasses(inout built)
+        onePass(inout built)
+    }
     ok(built)
 }
 
@@ -848,6 +859,9 @@ pub fn fromTables(
     back: -1,
     classOf: [],
     sample: [],
+    stepTo: [],
+    stepSet: [],
+    endSet: [],
 }
 
 /// ---- Automata built while searching ----------------------------------------------------------------
@@ -910,6 +924,109 @@ fn byteClasses(inout re: regex) {
     }
     re.classOf = classOf
     re.sample = sample
+}
+
+const MAX_ONE_PASS_NODES: int = 200
+
+/// Builds the capture automaton, when at every point at most one way forward takes the next byte. Where the match
+/// ends is already known when it runs, so whether to stop or go on is never in doubt.
+fn onePass(inout re: regex) {
+    const width = re.sample.len()
+    if 2 * (re.groupCount + 1) > 60 { return }
+    var nodeOf: [int] = []
+    var mark: [int] = []
+    for _ in 0..re.back {
+        nodeOf.push!(-1)
+        mark.push!(-1)
+    }
+    var nodes: [int] = [0]
+    nodeOf[0] = 0
+    var to: [int] = []
+    var sets: [int] = []
+    var ends: [int] = []
+    var n = 0
+    while n < nodes.len() {
+        const row = to.len()
+        for _ in 0..width {
+            to.push!(0)
+            sets.push!(0)
+        }
+        var end = -1
+        var stack: [int] = [nodes[n]]
+        var masks: [int] = [0]
+        while stack.len() > 0 {
+            const pc = stack[stack.len() - 1]
+            const mask = masks[masks.len() - 1]
+            stack.pop!()
+            masks.pop!()
+            if mark[pc] == n { continue }
+            mark[pc] = n
+            const op = re.op[pc]
+            if op == JMP {
+                stack.push!(re.x[pc])
+                masks.push!(mask)
+            } else if op == SPLIT {
+                stack.push!(re.y[pc])
+                masks.push!(mask)
+                stack.push!(re.x[pc])
+                masks.push!(mask)
+            } else if op == SAVE {
+                var bit = 1
+                for _ in 0..re.x[pc] { bit *= 2 }
+                stack.push!(pc + 1)
+                masks.push!(re.x[pc] >= 2 && mask / bit % 2 == 0 ? mask + bit : mask)
+            } else if op == MATCH {
+                if end < 0 { end = mask }
+            } else {
+                for c in 0..width {
+                    if !takes(re, pc, re.sample[c]) { continue }
+                    if to[row + c] != 0 { return }
+                    if nodeOf[pc + 1] < 0 {
+                        nodeOf[pc + 1] = nodes.len()
+                        nodes.push!(pc + 1)
+                    }
+                    to[row + c] = nodeOf[pc + 1] + 1
+                    sets[row + c] = mask
+                }
+            }
+        }
+        ends.push!(end < 0 ? 0 : end)
+        if nodes.len() > MAX_ONE_PASS_NODES { return }
+        n += 1
+    }
+    re.stepTo = to
+    re.stepSet = sets
+    re.endSet = ends
+}
+
+fn setSlots(inout slots: [int], mask: int, pos: int) {
+    var rest = mask / 4
+    var k = 2
+    while rest != 0 {
+        if rest % 2 == 1 { slots[k] = pos }
+        rest /= 2
+        k += 1
+    }
+}
+
+/// The slots of the match known to run from `start` to `end`.
+fn groupsOf(re: regex, text: str, start: int, end: int, bits: [int]) -> [int] {
+    if re.stepTo.len() == 0 { return run(re, text, start, -1, bits) }
+    var slots: [int] = []
+    for _ in 0..(2 * (re.groupCount + 1)) { slots.push!(-1) }
+    slots[0] = start
+    slots[1] = end
+    const width = re.sample.len()
+    var node = 0
+    var pos = start
+    while pos < end {
+        const at = node * width + re.classOf[text.byteAt(pos) to int]
+        if re.stepSet[at] != 0 { setSlots(inout slots, re.stepSet[at], pos) }
+        node = re.stepTo[at] - 1
+        pos += 1
+    }
+    if re.endSet[node] != 0 { setSlots(inout slots, re.endSet[node], end) }
+    slots
 }
 
 /// One automaton, as far as it has been built.
@@ -1590,7 +1707,6 @@ impl regex {
     //~ The first match.
     fn find(self, text: str) -> found? {
         self.noBackrefs()
-        var from = 0
         if self.back >= 0 {
             var forward = lazyNew(self, true)
             const end = lazyEnd(self, inout forward, text, 0)
@@ -1598,10 +1714,13 @@ impl regex {
             if end >= 0 {
                 var backward = lazyNew(self, false)
                 const start = lazyStart(self, inout backward, text, 0, end)
-                if start >= 0 { from = start }
+                if start >= 0 {
+                    const slots = groupsOf(self, text, start, end, [])
+                    return found { start: start, end: end, groups: slots }
+                }
             }
         }
-        const slots = run(self, text, from, -1, lookBits(self, text))
+        const slots = run(self, text, 0, -1, lookBits(self, text))
         if slots.len() == 0 { return none }
         found { start: slots[0], end: slots[1], groups: slots }
     }
@@ -1622,8 +1741,8 @@ impl regex {
                 if end < 0 { break }
                 const start = lazyStart(self, inout backward, text, from, end)
                 if start < 0 { break }
-                const slots = run(self, text, start, -1, bits)
-                from = slots[1]
+                const slots = groupsOf(self, text, start, end, bits)
+                from = end
                 out.push!(found { start: slots[0], end: from, groups: slots })
             }
             /// The cache filled up: the simulation goes on from here.
