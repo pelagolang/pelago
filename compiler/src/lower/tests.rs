@@ -1032,7 +1032,8 @@ fn program_task_cancel_is_cooperative() {
 #[test]
 fn program_scope_cancel_reaches_its_tasks_and_a_select_arm() {
     let src = "fn main() {\n const (tx, rx) = chan<int>()\n scope s {\n  s.spawn([sink rx] () ~> { select {\n   case v = rx.recv() { print(\"got\") }\n   case cancelled() { print(\"cancelled\") }\n  } })\n  s.spawn(() ~> { while !cancelled() { yield_now() }\n   print(\"second\") })\n  yield_now()\n  yield_now()\n  s.cancel()\n  s.spawn(() ~> print(cancelled()))\n }\n print(\"end\")\n}\n";
-    assert_eq!(output_of(src), "cancelled\nsecond\ntrue\nend\n");
+    // Tasks run in the order they became able to: the second one was ready when the cancel queued the first.
+    assert_eq!(output_of(src), "second\ncancelled\ntrue\nend\n");
 }
 
 #[test]
