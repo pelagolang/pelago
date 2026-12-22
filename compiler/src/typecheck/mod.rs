@@ -2005,6 +2005,16 @@ impl<'p> Checker<'p> {
         self.flush_sinks();
         let lits = std::mem::take(&mut self.lits);
         for l in lits {
+            let t = self.tt.shallow(l.ty);
+            if matches!(self.tt.kind_of(t), TyKind::Param(_)) && (l.negative || l.magnitude > 127) {
+                let saved_file = self.file;
+                self.file = l.file;
+                self.err(
+                    l.span,
+                    "in generic code an integer literal must be `0` to `127`, which fits every width",
+                );
+                self.file = saved_file;
+            }
             if let Some(k) = self.tt.int_kind(l.ty) {
                 let fits = match l.big {
                     Some(w) => {

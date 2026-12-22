@@ -179,6 +179,17 @@ fn a_literal_takes_its_type_from_later_use() {
 }
 
 #[test]
+fn number_bounds_take_literals_and_only_numbers_have_them() {
+    clean("fn f<T: floating>(x: T) -> T = 2.0 * x + 0.5\nfn g<T: integer>(x: T) -> T = x + 127");
+    flagged("fn f<T: integer>(x: T) -> T = x + 128", "`0` to `127`");
+    flagged("fn f<T: mul>(x: T) -> T = x * 2.0", "`T` is expected");
+    flagged(
+        "struct s { a: int }\nimpl floating for s {}",
+        "built into the number types",
+    );
+}
+
+#[test]
 fn arithmetic_and_comparison() {
     assert_eq!(probe("const probe = 1 + 2 * 3"), "int");
     assert_eq!(probe("const probe = 1.5 * 2.0"), "float");

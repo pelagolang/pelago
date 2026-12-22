@@ -1031,10 +1031,10 @@ impl<'a> Lowerer<'a> {
     /// Operators on memory types: joining text.
     fn binary_mem(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
         if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
-            if self.wide_of(t).is_some() && self.call_target(e.span).is_none() {
+            if self.wide_of(t).is_some() && self.operator_target(e.span).is_none() {
                 return self.wide_binary(e, *op, lhs, rhs, dst, t);
             }
-            if let (Some(k), true) = (self.soft_of(t), self.call_target(e.span).is_none()) {
+            if let (Some(k), true) = (self.soft_of(t), self.operator_target(e.span).is_none()) {
                 return self.soft_binary(e, *op, lhs, rhs, dst, k);
             }
         }
@@ -1187,10 +1187,10 @@ impl<'a> Lowerer<'a> {
         let Some(lt) = self.ty_of(lhs) else {
             return self.unsupported(e.span, "comparing values of unknown type");
         };
-        if self.wide_of(lt).is_some() && self.call_target(e.span).is_none() {
+        if self.wide_of(lt).is_some() && self.operator_target(e.span).is_none() {
             return self.wide_compare(e, op, lhs, rhs, lt);
         }
-        if let (Some(k), true) = (self.soft_of(lt), self.call_target(e.span).is_none()) {
+        if let (Some(k), true) = (self.soft_of(lt), self.operator_target(e.span).is_none()) {
             return self.soft_compare(e, op, lhs, rhs, k);
         }
         let is_obj =
