@@ -104,9 +104,6 @@ fn optimize_passes(m: &mut Module, opts: Options) {
     if inlining {
         inline::run(m);
         // Before `cache`, so that it does not copy slots around calls that no longer get them.
-        for f in &mut m.funcs {
-            optimize_func(f);
-        }
         byvalue::run(m);
         cache::run(m);
         for i in 0..m.funcs.len() {
