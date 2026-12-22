@@ -75,6 +75,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("password", include_str!("../std/password.pel")),
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
+    ("secret", include_str!("../std/secret.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
@@ -99,8 +100,8 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "crypto",
         "Keys, MACs and passwords",
-        "message authentication, key derivation, password hashing",
-        &["mac", "poly1305", "kdf", "password", "bcrypt"],
+        "message authentication, key derivation, password hashing, wiping secrets",
+        &["mac", "poly1305", "kdf", "password", "bcrypt", "secret"],
     ),
     (
         "ciphers",
