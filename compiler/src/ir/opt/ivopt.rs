@@ -78,11 +78,14 @@ fn once(f: &mut Func, rejected: &mut HashSet<BlockId>) -> bool {
     // Nothing changes until a loop is rewritten, so every loop shares these.
     let preds = f.predecessors();
     let defs = f.defs();
+    let uses = Uses::of(f);
+    // The function without its dead code, made when a loop first needs to be weighed.
+    let mut base = None;
     for lp in loops::find(f, &dom) {
         if lp.header.0 == 0 || rejected.contains(&lp.header) {
             continue;
         }
-        if try_loop(f, &lp, &dom, &preds, &defs) {
+        if try_loop(f, &lp, &dom, &preds, &defs, &uses, &mut base) {
             return true;
         }
         rejected.insert(lp.header);
@@ -96,6 +99,8 @@ fn try_loop(
     dom: &Dom,
     preds: &[Vec<BlockId>],
     defs: &[Option<usize>],
+    uses: &Uses,
+    base: &mut Option<Func>,
 ) -> bool {
     let h = lp.header;
     let latches: Vec<BlockId> = preds[h.0 as usize]
@@ -197,20 +202,6 @@ fn try_loop(
             }
         }
     }
-    // How each value is read, by instruction and by terminator.
-    let mut inst_uses: HashMap<Value, Vec<usize>> = HashMap::default();
-    let mut term_uses: HashMap<Value, usize> = HashMap::default();
-    for b in &f.blocks {
-        for &i in &b.insts {
-            f.insts[i]
-                .op
-                .for_each_value(|v| inst_uses.entry(v).or_default().push(i));
-        }
-        if let Some(t) = &b.term {
-            t.for_each_value(|v| *term_uses.entry(v).or_default() += 1);
-        }
-    }
-
     // Values with the same counters and coefficients differ by a constant, so they share one counter.
     let mut groups: Vec<(Terms, Vec<(Value, u64)>)> = Vec::new();
     for &b in &dom.rpo {
@@ -220,7 +211,7 @@ fn try_loop(
         for &i in &f.blocks[b.0 as usize].insts {
             let Some(v) = f.insts[i].result else { continue };
             let Some(Some(a)) = aff.get(&v) else { continue };
-            let used = inst_uses.contains_key(&v) || term_uses.contains_key(&v);
+            let used = uses.by_inst.contains(&v) || uses.by_term.contains(&v);
             let counters = a.terms.len() >= 2 && a.terms.iter().all(|t| step.contains_key(&t.0));
             let offset = a.terms.len() == 1 && a.terms[0].1 == 1;
             if !used || !(counters || offset) {
@@ -238,7 +229,14 @@ fn try_loop(
     if groups.is_empty() {
         return false;
     }
-    let before = weight(f, lp);
+    let before = weight_live(
+        base.get_or_insert_with(|| {
+            let mut g = f.clone();
+            super::dce::run(&mut g);
+            g
+        }),
+        lp,
+    );
     for (terms, members) in groups {
         let mut g = f.clone();
         let mut level = false;
@@ -257,14 +255,36 @@ fn try_loop(
     false
 }
 
-/// Instructions that run in the loop count much more than those that run once.
-fn weight(f: &Func, lp: &Loop) -> usize {
-    let mut base = f.clone();
-    super::dce::run(&mut base);
-    weight_live(&base, lp)
+/// The values that something reads, by an instruction or by a terminator.
+struct Uses {
+    by_inst: HashSet<Value>,
+    by_term: HashSet<Value>,
 }
 
-/// `weight` of a function that has had its dead code removed already.
+impl Uses {
+    fn of(f: &Func) -> Uses {
+        let mut uses = Uses {
+            by_inst: HashSet::default(),
+            by_term: HashSet::default(),
+        };
+        for b in &f.blocks {
+            for &i in &b.insts {
+                f.insts[i].op.for_each_value(|v| {
+                    uses.by_inst.insert(v);
+                });
+            }
+            if let Some(t) = &b.term {
+                t.for_each_value(|v| {
+                    uses.by_term.insert(v);
+                });
+            }
+        }
+        uses
+    }
+}
+
+/// How heavy a function is, once its dead code is gone: instructions that run in the loop count much
+/// more than those that run once.
 fn weight_live(base: &Func, lp: &Loop) -> usize {
     base.blocks
         .iter()
