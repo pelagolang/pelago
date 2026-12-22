@@ -260,6 +260,49 @@ fn rtFmtCode(out: ptr, c: int) {
     }
 }
 
+//~ Puts the quotes around what was appended since `start` and escapes what needs it, for `#(x:?)`.
+pub fn rtDebugQuote(out: ptr, start: int, quote: int) {
+    const tail = rtFmtTake(out, start)
+    rtPushByte(out, quote)
+    for b of tail {
+        const c = b to int
+        if c == 92 || c == quote {
+            rtPushByte(out, 92)
+            rtPushByte(out, c)
+        } else if c == 10 || c == 9 || c == 13 || c == 0 {
+            rtPushByte(out, 92)
+            rtPushByte(out, c == 10 ? 110 : (c == 9 ? 116 : (c == 13 ? 114 : 48)))
+        } else if c < 32 || c == 127 {
+            /// `\u{1b}`
+            rtPushByte(out, 92)
+            rtPushByte(out, 117)
+            rtPushByte(out, 123)
+            if c >= 16 { rtPushByte(out, c < 32 ? 49 : 55) }
+            const low = c % 16
+            rtPushByte(out, low < 10 ? 48 + low : 87 + low)
+            rtPushByte(out, 125)
+        } else {
+            rtPushByte(out, c)
+        }
+    }
+    rtPushByte(out, quote)
+}
+
+//~ Adds `.0` to a float that reads like a whole number, for `#(x:?)`.
+pub fn rtDebugFloat(out: ptr, start: int) {
+    const tail = rtFmtTake(out, start)
+    var whole = true
+    for b of tail {
+        const c = b to int
+        if c != 45 && (c < 48 || c > 57) { whole = false }
+        rtPushByte(out, c)
+    }
+    if whole {
+        rtPushByte(out, 46)
+        rtPushByte(out, 48)
+    }
+}
+
 /// Keeps at most `most` characters.
 pub fn rtFmtTruncate(out: ptr, start: int, most: int) {
     const tail = rtFmtTake(out, start)

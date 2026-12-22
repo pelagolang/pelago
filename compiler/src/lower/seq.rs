@@ -191,6 +191,17 @@ impl<'a> Lowerer<'a> {
         let Some(t) = self.ty_of(x) else {
             return self.show_expr(x, out);
         };
+        if spec.debug {
+            let start = self.load_at(out, 8, IrTy::I64);
+            let outer = self.f.debug;
+            self.f.debug = true;
+            let ok = self.show_expr(x, out);
+            self.f.debug = outer;
+            if ok && spec.width > 0 {
+                self.fmt_pad(spec, start, 0, out);
+            }
+            return ok;
+        }
         let number = matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_));
         let start = self.load_at(out, 8, IrTy::I64);
         match (self.kind(t), spec.radix, spec.precision) {
@@ -230,20 +241,32 @@ impl<'a> Lowerer<'a> {
             }
         }
         if spec.width > 0 || spec.plus {
-            let width = self.i64c(i64::from(spec.width));
-            let fill = self.i64c(i64::from(u32::from(spec.fill)));
-            let align = match spec.align {
-                Some(Align::Left) => 0,
-                Some(Align::Center) => 1,
-                Some(Align::Right) => 2,
-                None if number => 2,
-                None => 0,
-            };
-            let align = self.i64c(align);
-            let flags = self.i64c(i64::from(spec.plus) + 2 * i64::from(spec.zero));
-            self.call_core("rtFmtPad", vec![out, start, width, fill, align, flags]);
+            self.fmt_pad(spec, start, if number { 2 } else { 0 }, out);
         }
         true
+    }
+
+    /// Pads what was appended since `start` to the width of `spec`; `natural` is the alignment when none is given.
+    fn fmt_pad(&mut self, spec: FmtSpec, start: Value, natural: i64, out: Value) {
+        let width = self.i64c(i64::from(spec.width));
+        let fill = self.i64c(i64::from(u32::from(spec.fill)));
+        let align = match spec.align {
+            Some(Align::Left) => 0,
+            Some(Align::Center) => 1,
+            Some(Align::Right) => 2,
+            None => natural,
+        };
+        let align = self.i64c(align);
+        let flags = self.i64c(i64::from(spec.plus) + 2 * i64::from(spec.zero));
+        self.call_core("rtFmtPad", vec![out, start, width, fill, align, flags]);
+    }
+
+    pub(crate) fn show_kind(&self) -> GlueKind {
+        if self.f.debug {
+            GlueKind::Debug
+        } else {
+            GlueKind::Show
+        }
     }
 
     /// Appends the text of an expression's value to the string at `out`.
@@ -257,6 +280,11 @@ impl<'a> Lowerer<'a> {
                 let Some(v) = self.scalar(x) else {
                     return false;
                 };
+                if self.f.debug {
+                    let slot = self.slot_for(t);
+                    self.store_at(slot, 0, v);
+                    return self.show_at(slot, t, out, true);
+                }
                 self.show_scalar(v, t, out)
             }
             Repr::Mem(_) => {
@@ -283,6 +311,7 @@ impl<'a> Lowerer<'a> {
                 true
             }
             TyKind::Float(k) => {
+                let start = self.load_at(out, 8, IrTy::I64);
                 // The shortest round-trip printer (`rtFloatShow`) is shared with the soft floats: the bits go
                 // into a zeroed word and it is told the format (`float` is 11/52, `float32` is 8/23).
                 let slot = self.slot_bytes(8, 8);
@@ -294,6 +323,9 @@ impl<'a> Lowerer<'a> {
                 let eb = self.i64c(eb as i64);
                 let mb = self.i64c(mb as i64);
                 self.call_core("rtFloatShow", vec![out, slot, n, eb, mb]);
+                if self.f.debug {
+                    self.call_core("rtDebugFloat", vec![out, start]);
+                }
                 true
             }
             TyKind::Bool => {
@@ -320,9 +352,31 @@ impl<'a> Lowerer<'a> {
             return self.wide_show(p, n, signed, out);
         }
         if let Some(k) = self.soft_of(t) {
-            return self.soft_show(p, k, out);
+            let start = self.load_at(out, 8, IrTy::I64);
+            let ok = self.soft_show(p, k, out);
+            if ok && self.f.debug {
+                self.call_core("rtDebugFloat", vec![out, start]);
+            }
+            return ok;
         }
         match self.kind(t) {
+            TyKind::String | TyKind::Str if self.f.debug => {
+                let start = self.load_at(out, 8, IrTy::I64);
+                let d = self.load_at(p, 0, IrTy::Ptr);
+                let n = self.load_at(p, 8, IrTy::I64);
+                self.call_core("rtStrPush", vec![out, d, n]);
+                let quote = self.i64c(i64::from(b'"'));
+                self.call_core("rtDebugQuote", vec![out, start, quote]);
+                true
+            }
+            TyKind::Char if self.f.debug => {
+                let start = self.load_at(out, 8, IrTy::I64);
+                let c = self.load_at(p, 0, IrTy::Int(32));
+                self.call_core("rtPushChar", vec![out, c]);
+                let quote = self.i64c(i64::from(b'\''));
+                self.call_core("rtDebugQuote", vec![out, start, quote]);
+                true
+            }
             TyKind::String | TyKind::Str => {
                 if quoted {
                     self.push_static(out, b"\"");
@@ -351,7 +405,7 @@ impl<'a> Lowerer<'a> {
                 self.push_static(out, b"()");
                 true
             }
-            _ => match self.glue_fn(GlueKind::Show, t) {
+            _ => match self.glue_fn(self.show_kind(), t) {
                 Some(g) => {
                     self.emit(Op::Call(g, vec![p, out]), None, Span::new(0, 0));
                     true

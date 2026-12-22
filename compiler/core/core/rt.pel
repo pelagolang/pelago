@@ -134,6 +134,7 @@ pub ext fn rtCeil(a: float) -> float
 pub ext fn rtToChar(n: int) -> char
 pub ext fn rtShowTo<T>(src: ptr, out: ptr)
 pub ext fn rtShowItemTo<T>(src: ptr, out: ptr)
+pub ext fn rtDebugItemTo<T>(src: ptr, out: ptr)
 pub ext fn rtSizeOf<T>() -> int
 
 /// The alignment of a `T` in bytes.

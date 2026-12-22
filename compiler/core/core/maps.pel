@@ -372,6 +372,48 @@ pub fn rtSetShow<T>(h: ptr, out: ptr) {
     rtPushChar(out, '}')
 }
 
+pub fn rtMapDebug<K, V>(h: ptr, out: ptr) {
+    const ks = rtSizeOf<K>()
+    const vs = rtSizeOf<V>()
+    const n = rtHdrLen(h)
+    if n == 0 {
+        rtPushChar(out, '{')
+        rtPushChar(out, ':')
+        rtPushChar(out, '}')
+        return
+    }
+    rtPushChar(out, '{')
+    var i = 0
+    while i < n {
+        if i > 0 {
+            rtPushChar(out, ',')
+            rtPushChar(out, ' ')
+        }
+        rtDebugItemTo<K>(rtMapKeyAt(h, i, ks), out)
+        rtPushChar(out, ':')
+        rtPushChar(out, ' ')
+        rtDebugItemTo<V>(rtMapValAt(h, i, ks, vs), out)
+        i += 1
+    }
+    rtPushChar(out, '}')
+}
+
+pub fn rtSetDebug<T>(h: ptr, out: ptr) {
+    const ks = rtSizeOf<T>()
+    const n = rtHdrLen(h)
+    rtPushChar(out, '{')
+    var i = 0
+    while i < n {
+        if i > 0 {
+            rtPushChar(out, ',')
+            rtPushChar(out, ' ')
+        }
+        rtDebugItemTo<T>(rtMapKeyAt(h, i, ks), out)
+        i += 1
+    }
+    rtPushChar(out, '}')
+}
+
 impl<K, V> map<K, V> {
     //~ The number of entries.
     fn len(self) -> int = rtHdrLen(rtAddrOf(self))
