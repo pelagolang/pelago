@@ -43,6 +43,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--stats",
             "--native",
             "--spawn",
+            "--cache",
             "--tier=",
             "--outcome",
             "--timeout-ms=",
@@ -726,7 +727,7 @@ mod flag_tests {
         assert!(check_flags("run", &["--target"])
             .unwrap_err()
             .contains("needs a value"));
-        assert!(check_flags("run", &["--interp", "--stats", "--opt"]).is_ok());
+        assert!(check_flags("run", &["--interp", "--stats", "--opt", "--cache"]).is_ok());
         assert!(check_flags("ir", &["--arch=arm64"]).is_ok());
     }
 }
