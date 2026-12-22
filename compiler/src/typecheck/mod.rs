@@ -36,7 +36,7 @@ use crate::token::Punct;
 use crate::types::*;
 use std::collections::HashMap;
 
-const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s and other C function pointers (the result may be nothing)";
+const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
 
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
@@ -1334,11 +1334,6 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// A value that crosses to C in one register: a number, `bool`, `char`, `ptr` or a C function pointer.
-    pub(crate) fn c_word(&self, t: Ty) -> bool {
-        self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
-    }
-
     fn check_foreign_sig(&mut self, f: &'p FnDecl, params: &[ParamSig], ret: Ty) {
         let what = "C cannot take or give this: use a sized number (`int32`, `float64`, ...), `bool`, `char`, `ptr` or a `@c struct`";
         let variadic = f.params.iter().any(|p| p.variadic && p.ty.is_none());
@@ -1360,15 +1355,14 @@ impl<'p> Checker<'p> {
             let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
             if let TyKind::Fn(ps, r, once) = self.tt.kind_of(sp.ty).clone() {
                 let params_ok = !once
-                    && ps
-                        .iter()
-                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && self.c_word(p.ty));
-                let ret_ok =
-                    self.c_word(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
+                    && ps.iter().all(|p| {
+                        matches!(p.mode, None | Some(Mode::Let)) && self.ffi_type_ok(p.ty, false)
+                    });
+                let ret_ok = self.ffi_type_ok(r, true);
                 if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
                     self.err(
                         at,
-                        "a callback takes numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
+                        "a callback takes numbers, `bool`s, `char`s, `ptr`s or `@c struct`s by value and gives one of these or nothing",
                     );
                 }
             } else if !self.ffi_type_ok(sp.ty, false) {
@@ -1661,7 +1655,7 @@ impl<'p> Checker<'p> {
                 let mut ps = Vec::new();
                 for p in params {
                     let t = self.lower_type(&p.ty);
-                    if p.mode.is_some() || !self.c_word(t) {
+                    if p.mode.is_some() || !self.ffi_type_ok(t, false) {
                         self.err(p.ty.span, C_FN_TYPES);
                     }
                     ps.push(t);
@@ -1669,7 +1663,7 @@ impl<'p> Checker<'p> {
                 let r = match ret {
                     Some(r) => {
                         let t = self.lower_type(r);
-                        if !self.c_word(t) && !matches!(self.tt.kind_of(t), TyKind::Void) {
+                        if !self.ffi_type_ok(t, true) {
                             self.err(r.span, C_FN_TYPES);
                         }
                         t

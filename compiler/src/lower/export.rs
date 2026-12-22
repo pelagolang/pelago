@@ -20,7 +20,7 @@ const NOWHERE: Span = Span { start: 0, end: 0 };
 
 /// How one exported parameter or result looks to C.
 #[derive(Clone)]
-enum Kind {
+pub(super) enum Kind {
     /// A number, `bool`, `char` or `ptr`, and the width of its type.
     Scalar(IrTy),
     /// `const char *`, ending in a zero byte.
@@ -31,9 +31,9 @@ enum Kind {
     Struct(Ty),
 }
 
-struct Param {
-    kind: Kind,
-    ty: Ty,
+pub(super) struct Param {
+    pub(super) kind: Kind,
+    pub(super) ty: Ty,
 }
 
 impl Lowerer<'_> {
@@ -129,7 +129,7 @@ impl Lowerer<'_> {
             return;
         };
         let name = self.unique_name(format!("{symbol} as export"));
-        let id = self.export_wrapper(&name, target, def, &params, ret_kind.clone(), ret);
+        let id = self.export_wrapper(&name, target, def, &params, ret_kind.clone(), ret, true);
         let args = if decls.is_empty() {
             "void".to_string()
         } else {
@@ -277,7 +277,8 @@ impl Lowerer<'_> {
         self.op(Op::Cmp(CmpOp::Lt, zero, n), IrTy::Bool)
     }
 
-    fn export_wrapper(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn export_wrapper(
         &mut self,
         name: &str,
         target: FuncId,
@@ -285,6 +286,7 @@ impl Lowerer<'_> {
         params: &[Param],
         ret_kind: Option<Kind>,
         ret: Ty,
+        lock: bool,
     ) -> FuncId {
         // Where C puts each argument.
         let mut kinds = Vec::new();
@@ -364,7 +366,9 @@ impl Lowerer<'_> {
         let mut given = self.f.func.block_params(entry).to_vec().into_iter();
         let out = ret_address.then(|| given.next().unwrap_or(Value(0)));
         let given: Vec<Value> = given.collect();
-        self.library_lock(OsKind::LibraryEnter);
+        if lock {
+            self.library_lock(OsKind::LibraryEnter);
+        }
 
         // The pieces of each argument, by number.
         let mut pieces: Vec<Vec<(Part, Value)>> = vec![Vec::new(); kinds.len()];
@@ -515,7 +519,9 @@ impl Lowerer<'_> {
                 }
             }
         };
-        self.library_lock(OsKind::LibraryLeave);
+        if lock {
+            self.library_lock(OsKind::LibraryLeave);
+        }
         self.terminate(Term::Return(result));
         let mut func = std::mem::replace(&mut self.f, outer).func;
         func.c_abi = Some(Box::new(abi));

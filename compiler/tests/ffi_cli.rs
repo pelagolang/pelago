@@ -408,6 +408,22 @@ const C_POINTERS: &str = r##"
 import std.ffi
 
 @c
+struct pair {
+    a: int
+    b: float64
+}
+
+@c
+struct big {
+    a: int
+    b: int
+    c: int
+}
+
+fn grow(p: pair, n: int8) -> pair = pair { a: p.a + (n to int), b: p.b * 2.0 }
+fn spread(x: big, y: pair) -> big = big { a: x.c + y.a, b: x.a, c: x.b }
+
+@c
 struct ops {
     add: ext "C" fn(int32, int32) -> int32
     log: ext "C" fn(int32)
@@ -453,10 +469,16 @@ fn main() {
     const p = g to ptr
     const back = unsafe { p to ext "C" fn(int32, int32) -> int32 }
     print(unsafe { back(1, 1) })
+    const gr: ext "C" fn(pair, int8) -> pair = grow
+    const q = unsafe { gr(pair { a: 40, b: 1.5 }, 2) }
+    print(q.a, q.b)
+    const sp: ext "C" fn(big, pair) -> big = spread
+    const w = unsafe { sp(big { a: 1, b: 2, c: 3 }, q) }
+    print(w.a, w.b, w.c)
 }
 "##;
 
-const C_POINTERS_OUT: &str = "5 9\nshow 7\n30\n1 -2 3000000000 4.5 true 6\n3000000001\n1 2.5 3 4.5 5 6 7 8 9\n10\n1 2 3\n2\n";
+const C_POINTERS_OUT: &str = "5 9\nshow 7\n30\n1 -2 3000000000 4.5 true 6\n3000000001\n1 2.5 3 4.5 5 6 7 8 9\n10\n1 2 3\n2\n42 3\n45 1 2\n";
 
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
@@ -715,7 +737,7 @@ fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).replace('\r', ""),
         "1275\n10936\n11 22\n2 4 19 5 12\n8 5\n[hello, bob] 4 0\nfirst second \n6 0 2 4 6 14\n\
-         4999950000\n4999950000\n4999950000\n4999950000\n7 42\ndone\n",
+         4999950000\n4999950000\n4999950000\n4999950000\n7 42\n2 4 2 1\ndone\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

@@ -120,4 +120,12 @@ fn apply(f: ext "C" fn(int32, int32) -> int32, a: int32, b: int32) -> int32 = un
 fn mul(a: int32, b: int32) -> int32 = a * b
 
 @export
+fn through(f: ext "C" fn(vec2) -> vec2, v: vec2) -> vec2 = unsafe { f(v) }
+
+fn swapped(v: vec2) -> vec2 = vec2 { x: v.y, y: v.x }
+
+@export
+fn swapper() -> ext "C" fn(vec2) -> vec2 = swapped
+
+@export
 fn multiplier() -> ext "C" fn(int32, int32) -> int32 = mul

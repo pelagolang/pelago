@@ -14,6 +14,8 @@ static void *work(void *p) {
 }
 static int32_t minus(int32_t a, int32_t b) { return a - b; }
 
+static vec2 doubled(vec2 v) { v.x *= 2; v.y *= 2; return v; }
+
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) many(INT64_MAX, 1, 0, 0, 0, 0, 0, 0, 0, 0, false);
@@ -48,6 +50,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
     for (int i = 0; i < 4; i++) printf("%lld\n", (long long)sum[i]);
     printf("%d %d\n", apply(minus, 10, 3), multiplier()(6, 7));
+    vec2 s1 = through(doubled, (vec2){1, 2});
+    vec2 s2 = swapper()((vec2){1, 2});
+    printf("%g %g %g %g\n", s1.x, s1.y, s2.x, s2.y);
     puts("done");
     return 0;
 }
