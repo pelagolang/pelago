@@ -183,7 +183,7 @@ fn write_image(
         // __TEXT, __DATA and __LINKEDIT with __TEXT's two sections; fixups, export trie, own name,
         // the two symbol tables, build version, UUID and signature.
         Some(id) => (
-            10,
+            11,
             3 * SEGMENT_SIZE
                 + 2 * SECTION_SIZE
                 + FIXUPS_CMD_SIZE
@@ -723,5 +723,41 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    /// `dyld` reads as many load commands as the header counts: one short and it never sees the last,
+    /// the code signature.
+    #[test]
+    fn the_header_counts_every_load_command() {
+        let word = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+        let asm = || {
+            let mut a = super::super::a64::Asm::default();
+            a.code = vec![0xC0, 0x03, 0x5F, 0xD6];
+            a
+        };
+        let dylib = Dylib {
+            name: "libx.dylib".to_string(),
+            exports: vec![("f".to_string(), 0)],
+        };
+        let imports = [("libc.dylib".to_string(), "abs".to_string())];
+        let (none, blob) = (Blob::default(), Blob::default());
+        for image in [
+            write_a64(&asm(), &blob, &none, 0, &[], &[]),
+            write_a64(&asm(), &blob, &none, 0, &imports, &["@loader_path".into()]),
+            write_a64_dylib(&asm(), &blob, &none, 0, &[], &[], &dylib),
+            write_a64_dylib(&asm(), &blob, &none, 0, &imports, &[], &dylib),
+        ] {
+            let image = image.unwrap();
+            let (mut at, mut last) = (32, 0);
+            for _ in 0..word(&image, 16) {
+                last = word(&image, at);
+                if last == 0x2 {
+                    assert_eq!(word(&image, at + 8) % 8, 0, "the symbol table is aligned");
+                }
+                at += word(&image, at + 4) as usize;
+            }
+            assert_eq!(at, 32 + word(&image, 20) as usize);
+            assert_eq!(last, 0x1D); // LC_CODE_SIGNATURE
+        }
     }
 }
