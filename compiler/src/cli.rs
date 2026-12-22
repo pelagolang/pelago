@@ -471,6 +471,11 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
     }
 }
 
+/// Tells the user that a run that asked for a tier is built ahead of time instead, and why.
+fn jit_handed_back(why: &str) {
+    eprintln!("note: the JIT cannot run this program ({why}); building it ahead of time instead");
+}
+
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
 #[allow(clippy::too_many_arguments)]
 fn native_build(
@@ -532,6 +537,14 @@ fn native_build(
     let mac_engine = cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && tier_flag
         && !flags.contains(&"--outcome");
+    // A tier was asked for and the engine cannot take this program: say so before building it.
+    if tier_flag && !build {
+        if crate::native::uses_foreign(module) {
+            jit_handed_back("it calls foreign functions");
+        } else if crate::native::uses_process(module) {
+            jit_handed_back("it uses files, the arguments or other parts of the process");
+        }
+    }
     let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag) || mac_engine)
         && !build
         && out_name.is_none()
@@ -611,8 +624,8 @@ fn native_build(
                     main(0, block.as_mut_ptr().add(1))
                 }
             }
-            Ok(Err(e)) => eprintln!("note: not using the tiered runtime: {e}"),
-            Err(_) => eprintln!("note: not using the tiered runtime"),
+            Ok(Err(e)) => jit_handed_back(&e),
+            Err(_) => jit_handed_back("it failed while compiling"),
         }
         crate::native::load::release(base);
         opts.base = None;

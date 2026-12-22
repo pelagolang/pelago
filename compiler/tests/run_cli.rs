@@ -872,6 +872,23 @@ fn a_stop_in_a_loop_moved_to_optimised_code_is_the_same_stop() {
     }
 }
 
+/// A program the engine cannot take is built ahead of time, and the user is told.
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn a_program_the_jit_cannot_run_is_built_instead_and_says_so() {
+    let src = "import std.env\nfn main() {\n    print(env.has(\"PELAGO_NOT_SET\"))\n}\n";
+    let (out, err, code) = run(&["--tier=auto"], src);
+    assert_eq!((out.as_str(), code), ("false\n", 0), "{err}");
+    assert!(err.contains("building it ahead of time instead"), "{err}");
+}
+
 /// `--outcome` reports a run as one JSON object, with the program's output in it, on every host.
 #[test]
 fn an_outcome_is_reported_as_json() {
