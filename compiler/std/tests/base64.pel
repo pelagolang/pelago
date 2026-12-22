@@ -1,0 +1,61 @@
+/// `base64` and `pem` against Python's `base64` (expected texts generated there).
+import std.base64
+import std.pem
+
+fn bytesOf(n: int, step: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..n { out.push!(((i * step + 7) % 256).wrapToByte()) }
+    out
+}
+
+fn main() {
+    check(bytesOf(0, 1), "", "")
+    check(bytesOf(1, 83), "Bw==", "Bw")
+    check(bytesOf(2, 251), "BwI=", "BwI")
+    check(bytesOf(3, 97), "B2jJ", "B2jJ")
+    check(bytesOf(4, 89), "B2C5Eg==", "B2C5Eg")
+    check(
+        bytesOf(31, 37),
+        "ByxRdpvA5QovVHmew+gNMld8ocbrEDVaf6TJ7hM4XQ==",
+        "ByxRdpvA5QovVHmew-gNMld8ocbrEDVaf6TJ7hM4XQ",
+    )
+    check(
+        bytesOf(96, 3),
+        "BwoNEBMWGRwfIiUoKy4xNDc6PUBDRklMT1JVWFteYWRnam1wc3Z5fH+ChYiLjpGUl5qdoKOmqayvsrW4u77BxMfKzdDT1tnc3+Ll6Ovu8fT3+v0AAwYJDA8SFRgbHiEk",
+        "BwoNEBMWGRwfIiUoKy4xNDc6PUBDRklMT1JVWFteYWRnam1wc3Z5fH-ChYiLjpGUl5qdoKOmqayvsrW4u77BxMfKzdDT1tnc3-Ll6Ovu8fT3-v0AAwYJDA8SFRgbHiEk",
+    )
+    check(
+        bytesOf(100, 113),
+        "B3jpWss8rR6PAHHiU8Q1pheI+WrbTL0unxCB8mPURbYnmAl661zNPq8gkQJz5FXGN6gZivts3U6/MKESg/Rl1ke4KZoLfO1ez0CxIpMEdeZXyDmqG4z9bt9QwTKjFIX2Z9hJug==",
+        "B3jpWss8rR6PAHHiU8Q1pheI-WrbTL0unxCB8mPURbYnmAl661zNPq8gkQJz5FXGN6gZivts3U6_MKESg_Rl1ke4KZoLfO1ez0CxIpMEdeZXyDmqG4z9bt9QwTKjFIX2Z9hJug",
+    )
+    for bad of ["A", "AA=A", "=AAA", "Zg=", "Zh==", "Zm9=", "Zg= =", "Zm9v\n", "a-b_", "===="] {
+        assert(base64.decode(bad) == none)
+    }
+    same("Zg", "f".bytes().toList())
+    const two = "note\n#(pem.encode("A B", bytesOf(100, 3)))between\r\n#(pem.encode("KEY", bytesOf(1, 1)))"
+    print(two)
+    if pem.decode(two) is some(blocks) {
+        assert(blocks.len() == 2 && blocks[0].label == "A B" && blocks[0].data == bytesOf(100, 3))
+        assert(blocks[1].label == "KEY" && blocks[1].data == bytesOf(1, 1))
+    } else { panic("pem") }
+    for bad of [
+        "-----BEGIN X-----\nAAAA\n",
+        "-----BEGIN X-----\nAAAA\n-----END Y-----\n",
+        "-----BEGIN X-----\n*\n-----END X-----\n",
+    ] {
+        assert(pem.decode(bad) is none)
+    }
+    print("ok")
+}
+
+fn check(data: [byte], standard: str, url: str) {
+    assert(base64.encode(data) == standard)
+    assert(base64.encodeUrl(data) == url)
+    if base64.decode(standard) is some(b) { assert(b == data) } else { panic("decode") }
+    if base64.decodeUrl(url) is some(b) { assert(b == data) } else { panic("decodeUrl") }
+}
+
+fn same(text: str, data: [byte]) {
+    if base64.decode(text) is some(b) { assert(b == data) } else { panic("decode") }
+}
