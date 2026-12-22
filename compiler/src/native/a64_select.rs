@@ -1005,7 +1005,7 @@ impl<'m> Sel<'m> {
                 let s = self.src(*n);
                 self.runtime(op::RT_ALLOC, vec![(x::x(0), s)], res);
             }
-            Op::Free(p) => {
+            Op::Free(p, _) => {
                 let s = self.src(*p);
                 self.runtime(op::RT_FREE, vec![(x::x(0), s)], None);
             }
