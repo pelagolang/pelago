@@ -16,6 +16,7 @@
 //! The generated code stands alone: it needs no import.
 
 use crate::ast::*;
+use crate::regexdfa::{self, Automata, Code, Dfa};
 use crate::regexunicode::{self as uni, Set};
 use crate::span::Span;
 use std::fmt::Write;
@@ -79,6 +80,8 @@ pub struct Program {
     /// Some backreference could not be rewritten: the program needs the budgeted search.
     pub tier_b: bool,
     tree: Option<Node>,
+    /// The pattern's reversed program (opcodes and operands), for the backward automaton.
+    reversed: (Vec<i64>, Vec<i64>, Vec<i64>),
 }
 
 struct Parser<'a> {
@@ -1211,6 +1214,17 @@ pub fn compile(pattern: &str) -> Result<Program, String> {
         i += 1;
     }
     let e_has_backref = e.op.contains(&BACKREF);
+    let mut back = Emitter {
+        op: Vec::new(),
+        x: Vec::new(),
+        y: Vec::new(),
+        pending: Vec::new(),
+    };
+    // A pattern with a lookahead or a backreference keeps the simulation, so it needs no reversed program.
+    if looks.is_empty() && !e_has_backref {
+        back.node(&root, true);
+        back.emit(MATCH, 0, 0);
+    }
     Ok(Program {
         op: e.op,
         x: e.x,
@@ -1222,6 +1236,7 @@ pub fn compile(pattern: &str) -> Result<Program, String> {
         looks,
         tier_b: e_has_backref,
         tree: Some(original),
+        reversed: (back.op, back.x, back.y),
     })
 }
 
@@ -1234,6 +1249,22 @@ struct Facts {
 }
 
 impl Program {
+    fn automata(&self) -> Option<Automata> {
+        let code = |op, x, y| Code {
+            op,
+            x,
+            y,
+            ranges: &self.ranges,
+            classes: &self.classes,
+        };
+        let (op, x, y) = &self.reversed;
+        regexdfa::build(
+            &code(&self.op, &self.x, &self.y),
+            &code(op, x, y),
+            2 * (self.groups + 1),
+        )
+    }
+
     fn class_digits(&self, i: usize) -> bool {
         let (start, count, neg) = (
             self.classes[i * 3] as usize,
@@ -1320,6 +1351,72 @@ const WHOLE: [(&str, u128, Option<&str>); 7] = [
 ];
 
 /// Writes the matcher of every top-level struct that carries `@regex("...")`.
+/// A string literal holding one byte (below 128) for each value: tables live in the program's read-only data.
+fn packed(values: impl Iterator<Item = u32>) -> String {
+    let mut out = String::from("\"");
+    for v in values {
+        debug_assert!(v < 128);
+        let c = v as u8 as char;
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{v:x}}}");
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Two bytes for each value below 16384, low seven bits first.
+fn packed_wide(values: impl Iterator<Item = u32>) -> String {
+    packed(values.flat_map(|v| [v & 127, v >> 7]))
+}
+
+/// The functions of a pattern that has automata (the names are still `@N@` and friends).
+fn automata_source(a: &Automata) -> String {
+    // The generated code keeps a state as the offset of its row, so that a step needs no multiplication.
+    let width = a.width as u32;
+    let dfa = |d: &Dfa| packed_wide(d.table.iter().map(|&e| (e >> 1) * width * 2 + (e & 1)));
+    let start = |d: &Dfa| {
+        let [edge, newline, word, other] = d.start.map(|s| s * width);
+        if edge == newline && edge == word && edge == other {
+            format!("{edge}")
+        } else {
+            format!("@N@Behind(behind, {edge}, {newline}, {word}, {other})")
+        }
+    };
+    let captures = match &a.captures {
+        Some(c) => CAPTURES_ONE_PASS
+            .replace(
+                "@NODES@",
+                &packed_wide(c.table.iter().flat_map(|&(n, m)| [n, m])),
+            )
+            .replace("@ENDS@", &packed_wide(c.end.iter().copied())),
+        None => CAPTURES_SIMULATED.to_string(),
+    };
+    let (skip_table, skip) = match a.forward.skippable(&a.class_of) {
+        Some(skip) => (
+            format!(
+                "\n    const skip: str = {}",
+                packed(skip.iter().map(|&s| s as u32))
+            ),
+            SKIP.to_string(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    AUTOMATA
+        .replace("@SKIPTABLE@", &skip_table)
+        .replace("@SKIP@", &skip)
+        .replace("@CAPTURES@", &captures)
+        .replace("@CLASSOF@", &packed(a.class_of.iter().map(|&c| c as u32)))
+        .replace("@WIDTH@", &a.width.to_string())
+        .replace("@EOT@", &(a.width - 1).to_string())
+        .replace("@FWD@", &dfa(&a.forward))
+        .replace("@BWD@", &dfa(&a.backward))
+        .replace("@FSTART@", &start(&a.forward))
+        .replace("@BSTART@", &start(&a.backward))
+}
+
 pub fn expand(src: &str, file: &File) -> Expansion {
     let mut out = Expansion::default();
     for stmt in &file.stmts {
@@ -1636,6 +1733,124 @@ fn @N@Run(p: @N@Prog, text: str, from: int, noEmptyAt: int, bits: [int]) -> [int
         pos += 1
     }
     matched
+}
+"##;
+
+/// The automata of a pattern (see `regexdfa`): the end of the match, then its start, then its groups.
+const AUTOMATA: &str = r##"
+/// The start state for what stands behind the scan: the edge of the text, a newline, a word character, another byte.
+fn @N@Behind(b: int, edge: int, newline: int, word: int, other: int) -> int {
+    if b < 0 { return edge }
+    if b == 10 { return newline }
+    @N@IsWord(b) ? word : other
+}
+
+/// Where the first match at or after `from` ends (`-1` when there is none).
+fn @N@End(text: str, from: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @FWD@@SKIPTABLE@
+    const n = text.len()
+    const behind = from > 0 ? text.byteAt(from - 1) to int : -1
+    var state: int = @FSTART@
+    var last = -1
+    var pos = from
+    while state != 0 {@SKIP@
+        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { last = pos }
+        state = entry / 2
+        pos += 1
+    }
+    last
+}
+
+/// Where the match that ends at `end` starts, not before `from`.
+fn @N@Start(text: str, from: int, end: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @BWD@
+    const behind = end < text.len() ? text.byteAt(end) to int : -1
+    var state: int = @BSTART@
+    var first = end
+    var pos = end
+    while state != 0 && pos >= from {
+        const class = pos > 0 ? classOf.byteAt(text.byteAt(pos - 1) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { first = pos }
+        state = entry / 2
+        pos -= 1
+    }
+    first
+}
+@CAPTURES@
+pub fn @N@Find(text: str) -> @N@? {
+    const end = @N@End(text, 0)
+    if end < 0 { return none }
+    @N@Of(text, @N@Groups(text, @N@Start(text, 0, end), end))
+}
+
+pub fn @N@FindAll(text: str) -> [@N@] {
+    var out: [@N@] = []
+    var from = 0
+    while from < text.len() {
+        const end = @N@End(text, from)
+        if end < 0 { break }
+        out.push!(@N@Of(text, @N@Groups(text, @N@Start(text, from, end), end)))
+        from = end
+    }
+    out
+}
+
+pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
+"##;
+
+/// Passes over the bytes that keep the scan in its start state.
+const SKIP: &str = r##"
+        if state == @FSTART@ {
+            while pos < n && skip.byteAt(text.byteAt(pos) to int) == 1 { pos += 1 }
+        }"##;
+
+/// Groups of a one-pass pattern: each byte decides the only way forward.
+const CAPTURES_ONE_PASS: &str = r##"
+fn @N@Set(inout s: [int; @S@], mask: int, pos: int) {
+    var rest = mask
+    var slot = 2
+    while rest != 0 {
+        if rest % 2 == 1 { s[slot] = pos }
+        rest /= 2
+        slot += 1
+    }
+}
+
+fn @N@Groups(text: str, start: int, end: int) -> [int; @S@] {
+    const classOf: str = @CLASSOF@
+    const table: str = @NODES@
+    const ends: str = @ENDS@
+    var s: [int; @S@] = [-1; @S@]
+    s[0] = start
+    s[1] = end
+    var node = 0
+    var pos = start
+    while pos < end {
+        const at = (node * (@WIDTH@ - 1) + (classOf.byteAt(text.byteAt(pos) to int) to int)) * 4
+        const mask = (table.byteAt(at + 2) to int) + (table.byteAt(at + 3) to int) * 128
+        if mask != 0 { @N@Set(inout s, mask, pos) }
+        node = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128 - 1
+        pos += 1
+    }
+    const last = (ends.byteAt(node * 2) to int) + (ends.byteAt(node * 2 + 1) to int) * 128
+    if last != 0 { @N@Set(inout s, last, end) }
+    s
+}
+"##;
+
+/// Groups of any other pattern: the simulation, started where the match starts.
+const CAPTURES_SIMULATED: &str = r##"
+fn @N@Groups(text: str, start: int, end: int) -> [int; @S@] {
+    const p = @N@Program()
+    const noBits: [int] = []
+    @N@Run(p, text, start, -1, noBits)
 }
 "##;
 
@@ -1989,14 +2204,21 @@ fn one(
     let slots = 2 * (program.groups + 1);
     let refs = referenced;
     let (refs_text, rl) = list(&refs);
-    let (run, api) = if program.tier_b {
-        (RUN_BUDGET, API_BUDGET)
+    let automata = if program.tier_b || !program.looks.is_empty() {
+        None
     } else {
-        (RUN_LINEAR, API_LINEAR)
+        program.automata()
+    };
+    let (run, api) = if program.tier_b {
+        (RUN_BUDGET, API_BUDGET.to_string())
+    } else if let Some(a) = &automata {
+        (RUN_LINEAR, automata_source(a))
+    } else {
+        (RUN_LINEAR, API_LINEAR.to_string())
     };
     let text = TEMPLATE
         .replace("@RUN@", run)
-        .replace("@API@", api)
+        .replace("@API@", &api)
         .replace("@N@", n)
         .replace("@REFS@", &refs_text)
         .replace("@RL@", &rl.to_string())
@@ -2022,6 +2244,11 @@ fn one(
         "tier A: backreferences rewritten into alternatives, linear"
     } else {
         "linear"
+    };
+    let tier = match &automata {
+        Some(a) if a.captures.is_some() => format!("{tier}, automata for the match and its groups"),
+        Some(_) => format!("{tier}, automata for the match, simulation for its groups"),
+        None => tier.to_string(),
     };
     let mut out = String::new();
     let _ = writeln!(

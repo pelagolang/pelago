@@ -27,6 +27,7 @@ pub mod naming;
 pub mod native;
 pub mod package;
 pub mod parser;
+mod regexdfa;
 pub mod regexgen;
 pub mod regexunicode;
 mod regexunicode_tables;
