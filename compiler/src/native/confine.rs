@@ -232,11 +232,15 @@ mod imp {
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessMitigationPolicy(policy: i32, value: *const u32, size: usize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
         fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
         fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> i32;
         fn SetTokenInformation(token: isize, class: i32, info: *const Label, size: u32) -> i32;
         fn GetLengthSid(sid: *mut c_void) -> u32;
-        fn CloseHandle(handle: isize) -> i32;
     }
 
     const DYNAMIC_CODE: i32 = 2;
