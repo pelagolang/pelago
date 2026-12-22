@@ -207,6 +207,10 @@ pub struct file {
     }
 }
 
+//~ A `file` for a descriptor the program holds already (one a system call gave it); it is closed when the value
+//~ goes. A negative `fd` is a file that is closed.
+pub unsafe fn fromDescriptor(fd: int, name: str) -> file = file { fd: fd, name: "#name", buf: "", pos: 0, code: 0 }
+
 impl file {
     /// Reads another chunk into the buffer: the count read, 0 at the end, or a negative error.
     fn fill(inout self) -> int {
