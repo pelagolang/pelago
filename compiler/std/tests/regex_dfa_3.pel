@@ -1,0 +1,168 @@
+/// `@regex` and `std.regex` agree on random texts. Written by `gen_regex_dfa.py`: do not edit.
+
+import std.regex
+
+@regex("(?s)(?<all>a.b)")
+struct p0 {
+    all: string
+}
+
+fn check0(text: str) -> int ! parse_error {
+    const re = regex.compile("(?s)(?<all>a.b)")?
+    const want = re.findAll(text)
+    const got = p0FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p0IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?<all>(?<g>a{2,4})(?<h>a{1,2}))")
+struct p1 {
+    all: string
+    g: string
+    h: string
+}
+
+fn check1(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>(?<g>a{2,4})(?<h>a{1,2}))")?
+    const want = re.findAll(text)
+    const got = p1FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p1IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        if (w.named(re, text, "g") ?? "") != m.g { bad += 1 }
+        if (w.named(re, text, "h") ?? "") != m.h { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?u)(?<all>é+(?<g>.))")
+struct p2 {
+    all: string
+    g: string
+}
+
+fn check2(text: str) -> int ! parse_error {
+    const re = regex.compile("(?u)(?<all>é+(?<g>.))")?
+    const want = re.findAll(text)
+    const got = p2FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p2IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        if (w.named(re, text, "g") ?? "") != m.g { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+@regex("(?<all>(?<g1>a)(?<g2>b)(?<g3>c)(?<g4>d)(?<g5>a)(?<g6>b)(?<g7>c)(?<g8>d))")
+struct p3 {
+    all: string
+    g1: string
+    g2: string
+    g3: string
+    g4: string
+    g5: string
+    g6: string
+    g7: string
+    g8: string
+}
+
+fn check3(text: str) -> int ! parse_error {
+    const re = regex.compile("(?<all>(?<g1>a)(?<g2>b)(?<g3>c)(?<g4>d)(?<g5>a)(?<g6>b)(?<g7>c)(?<g8>d))")?
+    const want = re.findAll(text)
+    const got = p3FindAll(text)
+    var bad = 0
+    if want.len() != got.len() || p3IsMatch(text) != (want.len() > 0) { bad += 1 }
+    var i = 0
+    while i < want.len() && i < got.len() {
+        const w = copy want[i]
+        const m = copy got[i]
+        if (w.named(re, text, "all") ?? "") != m.all { bad += 1 }
+        if (w.named(re, text, "g1") ?? "") != m.g1 { bad += 1 }
+        if (w.named(re, text, "g2") ?? "") != m.g2 { bad += 1 }
+        if (w.named(re, text, "g3") ?? "") != m.g3 { bad += 1 }
+        if (w.named(re, text, "g4") ?? "") != m.g4 { bad += 1 }
+        if (w.named(re, text, "g5") ?? "") != m.g5 { bad += 1 }
+        if (w.named(re, text, "g6") ?? "") != m.g6 { bad += 1 }
+        if (w.named(re, text, "g7") ?? "") != m.g7 { bad += 1 }
+        if (w.named(re, text, "g8") ?? "") != m.g8 { bad += 1 }
+        i += 1
+    }
+    ok(bad)
+}
+
+fn text(alphabet: [string], inout seed: int) -> string {
+    var t = ""
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const len = (seed / 65536) % 24
+    for _ in 0..len {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        t.pushStr!(alphabet[(seed / 65536) % alphabet.len()])
+    }
+    t
+}
+
+fn run0(inout seed: int) -> void ! parse_error {
+    const alphabet: [string] = ["a", "b", "\n"]
+    var bad = 0
+    for _ in 0..25 {
+        const t = text(alphabet, seed!)
+        bad += check0(t)?
+    }
+    print(0, bad)
+}
+
+fn run1(inout seed: int) -> void ! parse_error {
+    const alphabet: [string] = ["a", "a", "a", "a", "b"]
+    var bad = 0
+    for _ in 0..25 {
+        const t = text(alphabet, seed!)
+        bad += check1(t)?
+    }
+    print(1, bad)
+}
+
+fn run2(inout seed: int) -> void ! parse_error {
+    const alphabet: [string] = ["é", "e", "à", " ", "x"]
+    var bad = 0
+    for _ in 0..25 {
+        const t = text(alphabet, seed!)
+        bad += check2(t)?
+    }
+    print(2, bad)
+}
+
+fn run3(inout seed: int) -> void ! parse_error {
+    const alphabet: [string] = ["a", "b", "c", "d"]
+    var bad = 0
+    for _ in 0..25 {
+        const t = text(alphabet, seed!)
+        bad += check3(t)?
+    }
+    print(3, bad)
+}
+
+fn main() -> void ! parse_error {
+    var seed = 7
+    run0(seed!)?
+    run1(seed!)?
+    run2(seed!)?
+    run3(seed!)?
+}
