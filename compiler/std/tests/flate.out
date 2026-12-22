@@ -1,0 +1,14 @@
+empty   true
+stored   true
+fixed   true
+dynamic   true
+huffman only   true
+run   true
+far match   true
+sync flush   true
+reserved block type :  reserved block type at input byte 1
+stored length :  stored block length does not match its complement at input byte 5
+distance before start :  distance reaches before the start at input byte 3
+cut :  the stream is cut short at input byte 20
+trailing byte :  bytes after the end of the stream at input byte 46
+over the limit :  the output is over the limit at input byte 46
