@@ -30,6 +30,10 @@ impl<'a> Lowerer<'a> {
                         let flag = self.local_flag(lhs);
                         self.emit_drop(p, lt, flag);
                         self.emit(Op::Store(p, v), None, e.span);
+                        if let Some(f) = flag {
+                            let one = self.konst(IrTy::Bool, Const::Bool(true), e.span);
+                            self.emit(Op::Store(f, one), None, e.span);
+                        }
                         Some(Res::Unit)
                     }
                     _ => {
