@@ -172,6 +172,8 @@ pub(crate) struct Lowerer<'a> {
     pub fields_cache: HashMap<Ty, Vec<Field>>,
     pub enums: HashMap<Ty, Rc<EnumInfo>>,
     pub drop_cache: HashMap<Ty, bool>,
+    /// Places that are the value of a branch (`c ? a : b`, a `switch` arm, a side of `??`).
+    pub branch_places: std::collections::HashSet<(ModuleId, u32, u32)>,
     pub glue: HashMap<(GlueKind, Ty), Option<FuncId>>,
     pub obj_ids: HashMap<Ty, i64>,
     pub vtables: HashMap<Ty, u32>,
@@ -243,6 +245,7 @@ fn lower_inner(
         fields_cache: HashMap::new(),
         enums: HashMap::new(),
         drop_cache: HashMap::new(),
+        branch_places: Default::default(),
         glue: HashMap::new(),
         obj_ids: HashMap::new(),
         vtables: HashMap::new(),
