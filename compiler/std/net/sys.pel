@@ -43,6 +43,8 @@ meta if target.os == macos {
 }
 meta if target.os == windows {
     const familyV6 = 23
+    const solSocket = 65535
+    const soReuseAddress = 4
 }
 
 fn zeroed(n: int) -> ptr {
@@ -731,7 +733,13 @@ pub fn noDelay(fd: int, on: bool) -> int = setOption(fd, 6, 1, on ? 1 : 0)
 pub fn keepAlive(fd: int, seconds: int) -> int {
     const r = setOption(fd, solSocket, soKeepAlive, seconds > 0 ? 1 : 0)
     if r < 0 || seconds <= 0 { return r }
-    setOption(fd, 6, tcpKeepIdle, seconds)
+    const idle = setOption(fd, 6, tcpKeepIdle, seconds)
+    /// Older Windows has no such option; the probes are on, after the system's own time.
+    meta if target.os == windows {
+        return 0
+    } else {
+        return idle
+    }
 }
 
 //~ A point on the monotonic clock as `wait` takes it, from how far off it is.
