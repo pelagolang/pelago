@@ -1914,7 +1914,7 @@ impl Machine<'_> {
                 }
                 Val::Ptr(self.alloc(n as usize))
             }
-            Op::Free(p) => {
+            Op::Free(p, _) => {
                 self.free(get(p))?;
                 Val::Unit
             }

@@ -621,7 +621,8 @@ pub enum Op {
     /// be a new one. The first bytes up to the smaller size are kept, the rest is zero; the old
     /// address is dead. A large block can move without copying.
     Realloc(Value, Value),
-    Free(Value),
+    /// The block, and the bytes it was asked for where its type says (a box), else 0.
+    Free(Value, u32),
     /// Prepares a context for `CtxSwitch`: a stack of `size` bytes at `base` (addresses grow down from the end
     /// in compiled code) and the function it starts in, `code(env)`, which never returns. Gives the
     /// context's handle. Nothing runs yet.

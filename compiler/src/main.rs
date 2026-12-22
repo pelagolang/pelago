@@ -83,23 +83,21 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
-        Some("check") => match args.next() {
-            Some(path) => {
-                if let Some(extra) = args.next() {
-                    eprintln!("pelago: `check` takes one path and no options, found `{extra}`");
-                    std::process::exit(2);
-                }
-                if path.len() > 1 && path.starts_with('-') {
-                    eprintln!("pelago: unknown option `{path}`");
-                    std::process::exit(2);
-                }
-                pelago::cli::check_path(&path)
-            }
-            None => {
-                eprintln!("usage: pelago check <file or directory>");
+        Some("check") => {
+            let paths: Vec<String> = args.collect();
+            if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
+                eprintln!("pelago: unknown option `{bad}`");
                 std::process::exit(2);
             }
-        },
+            match paths.as_slice() {
+                [] => {
+                    eprintln!("usage: pelago check <file or directory>...");
+                    std::process::exit(2);
+                }
+                [one] => pelago::cli::check_path(one),
+                many => pelago::cli::check_paths(many),
+            }
+        }
         Some(cmd @ ("ir" | "run" | "build")) => {
             let mut rest: Vec<String> = args.collect();
             // What follows `--` belongs to the program that `run` starts.
@@ -201,8 +199,8 @@ fn usage() {
     eprintln!("  run <path>  build machine code and run `main` (`--interp` uses the IR interpreter instead, `--stats` counts steps)");
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
-    eprintln!("  test [--filter text] [--list] [--json] <path>  run the test blocks of a file or directory");
-    eprintln!("  check <path>  parse and resolve names of a file or a directory of `.pel` files");
+    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
+    eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");
 }

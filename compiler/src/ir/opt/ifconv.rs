@@ -61,12 +61,11 @@ fn side(f: &Func, target: &Target, h: usize, preds: &[usize]) -> Option<Side> {
         return None;
     };
     let mut real = 0;
+    let defs = f.defs();
     for &i in &f.blocks[b].insts {
         match &f.insts[i].op {
             Op::Const(..) => {}
-            Op::Bin(o, ..) if !matches!(o, BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem) => {
-                real += 1
-            }
+            op @ Op::Bin(..) if f.may_speculate(op, &defs) => real += 1,
             Op::Checked(..)
             | Op::Select(..)
             | Op::Cmp(..)
