@@ -4475,6 +4475,58 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+// ---- Constant time -----------------------------------------------------------------------------------------
+
+/// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
+/// gives the hash of each run's branches, addresses and divisions (optimised IR). Equal hashes mean that
+/// nothing the run's time depends on came from the key. This checks the IR, not the machine code.
+fn paths(imports: &str, body: &str) -> [u64; 2] {
+    let src = format!(
+        "{imports}\nfn main(args: [string]) {{\n    const b = args[args.len() - 1].bytes().toList()[0]\n    \
+         var key: [byte] = []\n    for i of 0..32 {{ key.push!(b) }}\n{body}\n}}\n"
+    );
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    crate::ir::opt::prune(&mut m, &["main"]);
+    ["!", "~"].map(|secret| {
+        let os = crate::ir::OsEnv {
+            record_path: true,
+            argv: vec!["test".to_string(), secret.to_string()],
+            ..crate::ir::OsEnv::default()
+        };
+        let o = crate::ir::run_os(&m, "main", &[], os);
+        assert_eq!(o.result.map(|_| ()), Ok(()), "{src}");
+        o.path
+    })
+}
+
+#[test]
+fn a_branch_or_lookup_on_the_key_changes_the_path() {
+    let [a, b] = paths("", "    if key[0] > 50 { print(\"\") }");
+    assert_ne!(a, b);
+    let [a, b] = paths("", "    var t: [int] = []\n    for i of 0..256 { t.push!(0) }\n    assert(t[key[0] to int] == 0)");
+    assert_ne!(a, b);
+}
+
+#[test]
+fn secret_code_takes_one_path_for_every_key() {
+    let cases = [
+        ("chacha", "import std.chacha", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    const c = chacha.xor(key, n, 1, key)\n    assert(c.len() == 32)"),
+        ("poly1305", "import std.poly1305", "    var p = poly1305.poly.new(key)\n    p.update!(key)\n    assert(p.finish().len() == 16)"),
+        ("hmac", "import std.mac\nimport std.sha2", "    assert(mac.sign(sha2.sha256.new(), key, key).len() == 32)"),
+        ("compare", "import std.hash", "    assert(hash.equalConstTime(key, key))"),
+        ("wipe", "import std.secret", "    secret.wipe(key!)"),
+        ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
+        ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
+        ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
+    ];
+    for (name, imports, body) in cases {
+        let [a, b] = paths(imports, body);
+        assert_eq!(a, b, "{name} depends on the key");
+    }
+}
+
 #[test]
 fn iterator_endings_run_as_one_loop() {
     let src = r#"fn double(n: int) -> int = n * 2

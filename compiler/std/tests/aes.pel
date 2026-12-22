@@ -1,0 +1,31 @@
+/// `aes` against FIPS 197 appendix C and Python's `cryptography` (seeded inputs).
+import std.aes
+import std.hash
+
+fn hex(s: string) -> [byte] {
+    if hash.fromHex(s) is some(b) { return b }
+    panic("bad hex")
+}
+
+fn main() {
+    print(hash.hex(aes.cipher.new(hex("000102030405060708090a0b0c0d0e0f")).encryptBlocks(hex("00112233445566778899aabbccddeeff"))))
+    print(hash.hex(aes.cipher.new(hex("000102030405060708090a0b0c0d0e0f1011121314151617")).encryptBlocks(hex("00112233445566778899aabbccddeeff"))))
+    print(hash.hex(aes.cipher.new(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")).encryptBlocks(hex("00112233445566778899aabbccddeeff"))))
+    assert(aes.cipher.new(hex("edbf88465f03aded29ab14c256e7d850")).encryptBlocks(hex("56791a384320c434956872d72c886bcb8fae166602d21cc1fb470c79d939013e6567a9042a44082bfe65d723cb622f4a58151b8a4c89113ece795216bb2cb138")) == hex("f39db07fcdd057c50538af932b1db078c295507222c6f4e203cb86ae6ce8d8b7c43df4b6e521395a644769e4057fb0bd426d731cc9afd342c0afd2ded393b3f8"))
+    assert(aes.seal(hex("bbe76bcd6509c2a800dd396d71e38aa6"), hex("2d9d91341c0dc3dbfeb17f21"), hex(""), hex("")) == hex("89a53f985301197738a2572c142ee2d6"))
+    if aes.open(
+        hex("bbe76bcd6509c2a800dd396d71e38aa6"),
+        hex("2d9d91341c0dc3dbfeb17f21"),
+        hex("89a53f985301197738a2572c142ee2d6"),
+        hex(""),
+    ) is some(x) { assert(x == hex("")) } else { panic("refused") }
+    assert(aes.seal(hex("d97631cdbebd479457840f195886543d4b06181fe66ac79607b59148f68e462c"), hex("973c21d7e748c4568cfdb232"), hex("188d41582b537106675af2e9c62a58f686220edf9e21992072463433fbe81efa1b0ebf7cea76befd7c122b18d1d0232960115c2b210fb5f0f30d26aa2ba404ede54cc5f44636b276e742627137"), hex("381a3d262abe350cef66bd297802836507e0810b")) == hex("7b463ff61ad80663965810431e5ea0020bdf563574a97798fd1c83b28e64f299deaf035fbe7d880965eb9e029eec348001c612dc319a51892de3049f7aef466eca60456522aec9b0d73fea87a2f519257aa10ec33f7ca984b99b18e3aa"))
+    if aes.open(
+        hex("d97631cdbebd479457840f195886543d4b06181fe66ac79607b59148f68e462c"),
+        hex("973c21d7e748c4568cfdb232"),
+        hex("7b463ff61ad80663965810431e5ea0020bdf563574a97798fd1c83b28e64f299deaf035fbe7d880965eb9e029eec348001c612dc319a51892de3049f7aef466eca60456522aec9b0d73fea87a2f519257aa10ec33f7ca984b99b18e3aa"),
+        hex("381a3d262abe350cef66bd297802836507e0810b"),
+    ) is some(x) { assert(x == hex("188d41582b537106675af2e9c62a58f686220edf9e21992072463433fbe81efa1b0ebf7cea76befd7c122b18d1d0232960115c2b210fb5f0f30d26aa2ba404ede54cc5f44636b276e742627137")) } else { panic("refused") }
+    assert(aes.open(hex("d97631cdbebd479457840f195886543d4b06181fe66ac79607b59148f68e462c"), hex("973c21d7e748c4568cfdb232"), hex("7b463ff71ad80663965810431e5ea0020bdf563574a97798fd1c83b28e64f299deaf035fbe7d880965eb9e029eec348001c612dc319a51892de3049f7aef466eca60456522aec9b0d73fea87a2f519257aa10ec33f7ca984b99b18e3aa"), hex("381a3d262abe350cef66bd297802836507e0810b")) == none)
+    print("ok")
+}
