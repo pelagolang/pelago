@@ -61,9 +61,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all
 
+  # GitHub's Mac runners cost nothing here but sometimes none is free. The `macos-blacksmith` label runs the job on a
+  # Blacksmith Mac instead, which is paid by the minute.
   macos:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
-    runs-on: blacksmith-6vcpu-macos-latest
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci') || contains(github.event.pull_request.labels.*.name, 'macos-blacksmith')
+    runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'macos-blacksmith') && 'blacksmith-6vcpu-macos-latest' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
