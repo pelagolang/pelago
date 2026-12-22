@@ -956,6 +956,34 @@ pub fn rtAsyncSpawn<T>(sink f: once fn() -> T) -> ptr {
     rtCast<task<T>, ptr>(sink t)
 }
 
+//~ Runs `body(i)` for every `i` from 0 up to `n` (not included), shared among the workers the program asked for
+//~ (`workers`), and returns once all of them have run. With one worker it is a plain loop, in order; with several
+//~ the order is not fixed, so the body shares results through atomics, locks or channels.
+pub fn par_for(n: int, body: fn(int)) {
+    if rtWorkers == 1 || n <= 1 {
+        for i in 0..n { body(i) }
+        return
+    }
+    /// A few blocks for each worker, so one that gets slow blocks does not hold back the rest.
+    const blocks = rtWorkers * 8
+    const step = if n > blocks { n / blocks } else { 1 }
+    const next = atomic(0)
+    const tasks = if n < rtWorkers { n } else { rtWorkers }
+    /// The scope ends after its tasks, so they may use `body` and `next` where they are.
+    scope s {
+        for k in 0..tasks {
+            s.spawn(() ~> {
+                var from = next.add(step)
+                while from < n {
+                    const to = if n - from > step { from + step } else { n }
+                    for i in from..to { body(i) }
+                    from = next.add(step)
+                }
+            })
+        }
+    }
+}
+
 //~ The handle of `scope s { ... }`. `s.spawn(task)` starts a task that is finished when the scope ends.
 pub struct scope_handle {
     id: int
