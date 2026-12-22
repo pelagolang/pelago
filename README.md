@@ -116,6 +116,7 @@ pelago fmt --check .                # check formatting; drop --check to format i
 |---|---|
 | `pelago run <path>` | build and run `main`; `--interp` uses the IR interpreter, with `--opt` and `--stats` |
 | `pelago build [-o out] <path>` | native executable; `--target=linux\|windows\|macos`, `--arch=x86_64\|aarch64` (macOS is AArch64 only), `--symbols` keeps symbols for gdb and objdump |
+| `pelago api <dir>` | a package's public declarations, one per line, for comparing two versions |
 | `pelago check <path>` | names and types, no code generation |
 | `pelago test [--filter text] [--list] [--json] <path>` | run the tests in the package's `tests/` folder (each `test "name" { }` block, or a file's `main` when it has none) on their own in the interpreter; blocks outside `tests/` are not run; exit code 1 if one stops |
 | `pelago ir <path>` | lower to the IR, verify it and print it |
