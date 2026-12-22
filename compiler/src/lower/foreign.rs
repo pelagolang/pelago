@@ -104,6 +104,98 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The address C calls for the named function `arg`, a parameter of the function type `ft`: a function
+    /// that takes what C passes, calls the Pelago one and gives its result back the way C reads it.
+    fn callback(&mut self, arg: &'a Expr, ft: Ty) -> Option<Value> {
+        let named = match &arg.kind {
+            ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start),
+            _ => None,
+        };
+        let entry = named.and_then(|d| self.fns.get(&d).map(|f| (d, f.mods.is_async)));
+        let (Some((def, false)), Some(sig)) = (entry, self.fn_value_sig(ft)) else {
+            self.unsupported(
+                arg.span,
+                "a callback that is not the name of a top-level function",
+            );
+            return None;
+        };
+        let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
+            self.unsupported(arg.span, "a function without a signature");
+            return None;
+        };
+        if !info.generics.is_empty() || info.has_self {
+            self.unsupported(arg.span, "a generic function or a method as a callback");
+            return None;
+        }
+        let Some(target) = self.request_fn(def, &HashMap::new()) else {
+            self.unsupported(arg.span, "this function as a callback");
+            return None;
+        };
+        let own: Vec<IrTy> = sig.ir_params[1..].to_vec();
+        let ret_signed = self.is_signed(sig.ret);
+        let wire: Vec<IrTy> = own.iter().map(|t| Self::wire(*t)).collect();
+        let ret_wire = Self::wire(sig.ir_ret);
+        let name = self.unique_name(format!(
+            "{} as callback",
+            self.module.funcs[target.0 as usize].name
+        ));
+        let mut func = Func::new(&name, &wire, ret_wire);
+        func.c_callback = true;
+        let entry = func.entry();
+        let params = func.block_params(entry).to_vec();
+        let mut args = Vec::new();
+        for (v, t) in params.into_iter().zip(&own) {
+            // C passes a narrow value in the low bits and may leave the rest dirty.
+            let v = match *t {
+                IrTy::Bool => {
+                    let low = func.emit(
+                        entry,
+                        Op::Cast(CastKind::Trunc, v, IrTy::Int(8)),
+                        Some(IrTy::Int(8)),
+                    )?;
+                    let zero = func.emit(
+                        entry,
+                        Op::Const(IrTy::Int(8), Const::Int(0)),
+                        Some(IrTy::Int(8)),
+                    )?;
+                    func.emit(entry, Op::Cmp(CmpOp::Ne, low, zero), Some(IrTy::Bool))?
+                }
+                IrTy::Int(b) if b < 32 => func.emit(
+                    entry,
+                    Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
+                    Some(IrTy::Int(b)),
+                )?,
+                _ => v,
+            };
+            args.push(v);
+        }
+        let result = func.emit(
+            entry,
+            Op::Call(target, args),
+            (sig.ir_ret != IrTy::Void).then_some(sig.ir_ret),
+        );
+        let result = match (result, sig.ir_ret) {
+            (Some(v), IrTy::Bool) => {
+                let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;
+                let zero =
+                    func.emit(entry, Op::Const(IrTy::I32, Const::Int(0)), Some(IrTy::I32))?;
+                func.emit(entry, Op::Select(v, one, zero), Some(IrTy::I32))
+            }
+            (Some(v), IrTy::Int(b)) if b < 32 => {
+                let k = if ret_signed {
+                    CastKind::SExt
+                } else {
+                    CastKind::ZExt
+                };
+                func.emit(entry, Op::Cast(k, v, IrTy::I32), Some(IrTy::I32))
+            }
+            (r, _) => r,
+        };
+        func.terminate(entry, Term::Return(result));
+        let id = self.module.add(func);
+        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+    }
+
     pub(crate) fn foreign_call(
         &mut self,
         e: &'a Expr,
@@ -166,6 +258,15 @@ impl<'a> Lowerer<'a> {
                 copy_back.push((place, tmp, t));
                 kinds.push(address.clone());
                 vals.push(tmp);
+                continue;
+            }
+            if i < fixed && matches!(self.kind(info.params[i].ty), TyKind::Fn(..)) {
+                let t = self.conc(info.params[i].ty);
+                let Some(code) = self.callback(&a.value, t) else {
+                    return Res::Never;
+                };
+                kinds.push(address.clone());
+                vals.push(code);
                 continue;
             }
             let t = if i < fixed {
