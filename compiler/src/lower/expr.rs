@@ -519,7 +519,9 @@ impl<'a> Lowerer<'a> {
     /// The code point of a character literal such as `'a'` or `'\n'`.
     fn char_value(&self, span: Span) -> u32 {
         let t = self.src_text(span);
-        let inner = t.trim_matches('\'');
+        // One quote from each end: the character itself may be a quote (`'\''`).
+        let inner = t.strip_prefix('\'').unwrap_or(t);
+        let inner = inner.strip_suffix('\'').unwrap_or(inner);
         let mut cs = inner.chars();
         match cs.next() {
             Some('\\') => match cs.next() {
