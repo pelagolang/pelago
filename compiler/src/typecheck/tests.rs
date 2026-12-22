@@ -182,6 +182,8 @@ fn a_literal_takes_its_type_from_later_use() {
 fn number_bounds_take_literals_and_only_numbers_have_them() {
     clean("fn f<T: floating>(x: T) -> T = 2.0 * x + 0.5\nfn g<T: integer>(x: T) -> T = x + 127");
     flagged("fn f<T: integer>(x: T) -> T = x + 128", "`0` to `127`");
+    // A number is plain data: it is taken without `copy`, unlike any other `T`.
+    clean("fn f<T: integer>(xs: list<T>) -> T { var x = xs[0]\n x += 1\n return x }");
     flagged("fn f<T: mul>(x: T) -> T = x * 2.0", "`T` is expected");
     flagged(
         "struct s { a: int }\nimpl floating for s {}",

@@ -182,7 +182,10 @@ impl Typed {
     pub fn may_own(&self, t: Ty) -> bool {
         let t = self.types.shallow(t);
         match self.types.kind(t) {
-            TyKind::Param(_) => true,
+            // A `floating` or `integer` parameter is always a number.
+            TyKind::Param(d) => {
+                !self.types.float_params.contains(d) && !self.types.int_params.contains(d)
+            }
             TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.may_own(*e),
             TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.may_own(*x)),
             TyKind::Result(a, b) => self.may_own(*a) || self.may_own(*b),
