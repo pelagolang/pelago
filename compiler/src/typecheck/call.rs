@@ -811,6 +811,7 @@ impl<'p> Checker<'p> {
             DefKind::Fn => {
                 self.check_meta_call(e, def);
                 self.check_unsafe_call(e.span, def);
+                self.check_callback_args(def, args);
                 let Some(sig) = self.fn_sig(def) else {
                     for a in args {
                         self.check_expr(&a.value, Exp::Any);

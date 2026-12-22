@@ -252,6 +252,71 @@ fn main() {
 
 const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n";
 
+/// Pelago functions handed to C: the C library's `qsort` and the test library's callers.
+const CALLBACKS: &str = r##"
+import std.ffi
+
+ext "C" fn qsort(base: ptr, n: uint64, size: uint64, cmp: fn(ptr, ptr) -> int32)
+@link("LIB")
+ext "C" fn apply(f: fn(int32, int32) -> int32, a: int32, b: int32) -> int32
+@link("LIB")
+ext "C" fn churn(f: fn(float64, float64) -> float64, n: int32) -> float64
+@link("LIB")
+ext "C" fn mixed_args(f: fn(int8, float64, uint8, float32) -> int32) -> int32
+@link("LIB")
+ext "C" fn count_if(pred: fn(int32) -> bool, n: int32) -> int32
+@link("LIB")
+ext "C" fn each(f: fn(ptr, int32), ud: ptr, n: int32)
+
+fn ascending(a: ptr, b: ptr) -> int32 {
+    const x = unsafe { ffi.read<int32>(a, 0) }
+    const y = unsafe { ffi.read<int32>(b, 0) }
+    x - y
+}
+
+fn sub(a: int32, b: int32) -> int32 = a - b
+
+fn busy(a: float64, b: float64) -> float64 {
+    const c = a * 2.0
+    const d = b * 3.0
+    const e = c + d
+    const f = e * a
+    const g = f - c
+    (a + b) + (c + d + e + f + g) * 0.0
+}
+
+fn blend(a: int8, b: float64, c: uint8, d: float32) -> int32 = ((a to int32) * 1000) + (if b == 2.5 { 500 } else { 0 }) + (c to int32) + (if d == 0.5 { 1 } else { 0 })
+
+fn even(i: int32) -> bool = i % 2 == 0
+
+fn total(ud: ptr, i: int32) {
+    unsafe { ffi.write<int64>(ud, 0, ffi.read<int64>(ud, 0) + (i to int64)) }
+}
+
+fn main() {
+    const xs = rtAlloc(20)
+    var i = 0
+    for v in [30, 10, 50, 20, 40] {
+        unsafe { ffi.write<int32>(xs, i * 4, v to int32) }
+        i += 1
+    }
+    unsafe { qsort(xs, 5, 4, ascending) }
+    for k in 0..5 {
+        print(unsafe { ffi.read<int32>(xs, k * 4) })
+    }
+    print(unsafe { apply(sub, 9, 4) })
+    print(unsafe { churn(busy, 100) })
+    print(unsafe { mixed_args(blend) })
+    print(unsafe { count_if(even, 11) })
+    const sum = rtAlloc(8)
+    unsafe { ffi.write<int64>(sum, 0, 0) }
+    unsafe { each(total, sum, 100) }
+    print(unsafe { ffi.read<int64>(sum, 0) })
+}
+"##;
+
+const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n";
+
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
 fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
@@ -288,8 +353,20 @@ fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
 
 /// Builds `STRUCTS` against the library in `dir` and runs it, through `runner` when the machine needs one.
 fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str]) {
+    run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
+    run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
+}
+
+fn run_against(
+    dir: &std::path::Path,
+    link: &str,
+    flags: &[&str],
+    runner: &[&str],
+    program: &str,
+    want: &str,
+) {
     let file = dir.join("prog.pel");
-    std::fs::write(&file, STRUCTS.replace("LIB", link)).unwrap();
+    std::fs::write(&file, program.replace("LIB", link)).unwrap();
     let exe = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
     let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
         .arg("build")
@@ -315,7 +392,7 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     let out = cmd.current_dir(dir).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        STRUCTS_OUT,
+        want,
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -358,7 +435,7 @@ mod linux_x86_64 {
     }
 
     #[test]
-    fn structs_cross_by_value() {
+    fn structs_and_callbacks_cross() {
         if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libt.so") {
             let link = dir.join("libt.so");
             run_structs(&dir, link.to_str().unwrap(), &[], &[]);
@@ -442,7 +519,7 @@ mod linux_aarch64 {
     }
 
     #[test]
-    fn structs_cross_by_value() {
+    fn structs_and_callbacks_cross() {
         let Some(runner) = runner() else { return };
         let cc: &[&str] = if cfg!(target_arch = "aarch64") {
             &["cc", "gcc", "clang"]
@@ -514,7 +591,7 @@ mod windows {
     }
 
     #[test]
-    fn structs_cross_by_value() {
+    fn structs_and_callbacks_cross() {
         if let Some(dir) = c_library(&["clang", "gcc"], "t.dll") {
             run_structs(&dir, "t", &[], &[]);
         }
@@ -587,7 +664,7 @@ mod macos {
     }
 
     #[test]
-    fn structs_cross_by_value() {
+    fn structs_and_callbacks_cross() {
         if let Some(dir) = c_library(&["cc", "clang"], "libt.dylib") {
             let link = dir.join("libt.dylib");
             run_structs(&dir, link.to_str().unwrap(), &[], &[]);
