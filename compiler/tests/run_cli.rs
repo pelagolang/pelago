@@ -44,6 +44,16 @@ fn modes_agree_on_output() {
 }
 
 #[test]
+fn a_quote_in_a_char_literal_is_that_quote() {
+    let src = "fn main() {\n    print('\\'' to int)\n    print('\\\\' to int)\n    print('\"' to int)\n}\n";
+    for flags in [&[][..], &["--interp"]] {
+        let (out, _, code) = run(flags, src);
+        assert_eq!(out, "39\n92\n34\n", "{flags:?}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
+
+#[test]
 fn modes_agree_on_a_stop() {
     let src = "fn main() {\n    print(\"hi\")\n    var xs = [1, 2, 3]\n    print(xs[5])\n}\n";
     for flags in [&[][..], &["--interp"], &["--spawn"]] {
@@ -479,6 +489,42 @@ fn the_language_heap_serves_huge_blocks() {
     let (_, err, code) = run(&["--heap=nope"], src);
     assert_eq!(code, 2);
     assert!(err.contains("unknown value"), "{err}");
+}
+
+/// A box is freed straight into the lane of its size: blocks of different sizes are reused and stay apart.
+#[test]
+fn boxes_of_several_sizes_are_freed_and_reused() {
+    let src = "struct big {\n    a: [int; 40]\n}\nfn main() {\n    var t = 0\n    for i of 0..2000 {\n        const s = box(i)\n        const m = box((i, i, i))\n        const l = box(big { a: [i; 40] })\n        t += s.get() + m.get().2 + l.get().a[39]\n    }\n    print(t)\n}\n";
+    for flags in [
+        &["--native", "--heap=pelago"][..],
+        &["--native", "--heap=pelago", "--no-opt"],
+        &["--heap=pelago", "--interp"],
+    ] {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(out, "5997000\n", "{flags:?} {err}");
+        assert_eq!(code, 0, "{flags:?} {err}");
+    }
+}
+
+/// A program that starts no thread keeps none of the language heap's locked code.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_without_threads_keeps_no_locked_heap_code() {
+    let dir = std::env::temp_dir().join(format!("pelago-heap-unlocked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("boxes.pel"), dir.join("boxes"));
+    std::fs::write(&src, "fn main() {\n    const b = box(1)\n    var xs: [box<int>] = []\n    for i of 0..3 { xs.push!(box(i)) }\n    print(b.get(), xs.len())\n}\n").unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--heap=pelago", "--symbols", "-o"])
+        .args([&exe, &src])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let bytes = std::fs::read(&exe).unwrap();
+    let has = |name: &str| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(has("heap_get"));
+    assert!(!has("heap_shared_get") && !has("heap_lock_slow"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the

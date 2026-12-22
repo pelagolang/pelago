@@ -111,6 +111,24 @@ fn moves_of_owning_values() {
 }
 
 #[test]
+fn a_value_with_a_deinit_has_one_owner() {
+    // All fields are plain data, but a second bitwise copy would run `deinit` again.
+    let r = "struct res { n: int\n deinit { } }\n";
+    flagged(
+        &format!("{r}fn t(xs: list<res>) {{ const y = xs[0] }}"),
+        "cannot be taken out",
+    );
+    flagged(
+        &format!("{r}fn t() {{ const a = res {{ n: 1 }}\n const b = a\n const c = a }}"),
+        "a",
+    );
+    clean(&format!(
+        "{r}fn t(xs: list<res>) {{ const y = copy xs[0] }}"
+    ));
+    clean(&format!("{r}fn t(xs: list<res>) -> int = xs[0].n"));
+}
+
+#[test]
 fn moves_through_branches_and_loops() {
     flagged(
         "fn t(c: bool) { const a = \"x\"\n if c { const b = a }\n print(a) }",
@@ -351,7 +369,7 @@ fn linear_type_parameters() {
     );
     clean(&format!("{TXN}fn keep<T: linear>(sink x: T) -> T = x\nfn t() {{ const a = keep(sink begin())\n a.commit!!() }}"));
     clean(&format!(
-        "{TXN}fn keep<T>(x: T) -> T = x\nfn t() {{ const a = keep(1)\n print(a) }}"
+        "{TXN}fn keep<T>(x: T) -> T = copy x\nfn t() {{ const a = keep(1)\n print(a) }}"
     ));
     // Inside, a `T: linear` value must be consumed.
     flagged("fn drop_it<T: linear>(sink x: T) { }", "must be consumed");
@@ -557,4 +575,73 @@ fn an_element_of_a_loop_stays_where_it_is() {
     );
     clean("fn t(xs: [string]) { var z = \"\"\n for s of xs { z = copy s }\n print(z) }");
     clean("fn t(xs: [int]) { var z = 0\n for x of xs { z = x }\n print(z) }");
+}
+
+#[test]
+fn a_type_parameter_is_copied_only_when_the_code_says_so() {
+    flagged("fn first<T>(xs: [T]) -> T = xs[0]", "cannot be taken out");
+    flagged("fn pick<T>(a: T) -> T = a", "read-only here");
+    clean("fn first<T>(xs: [T]) -> T = copy xs[0]");
+    clean("fn keep<T>(sink a: T) -> T = a");
+    clean("fn same<T: eq>(a: T, b: T) -> bool = a == b");
+}
+
+#[test]
+fn a_closure_or_view_does_not_outlive_what_it_points_into() {
+    const N: &str = "const n = \"a\" + \"b\"";
+    flagged(
+        &format!("fn t() {{ var fs: [fn(int) -> string] = []\n {{ {N}\n fs.push!(x ~> n + \"#x\") }}\n print(fs.len()) }}"),
+        "gone before `fs`",
+    );
+    flagged(
+        &format!("fn make() -> [fn(int) -> string] {{ {N}\n [x ~> n + \"#x\"] }}"),
+        "gone when the function ends",
+    );
+    flagged(
+        &format!("fn fill(inout out: [fn(int) -> string]) {{ {N}\n out.push!(x ~> n + \"#x\") }}"),
+        "gone before `out`",
+    );
+    flagged(
+        &format!("fn t() {{ var s: str = \"x\"\n {{ {N}\n s = n[0..] }}\n print(s) }}"),
+        "gone before `s`",
+    );
+    // Moved in, plain data, or all in one block.
+    clean(&format!(
+        "fn make() -> [fn(int) -> string] {{ {N}\n [[sink n] x ~> n + \"#x\"] }}"
+    ));
+    clean("fn make(k: int) -> [fn(int) -> int] { const m = k + 1\n [x ~> x + m] }");
+    clean(&format!("fn t() {{ var fs: [fn(int) -> string] = []\n {N}\n fs.push!(x ~> n + \"#x\")\n print(fs.len()) }}"));
+}
+
+#[test]
+fn par_for_bodies_change_nothing_from_outside() {
+    flagged(
+        "fn t() { var xs: [int] = []\n par_for(3, [inout xs] i ~> { xs.push!(i) }) }",
+        "several threads",
+    );
+    flagged(
+        "fn t() { var a = 0\n const f = [inout a] (i: int) ~> { a += i }\n par_for(3, f) }",
+        "write the closure in the call",
+    );
+    flagged(
+        "fn t() { var a = 0\n const f = [inout a] (i: int) ~> { a += i }\n par_for(3, i ~> f(i)) }",
+        "`f` is a closure",
+    );
+    clean("fn t() { const s = atomic(0)\n par_for(3, i ~> { s.add(i) }) }");
+    clean("fn t() { const xs = [1, 2]\n const s = atomic(0)\n par_for(2, i ~> { s.add(xs[i]) }) }");
+}
+
+#[test]
+fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
+    const E: &str = "enum e { a(s: string), b }\n";
+    flagged(
+        &format!("{E}fn t() {{ var v: e = .a(s: \"a\" + \"1\")\n switch v {{ case .a(s): {{ v = .b\n print(s) }}\n case .b: {{}} }} }}"),
+        "`s`",
+    );
+    flagged(
+        "fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { v = none\n print(s) } }",
+        "`s`",
+    );
+    clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
+    clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
 }

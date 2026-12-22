@@ -122,6 +122,8 @@ struct Sel<'m> {
     folds: Vec<Fold>,
     vreg: Vec<Option<Reg>>,
     slot_frame: HashMap<usize, FrameId>,
+    /// The addresses that are a data block plus a constant, and whether anything needs the value in a register.
+    data_of: HashMap<Value, (u32, i64, bool)>,
     cur: u32,
     /// The location of the instruction being selected: every machine instruction it makes carries it.
     cur_loc: u32,
@@ -191,6 +193,7 @@ pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn], win: bool) -> Option<M
         folds: fl,
         vreg: vec![None; f.values.len()],
         slot_frame: HashMap::new(),
+        data_of: HashMap::new(),
         cur: 0,
         cur_loc: 0,
         out_area: None,
@@ -383,7 +386,67 @@ impl<'m> Sel<'m> {
 
     // ---- Functions, blocks, edges ------------------------------------------------------------------
 
+    /// Finds the addresses made of a data block and a constant: each is taken in one instruction, and one that only
+    /// feeds another such address is not taken at all.
+    fn find_data_addrs(&mut self) {
+        let f = self.f;
+        let insts = || f.blocks.iter().flat_map(|b| &b.insts).map(|&i| &f.insts[i]);
+        for inst in insts() {
+            if let (Op::DataAddr(i), Some(v)) = (&inst.op, inst.result) {
+                self.data_of.insert(v, (*i, 0, false));
+            }
+        }
+        // A sum of a sum comes later in the block that uses it, so two rounds reach what lowering writes.
+        for _ in 0..2 {
+            for inst in insts() {
+                let (Op::PtrAdd(p, n), Some(v)) = (&inst.op, inst.result) else {
+                    continue;
+                };
+                if matches!(self.folds[v.0 as usize], Fold::Addr { .. }) {
+                    continue;
+                }
+                if let (Some(&(i, at, _)), Some(c @ 0..=0xffff)) =
+                    (self.data_of.get(p), self.imms[n.0 as usize])
+                {
+                    self.data_of.insert(v, (i, at + c, false));
+                }
+            }
+        }
+        let mut needed = Vec::new();
+        for inst in insts() {
+            let absorbed = matches!(inst.op, Op::PtrAdd(..))
+                && inst.result.is_some_and(|v| self.data_of.contains_key(&v));
+            if !absorbed {
+                inst.op.for_each_value(|v| needed.push(v));
+            }
+        }
+        for t in f.blocks.iter().filter_map(|b| b.term.as_ref()) {
+            t.for_each_value(|v| needed.push(v));
+        }
+        for v in needed {
+            if let Some(d) = self.data_of.get_mut(&v) {
+                d.2 = true;
+            }
+        }
+    }
+
+    fn data_addr(&mut self, v: Value) {
+        let (i, off, needed) = self.data_of[&v];
+        if needed {
+            let d = self.reg_of(v);
+            self.emit(MInst::new(
+                op::DATAADDR,
+                vec![
+                    Operand::def(d),
+                    Operand::Imm(i64::from(i)),
+                    Operand::Imm(off),
+                ],
+            ));
+        }
+    }
+
     fn function(&mut self) {
+        self.find_data_addrs();
         let f = self.f;
         let nb = f.blocks.len();
         // Block 0 sets up the parameters; IR block `b` is MIR block `b + 1`.
@@ -989,7 +1052,10 @@ impl<'m> Sel<'m> {
                     );
                 }
             }
-            Op::PtrAdd(p, n) => self.two_address(op::ADD, *p, *n, res.unwrap(), false, true),
+            Op::PtrAdd(p, n) => match res.filter(|v| self.data_of.contains_key(v)) {
+                Some(v) => self.data_addr(v),
+                None => self.two_address(op::ADD, *p, *n, res.unwrap(), false, true),
+            },
             Op::MemCopy(dst, src, n) => {
                 if let Some(len) = self.imms[n.0 as usize] {
                     if small_copy(Some(len)) {
@@ -1012,13 +1078,7 @@ impl<'m> Sel<'m> {
                     regs.iter().map(|r| Operand::use_def(*r)).collect(),
                 ));
             }
-            Op::DataAddr(i) => {
-                let d = self.reg_of(res.unwrap());
-                self.emit(MInst::new(
-                    op::DATAADDR,
-                    vec![Operand::def(d), Operand::Imm(*i as i64)],
-                ));
-            }
+            Op::DataAddr(_) => self.data_addr(res.unwrap()),
             Op::FuncAddr(fid) => {
                 let d = self.reg_of(res.unwrap());
                 self.emit(MInst::new(
@@ -1068,7 +1128,7 @@ impl<'m> Sel<'m> {
                 let s = self.src(*n);
                 self.runtime(op::RT_ALLOC, vec![(x::RDI, s)], res);
             }
-            Op::Free(p) => {
+            Op::Free(p, _) => {
                 let s = self.src(*p);
                 self.runtime(op::RT_FREE, vec![(x::RDI, s)], None);
             }
@@ -1358,7 +1418,11 @@ impl<'m> Sel<'m> {
         }
         self.out_size = self.out_size.max(stack.div_ceil(8) * 8);
         if win {
-            // The 32 bytes of shadow space under the stack arguments.
+            // The 32 bytes of shadow space under the stack arguments. The callee may write there even when every
+            // argument travels in a register, so the area must exist at the bottom of the frame in every case.
+            if self.out_area.is_none() {
+                self.out_area = Some(self.mf.new_frame(0, 8, FrameKind::Outgoing));
+            }
             self.out_size = self.out_size.max(32);
         }
         if variadic && !win {

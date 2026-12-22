@@ -3830,6 +3830,37 @@ fn checkfree_functions_are_judged_after_optimising() {
     assert!(kept(loose, "pick") > 0);
 }
 
+/// An index like `row * n + j`, the row part made outside the loop, is settled in front of the loop.
+/// Out of range, the loop still stops at the same pass, after the same output.
+#[test]
+fn row_major_index_tests_are_hoisted() {
+    let src = "@checkfree
+        fn walk(a: [int], row: int, n: int) -> int {
+            var s = 0
+            const base = row * n
+            for k in 0..n { s += a[base + k] + a[k * 20 + row] }
+            return s
+        }
+        fn show(a: [int], at: int, n: int) {
+            for k in 0..n { print(k, a[at + k]) }
+        }
+        fn main() {
+            var a: [int] = []
+            for i in 0..400 { a.push!(i) }
+            print(walk(a, 3, 20), walk(a, 19, 20))
+            show(a, 380, 30)
+        }";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    let f = m.funcs.iter().find(|f| f.name == "walk").unwrap();
+    assert_eq!(crate::ir::opt::kept_checks(f), 0);
+    agree(src);
+    for at in ["-1", "-9223372036854775807", "9223372036854775800"] {
+        agree(&src.replace("show(a, 380, 30)", &format!("show(a, {at}, 30)")));
+    }
+}
+
 // ---- Arenas ------------------------------------------------------------------------------------
 
 #[test]
@@ -4454,4 +4485,62 @@ fn optimising_promoted_ir_keeps_a_loop_that_starts_below_zero() {
     crate::ir::opt::baseline(&mut m);
     crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
     assert_eq!(run_full(&m, "main", &[]).output, "0 1\n0\n");
+}
+
+#[test]
+fn iterator_endings_run_as_one_loop() {
+    let src = r#"fn double(n: int) -> int = n * 2
+fn main() {
+    const xs = [1, 2, 3, 4, 5, 6]
+    print(xs.iter().sum(), xs.iter().map(n ~> n * 10).filter(n ~> n % 20 == 0).sum(), xs.iter().map(double).count())
+    print((0..5).iter().sum(), (0..=5).iter().map(double).sum(), (5..0).iter().count(), (-3..3).iter().filter(n ~> n < 0).count())
+    print(xs.iter().any(n ~> n == 3), xs.iter().all(n ~> n > 0), xs.iter().map(double).all(n ~> n < 5), (0..0).iter().any(n ~> true))
+    print(xs.iter().fold(100, (a, x) ~> a - x), xs.iter().filter(n ~> n > 4).fold(0, (a, x) ~> a * 10 + x))
+    print(xs.iter().map(n ~> n + 1).toList(), (1..4).iter().toList(), "héy".chars().toList(), "a b c".split(" ").count(), "abc".bytes().count())
+    print([1.5, 2.25].iter().sum(), [1.5, 2.25].iter().map(x ~> x * 2.0).sum())
+    xs.iter().filter(n ~> n % 3 == 0).each(n ~> print("each", n))
+    print(xs.iter().any(n ~> { print("any", n)
+        n == 2 }))
+    var seen = 0
+    var ys = [1, 2, 3]
+    const total = ys.iter().map([inout seen, inout ys] x ~> { seen += 1
+        ys.push!(x)
+        x * 2 }).sum()
+    print(total, seen, ys)
+    const words = ["a", "bb"]
+    print(words.iter().count(), words.iter().map(w ~> w.len()).sum())
+    const eager = xs.iter().map(double)
+    print(eager.sum(), eager.count())
+}
+"#;
+    assert_eq!(
+        output_of(src),
+        "21 120 6\n10 30 0 3\ntrue true false false\n79 56\n[2, 3, 4, 5, 6, 7] [1, 2, 3] ['h', 'é', 'y'] 3 3\n3.75 7.5\neach 3\neach 6\nany 1\nany 2\ntrue\n12 3 [1, 2, 3, 1, 2, 3]\n2 3\n42 6\n"
+    );
+    agree(src);
+}
+
+#[test]
+fn a_fused_sum_still_traps_on_overflow() {
+    let src = "fn main() {\n    print([9223372036854775807, 1].iter().map(n ~> n).sum())\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("arithmetic overflow".to_string())
+    );
+}
+
+#[test]
+fn one_word_values_move_in_registers() {
+    // A one-field struct as a result and as a `let` parameter travels by value once optimised.
+    let src = "struct id { n: int }\nfn make(n: int) -> id {\n    if n == 0 { return id { n: 1 } }\n    const a = make(n - 1)\n    const b = make(n - 1)\n    id { n: read(a) + read(b) }\n}\nfn read(x: id) -> int {\n    if x.n > 100 { return read(id { n: x.n - 100 }) }\n    x.n\n}\nfn main() { print(read(make(9))) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let make = m.funcs.iter().find(|f| f.name == "make").unwrap();
+    assert_eq!(
+        (make.ret, make.params.as_slice()),
+        (IrTy::I64, &[IrTy::I64][..])
+    );
 }

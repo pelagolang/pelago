@@ -26,28 +26,41 @@ fn remove_insts(f: &mut Func, dead: &HashSet<usize>) {
     }
 }
 
-/// Instructions that make a value nobody reads and change nothing.
+/// Instructions that make a value nobody reads and change nothing. Removing one lowers the counts of
+/// what it read, so a whole dead chain goes in one walk.
 fn dead_insts(f: &mut Func) -> bool {
-    let mut any = false;
-    loop {
-        let uses = f.use_counts();
-        let mut dead = HashSet::default();
-        for b in &f.blocks {
-            for &i in &b.insts {
-                let inst = &f.insts[i];
-                if let Some(r) = inst.result {
-                    if uses[r.0 as usize] == 0 && inst.op.is_pure() {
-                        dead.insert(i);
-                    }
+    let mut uses = f.use_counts();
+    let defs = f.defs();
+    let mut listed = vec![false; f.insts.len()];
+    for b in &f.blocks {
+        for &i in &b.insts {
+            listed[i] = true;
+        }
+    }
+    let removable = |i: usize, uses: &[u32]| {
+        let inst = &f.insts[i];
+        inst.result
+            .is_some_and(|r| uses[r.0 as usize] == 0 && inst.op.is_pure())
+    };
+    let mut work: Vec<usize> = (0..f.insts.len())
+        .filter(|&i| listed[i] && removable(i, &uses))
+        .collect();
+    let mut dead = HashSet::default();
+    while let Some(i) = work.pop() {
+        if !dead.insert(i) {
+            continue;
+        }
+        f.insts[i].op.for_each_value(|v| {
+            uses[v.0 as usize] -= 1;
+            if let Some(d) = defs[v.0 as usize] {
+                if listed[d] && removable(d, &uses) {
+                    work.push(d);
                 }
             }
-        }
-        if dead.is_empty() {
-            return any;
-        }
-        remove_insts(f, &dead);
-        any = true;
+        });
     }
+    remove_insts(f, &dead);
+    !dead.is_empty()
 }
 
 /// A slot that is only ever written: the stores and the slot go.
@@ -139,65 +152,57 @@ fn dead_params(f: &mut Func) -> bool {
             _ => {}
         }
     }
+    // The jumps that reach each block, so a parameter's arguments are found without a search.
+    let mut into: Vec<Vec<&[Value]>> = vec![Vec::new(); f.blocks.len()];
+    for b in &f.blocks {
+        match &b.term {
+            Some(Term::Jump(t)) => into[t.block.0 as usize].push(&t.args),
+            Some(Term::Branch(_, t, e)) => {
+                into[t.block.0 as usize].push(&t.args);
+                into[e.block.0 as usize].push(&e.args);
+            }
+            _ => {}
+        }
+    }
     while let Some(v) = work.pop() {
         if let Some(i) = defs[v.0 as usize] {
             f.insts[i]
                 .op
                 .for_each_value(|x| mark(x, &mut live, &mut work));
         } else if let Some((bi, idx)) = param_of[v.0 as usize] {
-            for b in &f.blocks {
-                match &b.term {
-                    Some(Term::Jump(t)) if t.block.0 as usize == bi => {
-                        mark(t.args[idx], &mut live, &mut work)
-                    }
-                    Some(Term::Branch(_, t, e)) => {
-                        for tg in [t, e] {
-                            if tg.block.0 as usize == bi {
-                                mark(tg.args[idx], &mut live, &mut work);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            for args in &into[bi] {
+                mark(args[idx], &mut live, &mut work);
             }
         }
     }
-    let mut drop_at: Vec<(usize, Vec<usize>)> = Vec::new();
-    for bi in 1..f.blocks.len() {
-        let idx: Vec<usize> = f.blocks[bi]
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !live[p.0 as usize])
-            .map(|(i, _)| i)
-            .collect();
-        if !idx.is_empty() {
-            drop_at.push((bi, idx));
-        }
-    }
-    if drop_at.is_empty() {
+    // Which parameters each block keeps, then one walk over the blocks and their jumps.
+    let keep: Vec<Vec<bool>> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            b.params
+                .iter()
+                .map(|p| bi == 0 || live[p.0 as usize])
+                .collect()
+        })
+        .collect();
+    if keep.iter().all(|k| k.iter().all(|x| *x)) {
         return false;
     }
-    for (bi, idx) in &drop_at {
-        let keep = |i: usize| !idx.contains(&i);
+    let filter = |list: &mut Vec<Value>, keep: &[bool]| {
         let mut k = 0;
-        f.blocks[*bi].params.retain(|_| {
-            let r = keep(k);
+        list.retain(|_| {
+            let r = keep.get(k).copied().unwrap_or(true);
             k += 1;
             r
         });
-        for b in &mut f.blocks {
-            if let Some(t) = &mut b.term {
-                for tg in t.targets_mut() {
-                    if tg.block.0 as usize == *bi {
-                        let mut k = 0;
-                        tg.args.retain(|_| {
-                            let r = keep(k);
-                            k += 1;
-                            r
-                        });
-                    }
-                }
+    };
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        filter(&mut b.params, &keep[bi]);
+        if let Some(t) = &mut b.term {
+            for tg in t.targets_mut() {
+                filter(&mut tg.args, &keep[tg.block.0 as usize]);
             }
         }
     }

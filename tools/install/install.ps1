@@ -75,7 +75,9 @@ if ($Version) {
   $assets = @()
   $page = 1
   do {
-    $chunk = @(Invoke-RestMethod -Headers $headers -Uri "$($rel.assets_url)?per_page=100&page=$page")
+    # Assign first: @(Invoke-RestMethod ...) would wrap the whole JSON list as a single item.
+    $reply = Invoke-RestMethod -Headers $headers -Uri "$($rel.assets_url)?per_page=100&page=$page"
+    $chunk = @($reply)
     $assets += $chunk
     $page++
   } while ($chunk.Count -ge 100)
@@ -122,16 +124,25 @@ try {
     Invoke-WebRequest -Headers @{ 'User-Agent' = 'pelago-install' } -Uri "$Download/$tag/$sums.sig" -OutFile (Join-Path $tmp "$sums.sig")
     $sigOk = $true
   } catch { }
-  $ssl = Get-Command openssl -ErrorAction SilentlyContinue
-  if (-not $ssl) {
-    $git = 'C:\Program Files\Git\usr\bin\openssl.exe'
-    if (Test-Path $git) { $ssl = $git }
-  }
-  # Only an OpenSSL 3 can verify Ed25519 with -rawin.
-  if ($ssl -and -not ((& $ssl pkeyutl -help 2>&1) -match 'rawin')) { $ssl = $null }
+  # Look on PATH, then beside git wherever it is installed (<git>\cmd\git.exe -> <git>\usr\bin\openssl.exe).
+  $candidates = @()
+  $found = Get-Command openssl -ErrorAction SilentlyContinue
+  if ($found) { $candidates += $found.Source }
+  $git = Get-Command git -ErrorAction SilentlyContinue
+  if ($git) { $candidates += Join-Path (Split-Path (Split-Path $git.Source)) 'usr\bin\openssl.exe' }
+  $candidates += 'C:\Program Files\Git\usr\bin\openssl.exe'
+  # Only an OpenSSL 3 can verify Ed25519 with -rawin. OpenSSL prints its help to stderr, which
+  # Windows PowerShell 5.1 turns into a terminating error under 'Stop', so relax that for the probe.
+  $ssl = $candidates | Where-Object {
+    $ErrorActionPreference = 'Continue'
+    (Test-Path $_) -and ((& $_ pkeyutl -help 2>&1 | Out-String) -match 'rawin')
+  } | Select-Object -First 1
   if ($sigOk -and $PubKey -and $ssl) {
     Set-Content -Path (Join-Path $tmp 'key.pub') -Value $PubKey
-    & $ssl pkeyutl -verify -rawin -pubin -inkey (Join-Path $tmp 'key.pub') -in (Join-Path $tmp $sums) -sigfile (Join-Path $tmp "$sums.sig") *> $null
+    & {
+      $ErrorActionPreference = 'Continue'
+      & $ssl pkeyutl -verify -rawin -pubin -inkey (Join-Path $tmp 'key.pub') -in (Join-Path $tmp $sums) -sigfile (Join-Path $tmp "$sums.sig") *> $null
+    }
     if ($LASTEXITCODE -ne 0) { Fail "the signature on $sums is not valid" }
     Write-Host 'signature ok'
   } elseif ($AllowUnsigned) {
