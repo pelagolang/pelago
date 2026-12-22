@@ -84,7 +84,7 @@ fn fill_imports(idata_at: u64) -> Result<(), String> {
                 return Err(format!("the system has no function `{name}`"));
             }
             let word = (idata_at + u64::from(super::pe::iat_slot(i))) as *mut usize;
-            std::ptr::write_volatile(word, addr);
+            std::ptr::write_unaligned(word, addr);
         }
     }
     Ok(())
