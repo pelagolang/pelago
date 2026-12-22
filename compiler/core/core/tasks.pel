@@ -1662,3 +1662,103 @@ impl<T> clone for once<T> {
         once<T> { p: self.p }
     }
 }
+
+//~ A signal that tasks wait for: `condvar()`; `copy handle` shares it. Take a `ticket()`, look at the state, and
+//~ `wait(ticket)`: it returns once there was a `notify` after the ticket, so no signal is lost. A wakeup does not
+//~ promise anything about the state: look again.
+pub struct condvar {
+    p: ptr
+
+    init() {
+        /// The block: [signals so far][handles].
+        const p = rtAlloc(16)
+        rtStoreInt(p, 0)
+        rtStoreInt(rtOffset(p, 8), 1)
+        self.p = p
+    }
+
+    deinit {
+        if rtAtomicAdd(rtOffset(self.p, 8), -1) == 1 {
+            rtFree(self.p)
+        }
+    }
+}
+
+impl condvar {
+    //~ The count of signals so far.
+    fn ticket(self) -> int {
+        rtLock()
+        const t = rtLoadInt(self.p)
+        rtUnlock()
+        t
+    }
+
+    //~ Waits until there was a signal after `ticket`.
+    fn wait(self, ticket: int) {
+        rtLock()
+        while rtLoadInt(self.p) == ticket {
+            rtWait(rtAddrInt(self.p), "a condition variable")
+        }
+        rtUnlock()
+    }
+
+    //~ Like `wait`, for at most `d`: false when `d` passed with no signal.
+    fn waitFor<D>(self, ticket: int, sink d: D) -> bool {
+        const deadline = rtNow() + rtCast<D, int>(sink d)
+        rtLock()
+        while rtLoadInt(self.p) == ticket && rtNow() < deadline {
+            rtPark(rtBucket(rtAddrInt(self.p)), deadline)
+        }
+        const signalled = rtLoadInt(self.p) != ticket
+        rtUnlock()
+        signalled
+    }
+
+    //~ Wakes every task that waits.
+    fn notify(self) {
+        rtLock()
+        rtStoreInt(self.p, rtLoadInt(self.p) + 1)
+        rtNotify(rtAddrInt(self.p))
+        rtUnlock()
+    }
+
+    //~ Waits until `ready` accepts the value of `l`, then runs `f` with it, the lock held for both. Looks again
+    //~ after each `notify`.
+    fn waitUntil<T, R>(self, l: lock<T>, ready: fn(T) -> bool, f: fn(inout T) -> R) -> R {
+        while true {
+            const seen = self.ticket()
+            rtLock()
+            while rtLoadInt(l.p) != 0 {
+                rtWait(rtAddrInt(l.p), "a lock")
+            }
+            rtStoreInt(l.p, 1)
+            var v = rtRead<T>(rtOffset(l.p, 16))
+            rtUnlock()
+            if ready(v) {
+                const r = f(inout v)
+                rtLock()
+                rtWrite<T>(rtOffset(l.p, 16), sink v)
+                rtStoreInt(l.p, 0)
+                rtNotify(rtAddrInt(l.p))
+                rtNotify(rtAddrInt(l.p) + 8)
+                rtUnlock()
+                return r
+            }
+            rtLock()
+            rtWrite<T>(rtOffset(l.p, 16), sink v)
+            rtStoreInt(l.p, 0)
+            /// The value is as it was: only tasks waiting for the lock go on.
+            rtDrain(rtBucket(rtAddrInt(l.p)))
+            rtUnlock()
+            self.wait(seen)
+        }
+        panic("unreachable")
+    }
+}
+
+impl clone for condvar {
+    fn clone(self) -> condvar {
+        rtAtomicAdd(rtOffset(self.p, 8), 1)
+        condvar { p: self.p }
+    }
+}

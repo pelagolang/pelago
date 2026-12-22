@@ -1,0 +1,52 @@
+/// `condvar`: no signal is lost, a time limit, and several consumers.
+import std.time
+
+fn early() {
+    const cv = condvar()
+    const seen = cv.ticket()
+    cv.notify()
+    cv.wait(seen)
+    print(cv.waitFor(seen, time.millis(1)), cv.waitFor(cv.ticket(), time.millis(1)))
+}
+
+fn handOver() {
+    const items = lock<list<int>>([])
+    const added = condvar()
+    scope s {
+        const i = copy items
+        const a = copy added
+        s.spawn(() ~> print(a.waitUntil(i, q ~> q.len() > 0, q ~> copy q[0])))
+        items.with(q ~> { q.push!(7) })
+        added.notify()
+    }
+}
+
+fn consumers() {
+    const items = lock<list<int>>([])
+    const added = condvar()
+    const total = atomic(0)
+    scope s {
+        for c of 0..4 {
+            const i = copy items
+            const a = copy added
+            const t = copy total
+            s.spawn(() ~> {
+                for n of 0..50 {
+                    t.add(a.waitUntil(i, q ~> q.len() > 0, q ~> q.pop!() ?? 0))
+                }
+            })
+        }
+        for n of 1..=200 {
+            items.with(q ~> { q.push!(n) })
+            added.notify()
+            if n % 7 == 0 { yield_now() }
+        }
+    }
+    print(total.load())
+}
+
+fn main() {
+    early()
+    handOver()
+    consumers()
+}
