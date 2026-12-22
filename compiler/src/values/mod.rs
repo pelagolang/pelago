@@ -1680,6 +1680,79 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn is_par_for(&self, callee: &Expr) -> bool {
+        let ExprKind::Name(id) = &Self::strip(callee).kind else {
+            return false;
+        };
+        self.def_at_use(id.span.start).is_some_and(|d| {
+            let def = self.res.def(d);
+            def.kind == DefKind::Fn
+                && def.name == "par_for"
+                && def
+                    .file
+                    .is_some_and(|f| self.program.module(f).name == "tasks")
+        })
+    }
+
+    /// `par_for` calls its body from several threads at once, so the body is written in the call (or is a
+    /// named function) and what it uses from outside is only read: no `inout` or `sink` capture, and no
+    /// closure from a variable, which may have one.
+    fn check_par_for(&mut self, body: &Expr) {
+        let c = match &Self::strip(body).kind {
+            ExprKind::Closure(c) => c,
+            kind => {
+                let named_fn = matches!(kind, ExprKind::Name(id) if self
+                    .def_at_use(id.span.start)
+                    .is_some_and(|d| self.res.def(d).kind == DefKind::Fn));
+                if !named_fn {
+                    self.report(
+                        body.span,
+                        "par_for",
+                        "`par_for` runs its body on several threads: write the closure in the call, or name a function".to_string(),
+                    );
+                }
+                return;
+            }
+        };
+        for cap in &c.captures {
+            if matches!(cap.mode, Some(Mode::Inout | Mode::Sink)) {
+                let n = self.text(cap.name.span).to_string();
+                self.report(
+                    body.span,
+                    "par_for",
+                    format!("`{n}` is captured to be changed, but `par_for` runs its body on several threads at once; use `atomic`, `lock` or a channel"),
+                );
+            }
+        }
+        let mut found = Used { starts: Vec::new() };
+        found.visit_expr(&c.body);
+        for start in found.starts {
+            let Some(d) = self.def_at_use(start) else {
+                continue;
+            };
+            let ds = self.res.def(d).span;
+            if ds.start >= body.span.start && ds.start < body.span.end
+                || !self.binds.contains_key(&d)
+            {
+                continue;
+            }
+            let is_closure = self
+                .typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Fn(..)));
+            if is_closure {
+                let n = self.name_of(d);
+                self.report(
+                    body.span,
+                    "par_for",
+                    format!("`{n}` is a closure, which may change what it uses, so `par_for`'s threads cannot share it"),
+                );
+                break;
+            }
+        }
+    }
+
     /// `s.spawn(closure)` on a `scope` handle: no two tasks may change or consume the same variable.
     fn check_scope_task(&mut self, callee: &Expr, args: &[Arg]) {
         let ExprKind::Field { base, name, .. } = &Self::strip(callee).kind else {
@@ -1729,6 +1802,11 @@ impl<'a> Walker<'a> {
                 if let ExprKind::Closure(c) = &Self::strip(&a.value).kind {
                     self.check_spawn(&a.value, c);
                 }
+            }
+        }
+        if self.is_par_for(callee) {
+            if let Some(body) = args.get(1) {
+                self.check_par_for(&body.value);
             }
         }
         let ctor = self.is_constructor(callee);
