@@ -19,7 +19,7 @@ pub struct task<T> {
         rtLock()
         if rtLoadInt(self.state) == 1 {
             rtUnlock()
-            rtDropAt<T>(rtOffset(self.state, 104))
+            rtDropAt<T>(rtOffset(self.state, 120))
             rtFree(self.state)
         } else {
             rtStoreInt(rtOffset(self.state, 16), 1)
@@ -28,7 +28,7 @@ pub struct task<T> {
     }
 }
 
-/// The task block: [state: 0 not started, 2 running, 1 done][saved context][detached][stack][closure: 16 bytes][cancelled][scope][parked][deadline][claimed: 0, or the worker's number + 1][select snapshot][coroutine][result].
+/// The task block: [state: 0 not started, 2 running, 1 done][saved context][detached][stack][closure: 16 bytes][cancelled][scope][waits on: 0 nothing, else a wait list + 1][deadline][claimed: 0, or the worker's number + 1][select snapshot][coroutine][next in the wait list][place in `rtTasks`][result].
 /// The running task is `rtCur` (one worker) or in the worker's block (several); `rtTasks` lists every live task, the one `main` runs in first.
 /// With several workers every shared word is guarded by one big lock (`rtLock`): library code runs holding it, a task's own code runs without it.
 
@@ -36,13 +36,26 @@ pub struct task<T> {
 pub var rtTasks: [int] = []
 //~ The address of the running task's block.
 pub var rtCur: int = 0
-//~ Counts what could let a waiting task go on: a value sent or taken, a lock or permit released, a task finished, a
-//~ cancel. A task that cannot go on parks at the current count and is skipped until the count changes, so a wait costs
-//~ nothing while nothing happens and a program in which every task is parked is a deadlock, exactly.
+//~ A task that cannot go on waits on a list: one for each bucket of keys (the address of what it waits for: a
+//~ channel, lock, permit count, barrier or task), and one for `select`, which waits for several things. Something
+//~ happening to a key moves that list to the ready queue, so a wait costs nothing while nothing happens to it, and a
+//~ program in which no task is ready is a deadlock, exactly. `rtEvents` counts what happened, for `select`.
 pub var rtEvents: int = 0
-//~ A lock handed back with its value unchanged (`withWhen` found its condition false): wakes tasks waiting for the
-//~ lock, not those waiting for a condition.
-pub var rtFreed: int = 0
+pub var rtHeads: [int] = []
+pub var rtTails: [int] = []
+const RT_BUCKETS = 4096
+//~ The wait list of `select`, and the mark of a task that waits for the clock alone.
+const RT_ANY = 4096
+const RT_TIME = 4097
+//~ Tasks that can go on, first in first out: pushed onto `rtReadyIn`, taken from `rtReadyOut`.
+pub var rtReadyIn: [int] = []
+pub var rtReadyOut: [int] = []
+//~ Waiting tasks with a deadline: while there are none, the scheduler never reads the clock.
+pub var rtTimed: [int] = []
+//~ The scopes with unfinished tasks, and how many each has.
+pub var rtScopeIds: [int] = []
+pub var rtScopeCounts: [int] = []
+
 //~ A finished task whose stack is freed by the next task to run.
 pub var rtZombie: int = 0
 
@@ -55,7 +68,9 @@ pub var rtIdle: int = 0
 pub var rtRunning: int = 0
 pub var rtStop: int = 0
 pub var rtMainT: int = 0
-pub var rtRound: int = 0
+//~ `main` can go on (set only with several workers, where its thread alone resumes it); `main`'s thread is asleep.
+pub var rtMainReady: int = 0
+pub var rtMainIdle: int = 0
 
 //~ The big lock: a futex lock (0 free, 1 held, 2 held with waiters) with no owner, so a task that parks passes it on
 //~ to the worker's loop and whoever resumes it holds it. Nothing to do with one worker.
@@ -78,19 +93,80 @@ pub fn rtUnlock() {
     }
 }
 
-//~ Wakes the workers that have nothing to do.
-fn rtWakeIdle() {
+//~ Wakes `n` of the workers that have nothing to do.
+fn rtWakeIdle(n: int) {
     if rtIdle > 0 {
         const w = rtOffset(rtCast<int, ptr>(rtSched), 8)
         rtAtomicAdd(w, 1)
-        rtFutexWake(w, 1000)
+        rtFutexWake(w, n)
     }
 }
 
-//~ Something happened that could let a parked task go on.
-fn rtNotify() {
+//~ Wakes `main`'s thread, which sleeps on a word of its own since only it can go on with `main`.
+fn rtWakeMain() {
+    if rtMainIdle != 0 {
+        const w = rtOffset(rtCast<int, ptr>(rtSched), 24)
+        rtAtomicAdd(w, 1)
+        rtFutexWake(w, 1)
+    }
+}
+
+//~ Queues a task that can go on.
+fn rtPushReady(t: int) {
+    if rtWorkers > 1 && t == rtMainT {
+        rtMainReady = 1
+        rtWakeMain()
+        return
+    }
+    rtReadyIn.push!(t)
+    if rtWorkers > 1 {
+        rtWakeIdle(1)
+        /// `main`, waiting, runs tasks too.
+        rtWakeMain()
+    }
+}
+
+//~ The task that has waited longest to run, or 0.
+fn rtPopReady() -> int {
+    if rtReadyOut.len() == 0 {
+        while rtReadyIn.len() > 0 {
+            rtReadyOut.push!(rtReadyIn[rtReadyIn.len() - 1])
+            rtReadyIn.pop!()
+        }
+    }
+    const n = rtReadyOut.len()
+    if n == 0 { return 0 }
+    const t = rtReadyOut[n - 1]
+    rtReadyOut.pop!()
+    t
+}
+
+fn rtNext(t: int) -> int = rtLoadInt(rtOffset(rtCast<int, ptr>(t), 104))
+fn rtSetNext(t: int, v: int) { rtStoreInt(rtOffset(rtCast<int, ptr>(t), 104), v) }
+
+//~ Every task on a wait list can try again.
+fn rtDrain(list: int) {
+    if rtHeads.len() == 0 { return }
+    var t = rtHeads[list]
+    rtHeads[list] = 0
+    rtTails[list] = 0
+    while t != 0 {
+        const next = rtNext(t)
+        rtSetNext(t, 0)
+        rtStoreInt(rtOffset(rtCast<int, ptr>(t), 64), 0)
+        rtPushReady(t)
+        t = next
+    }
+}
+
+//~ The wait list of a key. Addresses are multiples of 8, so a key and the key 8 above it never share one.
+fn rtBucket(key: int) -> int = (key / 8 + key / 32768 * 2) % RT_BUCKETS
+
+//~ Something happened to `key` that could let a waiting task go on.
+fn rtNotify(key: int) {
     rtEvents += 1
-    rtWakeIdle()
+    rtDrain(rtBucket(key))
+    rtDrain(RT_ANY)
 }
 
 //~ This thread's worker block (0 when it has none).
@@ -155,8 +231,14 @@ fn rtStackGive(p: ptr) {
 }
 
 fn rtMainInit() {
+    if rtHeads.len() == 0 {
+        for _ of 0..=RT_ANY {
+            rtHeads.push!(0)
+            rtTails.push!(0)
+        }
+    }
     if rtTasks.len() == 0 {
-        const s = rtAlloc(104)
+        const s = rtAlloc(120)
         rtCur = rtAddrInt(s)
         rtTasks.push!(rtCur)
     }
@@ -175,7 +257,17 @@ fn rtReap() {
     }
 }
 
+//~ A task gets its stack when it first runs, not when it is started: tasks that wait their turn cost a block each.
+fn rtPrepare(t: int) {
+    const b = rtCast<int, ptr>(t)
+    if rtAddrInt(rtLoadPtr(rtOffset(b, 8))) != 0 { return }
+    const stack = rtStackTake()
+    rtStorePtr(rtOffset(b, 24), stack)
+    rtStorePtr(rtOffset(b, 8), rtCtxInit(stack, RT_TASK_STACK, rtFnAddr(rtTaskEntry), rtNull()))
+}
+
 fn rtSwitchTo(t: int) {
+    rtPrepare(t)
     const me = rtCast<int, ptr>(rtCur)
     const next = rtCast<int, ptr>(t)
     rtCur = t
@@ -192,62 +284,101 @@ pub fn rtNow() -> int {
     t
 }
 
-//~ Tasks parked with a deadline: while there are none, the scheduler never reads the clock.
-pub var rtTimers: int = 0
-
-//~ The word in a task block that says whether it is parked: 0 runs, else (count + 1) * 2 + kind, the count of events
-//~ (kind 0) or of events plus freed locks (kind 1) when it parked. A parked task may also carry a deadline (nanoseconds
-//~ on the monotonic clock) after which it can run again.
-fn rtToken(kind: int) -> int = if kind == 1 { rtEvents + rtFreed } else { rtEvents }
-
-//~ Whether the task can run: it is not parked, something happened since it parked, or its deadline passed (`now`).
-fn rtRunnable(t: int, now: int) -> bool {
+//~ Puts the running task, `t`, on a wait list (`RT_TIME`: none), with a deadline in nanoseconds on the monotonic
+//~ clock after which it can go on anyway (0: none).
+fn rtBlock(t: int, list: int, deadline: int) {
     const b = rtCast<int, ptr>(t)
-    const w = rtLoadInt(rtOffset(b, 64))
-    if w == 0 || rtToken(w % 2) != w / 2 - 1 { return true }
-    const d = rtLoadInt(rtOffset(b, 72))
-    d != 0 && now >= d
+    rtStoreInt(rtOffset(b, 64), list + 1)
+    if list != RT_TIME {
+        if rtTails[list] == 0 {
+            rtHeads[list] = t
+        } else {
+            rtSetNext(rtTails[list], t)
+        }
+        rtTails[list] = t
+    }
+    if deadline != 0 {
+        rtStoreInt(rtOffset(b, 72), deadline)
+        rtTimed.push!(t)
+    }
 }
 
-//~ Every task is parked and some wait for a deadline: lets the process sleep until the earliest one (`now` is the
-//~ time just read). A sleep that fails, or ends early, is harmless: the scheduler looks at the clock again.
-fn rtSleepToFirstDeadline(now: int) {
+//~ Takes a task off the wait list it is on, if it is still on one.
+fn rtUnlink(t: int) {
+    const b = rtCast<int, ptr>(t)
+    const list = rtLoadInt(rtOffset(b, 64)) - 1
+    rtStoreInt(rtOffset(b, 64), 0)
+    if list < 0 || list == RT_TIME { return }
+    var prev = 0
+    var x = rtHeads[list]
+    while x != t {
+        prev = x
+        x = rtNext(x)
+    }
+    if prev == 0 {
+        rtHeads[list] = rtNext(t)
+    } else {
+        rtSetNext(prev, rtNext(t))
+    }
+    if rtTails[list] == t { rtTails[list] = prev }
+    rtSetNext(t, 0)
+}
+
+//~ What `rtBlock` did is undone: the task runs again.
+fn rtUnblock(t: int) {
+    rtUnlink(t)
+    const b = rtCast<int, ptr>(t)
+    if rtLoadInt(rtOffset(b, 72)) != 0 {
+        rtStoreInt(rtOffset(b, 72), 0)
+        var i = 0
+        while rtTimed[i] != t { i += 1 }
+        rtTimed.remove!(i)
+    }
+}
+
+//~ Queues the tasks whose deadline has passed.
+fn rtExpire() {
+    if rtTimed.len() == 0 { return }
+    const now = rtNow()
+    for t of rtTimed {
+        const b = rtCast<int, ptr>(t)
+        if rtLoadInt(rtOffset(b, 64)) != 0 && now >= rtLoadInt(rtOffset(b, 72)) {
+            rtUnlink(t)
+            rtPushReady(t)
+        }
+    }
+}
+
+//~ How long until the earliest deadline of a waiting task, in nanoseconds; -1 when there is none.
+fn rtUntilDeadline() -> int {
     var first = 0
-    var j = 0
-    while j < rtTasks.len() {
-        const d = rtLoadInt(rtOffset(rtCast<int, ptr>(rtTasks[j]), 72))
-        if d != 0 && (first == 0 || d < first) { first = d }
-        j += 1
+    for t of rtTimed {
+        const b = rtCast<int, ptr>(t)
+        const d = rtLoadInt(rtOffset(b, 72))
+        if rtLoadInt(rtOffset(b, 64)) != 0 && (first == 0 || d < first) { first = d }
     }
-    if first > now {
-        const n = first - now
-        rtOsSleep(n / 1000000000, n % 1000000000)
-    }
+    if first == 0 { return -1 }
+    const n = first - rtNow()
+    if n < 1000 { 1000 } else { n }
+}
+
+//~ No task is ready and some wait for a deadline: lets the process sleep until the earliest one. A sleep that
+//~ fails, or ends early, is harmless: the scheduler looks at the clock again.
+fn rtSleepToFirstDeadline() {
+    const n = rtUntilDeadline()
+    if n > 0 { rtOsSleep(n / 1000000000, n % 1000000000) }
 }
 
 //~ ---- Several workers ----------------------------------------------------------------------------------------------
-//~ Every worker thread runs `rtLoop`, which picks a task that nobody runs and can run, switches to it, and takes the
-//~ control back when the task parks, yields or ends. `main` stays on its own thread, which runs the loop (on `main`'s
+//~ Every worker thread runs `rtLoop`, which takes a task from the ready queue, switches to it, and takes the
+//~ control back when the task waits, yields or ends. `main` stays on its own thread, which runs the loop (on `main`'s
 //~ stack) only while `main` waits, and `main` is the only one that thread resumes. The loop holds the big lock.
 
 const RT_WORKER_STACK = 262144
 
-//~ A task for worker `me` (0 when there is none): not claimed, not parked, or woken.
-fn rtPick(now: int) -> int {
-    const n = rtTasks.len()
-    if n == 0 || rtStop != 0 { return 0 }
-    rtRound += 1
-    var k = 0
-    while k < n {
-        const t = rtTasks[(rtRound + k) % n]
-        if rtLoadInt(rtOffset(rtCast<int, ptr>(t), 80)) == 0 && rtRunnable(t, now) { return t }
-        k += 1
-    }
-    0
-}
-
 //~ Runs `t` on this worker until it parks, yields or ends.
 fn rtRunTask(t: int) {
+    rtPrepare(t)
     const w = rtW()
     const b = rtCast<int, ptr>(t)
     rtStoreInt(rtOffset(b, 80), rtLoadInt(rtOffset(w, 32)) + 1)
@@ -256,6 +387,7 @@ fn rtRunTask(t: int) {
     rtStoreInt(rtOffset(w, 8), t)
     rtCtxSwitch(rtOffset(w, 0), rtLoadPtr(rtOffset(b, 8)))
     rtStoreInt(rtOffset(w, 8), prev)
+    rtStoreInt(rtOffset(b, 80), 0)
     const z = rtLoadInt(rtOffset(w, 24))
     if z != 0 {
         rtStoreInt(rtOffset(w, 24), 0)
@@ -266,47 +398,39 @@ fn rtRunTask(t: int) {
     }
 }
 
-//~ Nothing to run: sleeps until something happens or the earliest deadline (`now` is the clock if there are any).
-fn rtIdleWait(now: int) {
-    var first = 0
-    var j = 0
-    while j < rtTasks.len() {
-        const d = rtLoadInt(rtOffset(rtCast<int, ptr>(rtTasks[j]), 72))
-        if d != 0 && (first == 0 || d < first) { first = d }
-        j += 1
-    }
-    const wake = rtOffset(rtCast<int, ptr>(rtSched), 8)
+//~ Nothing to run: sleeps until something happens or the earliest deadline. `main`: this is `main`'s thread.
+fn rtIdleWait(main: bool) {
+    const wake = rtOffset(rtCast<int, ptr>(rtSched), if main { 24 } else { 8 })
     const seen = rtAtomicAdd(wake, 0)
-    rtIdle += 1
+    const ns = rtUntilDeadline()
+    if main { rtMainIdle = 1 } else { rtIdle += 1 }
     rtUnlock()
-    var ns = -1
-    if first != 0 {
-        ns = first - now
-        if ns < 1000 { ns = 1000 }
-    }
     rtFutexWait(wake, seen % 4294967296, ns)
     rtLock()
-    rtIdle -= 1
+    if main { rtMainIdle = 0 } else { rtIdle -= 1 }
 }
 
 //~ The loop of a worker thread; `until` is `main`'s block when `main` waits (the loop ends when `main` can go on),
 //~ 0 for a worker thread (ends when `main` has ended). Holds the big lock.
 fn rtLoop(until: int) {
     while true {
-        const now = if rtTimers > 0 { rtNow() } else { 0 }
-        if until != 0 && rtRunnable(until, now) { return }
+        rtExpire()
+        if until != 0 && rtMainReady != 0 {
+            rtMainReady = 0
+            return
+        }
         if rtStop != 0 && until == 0 {
             rtUnlock()
             return
         }
-        const t = rtPick(now)
+        const t = if rtStop == 0 { rtPopReady() } else { 0 }
         if t != 0 {
             rtRunTask(t)
         } else {
-            if rtStop == 0 && rtRunning == 0 && rtTimers == 0 && (rtMainT == 0 || !rtRunnable(rtMainT, now)) {
+            if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 {
                 panic("deadlock: every task is waiting")
             }
-            rtIdleWait(now)
+            rtIdleWait(until != 0)
         }
     }
 }
@@ -323,39 +447,36 @@ fn rtWorkerMain() {
 }
 
 //~ `main` or a task waits (the big lock is held).
-fn rtParkM(kind: int, deadline: int, seen: int) -> bool {
+fn rtParkM(list: int, deadline: int, seen: int) -> bool {
+    /// Something happened since a `select` looked: it looks again.
+    if seen != 0 && rtEvents != seen - 1 { return true }
     const cur = rtCast<int, ptr>(rtCurGet())
-    const base = if seen != 0 { seen - 1 } else { rtToken(kind) }
-    rtStoreInt(rtOffset(cur, 64), (base + 1) * 2 + kind)
-    rtStoreInt(rtOffset(cur, 72), deadline)
-    if deadline != 0 { rtTimers += 1 }
+    const me = rtAddrInt(cur)
+    rtBlock(me, list, deadline)
     rtRunning -= 1
-    if rtAddrInt(cur) == rtMainT {
+    if me == rtMainT {
         rtLoop(rtMainT)
     } else {
-        rtStoreInt(rtOffset(cur, 80), 0)
         rtCtxSwitch(rtOffset(cur, 8), rtLoadPtr(rtOffset(rtW(), 0)))
     }
     rtRunning += 1
-    if deadline != 0 { rtTimers -= 1 }
-    rtStoreInt(rtOffset(cur, 72), 0)
-    rtStoreInt(rtOffset(cur, 64), 0)
+    rtUnblock(me)
     true
 }
 
 //~ Lets the others run for a while.
 fn rtYieldM() -> bool {
     const cur = rtCast<int, ptr>(rtCurGet())
+    rtExpire()
     if rtAddrInt(cur) == rtMainT {
-        const now = if rtTimers > 0 { rtNow() } else { 0 }
-        const t = rtPick(now)
+        const t = rtPopReady()
         if t != 0 {
             rtRunning -= 1
             rtRunTask(t)
             rtRunning += 1
         }
     } else {
-        rtStoreInt(rtOffset(cur, 80), 0)
+        rtPushReady(rtAddrInt(cur))
         rtRunning -= 1
         rtCtxSwitch(rtOffset(cur, 8), rtLoadPtr(rtOffset(rtW(), 0)))
         rtRunning += 1
@@ -363,14 +484,33 @@ fn rtYieldM() -> bool {
     true
 }
 
+//~ Takes a finished task out of `rtTasks` (the last one takes its place) and wakes whoever waits for it or for
+//~ its scope.
+fn rtDone(t: ptr) {
+    const at = rtLoadInt(rtOffset(t, 112))
+    const last = rtTasks[rtTasks.len() - 1]
+    rtTasks[at] = last
+    rtStoreInt(rtOffset(rtCast<int, ptr>(last), 112), at)
+    rtTasks.pop!()
+    rtNotify(rtAddrInt(t))
+    const scope_id = rtLoadInt(rtOffset(t, 56))
+    if scope_id != 0 {
+        var i = 0
+        while rtScopeIds[i] != scope_id { i += 1 }
+        rtScopeCounts[i] -= 1
+        if rtScopeCounts[i] == 0 {
+            rtScopeIds.remove!(i)
+            rtScopeCounts.remove!(i)
+            rtNotify(scope_id * 8)
+        }
+    }
+}
+
 //~ The end of a task on a worker: the loop reaps it.
 fn rtTaskExitM() {
-    rtNotify()
     const cur = rtCast<int, ptr>(rtCurGet())
     rtStoreInt(cur, 1)
-    var i = 0
-    while rtTasks[i] != rtAddrInt(cur) { i += 1 }
-    rtTasks.remove!(i)
+    rtDone(cur)
     rtStoreInt(rtOffset(rtW(), 24), rtAddrInt(cur))
     rtRunning -= 1
     rtCtxSwitch(rtOffset(cur, 8), rtLoadPtr(rtOffset(rtW(), 0)))
@@ -393,14 +533,14 @@ fn rtRunPendingM() {
             i += 1
         } else {
             if rtLoadInt(t) == 0 { rtDropAt<once fn()>(rtOffset(t, 32)) }
-            rtStackFree(rtLoadPtr(rtOffset(t, 24)), RT_TASK_STACK)
+            if rtAddrInt(rtLoadPtr(rtOffset(t, 24))) != 0 { rtStackFree(rtLoadPtr(rtOffset(t, 24)), RT_TASK_STACK) }
             rtFree(t)
             rtTasks.remove!(i)
         }
     }
     if live == 0 {
         /// Every worker is idle: they end, so that each hands its counts to the allocator.
-        rtWakeIdle()
+        rtWakeIdle(1000)
         rtUnlock()
         var k = 1
         while k < rtWorkers {
@@ -418,6 +558,7 @@ fn rtRunPendingM() {
         rtFree(rtCast<int, ptr>(rtMainT))
         rtMainT = 0
         rtTasks = []
+        rtClearQueues()
         while rtStackPool.len() > 0 {
             rtStackFree(rtStackTake(), RT_TASK_STACK)
         }
@@ -479,57 +620,38 @@ pub fn workers(n: int) -> int {
 //~ whichever deadline comes first, which may be the running task's own (nothing switches then, and this is true).
 fn rtSwitchNext() -> bool {
     if rtWorkers > 1 { return rtYieldM() }
-    rtMainInit()
-    var i = 0
-    while rtTasks[i] != rtCur { i += 1 }
     while true {
-        const now = if rtTimers > 0 { rtNow() } else { 0 }
-        var k = 1
-        while k < rtTasks.len() {
-            const t = rtTasks[(i + k) % rtTasks.len()]
-            if rtRunnable(t, now) {
-                rtSwitchTo(t)
-                return true
-            }
-            k += 1
+        rtExpire()
+        const t = rtPopReady()
+        if t == rtCur { return true }
+        if t != 0 {
+            rtSwitchTo(t)
+            return true
         }
-        if rtTimers == 0 { return false }
-        if rtRunnable(rtCur, now) { return true }
-        rtSleepToFirstDeadline(now)
+        if rtTimed.len() == 0 { return false }
+        rtSleepToFirstDeadline()
     }
     false
 }
 
-//~ The running task cannot go on until something happens (`kind` 1: until a lock is handed back, too) or until the
-//~ clock reaches `deadline` (0: no deadline): lets the others run. False when every other task is parked as well and
-//~ none waits for a deadline, which is a deadlock.
-fn rtPark(kind: int, deadline: int) -> bool = rtParkAt(kind, deadline, 0)
+//~ The running task cannot go on until something happens to what `list` waits for or until the clock reaches
+//~ `deadline` (0: no deadline): lets the others run. False when no other task is ready and none waits for a
+//~ deadline, which is a deadlock.
+fn rtPark(list: int, deadline: int) -> bool = rtParkAt(list, deadline, 0)
 
 //~ `seen` (0: none) is the count of events plus one that a `select` saw when it looked: the task is not parked past it.
-fn rtParkAt(kind: int, deadline: int, seen: int) -> bool {
-    if rtWorkers > 1 { return rtParkM(kind, deadline, seen) }
+fn rtParkAt(list: int, deadline: int, seen: int) -> bool {
+    if rtWorkers > 1 { return rtParkM(list, deadline, seen) }
     rtMainInit()
-    const cur = rtCast<int, ptr>(rtCur)
-    rtStoreInt(rtOffset(cur, 64), (rtToken(kind) + 1) * 2 + kind)
-    rtStoreInt(rtOffset(cur, 72), deadline)
-    if deadline != 0 { rtTimers += 1 }
+    rtBlock(rtCur, list, deadline)
     const ok = rtSwitchNext()
-    const me = rtCast<int, ptr>(rtCur)
-    if deadline != 0 { rtTimers -= 1 }
-    rtStoreInt(rtOffset(me, 72), 0)
-    rtStoreInt(rtOffset(me, 64), 0)
+    rtUnblock(rtCur)
     ok
 }
 
-fn rtWait(what: string) {
-    if !rtPark(0, 0) {
-        panic("deadlock: waiting for #what that nobody can provide")
-    }
-}
-
-//~ Waiting for a lock: also woken when a lock is handed back unchanged.
-fn rtWaitLock(what: string) {
-    if !rtPark(1, 0) {
+//~ Waits for something to happen to `key`.
+fn rtWait(key: int, what: string) {
+    if !rtPark(rtBucket(key), 0) {
         panic("deadlock: waiting for #what that nobody can provide")
     }
 }
@@ -540,7 +662,7 @@ pub fn rtSleepNanos(n: int) {
     const deadline = rtNow() + n
     rtLock()
     while rtNow() < deadline {
-        rtPark(0, deadline)
+        rtPark(RT_TIME, deadline)
     }
     rtUnlock()
 }
@@ -560,7 +682,7 @@ pub fn rtSelectWait(deadline: int) -> bool {
         seen = rtLoadInt(cur)
         rtStoreInt(cur, 0)
     }
-    const ok = rtParkAt(0, deadline, seen)
+    const ok = rtParkAt(RT_ANY, deadline, seen)
     rtUnlock()
     ok
 }
@@ -577,6 +699,8 @@ fn rtSelectLook() {
 //~ Lets the other tasks run for a while.
 pub fn yield_now() {
     rtLock()
+    rtMainInit()
+    if rtWorkers == 1 { rtPushReady(rtCur) }
     rtSwitchNext()
     rtUnlock()
 }
@@ -600,14 +724,23 @@ fn rtTaskRunClosure() {
 
 fn rtTaskExit() {
     if rtWorkers > 1 { rtTaskExitM() }
-    rtNotify()
     const cur = rtCast<int, ptr>(rtCur)
     rtStoreInt(cur, 1)
-    var i = 0
-    while rtTasks[i] != rtCur { i += 1 }
-    rtTasks.remove!(i)
+    rtDone(cur)
     rtZombie = rtCur
-    const next = rtTasks[i % rtTasks.len()]
+    var next = 0
+    while next == 0 {
+        rtExpire()
+        next = rtPopReady()
+        if next == 0 {
+            if rtTimed.len() == 0 {
+                /// Nothing is ready: `main` looks at what it waits for again, and reports the deadlock.
+                next = rtTasks[0]
+            } else {
+                rtSleepToFirstDeadline()
+            }
+        }
+    }
     rtSwitchTo(next)
     panic("a finished task ran again")
 }
@@ -632,10 +765,8 @@ pub fn rtScopeEnter() -> int {
 //~ The end of a scope: waits for every task started with its `s.spawn`.
 pub fn rtScopeLeave(id: int) {
     rtLock()
-    if rtTasks.len() > 0 {
-        while rtScopeLive(id) > 0 {
-            rtWait("a task")
-        }
+    while rtScopeLive(id) > 0 {
+        rtWait(id * 8, "a task")
     }
     var i = 0
     while i < rtCancelledScopes.len() {
@@ -651,13 +782,34 @@ pub fn rtScopeLeave(id: int) {
     rtUnlock()
 }
 
-//~ How many unfinished tasks belong to the scope.
+//~ Whether the scope has unfinished tasks.
 fn rtScopeLive(id: int) -> int {
-    var n = 0
-    for t of rtTasks {
-        if rtLoadInt(rtOffset(rtCast<int, ptr>(t), 56)) == id { n += 1 }
+    for i of 0..rtScopeIds.len() {
+        if rtScopeIds[i] == id { return rtScopeCounts[i] }
     }
-    n
+    0
+}
+
+//~ A task joins the scope.
+fn rtScopeAdd(id: int) {
+    for i of 0..rtScopeIds.len() {
+        if rtScopeIds[i] == id {
+            rtScopeCounts[i] += 1
+            return
+        }
+    }
+    rtScopeIds.push!(id)
+    rtScopeCounts.push!(1)
+}
+
+fn rtClearQueues() {
+    rtHeads = []
+    rtTails = []
+    rtReadyIn = []
+    rtReadyOut = []
+    rtTimed = []
+    rtScopeIds = []
+    rtScopeCounts = []
 }
 
 //~ Frees what the task machinery holds once only `main` is left.
@@ -667,6 +819,7 @@ fn rtReleaseAll() {
         rtStackFree(rtStackTake(), RT_TASK_STACK)
     }
     rtStackPool = []
+    rtClearQueues()
     rtTasks = []
     rtCur = 0
 }
@@ -701,7 +854,7 @@ pub fn rtRunPending() {
         } else {
             /// A task that never started still owns its closure; one that did start leaks what its stack holds.
             if rtLoadInt(t) == 0 { rtDropAt<once fn()>(rtOffset(t, 32)) }
-            rtStackFree(rtLoadPtr(rtOffset(t, 24)), RT_TASK_STACK)
+            if rtAddrInt(rtLoadPtr(rtOffset(t, 24))) != 0 { rtStackFree(rtLoadPtr(rtOffset(t, 24)), RT_TASK_STACK) }
             rtFree(t)
             rtTasks.remove!(i)
         }
@@ -736,10 +889,10 @@ pub fn rtChanRoom(ch: ptr) -> bool {
 pub fn rtTaskBody<T>(s: ptr, sink f: once fn() -> T) {
     const v = f!!()
     rtLock()
-    rtWrite<T>(rtOffset(s, 104), sink v)
+    rtWrite<T>(rtOffset(s, 120), sink v)
     if rtLoadInt(rtOffset(s, 16)) == 1 {
         rtUnlock()
-        rtDropAt<T>(rtOffset(s, 104))
+        rtDropAt<T>(rtOffset(s, 120))
         rtLock()
     }
     rtUnlock()
@@ -760,7 +913,7 @@ impl<T> task<T> {
     fn cancel(self) {
         rtLock()
         rtStoreInt(rtOffset(self.state, 48), 1)
-        rtNotify()
+        rtNotify(0)
         rtUnlock()
     }
 
@@ -768,9 +921,9 @@ impl<T> task<T> {
         const s = self.state
         rtLock()
         while rtLoadInt(s) != 1 {
-            rtWait("a task to finish")
+            rtWait(rtAddrInt(s), "a task to finish")
         }
-        const r = rtRead<T>(rtOffset(s, 104))
+        const r = rtRead<T>(rtOffset(s, 120))
         rtFree(s)
         rtUnlock()
         rtForgetTask<T>(sink self)
@@ -787,14 +940,12 @@ pub fn rtForgetTask<T>(sink t: task<T>) {
 pub fn spawn<T>(sink f: once fn() -> T) -> task<T> {
     rtLock()
     rtMainInit()
-    rtNotify()
-    const s = rtAlloc(104 + rtSizeOf<T>())
-    const stack = rtStackTake()
-    rtStorePtr(rtOffset(s, 24), stack)
+    const s = rtAlloc(120 + rtSizeOf<T>())
     const runner = [sink f, sink s] () ~> rtTaskBody<T>(s, sink f)
     rtWrite<once fn()>(rtOffset(s, 32), sink runner)
-    rtStorePtr(rtOffset(s, 8), rtCtxInit(stack, RT_TASK_STACK, rtFnAddr(rtTaskEntry), rtNull()))
+    rtStoreInt(rtOffset(s, 112), rtTasks.len())
     rtTasks.push!(rtAddrInt(s))
+    rtPushReady(rtAddrInt(s))
     rtUnlock()
     task<T> { state: s }
 }
@@ -816,6 +967,8 @@ impl scope_handle {
         const t = spawn(sink f)
         rtLock()
         rtStoreInt(rtOffset(t.state, 56), self.id)
+        /// It may already have run on another worker and finished.
+        if rtLoadInt(t.state) != 1 { rtScopeAdd(self.id) }
         if rtScopeCancelled(self.id) { rtStoreInt(rtOffset(t.state, 48), 1) }
         rtUnlock()
         t
@@ -829,7 +982,7 @@ impl scope_handle {
             const b = rtCast<int, ptr>(t)
             if rtLoadInt(rtOffset(b, 56)) == self.id { rtStoreInt(rtOffset(b, 48), 1) }
         }
-        rtNotify()
+        rtNotify(0)
         rtUnlock()
     }
 }
@@ -852,7 +1005,7 @@ pub struct sender<T> {
         rtLock()
         const n = rtLoadInt(rtOffset(self.ch, 32)) - 1
         rtStoreInt(rtOffset(self.ch, 32), n)
-        rtNotify()
+        rtNotify(rtAddrInt(self.ch))
         if n == 0 && rtLoadInt(rtOffset(self.ch, 40)) == 0 { rtChanFree<T>(self.ch) }
         rtUnlock()
     }
@@ -864,7 +1017,7 @@ pub struct receiver<T> {
     deinit {
         rtLock()
         rtStoreInt(rtOffset(self.ch, 40), 0)
-        rtNotify()
+        rtNotify(rtAddrInt(self.ch))
         if rtLoadInt(rtOffset(self.ch, 32)) == 0 { rtChanFree<T>(self.ch) }
         rtUnlock()
     }
@@ -937,10 +1090,10 @@ impl<T> sender<T> {
                 const len = rtLoadInt(rtOffset(ch, 24))
                 rtWrite<T>(rtChanSlot(ch, len), sink value)
                 rtStoreInt(rtOffset(ch, 24), len + 1)
-                rtNotify()
+                rtNotify(rtAddrInt(ch))
                 sent = true
             } else {
-                rtWait("room in a channel")
+                rtWait(rtAddrInt(ch), "room in a channel")
             }
         }
         rtUnlock()
@@ -967,7 +1120,7 @@ fn rtTake<T>(ch: ptr) -> T? {
     const v = rtRead<T>(rtChanSlot(ch, 0))
     rtStoreInt(rtOffset(ch, 16), (rtLoadInt(rtOffset(ch, 16)) + 1) % rtLoadInt(rtOffset(ch, 8)))
     rtStoreInt(rtOffset(ch, 24), len - 1)
-    rtNotify()
+    rtNotify(rtAddrInt(ch))
     return v
 }
 
@@ -987,7 +1140,7 @@ impl<T> receiver<T> {
                 rtUnlock()
                 return none
             }
-            rtWait("a value")
+            rtWait(rtAddrInt(self.ch), "a value")
         }
         const v = rtTake<T>(self.ch)
         rtUnlock()
@@ -1065,7 +1218,7 @@ impl<T> lock<T> {
     fn with<R>(self, f: fn(inout T) -> R) -> R {
         rtLock()
         while rtLoadInt(self.p) != 0 {
-            rtWaitLock("a lock")
+            rtWait(rtAddrInt(self.p), "a lock")
         }
         rtStoreInt(self.p, 1)
         var v = rtRead<T>(rtOffset(self.p, 16))
@@ -1074,7 +1227,8 @@ impl<T> lock<T> {
         rtLock()
         rtWrite<T>(rtOffset(self.p, 16), sink v)
         rtStoreInt(self.p, 0)
-        rtNotify()
+        rtNotify(rtAddrInt(self.p))
+        rtNotify(rtAddrInt(self.p) + 8)
         rtUnlock()
         r
     }
@@ -1085,7 +1239,7 @@ impl<T> lock<T> {
         rtLock()
         while true {
             while rtLoadInt(self.p) != 0 {
-                rtWaitLock("a lock")
+                rtWait(rtAddrInt(self.p), "a lock")
             }
             rtStoreInt(self.p, 1)
             var v = rtRead<T>(rtOffset(self.p, 16))
@@ -1098,15 +1252,16 @@ impl<T> lock<T> {
                 rtLock()
                 rtWrite<T>(rtOffset(self.p, 16), sink v)
                 rtStoreInt(self.p, 0)
-                rtNotify()
+                rtNotify(rtAddrInt(self.p))
+                rtNotify(rtAddrInt(self.p) + 8)
                 rtUnlock()
                 return r
             }
             rtWrite<T>(rtOffset(self.p, 16), sink v)
             rtStoreInt(self.p, 0)
-            rtFreed += 1
-            rtWakeIdle()
-            rtWait("a lock condition")
+            /// The value is as it was: tasks waiting for the lock go on, those waiting for a condition do not.
+            rtDrain(rtBucket(rtAddrInt(self.p)))
+            rtWait(rtAddrInt(self.p) + 8, "a lock condition")
         }
         panic("unreachable")
     }
@@ -1142,7 +1297,7 @@ impl semaphore {
     fn acquire(self) {
         rtLock()
         while rtLoadInt(self.p) <= 0 {
-            rtWait("a semaphore permit")
+            rtWait(rtAddrInt(self.p), "a semaphore permit")
         }
         rtStoreInt(self.p, rtLoadInt(self.p) - 1)
         rtUnlock()
@@ -1151,7 +1306,7 @@ impl semaphore {
     fn release(self) {
         rtLock()
         rtStoreInt(self.p, rtLoadInt(self.p) + 1)
-        rtNotify()
+        rtNotify(rtAddrInt(self.p))
         rtUnlock()
     }
 }
@@ -1236,13 +1391,13 @@ impl barrier {
         if arrived >= rtLoadInt(self.p) {
             rtStoreInt(rtOffset(self.p, 8), 0)
             rtStoreInt(rtOffset(self.p, 16), gen + 1)
-            rtNotify()
+            rtNotify(rtAddrInt(self.p))
             rtUnlock()
             return
         }
         rtStoreInt(rtOffset(self.p, 8), arrived)
         while rtLoadInt(rtOffset(self.p, 16)) == gen {
-            rtWait("a barrier")
+            rtWait(rtAddrInt(self.p), "a barrier")
         }
         rtUnlock()
     }

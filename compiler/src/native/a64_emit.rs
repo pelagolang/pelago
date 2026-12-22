@@ -992,6 +992,10 @@ impl Em<'_, '_> {
                     self.a().vushr(d, d, k);
                 }
             }
+            op::SCAN => {
+                let (d, p) = (r(&ops[0]), r(&ops[1]));
+                self.a().scan16(d, p, imm(&ops[2]) == 1);
+            }
             op::VREDUCE => {
                 let (d, s) = (r(&ops[0]), vr(phys(&ops[1])));
                 // `addp d31, vS.2d` sums the lanes into a scratch register.

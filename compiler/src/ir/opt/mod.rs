@@ -29,6 +29,7 @@ pub mod frozen;
 pub(crate) mod fx;
 mod heapcalls;
 mod ifconv;
+mod initproof;
 mod inline;
 mod ivopt;
 mod ivtest;
@@ -312,6 +313,7 @@ impl Op {
             }
             Op::Neg(a)
             | Op::FUn(_, a)
+            | Op::Scan(_, a)
             | Op::Not(a)
             | Op::VUn(_, a)
             | Op::Cast(_, a, _)
@@ -366,6 +368,7 @@ impl Op {
             }
             Op::Neg(a)
             | Op::FUn(_, a)
+            | Op::Scan(_, a)
             | Op::Not(a)
             | Op::VUn(_, a)
             | Op::Cast(_, a, _)
@@ -400,6 +403,7 @@ impl Op {
             | Op::Fma(..)
             | Op::Neg(_)
             | Op::FUn(..)
+            | Op::Scan(..)
             | Op::Not(_)
             | Op::VUn(..)
             | Op::VBin(..)

@@ -24,7 +24,7 @@ fn longest(words: [string]) -> string? {
     for w of words {
         switch best {
             case some(b) if b.len() >= w.len(): continue
-            default: best = w
+            default: best = copy w
         }
     }
     best

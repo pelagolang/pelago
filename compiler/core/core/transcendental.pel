@@ -1,0 +1,429 @@
+/// The transcendental functions, written in Pelago: `exp`, the logarithms, real powers and the
+/// trigonometric functions. Each is within a unit or two in the last place and gives the same bits on
+/// every target and in the interpreter. The polynomial coefficients of `sin`, `cos` and
+/// `atan` are those of FDLIBM:
+///
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Permission to use, copy, modify,
+/// and distribute this software is freely granted, provided that this notice is preserved.
+///
+/// Logarithms and powers carry a second float holding what the first one rounded away.
+
+fn tmBits(x: float) -> uint64 {
+    var v = x
+    rtRead<uint64>(rtAddrOf(v))
+}
+
+fn tmFloat(bits: uint64) -> float {
+    var v = bits
+    rtRead<float>(rtAddrOf(v))
+}
+
+//~ The same 64 bits read as an `int`.
+fn tmInt(bits: uint64) -> int {
+    var v = bits
+    rtRead<int>(rtAddrOf(v))
+}
+
+fn tmInf() -> float = tmFloat(0x7ff0000000000000)
+fn tmNan() -> float = tmFloat(0x7ff8000000000000)
+fn tmIsNan(x: float) -> bool = x != x
+fn tmIsInf(x: float) -> bool = x == tmInf() || x == -tmInf()
+fn tmNegative(x: float) -> bool = (tmBits(x) >> 63) == 1
+fn tmCopySign(x: float, sign: float) -> float =
+    tmFloat((tmBits(x) & 0x7fffffffffffffff) | (tmBits(sign) & 0x8000000000000000))
+
+//~ `2.0` to the power `k`, for `k` from -1022 to 1023.
+fn tmPow2(k: int) -> float {
+    var v = (k + 1023) << 52
+    rtRead<float>(rtAddrOf(v))
+}
+
+//~ `exp(x + tail)`, where `tail` is far smaller than `x`.
+fn tmExp(x: float, tail: float) -> float {
+    if tmIsNan(x) { return x }
+    if x > 709.782712893384 { return tmInf() }
+    if x < -745.1332191019411 { return 0.0 }
+    /// x = k ln2/32 + r with |r| <= ln2/64, so e^x = 2^(k/32) e^r
+    const k = (x * 46.16624130844682903551758979206054839482).roundInt()
+    const fk = k to float
+    const hi = x - fk * (6.93147180369123816490e-01 / 32.0)
+    const lo = fk * (1.90821492927058770002e-10 / 32.0) - tail
+    const r = hi - lo
+    const rtail = (hi - r) - lo
+    const q = 1.0 / 2.0 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))
+    const p = r + (rtail + r * r * q)
+    const top: [float; 32] = [1.0, 1.0218971486541166, 1.0442737824274138, 1.0671404006768237, 1.0905077326652577, 1.1143867425958924, 1.1387886347566916, 1.1637248587775775, 1.189207115002721, 1.215247359980469, 1.241857812073484, 1.2690509571917332, 1.2968395546510096, 1.3252366431597413, 1.3542555469368927, 1.383909881963832, 1.4142135623730951, 1.4451808069770467, 1.4768261459394993, 1.5091644275934228, 1.5422108254079407, 1.5759808451078865, 1.6104903319492543, 1.645755478153965, 1.681792830507429, 1.718619298122478, 1.7562521603732995, 1.7947090750031072, 1.8340080864093424, 1.8741676341103, 1.9152065613971474, 1.9571441241754002]
+    const low: [float; 32] = [0.0, 5.109225028973444e-17, 8.551889705537965e-17, -7.899853966841582e-17, -3.046782079812471e-17, 1.0410278456845571e-16, 8.912812676025408e-17, 3.8292048369240935e-17, 3.982015231465646e-17, -7.712630692681488e-17, 4.658027591836937e-17, 2.667932131342186e-18, 2.5382502794888315e-17, -2.8587312100388614e-17, 7.70094837980299e-17, -6.770511658794786e-17, -9.667293313452913e-17, -3.0237581349939873e-17, -3.483994556892796e-17, -1.016455327754295e-16, 7.949834809697621e-17, -1.0136916471278304e-17, 2.4707192569797888e-17, -1.0125679913674773e-16, 8.199010020581497e-17, -1.851380418263111e-17, 2.960140695448873e-17, 1.8227458427912087e-17, 3.283107224245627e-17, -6.122763413004143e-17, -1.0619946056195963e-16, 8.960767791036668e-17]
+    const j = ((k % 32) + 32) % 32
+    const y = top[j] + (top[j] * p + low[j])
+    const n = (k - j) / 32
+    if n > 1023 { return y * 2.0 * tmPow2(n - 1) }
+    if n < -1021 { return y * tmPow2(n + 54) * tmPow2(-54) }
+    y * tmPow2(n)
+}
+
+//~ The natural logarithm of a positive finite `x`, as a sum of two floats.
+fn tmLog(x: float) -> (float, float) {
+    var bits = tmBits(x)
+    var k = 0
+    if bits < 0x0010000000000000 {
+        bits = tmBits(x * 18014398509481984.0)
+        k = -54
+    }
+    k += tmInt(bits >> 52) - 1023
+    var m = tmFloat((bits & 0x000fffffffffffff) | 0x3ff0000000000000)
+    if m > 1.4142135623730951 {
+        m *= 0.5
+        k += 1
+    }
+    /// s = (m - 1) / (m + 1), with its own tail
+    const num = m - 1.0
+    const den = m + 1.0
+    const denTail = m - (den - 1.0)
+    const s = num / den
+    const sTail = (((-s).fma(den, num)) - s * denTail) / den
+    /// log m = 2s + 2s^3/3 + 2s^5/5 + ...
+    const s2 = s * s
+    const s2Tail = s.fma(s, -s2) + 2.0 * s * sTail
+    const s3 = s2 * s
+    const s3Tail = s2.fma(s, -s3) + s2Tail * s + s2 * sTail
+    const third = s3 / 3.0
+    const thirdTail = (((-third).fma(3.0, s3)) + s3Tail) / 3.0
+    var rest = 1.0 / 29.0
+    var n = 27
+    while n >= 5 {
+        rest = 1.0 / (n to float) + s2 * rest
+        n -= 2
+    }
+    const small = s3 * s2 * rest
+    /// k * ln 2 + 2 (s + third + small)
+    const fk = k to float
+    const a = fk * 6.93147180369123816490e-01
+    const b = 2.0 * s
+    const sum1 = a + b
+    const err1 = tmSumTail(a, b, sum1)
+    const c = 2.0 * third
+    const sum2 = sum1 + c
+    const err2 = tmSumTail(sum1, c, sum2)
+    const low = err1 + err2 + 2.0 * (sTail + thirdTail + small) + fk * 1.90821492927058770002e-10
+    const hi = sum2 + low
+    (hi, low - (hi - sum2))
+}
+
+//~ What `a + b` rounded away, `sum` being the rounded result.
+fn tmSumTail(a: float, b: float, sum: float) -> float {
+    const bb = sum - a
+    (a - (sum - bb)) + (b - bb)
+}
+
+//~ Handles what has no logarithm; `none` for a positive finite `x`.
+fn tmLogSpecial(x: float) -> option<float> {
+    if tmIsNan(x) || x == tmInf() { return x }
+    if x == 0.0 { return -tmInf() }
+    if x < 0.0 { return tmNan() }
+    none
+}
+
+//~ `ln x` times the two-float number `scale + tail`.
+fn tmLogScaled(x: float, scale: float, tail: float) -> float {
+    switch tmLogSpecial(x) {
+        case some(v): v
+        case none: {
+            const (hi, lo) = tmLog(x)
+            const p = hi * scale
+            p + (hi.fma(scale, -p) + hi * tail + lo * scale)
+        }
+    }
+}
+
+fn tmIsOddInt(y: float) -> bool = y == y.floor() && y.abs() < 9007199254740992.0 && (y * 0.5).floor() != y * 0.5
+
+fn tmPow(x: float, y: float) -> float {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if tmIsNan(x) || tmIsNan(y) { return tmNan() }
+    if tmIsInf(y) {
+        const a = x.abs()
+        if a == 1.0 { return 1.0 }
+        return (a > 1.0) == (y > 0.0) ? tmInf() : 0.0
+    }
+    const odd = tmIsOddInt(y)
+    if x == 0.0 || tmIsInf(x) {
+        const big = (x == 0.0) == (y < 0.0)
+        const mag = big ? tmInf() : 0.0
+        return odd && tmNegative(x) ? -mag : mag
+    }
+    if x < 0.0 && y != y.floor() { return tmNan() }
+    const (hi, lo) = tmLog(x.abs())
+    const p = y * hi
+    var v = 0.0
+    if tmIsInf(p) {
+        v = p > 0.0 ? tmInf() : 0.0
+    } else {
+        v = tmExp(p, y.fma(hi, -p) + y * lo)
+    }
+    x < 0.0 && odd ? -v : v
+}
+
+//~ 64 bits of 2/pi (or of a product) starting at bit `pos`, counted from the low end of `limbs`.
+fn tmTake(limbs: [uint64; 4], pos: int) -> uint64 {
+    const i = pos / 64
+    const off = pos % 64
+    if off == 0 { return limbs[i] }
+    var out = limbs[i] >> off
+    if i < 3 { out = out | (limbs[i + 1] << (64 - off)) }
+    out
+}
+
+//~ The 128-bit product of two words, as (high, low).
+fn tmMul(a: uint64, b: uint64) -> (uint64, uint64) {
+    const al = a & 0xffffffff
+    const ah = a >> 32
+    const bl = b & 0xffffffff
+    const bh = b >> 32
+    const ll = al *% bl
+    const lh = al *% bh
+    const hl = ah *% bl
+    const mid = (ll >> 32) +% (lh & 0xffffffff) +% (hl & 0xffffffff)
+    const hi = ah *% bh +% (lh >> 32) +% (hl >> 32) +% (mid >> 32)
+    (hi, a *% b)
+}
+
+//~ The angle left after taking whole quarter turns from a large `x`: (quarter, rest, tail of the rest).
+fn tmReduceLarge(x: float) -> (int, float, float) {
+    const table: [uint64; 20] = [0xa2f9836e4e441529, 0xfc2757d1f534ddc0, 0xdb6295993c439041, 0xfe5163abdebbc561, 0xb7246e3a424dd2e0, 0x06492eea09d1921c, 0xfe1deb1cb129a73e, 0xe88235f52ebb4484, 0xe99c7026b45f7e41, 0x3991d639835339f4, 0x9c845f8bbdf9283b, 0x1ff897ffde05980f, 0xef2f118b5a0a6d1f, 0x6d367ecf27cb09b7, 0x4f463f669e5fea2d, 0x7527bac7ebe5f17b, 0x3d0739f78a5292ea, 0x6bfb5fb11f8d5d08, 0x56033046fc7b6bab, 0xf0cfbc209af4361d]
+    const bits = tmBits(x)
+    const m = (bits & 0x000fffffffffffff) | 0x0010000000000000
+    const e = tmInt((bits >> 52) & 0x7ff) - 1075
+    const start = e > 2 ? e - 2 : 0
+    /// 192 bits of 2/pi from bit `start`
+    var w: [uint64; 3] = [0, 0, 0]
+    var j = 0
+    while j < 3 {
+        const at = start / 64 + j
+        const off = start % 64
+        var word = table[at] << off
+        if off != 0 { word = word | (table[at + 1] >> (64 - off)) }
+        w[j] = word
+        j += 1
+    }
+    const (h2, l2) = tmMul(m, w[2])
+    const (h1, l1) = tmMul(m, w[1])
+    const (h0, l0) = tmMul(m, w[0])
+    const mid = h2 +% l1
+    const carry1: uint64 = mid < h2 ? 1 : 0
+    const upper = h1 +% l0
+    const carry2: uint64 = upper < h1 ? 1 : 0
+    const upper2 = upper +% carry1
+    const carry3: uint64 = upper2 < upper ? 1 : 0
+    const limbs: [uint64; 4] = [l2, mid, upper2, h0 +% carry2 +% carry3]
+    /// the binary point of x * 2/pi
+    const point = 192 - (e - start)
+    var q = tmInt(tmTake(limbs, point) & 3)
+    var fhi = tmTake(limbs, point - 64)
+    var flo = tmTake(limbs, point - 128)
+    var sign = 1.0
+    if (fhi >> 63) == 1 {
+        q += 1
+        sign = -1.0
+        flo = 0 -% flo
+        fhi = (flo == 0 ? 0 -% fhi : ~fhi)
+    }
+    const top = (tmInt(fhi >> 11) to float) * tmPow2(-53)
+    const next = (fhi & 0x7ff) << 42 | (flo >> 22)
+    const tail = (tmInt(next) to float) * tmPow2(-106)
+    const f = top + tail
+    const ftail = tail - (f - top)
+    const half = 1.5707963267948966
+    const r = f * half
+    const rtail = f.fma(half, -r) + f * 6.123233995736766e-17 + ftail * half
+    const hi = sign * (r + rtail)
+    const lo = sign * (rtail - ((r + rtail) - r))
+    if tmNegative(x) { return ((0 - q) & 3, -hi, -lo) }
+    (q & 3, hi, lo)
+}
+
+//~ (quarter turns, rest in [-pi/4, pi/4], tail of the rest) for a finite `x`.
+fn tmReduce(x: float) -> (int, float, float) {
+    const a = x.abs()
+    if a <= 0.7853981633974483 { return (0, x, 0.0) }
+    if a > 823549.6 { return tmReduceLarge(x) }
+    const n = (x * 6.36619772367581382433e-01).roundInt()
+    const fn_ = n to float
+    /// pi/2 in three parts, each product exact for this size of n
+    var r = x - fn_ * 1.57079632673412561417e+00
+    var t = r
+    var w = fn_ * 6.07710050630396597660e-11
+    r = t - w
+    w = fn_ * 2.02226624879595063154e-21 - ((t - r) - w)
+    t = r
+    var w3 = fn_ * 2.02226624871116645580e-21
+    r = t - w3
+    w3 = fn_ * 8.47842766036889956997e-32 - ((t - r) - w3)
+    const y = r - w3
+    var lo = (r - y) - w3
+    lo = lo - w + fn_ * 2.02226624879595063154e-21
+    const hi = y + lo
+    (n & 3, hi, lo - (hi - y))
+}
+
+//~ sin(x + y) for |x| <= pi/4, as a sum of two floats.
+fn tmKernelSin(x: float, y: float) -> (float, float) {
+    const z = x * x
+    const v = z * x
+    const r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06
+        + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    const low = -((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01)
+    const s = x + low
+    (s, low - (s - x))
+}
+
+//~ cos(x + y) for |x| <= pi/4, as a sum of two floats.
+fn tmKernelCos(x: float, y: float) -> (float, float) {
+    const z = x * x
+    const r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05
+        + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    const half = 0.5 * z
+    const w = 1.0 - half
+    const low = ((1.0 - w) - half) + (z * r - x * y)
+    const s = w + low
+    (s, low - (s - w))
+}
+
+fn tmSin(x: float) -> float {
+    if tmIsNan(x) || tmIsInf(x) { return tmNan() }
+    if x.abs() < 7.450580596923828e-9 { return x }
+    const (q, r, t) = tmReduce(x)
+    const (v, _) = q % 2 == 0 ? tmKernelSin(r, t) : tmKernelCos(r, t)
+    q >= 2 ? -v : v
+}
+
+fn tmCos(x: float) -> float {
+    if tmIsNan(x) || tmIsInf(x) { return tmNan() }
+    const (q, r, t) = tmReduce(x)
+    const (v, _) = q % 2 == 0 ? tmKernelCos(r, t) : tmKernelSin(r, t)
+    q == 1 || q == 2 ? -v : v
+}
+
+fn tmTan(x: float) -> float {
+    if tmIsNan(x) || tmIsInf(x) { return tmNan() }
+    if x.abs() < 7.450580596923828e-9 { return x }
+    const (q, r, t) = tmReduce(x)
+    const (s, stail) = tmKernelSin(r, t)
+    const (c, ctail) = tmKernelCos(r, t)
+    var top = s
+    var toptail = stail
+    var bot = c
+    var bottail = ctail
+    if q % 2 == 1 {
+        top = -c
+        toptail = -ctail
+        bot = s
+        bottail = stail
+    }
+    const v = top / bot
+    v + (((-v).fma(bot, top)) + toptail - v * bottail) / bot
+}
+
+fn tmAtan(x: float) -> float {
+    if tmIsNan(x) { return x }
+    var a = x.abs()
+    var hi = 0.0
+    var lo = 0.0
+    var reduced = true
+    if a >= 73786976294838206464.0 {
+        return tmCopySign(1.5707963267948966, x)
+    } else if a < 0.4375 {
+        if a < 7.450580596923828e-9 { return x }
+        reduced = false
+    } else if a < 0.6875 {
+        hi = 4.63647609000806093515e-01
+        lo = 2.26987774529616870924e-17
+        a = (2.0 * a - 1.0) / (2.0 + a)
+    } else if a < 1.1875 {
+        hi = 7.85398163397448278999e-01
+        lo = 3.06161699786838301793e-17
+        a = (a - 1.0) / (a + 1.0)
+    } else if a < 2.4375 {
+        hi = 9.82793723247329054082e-01
+        lo = 1.39033110312309984516e-17
+        a = (a - 1.5) / (1.0 + 1.5 * a)
+    } else {
+        hi = 1.57079632679489655800e+00
+        lo = 6.12323399573676603587e-17
+        a = -1.0 / a
+    }
+    const z = a * a
+    const w = z * z
+    const s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02
+        + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+    const s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02
+        + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+    if !reduced { return x - x * (s1 + s2) }
+    const v = hi - ((a * (s1 + s2) - lo) - a)
+    tmNegative(x) ? -v : v
+}
+
+fn tmAtan2(y: float, x: float) -> float {
+    if tmIsNan(x) || tmIsNan(y) { return tmNan() }
+    const pi = 3.141592653589793
+    const piLo = 1.2246467991473532e-16
+    var v = 0.0
+    if tmIsInf(x) && tmIsInf(y) {
+        v = x > 0.0 ? 0.7853981633974483 : 2.356194490192345
+    } else if y == 0.0 || tmIsInf(x) {
+        v = tmNegative(x) ? pi : 0.0
+    } else if x == 0.0 || tmIsInf(y) {
+        v = 1.5707963267948966
+    } else {
+        v = tmAtan((y / x).abs())
+        if x < 0.0 { v = pi - (v - piLo) }
+    }
+    tmCopySign(v, y)
+}
+
+impl float {
+    //~ `self` to the power `exponent`, with the special cases of IEEE 754 `pow`.
+    fn pow(self, exponent: float) -> float = tmPow(self, exponent)
+
+    //~ `e` to the power `self`.
+    fn exp(self) -> float = tmExp(self, 0.0)
+
+    //~ The natural logarithm. A negative number gives NaN, zero gives negative infinity.
+    fn ln(self) -> float = tmLogScaled(self, 1.0, 0.0)
+
+    //~ The base 2 logarithm.
+    fn log2(self) -> float = tmLogScaled(self, 1.4426950408889634, 2.0355273740931033e-17)
+
+    //~ The base 10 logarithm.
+    fn log10(self) -> float = tmLogScaled(self, 0.4342944819032518, 1.098319650216765e-17)
+
+    //~ The logarithm to any base.
+    fn log(self, base: float) -> float = self.ln() / base.ln()
+
+    //~ The sine of an angle in radians.
+    fn sin(self) -> float = tmSin(self)
+
+    //~ The cosine of an angle in radians.
+    fn cos(self) -> float = tmCos(self)
+
+    //~ The tangent of an angle in radians.
+    fn tan(self) -> float = tmTan(self)
+
+    //~ The angle, from -pi/2 to pi/2, whose sine is `self`; NaN outside [-1, 1].
+    fn asin(self) -> float {
+        if !(self.abs() <= 1.0) { return tmNan() }
+        tmAtan2(self, ((1.0 - self) * (1.0 + self)).sqrt())
+    }
+
+    //~ The angle, from 0 to pi, whose cosine is `self`; NaN outside [-1, 1].
+    fn acos(self) -> float {
+        if !(self.abs() <= 1.0) { return tmNan() }
+        tmAtan2(((1.0 - self) * (1.0 + self)).sqrt(), self)
+    }
+
+    //~ The angle, from -pi/2 to pi/2, whose tangent is `self`.
+    fn atan(self) -> float = tmAtan(self)
+
+    //~ The angle of the point (`x`, `self`), from -pi to pi: `y.atan2(x)`.
+    fn atan2(self, x: float) -> float = tmAtan2(self, x)
+}

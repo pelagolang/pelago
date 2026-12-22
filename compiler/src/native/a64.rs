@@ -935,6 +935,45 @@ impl Asm {
         self.word(base | (vm.0 as u32) << 16 | (vn.0 as u32) << 5 | vd.0 as u32);
     }
 
+    /// `d` = the number of the first of the 16 bytes at `[p]` that stops plain text (or, with `space`,
+    /// that is not white space), or 16. Uses `v29` to `v31`.
+    pub fn scan16(&mut self, d: Reg, p: Reg, space: bool) {
+        const CMEQ: u32 = 0x6E20_8C00;
+        const ORR: u32 = 0x4EA0_1C00;
+        let (data, hit, t) = (V(31), V(30), V(29));
+        let splat = |a: &mut Self, v: V, byte: u8| {
+            // movi v.16b, #byte
+            a.word(
+                0x4F00_E400
+                    | u32::from(byte >> 5) << 16
+                    | u32::from(byte & 31) << 5
+                    | u32::from(v.0),
+            );
+        };
+        self.word(0x3DC0_0000 | u32::from(p.0) << 5 | u32::from(data.0)); // ldr q, [p]
+        let wanted: [u8; 4] = if space { *b" \n\r\t" } else { *b"\"\\\0\0" };
+        splat(self, hit, wanted[0]);
+        self.vec3(CMEQ, hit, hit, data);
+        for &c in &wanted[1..if space { 4 } else { 2 }] {
+            splat(self, t, c);
+            self.vec3(CMEQ, t, t, data);
+            self.vec3(ORR, hit, hit, t);
+        }
+        if space {
+            self.vec3(0x6E20_5800, hit, hit, V(0)); // mvn
+        } else {
+            splat(self, t, 31);
+            self.vec3(0x6E20_3C00, t, t, data); // cmhs: 31 >= byte
+            self.vec3(ORR, hit, hit, t);
+        }
+        // shrn #4 leaves four bits per byte; the first set nibble is the answer.
+        self.vec3(0x0F0C_8400, hit, hit, V(0));
+        self.word(0x9E66_0000 | u32::from(hit.0) << 5 | u32::from(d.0)); // fmov x, d
+        self.word(0xDAC0_0000 | u32::from(d.0) << 5 | u32::from(d.0)); // rbit
+        self.word(0xDAC0_1000 | u32::from(d.0) << 5 | u32::from(d.0)); // clz
+        self.word(0xD342_FC00 | u32::from(d.0) << 5 | u32::from(d.0)); // lsr #2
+    }
+
     /// `dup vd.2d, xn`
     pub fn vdup(&mut self, vd: V, rn: Reg) {
         self.word(0x4E08_0C00 | (rn.0 as u32) << 5 | vd.0 as u32);

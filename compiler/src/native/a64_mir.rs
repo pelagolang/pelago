@@ -165,7 +165,9 @@ pub mod op {
     pub const VALU: u16 = B + 55;
     /// A call through the loader's table: `[Imm foreign function, ...]`, the argument registers as uses.
     pub const CALLGOT: u16 = B + 56;
-    pub const COUNT: u16 = B + 57;
+    /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `v29` to `v31`.
+    pub const SCAN: u16 = B + 57;
+    pub const COUNT: u16 = B + 58;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.
@@ -230,7 +232,7 @@ impl A64 {
         int.extend((19..=28).map(x));
         // The caller-saved ones first (free when nothing is called while the value lives), then the
         // callee-saved ones.
-        let mut float: Vec<PReg> = (16..29).map(v).collect();
+        let mut float: Vec<PReg> = (16..28).map(v).collect();
         float.extend((0..8).rev().map(v));
         let vec = float.clone();
         float.extend((8..16).map(v));
@@ -243,7 +245,8 @@ impl A64 {
             // reload never lands between the two. The last one only counts when an instruction has
             // more spilled registers than the others (a checked operation with a test: five).
             int_scratch: vec![x(9), x(10), x(11), x(12), CALL_TARGET],
-            float_scratch: vec![v(29), v(30), v(31)],
+            // Four: a fused multiply-add names four float registers, and all of them may be spilled.
+            float_scratch: vec![v(28), v(29), v(30), v(31)],
         }
     }
 }

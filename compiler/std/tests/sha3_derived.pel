@@ -1,0 +1,27 @@
+/// MD2, TupleHash, ParallelHash and KangarooTwelve, checked against pycryptodome.
+import std.hash
+import std.sha3
+import std.legacy
+import { md2 } = std.legacy
+
+fn pattern(n: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..n { out.push!(((i * 7 + 3) & 255).wrapToByte()) }
+    out
+}
+
+fn main() {
+    for n of [0, 1, 15, 16, 17, 31, 32, 200] { print(hash.hex(hash.digest(md2.new(), pattern(n)))) }
+    for s of [128, 256] {
+        print(hash.hex(sha3.tupleHash(s, 32, [pattern(3), pattern(0), pattern(200)], [])))
+        print(hash.hex(sha3.tupleHash(s, 48, [pattern(5)], pattern(4))))
+        print(hash.hex(sha3.tupleHashXof(s, 40, [pattern(5), pattern(6)], pattern(2))))
+        print(hash.hex(sha3.parallelHash(s, 32, pattern(100), 8, [])))
+        print(hash.hex(sha3.parallelHash(s, 64, pattern(1000), 168, pattern(3))))
+        print(hash.hex(sha3.parallelHashXof(s, 40, pattern(24), 8, [])))
+    }
+    for n of [0, 1, 167, 168, 8191, 8192, 8193, 20000] {
+        print(hash.hex(sha3.kangarooTwelve(pattern(n), [], 32)))
+        print(hash.hex(sha3.kangarooTwelve(pattern(n), pattern(41), 48)))
+    }
+}

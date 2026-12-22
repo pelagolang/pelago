@@ -1,0 +1,48 @@
+//~ Many tasks at once: each waits on its own channel and only the one that is sent to wakes, and a task costs no
+//~ stack until it runs.
+fn main() {
+    const (dtx, drx) = chan<int>()
+    var txs: [sender<int>] = []
+    var ts: [task<int>] = []
+    var i = 0
+    while i < 300 {
+        const (tx, rx) = chan<int>()
+        const d = copy dtx
+        ts.push!(spawn([sink rx, sink d] () ~> {
+            const v = rx.recv() ?? 0
+            d.send(v)
+            v
+        }))
+        txs.push!(tx)
+        i += 1
+    }
+    var back = 0
+    var k = 0
+    while k < 300 {
+        txs[k].send(k)
+        back += drx.recv() ?? 0
+        k += 1
+    }
+    var joined = 0
+    while ts.len() > 0 {
+        const t = ts.remove!(ts.len() - 1)
+        joined += t.join!!()
+    }
+    print(back)
+    print(joined)
+
+    /// Started and never waited on until the end.
+    var idle: [task<int>] = []
+    var n = 0
+    while n < 1000 {
+        const x = n
+        idle.push!(spawn(() ~> x % 3))
+        n += 1
+    }
+    var sum = 0
+    while idle.len() > 0 {
+        const t = idle.remove!(idle.len() - 1)
+        sum += t.join!!()
+    }
+    print(sum)
+}

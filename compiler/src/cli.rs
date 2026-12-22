@@ -442,7 +442,7 @@ fn add_to_windows_path(dirs: &[String]) {
 
 /// Which heap a program gets: the one written in Pelago (`core/heap.pel`) or the one written in assembly.
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
-/// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
+/// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
         // `check_flags` has already refused any other name.
