@@ -4517,6 +4517,8 @@ fn secret_code_takes_one_path_for_every_key() {
         ("hmac", "import std.mac\nimport std.sha2", "    assert(mac.sign(sha2.sha256.new(), key, key).len() == 32)"),
         ("compare", "import std.hash", "    assert(hash.equalConstTime(key, key))"),
         ("wipe", "import std.secret", "    secret.wipe(key!)"),
+        ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
+        ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
     ];
     for (name, imports, body) in cases {
         let [a, b] = paths(imports, body);
