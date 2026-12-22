@@ -143,6 +143,9 @@ fn real_main() {
                     eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--heap=pelago|asm] [--symbols] [--target=linux|windows] [-o out] <path>");
+                    eprintln!(
+                        "       --heap=pelago is experimental on Linux, where the default is asm"
+                    );
                     std::process::exit(2);
                 }
             }
