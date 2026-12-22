@@ -27,6 +27,7 @@ cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or 
 cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
 # `run --cache` (or `PELAGO_CACHE=1`) keeps the executable and runs it again while the sources, flags and compiler are unchanged
+# `run --sandbox` runs untrusted code in a child: no files, `--fuel=`, `--memory-mb=`, `--timeout-ms=`, a JSON outcome
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
