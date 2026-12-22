@@ -252,7 +252,7 @@ pub(super) fn inst_uses(op: &Op, out: &mut Vec<Value>) {
         | Op::Cast(_, a, _)
         | Op::Load(_, a)
         | Op::Alloc(a)
-        | Op::Free(a) => out.push(*a),
+        | Op::Free(a, _) => out.push(*a),
         Op::Bin(_, a, b)
         | Op::Checked(_, _, a, b)
         | Op::Cmp(_, a, b)

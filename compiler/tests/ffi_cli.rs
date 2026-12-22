@@ -452,6 +452,17 @@ fn run_against(
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// `std.os.linux`'s raw calls agree with the portable ones and give errors as negated numbers.
+const RAW_LINUX: &str = r#"
+import std.os
+import std.os.linux
+
+fn main() {
+    print(unsafe { linux.syscall0(linux.sysGetpid) } == os.pid())
+    print(unsafe { linux.syscall1(linux.sysClose, -1) })
+}
+"#;
+
 /// A program that names a library which is not the system's (`@link("pelt")`).
 const OWN_LIBRARY: &str = r#"
 @link("pelt")
@@ -540,6 +551,13 @@ fn a_library_path_that_is_not_there_is_refused() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
+
+    #[test]
+    fn raw_system_calls() {
+        let (out, err, code, _) = pelago(&["run"], RAW_LINUX);
+        assert_eq!(out, "true\n-9\n", "{err}");
+        assert_eq!(code, 0);
+    }
 
     #[test]
     fn a_library_of_the_programs_own_is_found() {
@@ -664,6 +682,15 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn raw_system_calls() {
+        let Some((out, err, code)) = run_built(RAW_LINUX) else {
+            return;
+        };
+        assert_eq!(out, "true\n-9\n", "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn calls_run_through_the_loader() {
         let Some((out, err, code)) = run_built(NUMBERS) else {
             return;
@@ -759,6 +786,14 @@ mod windows {
     use super::*;
 
     #[test]
+    fn the_raw_windows_module() {
+        let src = "import std.os\nimport std.os.windows\nfn main() {\n    print(unsafe { windows.processId() } to int == os.pid())\n}\n";
+        let (out, err, code, _) = pelago(&["run"], src);
+        assert_eq!(out, "true\n", "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn a_library_of_the_programs_own_is_found() {
         if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
             find_own_library(&dir, "pelt.dll", &[], &[]);
@@ -850,6 +885,14 @@ mod macos {
             String::from_utf8_lossy(&out.stderr).into_owned(),
             out.status.code().unwrap_or(-1),
         )
+    }
+
+    #[test]
+    fn raw_system_calls() {
+        let src = "import std.os\nimport std.os.macos\nfn main() {\n    print(unsafe { macos.syscall0(macos.sysGetpid) } == os.pid())\n    print(unsafe { macos.syscall1(macos.sysClose, -1) })\n}\n";
+        let (out, err, code) = run_built(src);
+        assert_eq!(out, "true\n-9\n", "{err}");
+        assert_eq!(code, 0);
     }
 
     #[test]

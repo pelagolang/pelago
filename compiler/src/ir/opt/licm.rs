@@ -73,7 +73,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                         | Op::Alloc(_)
                         | Op::Realloc(..)
                         | Op::Os(..)
-                        | Op::Free(_)
+                        | Op::Free(..)
                         | Op::CtxInit(..)
                         | Op::CtxSwitch(..)
                 );
@@ -104,7 +104,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                 | Op::PtrAdd(..)
                 | Op::DataAddr(_)
                 | Op::FuncAddr(_) => true,
-                Op::Bin(o, ..) => !matches!(o, BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem),
+                op @ Op::Bin(..) => f.may_speculate(op, &defs),
                 Op::Load(_, a) => !writes && (b == lp.header || is_slot_address(f, &defs, *a)),
                 _ => false,
             };

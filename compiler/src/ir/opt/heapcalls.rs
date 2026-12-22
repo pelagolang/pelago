@@ -8,6 +8,9 @@ use crate::ir::*;
 /// The names of the three library functions, in the order allocate, free, reallocate.
 pub const HEAP_FNS: [&str; 3] = ["heap_alloc", "heap_free", "heap_realloc"];
 
+/// The largest block a lane holds (`HEAP_SMALL_MAX` in `heap.pel`).
+const LANE_MAX: u32 = 65536;
+
 /// Rewrites every function but the heap's own. Does nothing when the module has no heap functions (the program was not
 /// lowered for the language heap). Gives whether anything changed.
 pub fn expand_heap(m: &mut Module) -> bool {
@@ -25,7 +28,6 @@ pub fn expand_heap(m: &mut Module) -> bool {
         return false;
     };
     let on = find(m, "heap_threads_on");
-    let dirty = find(m, "heap_alloc_dirty");
     // A program that starts no thread needs no lock: it calls the routines under the three entry points, and the
     // entry points and their lock are pruned.
     let threaded = m.funcs.iter().any(|f| {
@@ -35,13 +37,20 @@ pub fn expand_heap(m: &mut Module) -> bool {
                 .any(|&i| matches!(f.insts[i].op, Op::Os(OsKind::ThreadStart, ..)))
         })
     });
+    let mut dirty = find(m, "heap_alloc_dirty");
+    // A block of known size goes straight to its lane. With threads the lists belong to a shard: the general way.
+    let mut sized = None;
     let (alloc, free, realloc) = match (
         threaded,
         find(m, "heap_alloc_raw"),
         find(m, "heap_free_raw"),
         find(m, "heap_realloc_raw"),
     ) {
-        (false, Some(a), Some(f), Some(r)) => (a, f, r),
+        (false, Some(a), Some(f), Some(r)) => {
+            dirty = find(m, "heap_alloc_dirty_raw");
+            sized = find(m, "heap_free_lane_raw");
+            (a, f, r)
+        }
         _ => (alloc, free, realloc),
     };
     let mut changed = false;
@@ -49,7 +58,7 @@ pub fn expand_heap(m: &mut Module) -> bool {
         if f.name.starts_with("heap_") {
             continue;
         }
-        changed |= expand_func(f, alloc, dirty, free, realloc, on);
+        changed |= expand_func(f, alloc, dirty, free, sized, realloc, on);
     }
     changed
 }
@@ -59,6 +68,7 @@ fn expand_func(
     alloc: FuncId,
     dirty: Option<FuncId>,
     free: FuncId,
+    sized: Option<FuncId>,
     realloc: FuncId,
     threads_on: Option<FuncId>,
 ) -> bool {
@@ -82,7 +92,7 @@ fn expand_func(
                     out.push(i);
                     changed = true;
                 }
-                Op::Free(p) => {
+                Op::Free(p, size) => {
                     let t = f.new_value(IrTy::I64);
                     out.push(push(
                         f,
@@ -90,7 +100,17 @@ fn expand_func(
                         Op::Cast(CastKind::PtrToInt, p, IrTy::I64),
                         span,
                     ));
-                    f.insts[i].op = Op::Call(free, vec![t]);
+                    f.insts[i].op = match sized {
+                        Some(sized) if (1..=LANE_MAX).contains(&size) => {
+                            // The place of the lane's list in the heap's words.
+                            let lane = size.next_power_of_two().max(16).trailing_zeros() - 4;
+                            let at = f.new_value(IrTy::I64);
+                            let c = Op::Const(IrTy::I64, Const::Int(i128::from(lane * 16)));
+                            out.push(push(f, Some(at), c, span));
+                            Op::Call(sized, vec![t, at])
+                        }
+                        _ => Op::Call(free, vec![t]),
+                    };
                     out.push(i);
                     changed = true;
                 }

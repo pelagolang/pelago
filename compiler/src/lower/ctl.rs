@@ -183,6 +183,8 @@ impl<'a> Lowerer<'a> {
             return self.unsupported(e.span, "`??` on this type");
         };
         let tmp = self.slot_for(lt);
+        self.mark_branch(lhs);
+        self.mark_branch(rhs);
         if let Res::Never = self.into(lhs, tmp, lt) {
             return Res::Never;
         }

@@ -1,0 +1,33 @@
+//~ A few functions of Windows' own `kernel32.dll`, for what the rest of `std` does not offer. Windows has no
+//~ stable system call numbers, so these are ordinary foreign functions; declare others with `ext "C" fn` and
+//~ `@link("kernel32")`. A handle is an `int`. On other systems this module is empty.
+
+meta if target.os == windows {
+    @link("kernel32")
+    @symbol("GetCurrentProcessId")
+    pub ext "C" fn processId() -> uint32
+
+    @link("kernel32")
+    @symbol("GetCurrentThreadId")
+    pub ext "C" fn threadId() -> uint32
+
+    @link("kernel32")
+    @symbol("GetLastError")
+    pub ext "C" fn lastError() -> uint32
+
+    @link("kernel32")
+    @symbol("GetTickCount64")
+    pub ext "C" fn tickCount() -> uint64
+
+    @link("kernel32")
+    @symbol("Sleep")
+    pub ext "C" fn sleepMillis(milliseconds: uint32)
+
+    @link("kernel32")
+    @symbol("GetStdHandle")
+    pub ext "C" fn stdHandle(which: uint32) -> int
+
+    @link("kernel32")
+    @symbol("CloseHandle")
+    pub ext "C" fn closeHandle(handle: int) -> int32
+}
