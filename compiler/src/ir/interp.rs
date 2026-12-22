@@ -183,6 +183,18 @@ pub struct OsEnv {
     pub stdin: Vec<u8>,
     /// Take standard input from the real process, a read at a time, rather than from `stdin`.
     pub live_stdin: bool,
+    /// Run as untrusted code (`pelago run --sandbox`).
+    pub sandbox: Option<Sandbox>,
+}
+
+/// What a sandboxed run may use. It may not touch files, and it gets no more than this. Time and the amount
+/// of output are limited from outside, by the process that started this one.
+#[derive(Clone, Copy, Debug)]
+pub struct Sandbox {
+    /// Instructions before the run stops with `out of fuel`; `None` for no limit.
+    pub fuel: Option<u64>,
+    /// Bytes of program memory. Freed blocks are not reused here, so every allocation counts.
+    pub memory: usize,
 }
 
 /// A local variable as a debugger shows it.
@@ -249,6 +261,9 @@ struct Machine<'m> {
     os: OsState,
     steps: u64,
     max_steps: u64,
+    sandbox: Option<Sandbox>,
+    /// How much of `out` a sandboxed run has already written to standard output.
+    flushed: usize,
     depth: u32,
     max_depth: u32,
     /// The lowest address of the host thread's stack the interpreter may use (0: no limit). The depth limit
@@ -404,7 +419,9 @@ fn run_inner(
             cwd: None,
         },
         steps: 0,
-        max_steps,
+        max_steps: os.sandbox.map_or(max_steps, |s| s.fuel.unwrap_or(u64::MAX)),
+        sandbox: os.sandbox,
+        flushed: 0,
         depth: 0,
         max_depth: MAX_DEPTH,
         host_lo: 0,
@@ -444,6 +461,7 @@ fn run_inner(
             .spawn_scoped(s, || {
                 mc.host_lo = host_limit(HOST_STACK);
                 let r = mc.start(i, &call_args);
+                mc.flush_live();
                 mc.shutdown();
                 r
             })
@@ -500,6 +518,33 @@ fn run_inner(
 }
 
 impl Machine<'_> {
+    #[cold]
+    #[inline(never)]
+    fn out_of_steps(&self) -> String {
+        match self.sandbox {
+            Some(_) => "out of fuel".to_string(),
+            None => "the step limit was reached".to_string(),
+        }
+    }
+
+    /// A sandboxed run writes its output as it goes, so that it is there when the run is killed.
+    #[inline(never)]
+    fn flush_live(&mut self) {
+        if self.sandbox.is_some() && self.flushed < self.out.len() {
+            use std::io::Write;
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(&self.out[self.flushed..]);
+            let _ = stdout.flush();
+            self.flushed = self.out.len();
+        }
+    }
+
+    /// Whether a sandboxed run still has room for `more` bytes of memory.
+    fn fits(&self, more: usize) -> bool {
+        self.sandbox
+            .is_none_or(|s| self.mem.len().saturating_add(more) <= s.memory)
+    }
+
     /// The error for a foreign call. Kept out of line: the instruction loop's frame is deep in recursion.
     #[cold]
     #[inline(never)]
@@ -723,7 +768,10 @@ impl Machine<'_> {
             for &id in &b.insts {
                 self.steps += 1;
                 if self.steps > self.max_steps {
-                    return Err("the step limit was reached".to_string());
+                    return Err(self.out_of_steps());
+                }
+                if self.steps & 0xFFFF == 0 {
+                    self.flush_live();
                 }
                 let inst = &f.insts[id];
                 if DBG && !self.watch(f, &vals, inst.span) {
@@ -1056,7 +1104,7 @@ impl Machine<'_> {
             OsKind::Reserve => {
                 if !sized(a) {
                     OS_BAD
-                } else if a > (1 << 32) {
+                } else if a > (1 << 32) || !self.fits(a as usize) {
                     OS_NOMEM
                 } else {
                     // A reservation starts on a page.
@@ -1093,7 +1141,7 @@ impl Machine<'_> {
             OsKind::Remap => {
                 if !sized(b) || !sized(c) || !known(self, a) {
                     OS_BAD
-                } else if c > (1 << 32) {
+                } else if c > (1 << 32) || !self.fits(c as usize) {
                     OS_NOMEM
                 } else {
                     while !(self.mem.len() + 16).is_multiple_of(PAGE as usize) {
@@ -1135,6 +1183,27 @@ impl Machine<'_> {
     /// call, and the stack depth is what a deeply recursive program runs out of first.
     #[inline(never)]
     fn os_layer(&mut self, k: OsKind, a: i64, b: i64, c: i64) -> Result<i64, String> {
+        if self.sandbox.is_some() {
+            // A list of what is allowed, so that an operation added later is refused until it is judged.
+            match k {
+                OsKind::Write
+                | OsKind::Read
+                | OsKind::Exit
+                | OsKind::Argv
+                | OsKind::Close
+                | OsKind::Clock
+                | OsKind::Random
+                | OsKind::Io
+                | OsKind::AtomicCas
+                | OsKind::AtomicAdd
+                | OsKind::AtomicSwap
+                | OsKind::ThreadStart
+                | OsKind::FutexWait
+                | OsKind::FutexWake => {}
+                OsKind::Sleep => self.flush_live(),
+                _ => return Err("the sandbox does not allow this (files)".to_string()),
+            }
+        }
         Ok(match k {
             OsKind::Write => {
                 let (p, n) = (b as usize, c.max(0) as usize);
@@ -1764,6 +1833,9 @@ impl Machine<'_> {
                 if !(0..=(1 << 32)).contains(&n) {
                     return Err("allocated a bad size".to_string());
                 }
+                if !self.fits(n as usize) {
+                    return Err("out of memory".to_string());
+                }
                 Val::Ptr(self.alloc(n as usize))
             }
             Op::Free(p) => {
@@ -1788,6 +1860,9 @@ impl Machine<'_> {
                     return Err("allocated a bad size".to_string());
                 }
                 let old = get(p);
+                if !self.fits(n as usize) {
+                    return Err("out of memory".to_string());
+                }
                 let new = self.alloc(n as usize);
                 if let Val::Ptr(a) = old {
                     if a != 0 {

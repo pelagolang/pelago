@@ -17,7 +17,7 @@ mod verify;
 pub(crate) use interp::fold;
 pub use interp::{
     run, run_capture, run_debug, run_full, run_os, Capture, DebugHook, DebugValue, OsEnv, Outcome,
-    StopInfo, Val,
+    Sandbox, StopInfo, Val,
 };
 pub use print::{print_func, print_module};
 pub use verify::{verify_func, verify_module};

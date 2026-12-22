@@ -880,3 +880,37 @@ fn the_run_cache_runs_an_unchanged_program_again() {
     assert!(out.starts_with('{') && out.contains("one"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
+    let dir = std::env::temp_dir().join(format!("pelago-sandbox-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = run("fn main() {\n  print(\"hello\")\n}\n", &[]);
+    assert!(out.contains("\"status\":\"exited\",\"code\":0"), "{out}");
+    assert!(out.contains("hello"), "{out}");
+    let spin = "fn main() {\n  print(\"start\")\n  var n = 0\n  while true {\n    n = (n + 1) % 1000\n  }\n}\n";
+    let out = run(spin, &["--fuel=100000"]);
+    assert!(out.contains("out of fuel") && out.contains("start"), "{out}");
+    let out = run(spin, &["--timeout-ms=2000"]);
+    assert!(out.contains("timed_out") && out.contains("start"), "{out}");
+    let big = "fn main() {\n  var v = [0]\n  while true {\n    v.push!(v.len())\n  }\n}\n";
+    let out = run(big, &["--memory-mb=32"]);
+    assert!(out.contains("out of memory"), "{out}");
+    let files = "import std.fs\n\nfn main() {\n  print(fs.exists(\"prog.pel\"))\n}\n";
+    let out = run(files, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    let out = run("fn main() {\n  print(missing)\n}\n", &[]);
+    assert!(out.contains("\"code\":1") && out.contains("error"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
