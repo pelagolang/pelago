@@ -1,0 +1,46 @@
+/// Generic code over every float and integer width: `T: floating` and `T: integer`.
+
+fn area<T: floating>(r: T) -> T = r * r * math.pi
+
+fn half<T: floating>(x: T) -> T = 0.5 * x
+
+fn mean<T: floating>(xs: list<T>) -> T {
+    var total: T = 0.0
+    for x in xs {
+        total += x
+    }
+    return total / (xs.len() to T)
+}
+
+fn mag<T: floating>(x: T) -> T = x < 0.0 ? -x : x
+
+fn gcd<T: integer>(a: T, b: T) -> T {
+    var x = a
+    var y = b
+    while y != 0 {
+        const r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+fn succ<T: integer>(x: T) -> T = x + 1
+
+fn main() {
+    const a: float16 = 2.0
+    const b: float32 = 2.0
+    const d: float128 = 2.0
+    const e: float256 = 2.0
+    print(area(a), area(b), area(2.0), area(d))
+    print(area(e))
+    print(half(3.0), half(d), mag(-b), math.abs(-d), math.signum(-e))
+    print(mean([1.0, 2.0, 4.0]))
+    const xs: list<float128> = [1.0, 2.0, 4.0]
+    print(mean(xs))
+    const u: uint8 = 200
+    const v: uint8 = 60
+    const w: int128 = 1000000
+    const z: int128 = 35
+    print(gcd(48, 18), gcd(u, v), gcd(w, z), succ(u), math.abs(-z), math.max(u, v))
+}

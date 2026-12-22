@@ -1,0 +1,32 @@
+//~ A task that keeps its worker busy does not strand what it queued: another worker steals it. With one worker
+//~ (the interpreter) the first task waits for the others instead.
+fn parent(n: int, w: int) -> task<int> {
+    const done = atomic(0)
+    spawn([sink done, sink n, sink w] () ~> {
+        var kids: [task<int>] = []
+        for i of 0..n {
+            const d = copy done
+            kids.push!(spawn([sink d, sink i] () ~> {
+                d.add(1)
+                i
+            }))
+        }
+        /// Never waits and never yields: only a stealing worker can run the children.
+        if w > 1 { while done.load() < n {} }
+        var sum = 0
+        while kids.len() > 0 {
+            const k = kids.remove!(kids.len() - 1)
+            sum += k.join!!()
+        }
+        sum
+    })
+}
+
+fn main() {
+    const w = workers(4)
+    var total = 0
+    for round of 0..20 {
+        total += parent(1 + round % 3 * 20, w).join!!()
+    }
+    print(total)
+}
