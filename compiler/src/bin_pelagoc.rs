@@ -11,6 +11,7 @@ options:
   -o <file>          name of the executable
   --no-opt           skip the optimiser
   --target=linux|windows, --arch=x86_64|aarch64
+  --lib-path=<dir>   also look for the program's libraries here (Linux, macOS)
   --leak-check, --symbols, --timings
   --version [--verbose]
   --help";
