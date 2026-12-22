@@ -44,6 +44,16 @@ fn modes_agree_on_output() {
 }
 
 #[test]
+fn a_quote_in_a_char_literal_is_that_quote() {
+    let src = "fn main() {\n    print('\\'' to int)\n    print('\\\\' to int)\n    print('\"' to int)\n}\n";
+    for flags in [&[][..], &["--interp"]] {
+        let (out, _, code) = run(flags, src);
+        assert_eq!(out, "39\n92\n34\n", "{flags:?}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
+
+#[test]
 fn modes_agree_on_a_stop() {
     let src = "fn main() {\n    print(\"hi\")\n    var xs = [1, 2, 3]\n    print(xs[5])\n}\n";
     for flags in [&[][..], &["--interp"], &["--spawn"]] {
@@ -922,7 +932,12 @@ fn the_run_cache_runs_an_unchanged_program_again() {
             out.status.code(),
         )
     };
-    let entries = || std::fs::read_dir(&cache).unwrap().count();
+    // Executables only: the `.pmir` files of the module cache are in a folder of their own.
+    let entries = || {
+        let read = std::fs::read_dir(&cache).unwrap();
+        read.filter(|e| e.as_ref().unwrap().path().is_file())
+            .count()
+    };
     let first = "fn main() {\n  print(\"one\")\n}\n";
     let (out, err, code) = run(first, &[]);
     assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");

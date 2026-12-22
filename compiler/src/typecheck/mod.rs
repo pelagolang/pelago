@@ -120,6 +120,8 @@ pub struct Typed {
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
     pub async_fns: HashMap<DefId, Ty>,
+    /// The generators, with the type each one yields.
+    pub generators: HashMap<DefId, Ty>,
     /// The return type of each function with a body.
     pub fn_rets: HashMap<DefId, Ty>,
     pub fn_infos: HashMap<DefId, FnInfo>,
@@ -189,7 +191,10 @@ impl Typed {
     pub fn may_own(&self, t: Ty) -> bool {
         let t = self.types.shallow(t);
         match self.types.kind(t) {
-            TyKind::Param(_) => true,
+            // A `floating` or `integer` parameter is always a number.
+            TyKind::Param(d) => {
+                !self.types.float_params.contains(d) && !self.types.int_params.contains(d)
+            }
             TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.may_own(*e),
             TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.may_own(*x)),
             TyKind::Result(a, b) => self.may_own(*a) || self.may_own(*b),
@@ -333,6 +338,8 @@ pub(crate) struct FnSig {
 #[derive(Clone, Copy)]
 pub(crate) struct FnCtx {
     ret: Ty,
+    /// In a generator, the type each `yield` gives.
+    gen: Option<Ty>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,6 +439,7 @@ pub(crate) struct Checker<'p> {
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
     async_fns_decl: std::collections::HashSet<DefId>,
     async_inner: HashMap<DefId, Ty>,
+    generators: HashMap<DefId, Ty>,
     /// How many `meta` expressions or `meta fn` bodies enclose the code being checked.
     meta_depth: u32,
     /// The interfaces each generic parameter must provide, as written.
@@ -443,6 +451,7 @@ pub(crate) struct Checker<'p> {
     core_ifaces: HashMap<String, DefId>,
     pat_ctors: HashMap<(ModuleId, u32, u32), exhaust::PatCtor>,
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
+    formats: Vec<(ModuleId, Ty, FmtSpec)>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
     given: std::collections::HashSet<(ModuleId, u32, u32)>,
@@ -539,10 +548,12 @@ impl<'p> Checker<'p> {
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
+            generators: HashMap::new(),
             meta_depth: 0,
             param_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
+            formats: Vec::new(),
             core_ifaces: HashMap::new(),
             pat_ctors: HashMap::new(),
             pending_matches: Vec::new(),
@@ -561,6 +572,7 @@ impl<'p> Checker<'p> {
         self.flush_bounds();
         self.flush_matches();
         self.flush_sinks();
+        self.flush_formats();
         let mut tys = HashMap::new();
         let entries = std::mem::take(&mut self.expr_tys);
         for (f, s, e, t) in entries {
@@ -709,6 +721,14 @@ impl<'p> Checker<'p> {
                 let inner: Vec<(DefId, Ty)> =
                     self.async_inner.iter().map(|(d, t)| (*d, *t)).collect();
                 inner
+                    .into_iter()
+                    .map(|(d, t)| (d, self.tt.zonk(t)))
+                    .collect()
+            },
+            generators: {
+                let found: Vec<(DefId, Ty)> =
+                    self.generators.iter().map(|(d, t)| (*d, *t)).collect();
+                found
                     .into_iter()
                     .map(|(d, t)| (d, self.tt.zonk(t)))
                     .collect()
@@ -2053,6 +2073,16 @@ impl<'p> Checker<'p> {
         self.flush_sinks();
         let lits = std::mem::take(&mut self.lits);
         for l in lits {
+            let t = self.tt.shallow(l.ty);
+            if matches!(self.tt.kind_of(t), TyKind::Param(_)) && (l.negative || l.magnitude > 127) {
+                let saved_file = self.file;
+                self.file = l.file;
+                self.err(
+                    l.span,
+                    "in generic code an integer literal must be `0` to `127`, which fits every width",
+                );
+                self.file = saved_file;
+            }
             if let Some(k) = self.tt.int_kind(l.ty) {
                 let fits = match l.big {
                     Some(w) => {
@@ -2154,7 +2184,25 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        self.fn_ctx.push(FnCtx { ret: sig.ret });
+        let mut gen = None;
+        if crate::generator::yields(&f.body) {
+            match self.kind_of(sig.ret) {
+                TyKind::Iter(item)
+                    if f.kind == FnKind::Fn && !self.async_inner.contains_key(&def) =>
+                {
+                    gen = Some(item);
+                    self.generators.insert(def, item);
+                }
+                _ => self.err(
+                    f.name.span,
+                    "a function that uses `yield` is a generator: it must be a plain function that returns `iter<T>`",
+                ),
+            }
+        }
+        // A generator's body gives nothing: its values leave through `yield`.
+        let ret = if gen.is_some() { self.tt.void } else { sig.ret };
+        sig.ret = ret;
+        self.fn_ctx.push(FnCtx { ret, gen });
         // An `init` ends by falling off the end (success) or by `return err(...)`; a function
         // returning `void ! E` may do the same.
         let void_ok = matches!(
@@ -2204,7 +2252,10 @@ impl<'p> Checker<'p> {
 
     fn check_test(&mut self, file: ModuleId, scope: usize, body: &'p Block) {
         let st = self.begin_unit(file, scope, None);
-        self.fn_ctx.push(FnCtx { ret: self.tt.void });
+        self.fn_ctx.push(FnCtx {
+            ret: self.tt.void,
+            gen: None,
+        });
         self.check_block(body, Exp::Discard);
         self.fn_ctx.pop();
         self.end_unit(st);
@@ -2217,7 +2268,10 @@ impl<'p> Checker<'p> {
             return;
         }
         let st = self.begin_unit(file, scope, None);
-        self.fn_ctx.push(FnCtx { ret: self.tt.void });
+        self.fn_ctx.push(FnCtx {
+            ret: self.tt.void,
+            gen: None,
+        });
         for s in stmts {
             if let StmtKind::Expr(e) = &s.kind {
                 self.check_expr(e, Exp::Discard);
@@ -2248,7 +2302,10 @@ impl<'p> Checker<'p> {
         }
         self.global_busy.push(def);
         let st = self.begin_unit(file, scope, None);
-        self.fn_ctx.push(FnCtx { ret: self.tt.void });
+        self.fn_ctx.push(FnCtx {
+            ret: self.tt.void,
+            gen: None,
+        });
         let declared = decl.ty.as_ref().map(|t| self.lower_type(t));
         let ty = match (&decl.init, declared) {
             (Some(init), Some(t)) => {

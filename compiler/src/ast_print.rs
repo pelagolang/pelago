@@ -307,7 +307,13 @@ impl Printer<'_> {
                 for p in parts {
                     match p {
                         StrPart::Text(s) => v.push(atom(format!("{:?}", self.text(*s)))),
-                        StrPart::Interp(e) => v.push(list("#", vec![self.expr(e)])),
+                        StrPart::Interp(e, spec) => {
+                            let mut inner = vec![self.expr(e)];
+                            if let Some(s) = spec {
+                                inner.push(atom(format!(":{}", self.text(s.span))));
+                            }
+                            v.push(list("#", inner));
+                        }
                     }
                 }
                 list("str", v)

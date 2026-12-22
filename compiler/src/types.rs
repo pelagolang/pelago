@@ -7,7 +7,7 @@
 use crate::ast::Mode;
 use crate::resolve::DefId;
 use crate::span::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Ty(pub u32);
@@ -231,6 +231,9 @@ pub struct TypeTable {
     var_kind: Vec<VarKind>,
     var_origin: Vec<Span>,
     trail: Vec<u32>,
+    /// Type parameters bounded by `floating` or `integer`: a literal may take their type.
+    pub float_params: HashSet<DefId>,
+    pub int_params: HashSet<DefId>,
     pub unknown: Ty,
     pub void: Ty,
     pub never: Ty,
@@ -258,6 +261,8 @@ impl TypeTable {
             var_kind: Vec::new(),
             var_origin: Vec::new(),
             trail: Vec::new(),
+            float_params: HashSet::new(),
+            int_params: HashSet::new(),
             unknown: Ty(0),
             void: Ty(0),
             never: Ty(0),
@@ -404,6 +409,8 @@ impl TypeTable {
                 }
             }
             (VarKind::Int, TyKind::Int(_)) | (VarKind::Float, TyKind::Float(_)) => {}
+            (VarKind::Int, TyKind::Param(d)) if self.int_params.contains(&d) => {}
+            (VarKind::Float, TyKind::Param(d)) if self.float_params.contains(&d) => {}
             (k, TyKind::Var(w)) => {
                 if w == v {
                     return true;

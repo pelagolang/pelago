@@ -20,6 +20,7 @@
 
 import std.chacha
 import std.random
+import std.secret
 
 pub struct csrng {
     key: [byte]
@@ -27,10 +28,18 @@ pub struct csrng {
     at: int
     count: int
 
+    deinit {
+        secret.wipe(self.key!)
+        secret.wipe(self.buf!)
+    }
+
     //~ A generator seeded from the system's generator (can fail like `random.bytes`).
     fn fromSystem() -> csrng ! io_error {
         const k = random.bytes(32)?
-        ok(csrng.fromKey(k))
+        var seed = k
+        const g = csrng.fromKey(seed)
+        secret.wipe(seed!)
+        ok(g)
     }
 
     //~ A generator from a 32-byte `key`: the same key always gives the same stream.
@@ -40,12 +49,15 @@ pub struct csrng {
     }
 
     fn refill(inout self) {
-        const b = chacha.block(self.key, self.count, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        var b = chacha.block(self.key, self.count, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         self.count = self.count + 1
         var k: [byte] = []
         for i of 0..32 { k.push!(b[i]) }
         var rest: [byte] = []
         for i of 32..64 { rest.push!(b[i]) }
+        secret.wipe(b!)
+        secret.wipe(self.key!)
+        secret.wipe(self.buf!)
         self.key = k
         self.buf = rest
         self.at = 0
@@ -82,4 +94,9 @@ pub struct csrng {
         while x > top - extra { x = self.word!() }
         lo + x % n
     }
+}
+
+impl clone for csrng {
+    fn clone(self) -> csrng =
+        csrng { key: copy self.key, buf: copy self.buf, at: self.at, count: self.count }
 }

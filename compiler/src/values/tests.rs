@@ -630,3 +630,18 @@ fn par_for_bodies_change_nothing_from_outside() {
     clean("fn t() { const s = atomic(0)\n par_for(3, i ~> { s.add(i) }) }");
     clean("fn t() { const xs = [1, 2]\n const s = atomic(0)\n par_for(2, i ~> { s.add(xs[i]) }) }");
 }
+
+#[test]
+fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
+    const E: &str = "enum e { a(s: string), b }\n";
+    flagged(
+        &format!("{E}fn t() {{ var v: e = .a(s: \"a\" + \"1\")\n switch v {{ case .a(s): {{ v = .b\n print(s) }}\n case .b: {{}} }} }}"),
+        "`s`",
+    );
+    flagged(
+        "fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { v = none\n print(s) } }",
+        "`s`",
+    );
+    clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
+    clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
+}

@@ -2,7 +2,7 @@
 <!--
   Per-user installer for pelago.exe: no administrator prompt.
   Installs to %LOCALAPPDATA%\Programs\Pelago and adds that folder to the user's PATH.
-  Built by .github/workflows/build-release.yml with WiX v5:
+  Built by .github/workflows/build-target.yml with WiX v5:
     wix build -arch x64|arm64 -d Version=X.Y.Z -d UpgradeCode={guid} -d ComponentGuid={guid} -d PelagoExe=path\pelago.exe -d PelagocExe=path\pelagoc.exe pelago.wxs
   A component with a registry key path cannot use Guid="*", so each architecture also has a fixed ComponentGuid.
   Each architecture has its own UpgradeCode, so an x64 and an ARM64 install never replace each other.

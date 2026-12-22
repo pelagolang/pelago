@@ -1,0 +1,42 @@
+/// A struct's `init` builds into storage that holds nothing yet: the first assignment of a field drops
+/// nothing, and a field changed before it is assigned is empty.
+
+struct noisy {
+    n: int
+
+    deinit {
+        print("drop", self.n)
+    }
+}
+
+struct bag {
+    items: [int]
+    name: string
+    held: noisy
+    kept: noisy = noisy { n: 1 }
+    later: [int]
+
+    init(n: int) {
+        self.items = []
+        self.name = "bag"
+        self.held = noisy { n }
+        self.kept = noisy { n: n + 100 }
+        self.later.push!(n)
+        self.items = [n]
+    }
+}
+
+fn main() {
+    var i = 2
+    while i < 5 {
+        var b = bag(i)
+        var j = 0
+        while j < 40 {
+            b.items.push!(j)
+            b.later.push!(j)
+            j += 1
+        }
+        print(b.name, b.items.len(), b.later.len(), b.held.n, b.kept.n)
+        i += 1
+    }
+}

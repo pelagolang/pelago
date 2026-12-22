@@ -265,8 +265,98 @@ pub enum CallMark {
 pub enum StrPart {
     /// Literal text (still containing escapes), as a span of the source.
     Text(Span),
-    /// `#name` or `#(expr)`
-    Interp(Box<Expr>),
+    /// `#name` or `#(expr)`, or `#(expr:spec)`.
+    Interp(Box<Expr>, Option<FmtSpec>),
+}
+
+/// The part after the `:` in `#(x:>8.2)`: `[[fill]align][+][0][width][.precision][x|X|o|b]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FmtSpec {
+    /// As written, for diagnostics and the printer.
+    pub span: Span,
+    pub fill: char,
+    /// `<`, `^`, `>`, or `None`: numbers then go right and everything else left.
+    pub align: Option<Align>,
+    pub plus: bool,
+    pub zero: bool,
+    pub width: u32,
+    pub precision: Option<u32>,
+    /// 2, 8 or 16, and whether the digits are upper case.
+    pub radix: Option<(u32, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Widths and precisions above this are refused: they are always a mistake.
+pub const MAX_FMT_WIDTH: u32 = 1000;
+
+impl FmtSpec {
+    /// Reads the text after the `:`; `None` when it is not a format.
+    pub fn parse(text: &str, span: Span) -> Option<FmtSpec> {
+        let mut s = FmtSpec {
+            span,
+            fill: ' ',
+            align: None,
+            plus: false,
+            zero: false,
+            width: 0,
+            precision: None,
+            radix: None,
+        };
+        let align = |c| match c {
+            '<' => Some(Align::Left),
+            '^' => Some(Align::Center),
+            '>' => Some(Align::Right),
+            _ => None,
+        };
+        let mut rest = text;
+        let mut cs = rest.chars();
+        let (first, second) = (cs.next(), cs.next());
+        if let (Some(fill), Some(a)) = (first, second.and_then(align)) {
+            s.fill = fill;
+            s.align = Some(a);
+            rest = &rest[fill.len_utf8() + 1..];
+        } else if let Some(a) = first.and_then(align) {
+            s.align = Some(a);
+            rest = &rest[1..];
+        }
+        if let Some(r) = rest.strip_prefix('+') {
+            s.plus = true;
+            rest = r;
+        }
+        if let Some(r) = rest.strip_prefix('0') {
+            s.zero = true;
+            rest = r;
+        }
+        let number = |rest: &mut &str| -> Option<Option<u32>> {
+            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if n == 0 {
+                return Some(None);
+            }
+            let v = rest[..n].parse().ok().filter(|v| *v <= MAX_FMT_WIDTH)?;
+            *rest = &rest[n..];
+            Some(Some(v))
+        };
+        s.width = number(&mut rest)?.unwrap_or(0);
+        if let Some(r) = rest.strip_prefix('.') {
+            rest = r;
+            s.precision = Some(number(&mut rest)??);
+        }
+        s.radix = match rest {
+            "" => None,
+            "x" => Some((16, false)),
+            "X" => Some((16, true)),
+            "o" => Some((8, false)),
+            "b" => Some((2, false)),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(s)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

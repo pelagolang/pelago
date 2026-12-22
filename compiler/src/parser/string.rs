@@ -28,9 +28,9 @@ impl Parser<'_> {
                         let inner_start = after + 1;
                         let inner_end = close.min(end).max(inner_start);
                         let text = src.get(inner_start..inner_end).unwrap_or("");
-                        let (expr, errors) = parse_fragment(src, inner_start as u32, text);
+                        let (expr, spec, errors) = parse_fragment(src, inner_start as u32, text);
                         self.errors.extend(errors);
-                        parts.push(StrPart::Interp(Box::new(expr)));
+                        parts.push(StrPart::Interp(Box::new(expr), spec));
                         i = (close + 1).min(end.max(close + 1));
                         text_start = i;
                     } else if let Some(name_end) = ident_end(src, after, end) {
@@ -40,10 +40,11 @@ impl Parser<'_> {
                         let id = Ident {
                             span: Span::new(after as u32, name_end as u32),
                         };
-                        parts.push(StrPart::Interp(Box::new(Expr {
+                        let name = Expr {
                             kind: ExprKind::Name(id),
                             span: id.span,
-                        })));
+                        };
+                        parts.push(StrPart::Interp(Box::new(name), None));
                         i = name_end;
                         text_start = i;
                     } else {
