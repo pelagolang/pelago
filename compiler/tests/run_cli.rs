@@ -647,6 +647,37 @@ fn main() -> void {
     );
 }
 
+/// `std.os.trimStack` gives back the stack a deep call left behind, on every target. The stack stays usable afterwards,
+/// and the guard at its end still catches a recursion that never returns (trimming must not remove it).
+#[test]
+fn trimming_the_stack_keeps_it_usable_and_guarded() {
+    let src = r#"import std.os
+
+fn deep(n: int) -> int {
+    var a = [0; 64]
+    a[n % 64] = n
+    if n == 0 { return 0 }
+    deep(n - 1) + a[n % 64] - n + 1
+}
+
+fn main() {
+    print(deep(20000))
+    print(os.trimStack() > 0)
+    print(deep(20000))
+    print(os.trimStack() > 0)
+    print(deep(100000000))
+}
+"#;
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["20000", "true", "20000", "true"],
+        "{err}"
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("stack overflow"), "{err}");
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {
