@@ -125,8 +125,11 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         // in its lines (and so what a call and return cost) must not depend on how big the runtime
         // in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
         // of the four (the worst of them is 25 percent slower on `fib`).
-        g.a.align(64, 63);
-        g.a.nops(48);
+        // A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
+        if !(f.name.ends_with("Slow") || f.name.ends_with("_slow")) {
+            g.a.align(64, 63);
+            g.a.nops(48);
+        }
         let start = g.a.here();
         // On Windows C's convention is not the one our functions use: a callback gets an entry that
         // moves the arguments over, and the body follows it.
