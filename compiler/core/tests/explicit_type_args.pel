@@ -1,0 +1,10 @@
+/// Type arguments written on a constructor hold, also when the argument alone does not say the type.
+
+fn main() {
+    const items = lock<list<int>>([])
+    scope s {
+        const i = copy items
+        s.spawn(() ~> print(i.with(q ~> copy q[0])))
+        items.with(q ~> { q.push!(7) })
+    }
+}

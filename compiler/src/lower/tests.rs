@@ -4532,3 +4532,12 @@ fn one_word_values_move_in_registers() {
         (IrTy::I64, &[IrTy::I64][..])
     );
 }
+
+#[test]
+fn copying_an_any_through_a_type_parameter_stops() {
+    let src = "fn first<T>(q: list<T>) -> T = copy q[0]\nfn main() {\n    var l: list<any show> = []\n    l.push!(7)\n    print(first(l))\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("an `any` cannot be copied".to_string())
+    );
+}
