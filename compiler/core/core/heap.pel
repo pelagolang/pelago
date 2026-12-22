@@ -191,22 +191,24 @@ fn heap_release_raw() -> int {
 }
 
 /// Threads. Word 62 is the lock and word 63 says that a thread has been started (`heap_threads_on`, called by the
-/// compiler in front of every thread start). Until then the three entry points below jump to the routines above: a
-/// program with one thread pays a load and a branch. After it they hold the lock around the routine, a spin lock that
-/// waits with plain reads so the waiting threads do not bounce its cache line.
+/// compiler in front of every thread start). A program that starts no thread calls the routines above directly; one that
+/// does pays a load and a branch until its first thread starts, and after that holds the lock around each routine. The
+/// lock is 0 free, 1 held, 2 held with a thread asleep on it: a waiter sleeps in the system instead of spinning.
 pub fn heap_threads_on() {
     heap_st(heap_words() +% 504, 1)
 }
 
 fn heap_lock() {
     const l = rtDataWord(126)
-    while rtAtomicCas(l, 0, 1) != 0 {
-        while rtAtomicAdd(l, 0) != 0 {}
+    if rtAtomicCas(l, 0, 1) == 0 { return }
+    while rtAtomicSwap(l, 2) != 0 {
+        rtFutexWait(l, 2, -1)
     }
 }
 
 fn heap_unlock() {
-    rtAtomicSwap(rtDataWord(126), 0)
+    const l = rtDataWord(126)
+    if rtAtomicSwap(l, 0) == 2 { rtFutexWake(l, 1) }
 }
 
 //~ Zeroed memory of `n` bytes, 16-byte aligned; stops when there is none.
