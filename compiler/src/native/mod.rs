@@ -351,7 +351,7 @@ impl Uses {
                 match &i.op {
                     Op::Print(..) => u.print = true,
                     Op::Alloc(_) => u.alloc = true,
-                    Op::Free(_) => u.free = true,
+                    Op::Free(..) => u.free = true,
                     Op::Realloc(..) => u.realloc = true,
                     Op::MemCopy(..) => u.memcpy = true,
                     Op::CtxInit(..) | Op::CtxSwitch(..) => u.ctx = true,

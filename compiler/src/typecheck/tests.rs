@@ -179,6 +179,19 @@ fn a_literal_takes_its_type_from_later_use() {
 }
 
 #[test]
+fn number_bounds_take_literals_and_only_numbers_have_them() {
+    clean("fn f<T: floating>(x: T) -> T = 2.0 * x + 0.5\nfn g<T: integer>(x: T) -> T = x + 127");
+    flagged("fn f<T: integer>(x: T) -> T = x + 128", "`0` to `127`");
+    // A number is plain data: it is taken without `copy`, unlike any other `T`.
+    clean("fn f<T: integer>(xs: list<T>) -> T { var x = xs[0]\n x += 1\n return x }");
+    flagged("fn f<T: mul>(x: T) -> T = x * 2.0", "`T` is expected");
+    flagged(
+        "struct s { a: int }\nimpl floating for s {}",
+        "built into the number types",
+    );
+}
+
+#[test]
 fn arithmetic_and_comparison() {
     assert_eq!(probe("const probe = 1 + 2 * 3"), "int");
     assert_eq!(probe("const probe = 1.5 * 2.0"), "float");
@@ -1809,4 +1822,39 @@ fn a_constant_index_outside_an_array_is_an_error() {
     );
     clean("fn t() { const a: [int; 3] = [1, 2, 3]\n print(a[0], a[0x2]) }");
     clean("fn t() { const a = [1, 2, 3]\n var i = 3\n print(a[i]) }");
+}
+
+#[test]
+fn yield_needs_a_function_that_returns_iter() {
+    let found = run("fn a() -> int { yield 1\n 0 }\nfn b() -> iter<int> { yield \"s\" }\nfn c() -> iter<int> {\n const f = () ~> { yield 1 }\n yield 2 }\n").errors();
+    assert!(
+        found.iter().any(|m| m.contains("is a generator")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|m| m.contains("`yield` belongs")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|m| m.contains("`int` is expected")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn type_arguments_on_a_constructor_are_kept() {
+    let s = "struct s<T> {\n    v: T\n    init(sink v: T) { self.v = v }\n}\n";
+    flagged(
+        &format!("{s}fn main() {{\n    var a = s<list<int>>([])\n    a.v.push!(\"x\")\n}}\n"),
+        "`int` is expected",
+    );
+    flagged(
+        &format!("{s}fn main() {{ const a = s<int, int>(1) }}\n"),
+        "takes 1 type argument",
+    );
+    flagged(
+        "fn main() {\n    var b = box<list<int>>([])\n    b.push!(\"x\")\n}\n",
+        "`int` is expected",
+    );
+    clean(&format!("{s}fn main() {{\n    var a = s<list<any show>>([])\n    a.v.push!(\"x\")\n    a.v.push!(1)\n}}\n"));
 }

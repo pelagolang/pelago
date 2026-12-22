@@ -1,0 +1,24 @@
+/// `x25519` against RFC 7748 and Python's `cryptography`.
+import std.x25519
+import std.hash
+
+fn hex(s: string) -> [byte] {
+    if hash.fromHex(s) is some(b) { return b }
+    panic("bad hex")
+}
+
+fn main() {
+    print(hash.hex(x25519.publicKey(hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))))
+    assert(x25519.publicKey(hex("82b70eee7f1a5039bef07ec2347f066ed08f5dc7512447e3404300026b6e5455")) == hex("6b37589ba0b69acb3f3414cedc95d6c7bb18863ce262acccfc1a3b36ea827c44"))
+    if x25519.shared(
+        hex("82b70eee7f1a5039bef07ec2347f066ed08f5dc7512447e3404300026b6e5455"),
+        hex("6984a49385c0be4d1ae0887570f7aff4f39d19c9f9794168a190ccc5108dca1f"),
+    ) is some(z) { assert(z == hex("436873b70bd8128ee7b4701bfd12cf3981edd7b9045c1614068c19a3d892e21b")) } else { panic("zero") }
+    if x25519.shared(
+        hex("9648e856e8f9a2f58c95f0ce4b39c15bffad5c2dfb8bb820b6119cba8ff88796"),
+        hex("d5c9370013596b15441e720fe4e00b205d2f2ba84324b8d3cf6a85107324be47"),
+    ) is some(z) { assert(z == hex("b0b3ea499e794ae9aaedb2f03d90cdbf31e5b52b56f682cef6de20a722435a68")) } else { panic("zero") }
+    var nothing: [byte] = []
+    for i of 0..32 { nothing.push!(0) }
+    print(x25519.shared(hex("1111111111111111111111111111111111111111111111111111111111111111"), nothing))
+}

@@ -154,7 +154,7 @@ fn inst_text(f: &Func, i: &Inst, m: Option<&Module>) -> String {
         Op::Load(ty, p) => format!("load {}, {}", ty.name(), v(*p)),
         Op::Store(p, x) => format!("store {}, {}", v(*p), v(*x)),
         Op::Alloc(n) => format!("alloc {}", v(*n)),
-        Op::Free(p) => format!("free {}", v(*p)),
+        Op::Free(p, _) => format!("free {}", v(*p)),
         Op::Realloc(p, n) => format!("realloc {}, {}", v(*p), v(*n)),
         Op::CtxInit(b, n, c, e) => format!("ctxinit {}, {}, {}, {}", v(*b), v(*n), v(*c), v(*e)),
         Op::CtxSwitch(s, t) => format!("ctxswitch {}, {}", v(*s), v(*t)),

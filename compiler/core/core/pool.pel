@@ -44,7 +44,7 @@ impl<T, W> pool<T, W> {
 
     fn slotOf(self, l: link<T, W>) -> int {
         rtWrite<int>(self.bounce, 0)
-        rtWrite<W>(self.bounce, l.slot)
+        rtWrite<W>(self.bounce, copy l.slot)
         rtRead<int>(self.bounce)
     }
 

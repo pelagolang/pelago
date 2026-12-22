@@ -31,6 +31,8 @@ fn main() {
 }
 
 fn real_main() {
+    // Keeps the mark in the binary, where `pelago` looks for it before handing a build over.
+    std::hint::black_box(pelago::driver::MARK);
     let mut rest: Vec<String> = std::env::args().skip(1).collect();
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");

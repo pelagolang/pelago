@@ -48,6 +48,7 @@ use super::{
 };
 use crate::ir::Module;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // What memory is protected in: Apple Silicon has 16 KiB pages.
 const PAGE: u64 = if cfg!(target_os = "macos") {
@@ -107,6 +108,13 @@ const SPARE_SLOTS: usize = 256;
 const HOT_CALLS: u32 = 1000;
 /// Iterations of a loop after which its optimised variant is compiled (`PELAGO_OSR_AFTER` overrides it).
 const OSR_ITERATIONS: u64 = 50_000;
+
+/// A word of the program's data area that the program and the engine both use. `at` is inside the
+/// window, 8-byte aligned, and writable for as long as the engine lives.
+fn word<'a>(at: u64) -> &'a AtomicU64 {
+    // SAFETY: as above; every access from the host is atomic.
+    unsafe { &*(at as *const AtomicU64) }
+}
 
 fn up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -259,8 +267,8 @@ impl Shared {
             let _ = std::fs::write(name, &code);
         }
         let entry = at + start;
-        // SAFETY: the slot is in the data area, 8-byte aligned; a store is atomic on x86-64.
-        unsafe { std::ptr::write_volatile(self.slot_addr(slot), entry) };
+        // After the code is in place, so a thread that sees the entry sees the code.
+        word(self.slot_addr(slot) as u64).store(entry, Ordering::Release);
         Ok(entry)
     }
 }
@@ -301,9 +309,11 @@ impl Jit {
     /// Maps the runtime, the data and a first compile of every function `main` can reach. Nothing runs.
     /// `base` comes from [`super::load::reserve`].
     pub fn start(plain: &Module, base: u64, opts: JitOptions) -> Result<Jit, String> {
+        let mut plain = plain.clone();
+        crate::ir::opt::baseline(&mut plain);
         // With tiers, the loops get counters and optimised variants (see `ir::opt::osr`).
-        let planned = opts.tiered.then(|| crate::ir::opt::osr::plan(plain));
-        let m = planned.as_ref().map_or(plain, |p| &p.baseline);
+        let planned = opts.tiered.then(|| crate::ir::opt::osr::plan(&plain));
+        let m = planned.as_ref().map_or(&plain, |p| &p.baseline);
         if super::uses_process(m) {
             return Err(super::PROCESS_REFUSED.to_string());
         }
@@ -433,14 +443,19 @@ impl Jit {
                 continue;
             }
             self.promote(l.variant)?;
-            let at = self.sh.data_at + u64::from(self.sh.data_off[l.target as usize]);
-            // SAFETY: the table entry holds the variant's code; the word is in the data area.
-            unsafe {
-                let entry = std::ptr::read_volatile(self.sh.slot_addr(l.variant as u32));
-                std::ptr::write_volatile(at as *mut u64, entry);
-            }
+            self.publish_variant(&l);
         }
         Ok(())
+    }
+
+    fn data_word(&self, block: u32) -> &'static AtomicU64 {
+        word(self.sh.data_at + u64::from(self.sh.data_off[block as usize]))
+    }
+
+    /// Stores a compiled variant's address where its loop looks for it.
+    fn publish_variant(&self, l: &crate::ir::opt::osr::OsrLoop) {
+        let entry = word(self.sh.slot_addr(l.variant as u32) as u64).load(Ordering::Relaxed);
+        self.data_word(l.target).store(entry, Ordering::Release);
     }
 
     /// Hands the engine to a thread of its own that watches the counters and compiles what is hot. The
@@ -449,55 +464,54 @@ impl Jit {
         if !self.opts.tiered {
             return;
         }
-        let hot = std::env::var("PELAGO_TIER2_AFTER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(HOT_CALLS);
+        fn setting<T: std::str::FromStr>(name: &str, or: T) -> T {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(or)
+        }
+        let hot = setting("PELAGO_TIER2_AFTER", HOT_CALLS);
+        let after = setting("PELAGO_OSR_AFTER", OSR_ITERATIONS);
         let mut jit = self;
         let _ = std::thread::Builder::new()
             .name("pelago-tier2".into())
             .stack_size(256 << 20)
             .spawn(move || {
+                // Often at first; a program that has run a while with nothing new to do is looked
+                // at less, so that a long-lived one is not woken a thousand times a second.
+                let mut idle = 0u32;
                 while !jit.gave_up {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let wait = if idle < 200 { 1 } else { 10 };
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
                     // A bug in the code generator must not take the program down: the code that runs stays.
-                    let ok =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit.poll(hot)));
-                    if ok.is_err() {
-                        return;
+                    let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        jit.poll(hot, after)
+                    }));
+                    match worked {
+                        Ok(true) => idle = 0,
+                        Ok(false) => idle = idle.saturating_add(1),
+                        Err(_) => return,
                     }
                 }
             });
     }
 
     /// Looks at the counters once and compiles the functions that passed `hot` calls and the loops that
-    /// passed `PELAGO_OSR_AFTER` iterations.
-    fn poll(&mut self, hot: u32) {
-        let after: u64 = std::env::var("PELAGO_OSR_AFTER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(OSR_ITERATIONS);
+    /// passed `after` iterations. Gives whether there was anything to compile.
+    fn poll(&mut self, hot: u32, after: u64) -> bool {
+        let mut worked = false;
         for k in 0..self.osr.len() {
             let l = self.osr[k].clone();
-            let (data_at, offs) = (self.sh.data_at, self.sh.data_off.clone());
-            let at = |d: u32| data_at + u64::from(offs[d as usize]);
-            // SAFETY: both are 8-byte words in the data area; the program only adds to the counter.
-            let n = unsafe { std::ptr::read_volatile(at(l.counter) as *const u64) };
-            let done = unsafe { std::ptr::read_volatile(at(l.target) as *const u64) } != 0;
-            if n < after
-                || done
-                || self.tier[l.variant] != 0
+            if self.tier[l.variant] != 0
+                || self.data_word(l.counter).load(Ordering::Relaxed) < after
                 || !self.allowed(&self.m1.funcs[l.func].name)
             {
                 continue;
             }
+            worked = true;
             match self.promote(l.variant) {
                 Ok(()) => {
-                    // SAFETY: the table entry holds the variant's code; the word is in the data area.
-                    unsafe {
-                        let entry = std::ptr::read_volatile(self.sh.slot_addr(l.variant as u32));
-                        std::ptr::write_volatile(at(l.target) as *mut u64, entry);
-                    }
+                    self.publish_variant(&l);
                     if self.verbose {
                         eprintln!(
                             "[tier] loop of {} -> tier 2 (OSR)",
@@ -519,8 +533,10 @@ impl Jit {
                 continue;
             }
             // SAFETY: the counter is a 4-byte word in the data area; the program only adds to it.
-            let calls = unsafe { std::ptr::read_volatile(self.sh.counter_addr(fi as u32)) };
+            let counter = unsafe { &*(self.sh.counter_addr(fi as u32) as *const AtomicU32) };
+            let calls = counter.load(Ordering::Relaxed);
             if calls >= hot && self.allowed(&self.m1.funcs[fi].name) {
+                worked = true;
                 if let Err(e) = self.promote(fi) {
                     if self.verbose {
                         eprintln!("[tier] {}: stays at tier 1: {e}", self.m1.funcs[fi].name);
@@ -529,6 +545,7 @@ impl Jit {
                 }
             }
         }
+        worked
     }
 
     /// `PELAGO_TIER2_ONLY=a,b` limits tier 2 to those functions (for finding a bad one).

@@ -46,6 +46,18 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
 /// Unlike `core`, the package is added only when a program imports `std.<module>`.
 pub const STD_MODULES: &[(&str, &str)] = &[
     ("big", include_str!("../std/big.pel")),
+    (
+        "collections.btree",
+        include_str!("../std/collections/btree.pel"),
+    ),
+    (
+        "collections.deque",
+        include_str!("../std/collections/deque.pel"),
+    ),
+    (
+        "collections.heap",
+        include_str!("../std/collections/heap.pel"),
+    ),
     ("io", include_str!("../std/io.pel")),
     ("fs", include_str!("../std/fs.pel")),
     ("os", include_str!("../std/os.pel")),
@@ -71,14 +83,22 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("fasthash", include_str!("../std/fasthash.pel")),
     ("ripemd", include_str!("../std/ripemd.pel")),
     ("sm3", include_str!("../std/sm3.pel")),
+    ("streebog", include_str!("../std/streebog.pel")),
+    ("whirlpool", include_str!("../std/whirlpool.pel")),
     ("chacha", include_str!("../std/chacha.pel")),
     ("poly1305", include_str!("../std/poly1305.pel")),
     ("aead", include_str!("../std/aead.pel")),
+    ("aes", include_str!("../std/aes.pel")),
     ("csprng", include_str!("../std/csprng.pel")),
     ("password", include_str!("../std/password.pel")),
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
+    ("secret", include_str!("../std/secret.pel")),
+    ("field25519", include_str!("../std/field25519.pel")),
+    ("x25519", include_str!("../std/x25519.pel")),
+    ("ed25519", include_str!("../std/ed25519.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
+    ("net.ip", include_str!("../std/net/ip.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
@@ -95,21 +115,43 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "Hashes and checksums",
         "cryptographic hashes, checksums, fast hashes, the legacy ones",
         &[
-            "hash", "sha2", "sha3", "blake2", "blake3", "ripemd", "sm3", "fasthash", "legacy",
+            "hash",
+            "sha2",
+            "sha3",
+            "blake2",
+            "blake3",
+            "ripemd",
+            "sm3",
+            "streebog",
+            "whirlpool",
+            "fasthash",
+            "legacy",
             "checksum",
         ],
     ),
     (
         "crypto",
         "Keys, MACs and passwords",
-        "message authentication, key derivation, password hashing",
-        &["mac", "poly1305", "kdf", "password", "bcrypt"],
+        "message authentication, key derivation, password hashing, wiping secrets",
+        &["mac", "poly1305", "kdf", "password", "bcrypt", "secret"],
+    ),
+    (
+        "public-key",
+        "Public-key cryptography",
+        "key agreement and signatures",
+        &["x25519", "ed25519", "field25519"],
     ),
     (
         "ciphers",
         "Ciphers and AEAD",
         "stream ciphers and authenticated encryption",
-        &["chacha", "aead"],
+        &["chacha", "aead", "aes"],
+    ),
+    (
+        "collections",
+        "Collections",
+        "queues with two ends, priority queues, sorted maps and sets",
+        &["collections.deque", "collections.heap", "collections.btree"],
     ),
     (
         "io",
@@ -141,6 +183,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "JSON and regular expressions",
         &["json", "regex", "regexunicode"],
     ),
+    ("net", "Networking", "addresses and sockets", &["net.ip"]),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
 
@@ -437,6 +480,20 @@ impl Program {
         root: &Path,
         map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
     ) -> Result<PackageId, String> {
+        self.read_package(root, map, true)
+    }
+
+    /// Like `add_package_from_path`, leaving `deps/map.yaml` unread.
+    pub(crate) fn add_package_alone(&mut self, root: &Path) -> Result<PackageId, String> {
+        self.read_package(root, |files| files, false)
+    }
+
+    fn read_package(
+        &mut self,
+        root: &Path,
+        map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
+        with_dependencies: bool,
+    ) -> Result<PackageId, String> {
         let mut files: Vec<(String, String)> = Vec::new();
         let name;
         if root.is_dir() {
@@ -466,7 +523,9 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
-        self.add_dependencies(root, pid)?;
+        if with_dependencies {
+            self.add_dependencies(root, pid)?;
+        }
         Ok(pid)
     }
 }
