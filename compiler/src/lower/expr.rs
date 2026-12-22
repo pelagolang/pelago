@@ -328,11 +328,41 @@ impl<'a> Lowerer<'a> {
             self.clone_into(p, dst, t);
             return Res::Unit;
         }
+        // A branch's result is dropped by whoever takes it, so unless the name is given away it is a copy.
+        let at = (self.f.file, e.span.start, e.span.end);
+        if self.branch_places.contains(&at)
+            && !self.typed.moved_names.borrow().contains(&at)
+            && self.needs_drop(t)
+            && !self.one_owner(t, 0)
+        {
+            self.clone_into(p, dst, t);
+            return Res::Unit;
+        }
         self.copy_mem(dst, p, t);
         if self.needs_drop(t) {
             self.mark_moved(e);
         }
         Res::Unit
+    }
+
+    /// Notes the places `e` hands out as the value of a branch.
+    pub(crate) fn mark_branch(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Paren(i) => self.mark_branch(i),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                if let Some(t) = &b.tail {
+                    self.mark_branch(t);
+                }
+            }
+            ExprKind::Name(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::TupleIndex { .. } => {
+                self.branch_places
+                    .insert((self.f.file, e.span.start, e.span.end));
+            }
+            _ => {}
+        }
     }
 
     /// The value of an owning place has moved: its flag is cleared.
@@ -430,7 +460,10 @@ impl<'a> Lowerer<'a> {
     /// Builds a new value of a memory type at `dst`.
     pub(crate) fn build_mem(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
         match &e.kind {
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, Some(dst), t),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                self.mark_branch(e);
+                self.block(b, Some(dst), t)
+            }
             ExprKind::If(i) => self.if_expr(e, i, false, Some(dst), t),
             ExprKind::MetaIf(i) => self.meta_if(i, Some(dst), t),
             ExprKind::Meta(inner) => self.meta_expr(e, inner, Some(dst)),
@@ -1864,6 +1897,9 @@ impl<'a> Lowerer<'a> {
         let join = self.new_block(&join_params);
         let mut reached = false;
         self.start(then_b);
+        if let Some(t) = &i.then.tail {
+            self.mark_branch(t);
+        }
         let r = self.block(
             &i.then,
             if matches!(repr, Repr::Mem(_)) {
@@ -1906,6 +1942,7 @@ impl<'a> Lowerer<'a> {
         want: Ty,
     ) -> Res {
         self.push_scope();
+        self.mark_branch(e);
         let r = match repr {
             Repr::Mem(_) => match dst {
                 Some(d) => self.into(e, d, want),

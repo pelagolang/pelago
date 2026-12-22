@@ -884,7 +884,10 @@ impl Em<'_, '_> {
             }
             op::CMPSTOP => {
                 self.cmp(&ops[1], &ops[2]);
-                let l = self.stop_label(&ops[3]);
+                let Operand::Sym(n) = ops[3] else {
+                    panic!("a stop routine was expected")
+                };
+                let l = self.stop(n);
                 self.ov_branch(Br::Cc(cc_of(imm(&ops[0]))), l, &ops[4..]);
             }
             op::FLD => {

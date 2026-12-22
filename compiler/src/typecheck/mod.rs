@@ -109,6 +109,9 @@ pub struct Typed {
     pub implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Expressions the code gives away by name: `sink x` and the receiver of `!!`.
     pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
+    /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
+    /// lowering then copies where it could have moved.
+    pub moved_names: std::cell::RefCell<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -696,6 +699,7 @@ impl<'p> Checker<'p> {
             hooked,
             implicit_moves,
             given: self.given,
+            moved_names: Default::default(),
             linear,
             async_fns: {
                 let inner: Vec<(DefId, Ty)> =

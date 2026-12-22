@@ -367,6 +367,41 @@ impl<'a> Lowerer<'a> {
         self.holds_counted(t) && !self.moves(t)
     }
 
+    /// Has a value of this type one owner for good (a `deinit` without `clone`, a `linear` type, an `obj`)?
+    pub(crate) fn one_owner(&mut self, t: Ty, depth: u32) -> bool {
+        if depth > 5 {
+            return false;
+        }
+        if self.typed.is_linear(t) {
+            return true;
+        }
+        match self.kind(t) {
+            TyKind::Adt(d, args) => {
+                if self.res.def(d).kind == DefKind::Obj
+                    || (self.res.member(d, "deinit").is_some() && !self.typed.hooked.contains(&d))
+                {
+                    return true;
+                }
+                let inner: Vec<Ty> = if self.res.def(d).kind == DefKind::Enum {
+                    let info = self.enum_info(t);
+                    info.map(|e| e.variants.iter().flatten().map(|f| f.ty).collect())
+                        .unwrap_or_default()
+                } else {
+                    self.struct_fields(t).into_iter().map(|f| f.ty).collect()
+                };
+                args.into_iter()
+                    .chain(inner)
+                    .any(|x| self.one_owner(x, depth + 1))
+            }
+            TyKind::List(x) | TyKind::Array(x, _) | TyKind::Option(x) | TyKind::Box(x) => {
+                self.one_owner(x, depth + 1)
+            }
+            TyKind::Tuple(ts) => ts.into_iter().any(|x| self.one_owner(x, depth + 1)),
+            TyKind::Result(a, b) => self.one_owner(a, depth + 1) || self.one_owner(b, depth + 1),
+            _ => false,
+        }
+    }
+
     fn holds_counted(&self, t: Ty) -> bool {
         match self.kind(t) {
             TyKind::Adt(d, args) => {

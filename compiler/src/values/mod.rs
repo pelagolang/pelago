@@ -898,6 +898,12 @@ impl<'a> Walker<'a> {
         let Some(&bind) = self.binds.get(&d) else {
             return;
         };
+        if owning && matches!(ctx, Ctx::Consume) {
+            self.typed
+                .moved_names
+                .borrow_mut()
+                .insert((self.file, span.start, span.end));
+        }
         let at = self.res.def(d).span;
         for f in &mut self.closures {
             if (at.start < f.span.start || at.start >= f.span.end) && !f.uses.contains(&d) {
