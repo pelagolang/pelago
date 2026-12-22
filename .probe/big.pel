@@ -1,0 +1,5 @@
+fn main() {
+    var xs: list<int> = []
+    for i in 0..40_000_000 { xs.push!(i) }
+    print(xs.len())
+}

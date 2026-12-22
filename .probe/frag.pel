@@ -1,0 +1,12 @@
+fn main() {
+    var keep: list<list<int>> = []
+    for round in 0..8 {
+        var tmp: list<list<int>> = []
+        for i in 0..2000 {
+            var v: list<int> = []
+            for j in 0..(16 << round) { v.push!(j) }
+            if i % 20 == 0 { keep.push!(v!!) } else { tmp.push!(v!!) }
+        }
+    }
+    print(keep.len())
+}

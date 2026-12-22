@@ -1,0 +1,19 @@
+fn work(n: int) -> int {
+    var t = 0
+    for i in 0..n {
+        var v: list<int> = []
+        for j in 0..(i % 20 + 1) { v.push!(j) }
+        t += v.len()
+    }
+    t
+}
+fn main() {
+    workers(4)
+    var ts: list<task<int>> = []
+    for k in 0..4 { ts.push!(spawn(() ~> work(200000))) }
+    var sum = 0
+    while ts.len() > 0 {
+        if ts.pop!() is some(t) { sum += t.join!!() }
+    }
+    print(sum)
+}

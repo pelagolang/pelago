@@ -1,0 +1,16 @@
+name: probe
+on:
+  push:
+    branches: [claude/test/heap-probe]
+jobs:
+  heaps:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: python .probe/run.py
