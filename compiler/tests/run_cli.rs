@@ -901,7 +901,10 @@ fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
     assert!(out.contains("hello"), "{out}");
     let spin = "fn main() {\n  print(\"start\")\n  var n = 0\n  while true {\n    n = (n + 1) % 1000\n  }\n}\n";
     let out = run(spin, &["--fuel=100000"]);
-    assert!(out.contains("out of fuel") && out.contains("start"), "{out}");
+    assert!(
+        out.contains("out of fuel") && out.contains("start"),
+        "{out}"
+    );
     let out = run(spin, &["--timeout-ms=2000"]);
     assert!(out.contains("timed_out") && out.contains("start"), "{out}");
     let big = "fn main() {\n  var v = [0]\n  while true {\n    v.push!(v.len())\n  }\n}\n";
