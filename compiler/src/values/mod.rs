@@ -790,6 +790,30 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A value whose copies are counted is copied wherever it goes, except where the code gives it away by name
+    /// (`sink x`, `x.close!!()`): then the name is used up like any other.
+    fn give_away_counted(&mut self, e: &Expr) {
+        let e = Self::strip(e);
+        let ExprKind::Name(id) = &e.kind else {
+            return;
+        };
+        let hooked = self
+            .typed
+            .tys
+            .get(&(self.file, e.span.start, e.span.end))
+            .is_some_and(|t| self.typed.is_hooked(*t) && !self.typed.is_owning(*t));
+        if !hooked {
+            return;
+        }
+        if let Some(d) = self.def_at_use(id.span.start) {
+            if let Some(&bind) = self.binds.get(&d) {
+                if matches!(bind, Bind::Var | Bind::Const | Bind::Sink | Bind::Owned) {
+                    self.take(d, bind, e.span);
+                }
+            }
+        }
+    }
+
     fn take(&mut self, d: DefId, bind: Bind, span: Span) {
         let n = self.name_of(d);
         match bind {
@@ -1646,6 +1670,7 @@ impl<'a> Walker<'a> {
                 }
                 CallMark::Consumes => {
                     self.expr(base, Ctx::Consume);
+                    self.give_away_counted(base);
                     self.access(base, true, &mut accesses);
                 }
                 CallMark::None => {
@@ -1666,9 +1691,19 @@ impl<'a> Walker<'a> {
                 }
                 Some(Mode::Sink) => {
                     self.expr(&a.value, Ctx::Consume);
+                    self.give_away_counted(&a.value);
                     self.access(&a.value, true, &mut accesses);
                 }
                 _ if ctor && !a.spread => self.expr(&a.value, Ctx::Consume),
+                _ if self.typed.implicit_moves.contains(&(
+                    self.file,
+                    a.value.span.start,
+                    a.value.span.end,
+                )) =>
+                {
+                    self.expr(&a.value, Ctx::Consume);
+                    self.access(&a.value, true, &mut accesses);
+                }
                 _ => {
                     self.expr(&a.value, Ctx::Read);
                     self.access(&a.value, false, &mut accesses);

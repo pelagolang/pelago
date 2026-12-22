@@ -554,7 +554,7 @@ impl<'p> Checker<'p> {
         if let Some(c) = &self.owning_cache {
             return c.clone();
         }
-        let out = self.compute_owning_uncached();
+        let out = self.compute_owning_uncached(true);
         self.owning_cache = Some(out.clone());
         out
     }
@@ -565,6 +565,8 @@ impl<'p> Checker<'p> {
             return;
         }
         let owning = self.compute_owning();
+        // What owns something even without counting a `deinit` as ownership.
+        let by_contents = self.compute_owning_uncached(false);
         for (file, span, what) in pending {
             let ty = self
                 .expr_tys
@@ -575,6 +577,11 @@ impl<'p> Checker<'p> {
             let Some(ty) = ty else { continue };
             let ty = self.tt.zonk(ty);
             if self.owns(ty, &owning) {
+                // A value that has one owner only because of its `deinit` moves without the word, as before.
+                if !self.owns(ty, &by_contents) {
+                    self.implicit_moves.insert((file, span.start, span.end));
+                    continue;
+                }
                 let saved = self.file;
                 self.file = file;
                 self.err(
@@ -586,7 +593,73 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn compute_owning_uncached(&mut self) -> std::collections::HashSet<DefId> {
+    /// The types with both a `deinit` and `impl clone`: their copies are counted, so `clone` runs for every copy.
+    fn counted(&mut self) -> std::collections::HashSet<DefId> {
+        let Some(clone) = self.core_iface("clone") else {
+            return Default::default();
+        };
+        let found: Vec<Ty> = self
+            .impls
+            .iter()
+            .filter(|i| i.iface == Some(clone))
+            .map(|i| i.self_ty)
+            .collect();
+        let mut out = std::collections::HashSet::new();
+        for t in found {
+            if let TyKind::Adt(d, _) = self.kind_of(t) {
+                if self.res.member(d, "deinit").is_some() && self.def(d).kind != DefKind::Obj {
+                    out.insert(d);
+                }
+            }
+        }
+        out
+    }
+
+    /// The counted types and the structs and enums that hold one.
+    pub(crate) fn compute_hooked(&mut self) -> std::collections::HashSet<DefId> {
+        let mut hooked = self.counted();
+        let mut adts: Vec<DefId> = self
+            .nodes
+            .iter()
+            .filter_map(|(d, n)| matches!(n, Node::Adt { .. }).then_some(*d))
+            .collect();
+        adts.sort();
+        loop {
+            let mut changed = false;
+            for d in &adts {
+                if hooked.contains(d)
+                    || matches!(self.def(*d).kind, DefKind::Interface | DefKind::Obj)
+                {
+                    continue;
+                }
+                let own = self.own_adt_ty(*d);
+                let TyKind::Adt(_, args) = self.kind_of(own) else {
+                    continue;
+                };
+                let fields = self.field_types_of(*d, &args);
+                if fields.into_iter().any(|t| self.holds(t, &hooked)) {
+                    hooked.insert(*d);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        hooked
+    }
+
+    fn holds(&self, t: Ty, set: &std::collections::HashSet<DefId>) -> bool {
+        match self.tt.kind(self.tt.shallow(t)) {
+            TyKind::Adt(d, args) => set.contains(d) || args.iter().any(|x| self.holds(*x, set)),
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.holds(*e, set),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.holds(*x, set)),
+            TyKind::Result(a, b) => self.holds(*a, set) || self.holds(*b, set),
+            _ => false,
+        }
+    }
+
+    fn compute_owning_uncached(&mut self, deinit_owns: bool) -> std::collections::HashSet<DefId> {
         let mut adts: Vec<DefId> = self
             .nodes
             .iter()
@@ -594,12 +667,13 @@ impl<'p> Checker<'p> {
             .collect();
         adts.sort();
         let mut owning = std::collections::HashSet::new();
+        let counted = self.counted();
         for d in &adts {
             // A value with a `deinit` has one owner, even when all its fields are plain data: a bitwise copy
             // would run the `deinit` twice.
             if self.def(*d).kind == DefKind::Obj
                 || self.linear.contains(d)
-                || self.res.member(*d, "deinit").is_some()
+                || (deinit_owns && self.res.member(*d, "deinit").is_some() && !counted.contains(d))
             {
                 owning.insert(*d);
             }
@@ -607,7 +681,10 @@ impl<'p> Checker<'p> {
         loop {
             let mut changed = false;
             for d in &adts {
-                if owning.contains(d) || self.def(*d).kind == DefKind::Interface {
+                if owning.contains(d)
+                    || counted.contains(d)
+                    || self.def(*d).kind == DefKind::Interface
+                {
                     continue;
                 }
                 let own = self.own_adt_ty(*d);
@@ -643,7 +720,8 @@ impl<'p> Checker<'p> {
             TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.owns(*x, owning)),
             TyKind::Result(a, b) => self.owns(*a, owning) || self.owns(*b, owning),
             TyKind::Adt(d, args) => {
-                owning.contains(d) || args.iter().any(|x| self.owns(*x, owning))
+                let counted = self.res.member(*d, "deinit").is_some() && !owning.contains(d);
+                owning.contains(d) || (!counted && args.iter().any(|x| self.owns(*x, owning)))
             }
             _ => false,
         }

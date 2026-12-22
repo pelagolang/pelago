@@ -1634,8 +1634,8 @@ fn main() {
     const (tx, rx) = chan<int>()
     const c = consumer(sink rx)
     const p = producer(sink tx)
-    blockOn(sink p)
-    print(blockOn(sink c))
+    blockOn(p)
+    print(blockOn(c))
 }
 "#;
     assert_eq!(output_of(src), "6\n");
@@ -3821,7 +3821,7 @@ fn arena_new_get_set_reset() {
 
 #[test]
 fn arena_handles_survive_growth_and_a_move() {
-    let src = "fn fill(sink a: arena) -> arena { var b = a\n for i in 0..1000 { b.new!(i) }\n b }\nfn main() {\n var a = arena()\n const first = a.new!(41)\n const b = fill(sink a)\n print(b.get(first), b.used())\n var big = arena()\n const f = big.new!(1)\n for i in 0..20000 { big.new!(i) }\n print(big.get(f)) }\n";
+    let src = "fn fill(sink a: arena) -> arena { var b = a\n for i in 0..1000 { b.new!(i) }\n b }\nfn main() {\n var a = arena()\n const first = a.new!(41)\n const b = fill(a)\n print(b.get(first), b.used())\n var big = arena()\n const f = big.new!(1)\n for i in 0..20000 { big.new!(i) }\n print(big.get(f)) }\n";
     assert_eq!(output_of(src), "41 8008\n1\n");
 }
 
