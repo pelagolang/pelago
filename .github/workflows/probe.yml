@@ -1,0 +1,19 @@
+name: probe
+on:
+  pull_request:
+    paths: ['.probe/**']
+jobs:
+  probe:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build
+      - run: |
+          for f in .probe/*.pel; do
+            for i in 1 2 3; do
+              echo "== $f run $i"
+              timeout 60 target/debug/pelago run "$f" 2>&1 | head -12 | tr '\n' '|'
+              echo " status=${PIPESTATUS[0]}"
+            done
+          done

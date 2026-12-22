@@ -81,6 +81,9 @@ enum Sys {
     Clone,
     Futex,
     ThreadExit,
+    /// macOS: `bsdthread_register` and `__ulock_wake` (`Futex` is `__ulock_wait` there).
+    ThreadRegister,
+    UlockWake,
     Getrandom,
     Faccessat,
     Unlinkat,
@@ -129,9 +132,11 @@ fn number(os: Os, call: Sys) -> i64 {
         // `nanosleep`; macOS sleeps with `select` instead (below), Windows answers -3 for now.
         Sys::Nanosleep => (101, 0),
         // Threads are Linux only here (`OsKind::ThreadStart`, `FutexWait` and `FutexWake` answer -3 elsewhere).
-        Sys::Clone => (220, 0),
-        Sys::Futex => (98, 0),
-        Sys::ThreadExit => (93, 0),
+        Sys::Clone => (220, 360),
+        Sys::Futex => (98, 515),
+        Sys::ThreadExit => (93, 361),
+        Sys::ThreadRegister => (0, 366),
+        Sys::UlockWake => (0, 516),
         // `getrandom` on Linux, `getentropy` on macOS (the buffer and at most 256 bytes).
         Sys::Getrandom => (278, 500),
         // The file-system calls: the `*at` forms on Linux, the plain forms on macOS (Windows has its own routines).
@@ -604,7 +609,7 @@ pub fn emit_for(
     // The locked entry points exist on Linux, for a program that starts threads.
     let threads = os == Os::Linux && uses.threads;
     // Windows has threads too, with the same lock around the shared routines but no per-thread caches.
-    let locks = os != Os::MacOs && uses.threads;
+    let locks = uses.threads;
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
     let rt = Runtime {
@@ -1383,6 +1388,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             threads.then_some((main_tb as usize, flush_all)),
+            uses.threads,
             uses.io,
         );
         if locks && !threads {
@@ -2381,6 +2387,120 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
+/// macOS threads, without `libSystem`: `bsdthread_register` names our own routine as the thread entry, then
+/// `bsdthread_create` makes a thread that starts in it with the code, its argument and the stack we give (flag
+/// `PTHREAD_START_CUSTOM`). The kernel points `tpidrro_el0` at the block we pass (the thread's two words are at +16;
+/// the block's first word is its own address, which is how the library tells it from the main thread). When the code
+/// returns, the word at `stack_top - 8` is cleared and woken, as on Linux, and the thread ends with
+/// `bsdthread_terminate`. The waits are `__ulock_wait` and `__ulock_wake` (`UL_COMPARE_AND_WAIT`, 32 bits, with
+/// `ULF_NO_ERRNO`; the wait's time is in microseconds, 0 for none).
+fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
+    let (thunk, parent, failed) = (a.new_label(), a.new_label(), a.new_label());
+    // thread_start(code = x0, arg = x1, stack_top = x2)
+    a.bind(rt.os[19]);
+    a.stp_pre(LR, XZR, SP, -48);
+    a.stp(X0, X1, SP, 16);
+    a.str(X2, SP, 32, 8);
+    state(a, X9, 176);
+    a.mov_ri(X10, 1);
+    a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+                          // Naming the entry again after the first time fails and changes nothing.
+    a.lea_label(X0, thunk);
+    a.mov_rr(X1, X0);
+    a.mov_ri(X2, 0);
+    a.mov_ri(X3, 0);
+    a.mov_ri(X4, 0);
+    a.mov_ri(X5, 0);
+    sys(a, os, Sys::ThreadRegister);
+    a.ldp(X0, X1, SP, 16);
+    a.ldr(X2, SP, 32, 8);
+    assert!(a.and_ri(X10, X2, !15u64));
+    a.sub_ri(X12, X10, 64); // the thread's block: itself, the address of its word, its two words
+    a.stp(XZR, XZR, X12, 0);
+    a.stp(XZR, XZR, X12, 16);
+    a.stp(XZR, XZR, X12, 32);
+    a.stp(XZR, XZR, X12, 48);
+    a.str(X12, X12, 0, 8);
+    a.sub_ri(X11, X10, 8);
+    a.str(X11, X12, 8, 8);
+    a.mov_ri(X13, 1);
+    a.str(X13, X11, 0, 8); // the word: 1 while the thread lives
+    a.mov_rr(X2, X12); // the stack starts under the block
+    a.mov_rr(X3, X12); // the thread's own block
+    a.mov_ri(X4, 0x0100_0000); // PTHREAD_START_CUSTOM
+    sys(a, os, Sys::Clone);
+    a.ldp_post(LR, XZR, SP, 48);
+    a.cmp_ri(X0, 0);
+    a.b_cond(Cond::Le, failed);
+    a.bind(parent);
+    a.mov_ri(X0, 1);
+    a.ret();
+    a.bind(failed);
+    a.mov_ri(X0, -3);
+    a.ret();
+
+    // The thread's first code: x0 = its block, x2 = the code, x3 = the argument, x4 = the stack.
+    a.bind(thunk);
+    a.mov_rr(X19, X0);
+    a.mov_rr(X20, X2);
+    a.mov_rr(X0, X3);
+    a.and_ri(X9, X4, !15u64);
+    a.mov_to_sp(X9);
+    a.blr(X20);
+    a.ldr(X9, X19, 8, 8);
+    a.str(XZR, X9, 0, 8);
+    a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+    a.mov_rr(X1, X9);
+    a.mov_ri(X2, 0);
+    sys(a, os, Sys::UlockWake);
+    a.mov_ri(X0, 0);
+    a.mov_ri(X1, 0);
+    a.mov_ri(X2, 0);
+    a.mov_ri(X3, 0);
+    sys(a, os, Sys::ThreadExit);
+    let stuck = a.new_label();
+    a.bind(stuck);
+    a.b(stuck);
+
+    // futex_wait(address = x0, expected = x1, nanoseconds = x2)
+    let (forever, go) = (a.new_label(), a.new_label());
+    a.bind(rt.os[20]);
+    a.mov_rr(X9, X0);
+    a.mov_rr(X10, X1);
+    a.mov_ri(X3, 0);
+    a.cmp_ri(X2, 0);
+    a.b_cond(Cond::Lt, forever);
+    a.mov_ri(X11, 1000);
+    a.add_ri(X2, X2, 999);
+    a.udiv(X3, X2, X11);
+    a.cmp_ri(X3, 0);
+    a.b_cond(Cond::Ne, go);
+    a.mov_ri(X3, 1);
+    a.bind(forever);
+    a.bind(go);
+    a.mov_ri(X0, 0x0100_0001); // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+    a.mov_rr(X1, X9);
+    a.mov_rr(X2, X10);
+    sys(a, os, Sys::Futex);
+    a.mov_ri(X0, 0);
+    a.ret();
+
+    // futex_wake(address = x0, count = x1)
+    let one = a.new_label();
+    a.bind(rt.os[21]);
+    a.mov_rr(X9, X0);
+    a.mov_ri(X0, 0x0100_0001);
+    a.cmp_ri(X1, 1);
+    a.b_cond(Cond::Eq, one);
+    a.mov_ri(X0, 0x0100_0101);
+    a.bind(one);
+    a.mov_rr(X1, X9);
+    a.mov_ri(X2, 0);
+    sys(a, os, Sys::UlockWake);
+    a.mov_ri(X0, 0);
+    a.ret();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
@@ -2390,6 +2510,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    threads_wanted: bool,
     io: bool,
 ) {
     let win = os == Os::Windows;
@@ -3857,6 +3978,21 @@ fn emit_os(
         state(a, X0, THREAD_WORD);
         a.bind(have);
         a.ret();
+    } else if os == Os::MacOs && threads_wanted {
+        // The kernel sets `tpidrro_el0` to the block `thread_start` gave; the main thread has none (or not ours: its
+        // first word is not its own address), so it uses the static words.
+        let (main, mine) = (a.new_label(), a.new_label());
+        a.word(0xD53B_D060 | 9); // mrs x9, tpidrro_el0
+        a.cbz(X9, main);
+        a.ldr(X10, X9, 0, 8);
+        a.cmp_rr(X10, X9);
+        a.b_cond(Cond::Eq, mine);
+        a.bind(main);
+        state(a, X0, THREAD_WORD);
+        a.ret();
+        a.bind(mine);
+        a.add_ri(X0, X9, 16);
+        a.ret();
     } else if threads.is_some() {
         let main = a.new_label();
         state(a, X9, 176);
@@ -3962,8 +4098,9 @@ fn emit_os(
     } else {
         if win {
             emit_win_threads(a, rt);
+        } else if threads_wanted {
+            emit_mac_threads(a, rt, os);
         } else {
-            // Threads and futexes: not on macOS yet (-3).
             for i in [19, 20, 21] {
                 a.bind(rt.os[i]);
                 a.mov_ri(X0, -3);
