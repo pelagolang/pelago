@@ -511,7 +511,12 @@ fn find_own_library(dir: &std::path::Path, file: &str, flags: &[&str], runner: &
     }
     if runner.is_empty() {
         let mut run = Command::new(env!("CARGO_BIN_EXE_pelago"));
-        run.arg("run").args(flags).arg(&lib_path).arg(&source);
+        run.arg("run");
+        // Plain `run` interprets on macOS, and the interpreter makes no foreign calls.
+        if cfg!(target_os = "macos") {
+            run.arg("--native");
+        }
+        run.args(flags).arg(&lib_path).arg(&source);
         check(run);
     }
     let beside = dir.join("beside");
