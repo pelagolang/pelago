@@ -389,10 +389,10 @@ fn heap_fn(free_it: bool, twice: bool, use_after: bool) -> Module {
     let v = c(&mut f, e, 5);
     f.emit(e, Op::Store(p, v), None);
     if free_it {
-        f.emit(e, Op::Free(p), None);
+        f.emit(e, Op::Free(p, 0), None);
     }
     if twice {
-        f.emit(e, Op::Free(p), None);
+        f.emit(e, Op::Free(p, 0), None);
     }
     let r = if use_after {
         f.emit(e, Op::Load(IrTy::I64, p), Some(IrTy::I64)).unwrap()
@@ -526,7 +526,7 @@ fn realloc_fn(stale: bool) -> Module {
     let r = f
         .emit(e, Op::Bin(BinOp::Add, a, b), Some(IrTy::I64))
         .unwrap();
-    f.emit(e, Op::Free(q), None);
+    f.emit(e, Op::Free(q, 0), None);
     f.terminate(e, Term::Return(Some(r)));
     let mut m = Module::default();
     m.add(f);
@@ -628,7 +628,7 @@ fn vector_loop() -> Module {
     let got = f
         .emit(done, Op::VUn(VUn::ReduceAdd, s2), Some(IrTy::I64))
         .unwrap();
-    f.emit(done, Op::Free(mem), None);
+    f.emit(done, Op::Free(mem, 0), None);
     // The same loop on plain integers, lane by lane.
     let lane = |a: u64, b: u64| {
         (((a.wrapping_add(b) << 1) ^ (a >> 2)) & 0xFFFF_FFFF_FFFF | b).wrapping_sub(b)

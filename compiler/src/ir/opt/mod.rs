@@ -319,7 +319,7 @@ impl Op {
             | Op::Cast(_, a, _)
             | Op::Load(_, a)
             | Op::Alloc(a)
-            | Op::Free(a) => f(*a),
+            | Op::Free(a, _) => f(*a),
             Op::CheckedIf(_, _, test, a, b) => {
                 test.for_each_value(&mut f);
                 f(*a);
@@ -374,7 +374,7 @@ impl Op {
             | Op::Cast(_, a, _)
             | Op::Load(_, a)
             | Op::Alloc(a)
-            | Op::Free(a) => *a = f(*a),
+            | Op::Free(a, _) => *a = f(*a),
             Op::CheckedIf(_, _, test, a, b) => {
                 test.map_values(&mut f);
                 *a = f(*a);
