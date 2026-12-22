@@ -11,9 +11,14 @@ jobs:
       - run: cargo build
       - run: |
           for f in .probe/*.pel; do
+            target/debug/pelago build -o /tmp/probe_bin "$f" || continue
             for i in 1 2 3; do
               echo "== $f run $i"
-              timeout 60 target/debug/pelago run "$f" 2>&1 | head -12 | tr '\n' '|'
-              echo " status=${PIPESTATUS[0]}"
+              /tmp/probe_bin > /tmp/probe_out 2>&1 &
+              pid=$!
+              for t in $(seq 1 40); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+              if kill -0 $pid 2>/dev/null; then kill -9 $pid; echo "HUNG"; fi
+              wait $pid 2>/dev/null
+              echo "status=$?"; head -12 /tmp/probe_out | tr '\n' '|'; echo
             done
           done
