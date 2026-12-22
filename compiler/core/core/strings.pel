@@ -47,7 +47,9 @@ pub fn rtSplitAfter(end: int, n: int, sn: int) -> int {
 }
 
 impl str {
+    //~ The length in bytes of the UTF-8 text (not the number of characters; see `charCount`).
     fn len(self) -> int = rtHdrLen(rtAddrOf(self))
+    //~ Is the text empty?
     fn isEmpty(self) -> bool = rtHdrLen(rtAddrOf(self)) == 0
 
     //~ The characters, decoded from UTF-8.
@@ -86,6 +88,7 @@ impl str {
         rtLoadByte(rtOffset(rtHdrData(h), index))
     }
 
+    //~ The pieces between the occurrences of `separator`: `"a,b".split(",")` yields `"a"` and `"b"`.
     fn split(self, separator: str) -> iter<str> {
         var out: [str] = []
         const n = self.len()
@@ -101,6 +104,7 @@ impl str {
         rtCast<list<str>, iter<str>>(sink out)
     }
 
+    //~ The text without the spaces, tabs and line breaks at both ends.
     fn trim(self) -> str {
         const p = rtHdrData(rtAddrOf(self))
         var a = 0
@@ -110,12 +114,14 @@ impl str {
         self[a..b]
     }
 
+    //~ Does the text begin with `prefix`?
     fn startsWith(self, prefix: str) -> bool {
         const pn = prefix.len()
         if pn > self.len() { return false }
         rtBytesEq(rtHdrData(rtAddrOf(self)), rtHdrData(rtAddrOf(prefix)), pn)
     }
 
+    //~ Does the text end with `suffix`?
     fn endsWith(self, suffix: str) -> bool {
         const sn = suffix.len()
         const n = self.len()
@@ -127,6 +133,7 @@ impl str {
         )
     }
 
+    //~ Does `part` occur anywhere in the text?
     fn contains(self, part: str) -> bool = rtFind(self, part) >= 0
 
     //~ Every character mapped like `char.toUpper`.
@@ -167,6 +174,7 @@ impl str {
         out
     }
 
+    //~ A copy with every occurrence of `from` replaced by `to`.
     fn replace(self, from: str, to: str) -> string {
         var out = ""
         const fnn = from.len()
@@ -222,6 +230,7 @@ impl str {
         count
     }
 
+    //~ The text without the spaces, tabs and line breaks at the start.
     fn trimStart(self) -> str {
         const p = rtHdrData(rtAddrOf(self))
         var a = 0
@@ -230,6 +239,7 @@ impl str {
         self[a..b]
     }
 
+    //~ The text without the spaces, tabs and line breaks at the end.
     fn trimEnd(self) -> str {
         const p = rtHdrData(rtAddrOf(self))
         var b = self.len()
@@ -310,6 +320,7 @@ impl str {
         out
     }
 
+    //~ The `int` written in the text, or a `parse_error`.
     fn parseInt(self) -> int ! parse_error {
         const p = rtHdrData(rtAddrOf(self))
         const n = self.len()
@@ -375,6 +386,7 @@ pub fn rtFind(text: str, part: str) -> int {
 }
 
 impl string {
+    //~ Appends `text` to the end.
     fn pushStr(inout self, text: str) {
         rtStrPush(rtAddrOf(self), rtHdrData(rtAddrOf(text)), rtHdrLen(rtAddrOf(text)))
     }
@@ -389,6 +401,7 @@ impl string {
         rtPushByte(rtAddrOf(self), b to int)
     }
 
+    //~ Empties the string and keeps its buffer.
     fn clear(inout self) {
         rtHdrSetLen(rtAddrOf(self), 0)
     }
@@ -406,6 +419,7 @@ impl list<byte> {
 
 //~ Joins text pieces with a separator: `["a", "b"].join(", ")` is `"a, b"`.
 impl list<string> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string {
         var out = ""
         var i = 0
@@ -420,6 +434,7 @@ impl list<string> {
 }
 
 impl list<str> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string {
         var out = ""
         var i = 0
@@ -434,9 +449,11 @@ impl list<str> {
 }
 
 impl iter<str> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string = self.toList().join(separator)
 }
 
 impl iter<string> {
+    //~ The parts put together with `separator` between them.
     fn join(self, separator: str) -> string = self.toList().join(separator)
 }

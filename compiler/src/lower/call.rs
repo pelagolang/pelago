@@ -245,7 +245,7 @@ impl<'a> Lowerer<'a> {
             return self.intrinsic_call(e, def, &map, recv, args, dst);
         }
         if self.is_foreign(def) {
-            return self.foreign_call(e, def, args);
+            return self.foreign_call(e, def, args, dst);
         }
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");
@@ -532,6 +532,18 @@ impl<'a> Lowerer<'a> {
         if matches!(pass, Pass::Ptr) {
             if self.is_window(ty) {
                 return self.window_arg(arg, ty, mode);
+            }
+            // A fixed array where a method of `list` changes its elements (`a.sort!()`): a header over the array
+            // itself, so the change reaches it rather than a temporary copy.
+            if mode == Some(Mode::Inout) {
+                let have = self.ty_of(arg).map(|h| self.peel_box(h));
+                let is_array = have.is_some_and(|h| {
+                    matches!(self.types.kind_of(self.types.shallow(h)), TyKind::Array(..))
+                });
+                if is_array && matches!(self.types.kind_of(self.types.shallow(ty)), TyKind::List(_))
+                {
+                    return self.window_arg(arg, ty, mode);
+                }
             }
             // A window where a read-only list is wanted (a method of `list` called on a window): the same
             // header, passed by address. Nothing is copied and nothing is dropped.

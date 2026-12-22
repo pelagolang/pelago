@@ -807,6 +807,29 @@ impl float256 {
     }
 }
 
+impl float {
+    //~ `self` as a `float16`, rounded to the nearest; a value too large becomes infinity.
+    fn toFloat16(self) -> float16 = sfFromFloat16(self)
+}
+
+impl float32 {
+    //~ `self` as a `float16`, rounded to the nearest.
+    fn toFloat16(self) -> float16 = sfFromFloat16(self to float)
+}
+
+impl float128 {
+    //~ `self` rounded to the nearest `float32` or `float16`; a value too large becomes infinity.
+    fn toFloat32(self) -> float32 = sfNarrow<float32>(rtAddrOf(self), 2, 15, 112, 1, 8, 23)
+    fn toFloat16(self) -> float16 = sfNarrow<float16>(rtAddrOf(self), 2, 15, 112, 1, 5, 10)
+}
+
+impl float256 {
+    //~ `self` rounded to the nearest of a smaller format; a value too large becomes infinity.
+    fn toFloat128(self) -> float128 = sfNarrow<float128>(rtAddrOf(self), 4, 19, 236, 2, 15, 112)
+    fn toFloat32(self) -> float32 = sfNarrow<float32>(rtAddrOf(self), 4, 19, 236, 1, 8, 23)
+    fn toFloat16(self) -> float16 = sfNarrow<float16>(rtAddrOf(self), 4, 19, 236, 1, 5, 10)
+}
+
 impl float16 {
     //~ `self` as a `float` (every `float16` is exactly a `float`).
     fn toFloat(self) -> float {
@@ -1273,4 +1296,24 @@ impl str {
         rtFree(dst)
         ok(r)
     }
+}
+
+/// ---- Narrowing to a smaller format --------------------------------------------------------------------------
+
+/// The float at `src` (`ns` words, `ebs` exponent and `mbs` mantissa bits) rounded to the format `D`.
+fn sfNarrow<D>(src: ptr, ns: int, ebs: int, mbs: int, nd: int, ebd: int, mbd: int) -> D {
+    const dst = rtAlloc(32)
+    wZero(dst, 4)
+    rtFloatConvert(dst, nd, ebd, mbd, src, ns, ebs, mbs)
+    const r = rtRead<D>(dst)
+    rtFree(dst)
+    r
+}
+
+fn sfFromFloat16(x: float) -> float16 {
+    const src = rtAlloc(8)
+    rtStoreFloat(src, x)
+    const r = sfNarrow<float16>(src, 1, 11, 52, 1, 5, 10)
+    rtFree(src)
+    r
 }

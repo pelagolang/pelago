@@ -16,8 +16,8 @@ mod verify;
 
 pub(crate) use interp::fold;
 pub use interp::{
-    run, run_capture, run_debug, run_full, run_os, Capture, DebugHook, DebugValue, OsEnv, Outcome,
-    StopInfo, Val,
+    restrict_compile_time, run, run_capture, run_debug, run_full, run_os, Capture, DebugHook,
+    DebugValue, OsEnv, Outcome, Sandbox, StopInfo, Val,
 };
 pub use print::{print_func, print_module};
 pub use verify::{verify_func, verify_module};
@@ -712,11 +712,35 @@ pub struct ForeignFn {
     pub lib: Option<String>,
     /// The symbol the library exports.
     pub symbol: String,
+    /// The types of the operands of a call. A C variadic has one entry per operand of that call, so calls
+    /// of different shapes are different entries.
     pub params: Vec<IrTy>,
+    /// Where each operand travels, decided by the target's C convention.
+    pub locs: Vec<AbiLoc>,
     /// `IrTy::Void` for no result.
     pub ret: IrTy,
-    /// A C variadic: calls may pass more arguments than `params`.
+    /// The registers of a struct result: where each piece arrives and its offset. The first operand is then
+    /// the address to store them at (its place is `AbiLoc::Dest`).
+    pub ret_regs: Vec<(AbiLoc, u32, IrTy)>,
+    /// A C variadic function.
     pub variadic: bool,
+}
+
+/// Where an operand of a foreign call, or a piece of its result, is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AbiLoc {
+    /// The n-th integer argument (or result) register of the convention.
+    Int(u8),
+    /// The n-th floating-point argument (or result) register.
+    Float(u8),
+    /// Windows x64, a variadic float: in the vector and the integer register of its position.
+    Both(u8),
+    /// The AArch64 register that holds the address of a large result.
+    X8,
+    /// In the outgoing argument area, `bytes` wide, `off` bytes from the stack pointer.
+    Stack { off: u32, bytes: u8 },
+    /// Not passed: the address where the result registers are stored.
+    Dest,
 }
 
 #[derive(Clone, Default, Debug)]

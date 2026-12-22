@@ -91,6 +91,12 @@ pub unsafe fn fromC(p: ptr) -> string {
     out
 }
 
+//~ The size of a `T` in bytes (for a `@c struct`, what C's `sizeof` says).
+pub fn sizeOf<T>() -> int = rtSizeOf<T>()
+
+//~ The alignment of a `T` in bytes (C's `_Alignof`).
+pub fn alignOf<T>() -> int = rtAlignOf<T>()
+
 //~ The value of type `T` at `p` plus `offset` bytes.
 pub unsafe fn read<T>(p: ptr, offset: int) -> T = rtRead<T>(rtOffset(p, offset))
 

@@ -13,6 +13,7 @@
 //! Anything not handled yet is reported as a note ("not lowered yet") and its function becomes a stub
 //! that stops, so the module still verifies and runs.
 
+mod abi;
 mod agg;
 mod any;
 mod builder;

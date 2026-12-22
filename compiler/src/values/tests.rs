@@ -527,3 +527,16 @@ fn a_kept_str_view_stops_being_usable_when_its_text_changes() {
     // Copying out a `string` keeps the text.
     clean("fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }");
 }
+
+#[test]
+fn a_fixed_array_cannot_change_its_length() {
+    flagged(
+        "fn t() { var a: [int; 3] = [3, 1, 2]\n a.push!(9) }",
+        "a fixed array has a fixed size",
+    );
+    flagged(
+        "fn t() { var a: [int; 3] = [3, 1, 2]\n const x = a.pop!() }",
+        "a fixed array has a fixed size",
+    );
+    clean("fn t() { var a: [int; 3] = [3, 1, 2]\n a.sort!()\n a.reverse!()\n a.swap!(0, 2) }");
+}

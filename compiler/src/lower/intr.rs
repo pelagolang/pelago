@@ -294,6 +294,12 @@ impl<'a> Lowerer<'a> {
                     Res::Never
                 }
             }
+            "rtToF32" => {
+                let Some(n) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                self.wrap(Op::Cast(CastKind::FloatResize, n, IrTy::F32), IrTy::F32, sp)
+            }
             "rtFma" => {
                 let (Some(a), Some(b), Some(c)) = (
                     self.arg_scalar(args, 0),
@@ -344,6 +350,13 @@ impl<'a> Lowerer<'a> {
                     return self.unsupported(sp, "`rtSizeOf` of an unknown type");
                 };
                 let n = self.layout(t).size;
+                Res::Val(self.i64c(n as i64))
+            }
+            "rtAlignOf" => {
+                let Some(t) = self.intr_type(def, map) else {
+                    return self.unsupported(sp, "`rtAlignOf` of an unknown type");
+                };
+                let n = self.layout(t).align;
                 Res::Val(self.i64c(n as i64))
             }
             "rtSlotOff" => {
