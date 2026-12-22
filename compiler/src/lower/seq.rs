@@ -1112,6 +1112,11 @@ impl<'a> Lowerer<'a> {
         body: &mut LoopBody<'a, '_>,
         keys_only: bool,
     ) -> Res {
+        if !keys_only {
+            if let Some(r) = self.for_generator(label.clone(), pats, iter, body) {
+                return r;
+            }
+        }
         let (iter, adapters) = match (pats, keys_only) {
             ([_], false) => self.peel_adapters(iter),
             _ => (iter, Vec::new()),
@@ -1286,6 +1291,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);
@@ -1544,6 +1550,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);
@@ -1577,7 +1584,7 @@ pub(crate) struct AdapterFn {
 impl<'a> Lowerer<'a> {
     /// `src.map(f).filter(p)...` over an iterator of plain values (no drop glue, so no element needs an owner):
     /// the source and the steps in the order they apply. Anything else is the source itself.
-    fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
+    pub(crate) fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
         let mut steps = Vec::new();
         let mut cur = e;
         while let ExprKind::Call { callee, args, .. } = &strip_parens(cur).kind {
@@ -1628,7 +1635,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Makes the function value of each step once, before the loop (so a closure is built once, as in the eager chain).
-    fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
+    pub(crate) fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
         let mut out = Vec::new();
         for s in steps {
             let (map, f) = match s {
@@ -1659,7 +1666,7 @@ impl<'a> Lowerer<'a> {
 
     /// Runs the steps on the element at `ep` (type `elem`): a `filter` that says no goes to `step`; a `map`
     /// replaces the element with its result. Returns where the final element is and its type.
-    fn apply_adapters(
+    pub(crate) fn apply_adapters(
         &mut self,
         fns: &[AdapterFn],
         mut ep: Value,

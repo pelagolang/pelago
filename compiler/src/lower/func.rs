@@ -37,6 +37,8 @@ pub(crate) struct LoopCtx {
     pub break_dst: Option<Value>,
     /// How many scopes were open outside the loop.
     pub scope_depth: usize,
+    /// For `break`, when it leaves more scopes than `continue` (a loop over a generator).
+    pub break_depth: Option<usize>,
 }
 
 pub(crate) type Fail = (Span, String);
@@ -83,6 +85,12 @@ pub(crate) struct FnState<'a> {
     /// The call being lowered is of a function without a receiver.
     pub free_call: bool,
     pub loops: Vec<LoopCtx>,
+    /// In a generator, what `yield` does.
+    pub sink: Option<generator::Sink<'a>>,
+    /// The generators whose loop bodies are being lowered, innermost last.
+    pub parked: Vec<generator::Parked<'a>>,
+    /// The generators being walked in place, so one that walks itself is called instead.
+    pub inlining: Vec<DefId>,
     /// One block per message and place, so a stop says where it was (the place is the line of the expression).
     pub stops: HashMap<(String, Span), BlockId>,
     /// The place (a location, `Span::at`) of the expression being lowered; no location is the default span.
@@ -101,6 +109,9 @@ pub(crate) struct FnState<'a> {
 impl<'a> FnState<'a> {
     pub fn empty(void: Ty) -> FnState<'a> {
         FnState {
+            sink: None,
+            parked: Vec::new(),
+            inlining: Vec::new(),
             stack_env: None,
             async_wrap: false,
             owed: HashMap::new(),
@@ -414,7 +425,13 @@ impl<'a> Lowerer<'a> {
                     ScopeItem::CoreCall(n) => ScopeItem::CoreCall(n),
                 })
                 .collect();
+            // A scope of a generator whose loop body is being lowered: its `defer`s read its names.
+            let owner = self.f.parked.iter().rposition(|p| p.from <= i && i < p.to);
+            let swapped = owner.filter(|k| self.swap_parked(*k));
             self.run_scope_items(&items);
+            if let Some(k) = swapped {
+                self.swap_parked(k);
+            }
         }
     }
 

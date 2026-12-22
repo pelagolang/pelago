@@ -184,6 +184,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Continue { label } => self.continue_expr(e, label.as_ref()),
             ExprKind::Return(v) => self.return_expr(e, v.as_deref()),
+            ExprKind::Yield(Some(v)) => self.yield_expr(e, v),
             // A tail call: here it is a call followed by `return`.
             ExprKind::Select(arms) => self.select_expr(e, arms),
             ExprKind::Become(call) => self.become_expr(e, call),
@@ -2010,6 +2011,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2044,6 +2046,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.block(body, None, void);
@@ -2104,6 +2107,7 @@ impl<'a> Lowerer<'a> {
             break_ty: params.first().copied(),
             break_dst,
             scope_depth: depth,
+            break_depth: None,
         });
         let r = self.block(b, break_dst, want);
         self.f.loops.pop();
@@ -2161,6 +2165,7 @@ impl<'a> Lowerer<'a> {
             break_ty,
             break_dst,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.block(body, None, void);
@@ -2278,6 +2283,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2469,6 +2475,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2531,7 +2538,9 @@ impl<'a> Lowerer<'a> {
         let exit = self.f.loops[i].exit;
         let want = self.f.loops[i].break_ty;
         let bdst = self.f.loops[i].break_dst;
-        let depth = self.f.loops[i].scope_depth;
+        let depth = self.f.loops[i]
+            .break_depth
+            .unwrap_or(self.f.loops[i].scope_depth);
         let args = match (value, want, bdst) {
             (Some(v), Some(_), _) => match self.consume_scalar(v) {
                 Some(x) => vec![x],
@@ -2602,6 +2611,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn return_expr(&mut self, e: &'a Expr, v: Option<&'a Expr>) -> Res {
+        if v.is_none() {
+            if let Some(r) = self.generator_return() {
+                return r;
+            }
+        }
         let ret = self.f.ret_ty;
         match (v, self.repr(ret)) {
             (Some(x), Repr::Scalar(_)) => {

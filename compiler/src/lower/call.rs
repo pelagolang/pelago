@@ -721,7 +721,7 @@ impl<'a> Lowerer<'a> {
 
     /// A call through an interface method is resolved to the type's own method (or the interface's
     /// default).
-    fn resolve_dispatch(
+    pub(crate) fn resolve_dispatch(
         &mut self,
         def: DefId,
         map: HashMap<DefId, Ty>,

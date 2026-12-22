@@ -1206,9 +1206,9 @@ impl<'a> Walker<'a> {
             ExprKind::Return(v) | ExprKind::Yield(v) => {
                 if let Some(v) = v {
                     self.expr(v, Ctx::Consume);
-                    if matches!(e.kind, ExprKind::Return(_)) {
-                        self.check_escape(v);
-                    }
+                    // A collected generator keeps what it yields, so a view may not leave either way.
+                    self.check_escape(v);
+                    if matches!(e.kind, ExprKind::Return(_)) {}
                 }
                 if matches!(e.kind, ExprKind::Return(_)) {
                     self.exit_scopes(0, e.span, "this `return`");
