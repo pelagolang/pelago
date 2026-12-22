@@ -950,6 +950,27 @@ fn the_tiered_runtime_agrees_with_a_plain_run() {
     }
 }
 
+/// The system itself refuses a sandboxed child files, processes and the network, whatever the
+/// interpreter would let through. Threads, which tasks use, still start.
+#[test]
+fn the_system_holds_a_sandboxed_run_too() {
+    let file = std::env::temp_dir().join(format!("pelago-probe-{}", std::process::id()));
+    std::fs::write(&file, "secret").unwrap();
+    let probe = [("PELAGO_SANDBOX_PROBE", file.to_str().unwrap())];
+    let (out, err, code) = run_env(&["--sandbox"], &probe, "fn main() {}\n");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(code, 0, "{out}{err}");
+    let want: &str = if cfg!(windows) {
+        // Windows keeps reading and the network open to a low integrity process.
+        "read=allowed write=refused spawn=refused network=allowed thread=allowed"
+    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "read=refused write=refused spawn=refused network=refused thread=allowed"
+    } else {
+        return;
+    };
+    assert!(out.contains(want), "{out}{err}");
+}
+
 /// A loop that has moved to optimised code stops where, and as, a plain run does, with what it printed
 /// before: many locals live in it, and the stop is in its inner loop.
 #[test]
