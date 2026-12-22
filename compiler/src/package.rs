@@ -81,6 +81,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("ffi", include_str!("../std/ffi.pel")),
     ("net.ip", include_str!("../std/net/ip.pel")),
     ("net.sys", include_str!("../std/net/sys.pel")),
+    ("net.dns", include_str!("../std/net/dns.pel")),
     ("net.tcp", include_str!("../std/net/tcp.pel")),
     ("net.udp", include_str!("../std/net/udp.pel")),
     ("json", include_str!("../std/json.pel")),

@@ -5,6 +5,7 @@ use std::process::Command;
 
 const PROGRAM: &str = r#"
 import std.io
+import std.net.dns
 import std.net.ip
 import std.net.tcp
 import std.net.udp
@@ -81,11 +82,55 @@ fn refused() {
     }
 }
 
+/// A DNS server that knows one name: `box.test` is 10.1.2.3 and ::2; everything else does not exist.
+fn nameServer(sink socket: udp.socket) -> void ! io_error {
+    var s = socket
+    for _ of 0..3 {
+        var buf: [byte; 512] = [0; 512]
+        const (n, from) = s.receiveFrom!(buf[..]!)?
+        var out: [byte] = []
+        for i of 0..n { out.push!(buf[i]) }
+        const known = buf[13] == 98
+        const kind = buf[n - 3]
+        out[2] = 129
+        out[3] = known ? 128 : 131
+        if known {
+            out[7] = 1
+            for b of [192, 12, 0, 0, 0, 1, 0, 0, 0, 60, 0, 0] { out.push!(b.wrapToByte()) }
+            out[n + 3] = kind
+            if kind == 1 {
+                out[n + 11] = 4
+                for b of [10, 1, 2, 3] { out.push!(b.wrapToByte()) }
+            } else {
+                out[n + 11] = 16
+                for i of 0..16 { out.push!((i == 15 ? 2 : 0).wrapToByte()) }
+            }
+        }
+        s.sendTo!(out, from)?
+    }
+}
+
+fn names() -> void ! io_error {
+    const socket = udp.bind(anyPort())?
+    const at = socket.local()?
+    const task = spawn([sink socket] () ~> nameServer(socket!!).isOk())
+    print(dns.lookupAt("box.test", at)?)
+    switch dns.lookupAt("nope.test", at) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.notFound)
+    }
+    print(task.join!!())
+    print(dns.lookup("127.0.0.1")?)
+    const own = dns.lookup("localhost")?
+    print(own.len() > 0)
+}
+
 fn all() -> void ! io_error {
     stream()?
     bulk()?
     datagrams()?
     refused()
+    names()?
 }
 
 fn main() {
@@ -97,7 +142,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\nrefused\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\nrefused\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ndone\n";
 
 #[test]
 fn sockets_over_loopback() {

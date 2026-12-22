@@ -480,6 +480,43 @@ meta if target.os == windows {
     @symbol("WSAPoll")
     ext "C" fn winPoll(fds: ptr, count: uint32, millis: int32) -> int32
 
+    @link("ws2_32")
+    @symbol("getaddrinfo")
+    ext "C" fn winResolve(node: ptr, service: ptr, hints: ptr, result: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("freeaddrinfo")
+    ext "C" fn winFreeResolved(list: ptr)
+
+    //~ Asks the system's resolver for the addresses of a name: 0 or the Windows error number, negated.
+    pub fn resolve(name: str, inout out: [ip.address]) -> int {
+        const up = startUp()
+        if up < 0 { return up }
+        const node = zeroed(name.len() + 1)
+        for i of 0..name.len() { put(node, i, name.byteAt(i) to int) }
+        /// `struct addrinfo` hints: any family, stream sockets (so each address comes once).
+        const hints = zeroed(48)
+        put(hints, 8, 1)
+        const result = zeroed(8)
+        const rc = (unsafe { winResolve(node, rtIntAddr(0), hints, result) }) to int
+        if rc == 0 {
+            const list = rtLoadPtr(result)
+            var entry = list
+            while rtAddrInt(entry) != 0 {
+                const family = get(entry, 4)
+                if family == 2 || family == familyV6 {
+                    out.push!(decode(rtLoadPtr(rtOffset(entry, 32))).address)
+                }
+                entry = rtLoadPtr(rtOffset(entry, 40))
+            }
+            unsafe { winFreeResolved(list) }
+        }
+        rtFree(result)
+        rtFree(hints)
+        rtFree(node)
+        0 - rc
+    }
+
     /// The last error of a call, under the number Linux uses where `std.net` or `std.io` tells it apart.
     fn lastError() -> int {
         const e = (unsafe { wsaLastError() }) to int
