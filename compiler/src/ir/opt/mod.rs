@@ -519,6 +519,25 @@ impl Func {
         p
     }
 
+    /// May `op` be run where the program did not ask for it (hoisted out of a loop, or both sides of
+    /// a branch at once)? A division stops on zero, and a shift on a count of the width or more, so a
+    /// shift qualifies only when its count is a constant in range: the program's own test of the
+    /// count may be what keeps it from running.
+    pub fn may_speculate(&self, op: &Op, defs: &[Option<usize>]) -> bool {
+        match op {
+            Op::Bin(BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem, ..) => false,
+            Op::Bin(BinOp::Shl | BinOp::Shr | BinOp::UShr, a, k) => {
+                let IrTy::Int(bits) = self.ty(*a) else {
+                    return false;
+                };
+                defs[k.0 as usize].is_some_and(|d| {
+                    matches!(self.insts[d].op, Op::Const(_, Const::Int(n)) if (0..i128::from(bits)).contains(&n))
+                })
+            }
+            _ => true,
+        }
+    }
+
     /// The instruction that makes each value (`None` for parameters).
     pub fn defs(&self) -> Vec<Option<usize>> {
         let mut d = vec![None; self.values.len()];

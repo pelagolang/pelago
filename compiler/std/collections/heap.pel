@@ -1,0 +1,113 @@
+/// A binary heap (priority queue): `push!` in any order, `pop!` gives the largest first. `heap.smallestFirst`
+/// makes one that gives the smallest first.
+///
+/// ```
+/// import std.collections.heap
+///
+/// fn main() {
+///     var h = heap.binaryHeap<int>()
+///     h.push!(2)
+///     h.push!(9)
+///     h.push!(4)
+///     print(h.pop!(), h.peek(), h.len())      /// some(9) some(4) 2
+/// }
+/// ```
+///
+/// `push!` and `pop!` take `O(log n)`. Values that compare equal come out in no particular order.
+
+//~ A priority queue ordered by `cmp`.
+pub struct binaryHeap<T> {
+    items: [T]
+    sign: int
+
+    init() {
+        self.items = []
+        self.sign = 1
+    }
+}
+
+//~ An empty heap that gives the smallest value first.
+pub fn smallestFirst<T: order>() -> binaryHeap<T> {
+    var h = binaryHeap<T>()
+    h.sign = -1
+    h
+}
+
+impl<T: order> binaryHeap<T> {
+    //~ The number of values.
+    fn len(self) -> int = self.items.len()
+    //~ Does it hold nothing?
+    fn isEmpty(self) -> bool = self.items.isEmpty()
+    //~ Removes every value.
+    fn clear(inout self) { self.items.clear!() }
+
+    /// Does the value at `a` come out before the one at `b`?
+    fn before(self, a: int, b: int) -> bool {
+        const c = self.items[a].cmp(self.items[b])
+        if self.sign > 0 { return c > 0 }
+        c < 0
+    }
+
+    //~ Adds a value.
+    fn push(inout self, sink value: T) {
+        self.items.push!(value)
+        var i = self.items.len() - 1
+        while i > 0 {
+            const up = (i - 1) / 2
+            if !self.before(i, up) { break }
+            self.items.swap!(i, up)
+            i = up
+        }
+    }
+
+    //~ Takes the next value, or `none` when the heap is empty.
+    fn pop(inout self) -> T? {
+        const n = self.items.len()
+        if n == 0 { return none }
+        self.items.swap!(0, n - 1)
+        const out = self.items.pop!()
+        self.settle!(0)
+        return out
+    }
+
+    /// Moves the value at `i` down until neither child comes out before it.
+    fn settle(inout self, i: int) {
+        const n = self.items.len()
+        var at = i
+        while 2 * at + 1 < n {
+            var child = 2 * at + 1
+            if child + 1 < n && self.before(child + 1, child) { child += 1 }
+            if !self.before(child, at) { break }
+            self.items.swap!(at, child)
+            at = child
+        }
+    }
+
+    //~ Adds every value of a list, in `O(n)` overall.
+    fn pushAll(inout self, sink values: [T]) {
+        var rest = values
+        rest.reverse!()
+        while !rest.isEmpty() { self.items.push!(rest.remove!(rest.len() - 1)) }
+        var i = self.items.len() / 2 - 1
+        while i >= 0 {
+            self.settle!(i)
+            i -= 1
+        }
+    }
+}
+
+impl<T: order + clone> binaryHeap<T> {
+    //~ The next value, left in place.
+    fn peek(self) -> T? {
+        if self.items.isEmpty() { return none }
+        return copy self.items[0] }
+}
+
+impl<T: order + clone> clone for binaryHeap<T> {
+    fn clone(self) -> binaryHeap<T> {
+        var out = binaryHeap<T>()
+        out.items = copy self.items
+        out.sign = self.sign
+        out
+    }
+}

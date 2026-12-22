@@ -46,6 +46,18 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
 /// Unlike `core`, the package is added only when a program imports `std.<module>`.
 pub const STD_MODULES: &[(&str, &str)] = &[
     ("big", include_str!("../std/big.pel")),
+    (
+        "collections.btree",
+        include_str!("../std/collections/btree.pel"),
+    ),
+    (
+        "collections.deque",
+        include_str!("../std/collections/deque.pel"),
+    ),
+    (
+        "collections.heap",
+        include_str!("../std/collections/heap.pel"),
+    ),
     ("io", include_str!("../std/io.pel")),
     ("fs", include_str!("../std/fs.pel")),
     ("os", include_str!("../std/os.pel")),
@@ -79,6 +91,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
+    ("net.ip", include_str!("../std/net/ip.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
@@ -112,6 +125,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         &["chacha", "aead"],
     ),
     (
+        "collections",
+        "Collections",
+        "queues with two ends, priority queues, sorted maps and sets",
+        &["collections.deque", "collections.heap", "collections.btree"],
+    ),
+    (
         "io",
         "Input, output and files",
         "standard streams, files, paths",
@@ -141,6 +160,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "JSON and regular expressions",
         &["json", "regex", "regexunicode"],
     ),
+    ("net", "Networking", "addresses and sockets", &["net.ip"]),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
 

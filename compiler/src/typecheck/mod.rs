@@ -109,6 +109,9 @@ pub struct Typed {
     pub implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Expressions the code gives away by name: `sink x` and the receiver of `!!`.
     pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
+    /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
+    /// lowering then copies where it could have moved.
+    pub moved_names: std::cell::RefCell<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -174,6 +177,22 @@ impl Typed {
                     || (!self.hooked.contains(d) && args.iter().any(|x| self.is_owning(*x)))
             }
             _ => false,
+        }
+    }
+
+    /// Might a value of this type own something? Like `is_owning`, but a type parameter counts: inside generic
+    /// code nobody knows what `T` will be, so taking one from a place that keeps it needs `copy`.
+    pub fn may_own(&self, t: Ty) -> bool {
+        let t = self.types.shallow(t);
+        match self.types.kind(t) {
+            TyKind::Param(_) => true,
+            TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.may_own(*e),
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.may_own(*x)),
+            TyKind::Result(a, b) => self.may_own(*a) || self.may_own(*b),
+            TyKind::Adt(d, args) => {
+                self.owning.contains(d) || args.iter().any(|x| self.may_own(*x))
+            }
+            _ => self.is_owning(t),
         }
     }
 
@@ -680,6 +699,7 @@ impl<'p> Checker<'p> {
             hooked,
             implicit_moves,
             given: self.given,
+            moved_names: Default::default(),
             linear,
             async_fns: {
                 let inner: Vec<(DefId, Ty)> =
