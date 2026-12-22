@@ -945,6 +945,53 @@ impl Asm {
         self.bytes(&[order]);
     }
 
+    // ---- the 16-byte scan --------------------------------------------------------------------------
+
+    /// `dst` = the number of the first of the 16 bytes at `[ptr]` that stops plain text (or, with
+    /// `space`, that is not white space), or 16. Uses `eax` and `xmm13` to `xmm15`.
+    pub fn scan16(&mut self, dst: Reg, ptr: Reg, space: bool) {
+        let (data, hit, t) = (Xmm(15), Xmm(14), Xmm(13));
+        let packed = |a: &mut Self, opcode: u8, d: Xmm, s: Xmm| {
+            a.sse(Some(0x66), false, &[0x0F, opcode], d.0, Rm::Reg(s.0));
+        };
+        let splat = |a: &mut Self, d: Xmm, byte: u8| {
+            a.bytes(&[0xB8, byte, byte, byte, byte]); // mov eax, imm32
+            a.movq_to_xmm(d, Reg(0), false);
+            a.pshufd(d, d, 0);
+        };
+        // movdqu data, [ptr]: first, so `ptr` may be `rax`.
+        self.sse(
+            Some(0xF3),
+            false,
+            &[0x0F, 0x6F],
+            data.0,
+            Rm::Mem(mem(ptr, 0)),
+        );
+        const EQ: u8 = 0x74;
+        const OR: u8 = 0xEB;
+        let wanted: [u8; 4] = if space { *b" \n\r\t" } else { *b"\"\\\0\0" };
+        splat(self, hit, wanted[0]);
+        packed(self, EQ, hit, data);
+        for &c in &wanted[1..if space { 4 } else { 2 }] {
+            splat(self, t, c);
+            packed(self, EQ, t, data);
+            packed(self, OR, hit, t);
+        }
+        if !space {
+            // A byte is below 32 exactly when the smaller of it and 31 is itself.
+            splat(self, t, 31);
+            packed(self, 0xDA, t, data); // pminub
+            packed(self, EQ, t, data);
+            packed(self, OR, hit, t);
+        }
+        self.sse(Some(0x66), false, &[0x0F, 0xD7], 0, Rm::Reg(hit.0)); // pmovmskb eax, hit
+        if space {
+            self.bytes(&[0x35, 0xFF, 0xFF, 0, 0]); // xor eax, 0xffff
+        }
+        self.bytes(&[0x0D, 0, 0, 1, 0]); // or eax, 0x10000
+        self.sse(None, false, &[0x0F, 0xBC], dst.0, Rm::Reg(0)); // bsf dst, eax
+    }
+
     // ---- x87 (only for the floating-point remainder) ---------------------------------------------------
 
     /// `fld` of a 4- or 8-byte float onto the x87 stack.
