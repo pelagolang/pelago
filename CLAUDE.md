@@ -21,9 +21,9 @@ cargo run -- lex <file>          # print tokens, report lexer errors (`-` reads 
 cargo run -- lex-bench <file>    # time the lexer alone
 cargo run -- parse <file>        # print the syntax tree, report errors
 cargo run -- parse-bench <file>  # time lexing plus parsing
-cargo run -- check <path>        # parse, resolve names and check types of a file or a directory
+cargo run -- check <path>...     # parse, resolve names and check types of files or directories (several share one process)
 cargo run -- api <dir>             # public declarations of a package, one per line (used by `islet update`)
-cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or a file's `main`; `--filter`, `--list`, `--json`)
+cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or a file's `main`; `--filter`, `--list`, `--json`, `--cache <dir>` skips passes whose code is unchanged)
 cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
 # `run --cache` (or `PELAGO_CACHE=1`) keeps the executable and runs it again while the sources, flags and compiler are unchanged

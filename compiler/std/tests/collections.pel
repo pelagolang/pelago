@@ -1,0 +1,128 @@
+/// `deque`, `binaryHeap`, `btreeMap` and `btreeSet`, each against a plain list doing the same work.
+import std.collections.deque
+import std.collections.heap
+import std.collections.btree
+import std.random
+
+fn queues() {
+    var q = deque.deque<string>()
+    var model: [string] = []
+    var r = random.seeded(1)
+    for step in 0..600 {
+        const what = r.between!(0, 3)
+        if what == 0 {
+            q.pushFront!("#step")
+            model.insert!(0, "#step")
+        }
+        if what == 1 {
+            q.pushBack!("#step")
+            model.push!("#step")
+        }
+        if what == 2 {
+            const want: string? = model.isEmpty() ? none : model.remove!(0)
+            assert(q.popFront!() == want)
+        }
+        if what == 3 { assert(q.popBack!() == model.pop!()) }
+        assert(q.len() == model.len())
+        assert(q.get(q.len() / 3) == model.get(model.len() / 3))
+    }
+    assert(q.toList() == model)
+    var small = deque.deque<int>()
+    small.pushBack!(2)
+    small.pushFront!(1)
+    const twin = copy small
+    print(small, small.front(), small.back(), small.get(2))
+    print(small.popBack!(), small.popBack!(), small.popBack!(), small.isEmpty(), twin)
+}
+
+fn heaps() {
+    var h = heap.binaryHeap<int>()
+    var low = heap.smallestFirst<int>()
+    var model: [int] = []
+    var r = random.seeded(2)
+    for step in 0..500 {
+        if r.between!(0, 2) > 0 {
+            const x = r.between!(-50, 50)
+            h.push!(x)
+            low.push!(x)
+            model.push!(x)
+            model.sort!()
+        } else if !model.isEmpty() {
+            assert(h.peek() == model.last())
+            assert(h.pop!() == model.pop!())
+            low.clear!()
+            low.pushAll!(copy model)
+            assert(low.peek() == model.first())
+        }
+        assert(h.len() == model.len())
+    }
+    var words = heap.smallestFirst<string>()
+    words.pushAll!(["pear", "apple", "fig"])
+    print(words.pop!(), words.pop!(), words.pop!(), words.pop!())
+}
+
+fn trees() {
+    var m = btree.btreeMap<int, string>()
+    var model: [int] = []
+    var r = random.seeded(3)
+    for step in 0..2500 {
+        const k = r.between!(0, 400)
+        /// Grow, then shrink, so that nodes both split and join.
+        if r.between!(0, 9) < (step < 1500 ? 7 : 3) {
+            const fresh = !model.contains(k)
+            assert(m.insert!(k, "v#k") == fresh)
+            if fresh {
+                model.push!(k)
+                model.sort!()
+            }
+        } else {
+            var found = false
+            if model.indexOf(k) is some(at) {
+                model.remove!(at)
+                found = true
+            }
+            const got = m.remove!(k)
+            assert(got == (found ? "v#k" : none))
+        }
+        assert(m.len() == model.len())
+        assert(m.contains(k) == model.contains(k))
+        if step % 250 == 0 { assert(m.keys() == model) }
+    }
+    assert(m.keys() == model)
+    for k in copy model { assert(m.remove!(k) == "v#k") }
+    assert(m.isEmpty() && m.first() == none)
+
+    var ages = btree.btreeMap<string, int>()
+    ages.insert!("zoe", 3)
+    ages.insert!("ann", 1)
+    ages.insert!("max", 2)
+    ages.insert!("ann", 10)
+    const twin = copy ages
+    ages.remove!("max")
+    print(ages, ages.first(), ages.last(), ages.get("zoe"), ages.get("bob"))
+    print(twin.keys(), twin.values(), twin.between("ann", "zoe"))
+
+    var s = btree.btreeSet<int>()
+    for i in 0..100 { s.insert!((i * 37) % 100) }
+    print(
+        s.len(),
+        s.first(),
+        s.last(),
+        s.between(10, 15),
+        s.insert!(5),
+        s.remove!(5),
+        s.contains(5),
+    )
+}
+
+fn orderings() {
+    const byLength = compare("fig".len(), "kiwi".len()).then(compare("fig", "kiwi"))
+    print(byLength, byLength.reverse(), compare(2.5, 1.0), compare(1, 1).then(compare(1, 2)))
+}
+
+fn main() {
+    orderings()
+    queues()
+    heaps()
+    trees()
+}

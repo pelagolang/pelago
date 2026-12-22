@@ -182,7 +182,7 @@ fn unroll(f: &mut Func, h: BlockId, b: BlockId) -> bool {
                 | Op::Alloc(_)
                 | Op::Realloc(..)
                 | Op::Os(..)
-                | Op::Free(_)
+                | Op::Free(..)
                 | Op::CtxInit(..)
                 | Op::CtxSwitch(..)
                 | Op::Slot(..)

@@ -1110,24 +1110,25 @@ impl<T> sender<T> {
     fn send(self, sink value: T) -> void ! closed {
         rtLock()
         const ch = self.ch
-        var sent = false
-        while !sent && rtLoadInt(rtOffset(ch, 40)) != 0 {
+        var room = false
+        while !room && rtLoadInt(rtOffset(ch, 40)) != 0 {
             const bound = rtLoadInt(rtOffset(ch, 48))
             if bound == 0 || rtLoadInt(rtOffset(ch, 24)) < bound {
-                if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
-                const len = rtLoadInt(rtOffset(ch, 24))
-                rtWrite<T>(rtChanSlot(ch, len), sink value)
-                rtStoreInt(rtOffset(ch, 24), len + 1)
-                rtNotify(rtAddrInt(ch))
-                sent = true
+                room = true
             } else {
                 rtWait(rtAddrInt(ch), "room in a channel")
             }
         }
-        rtUnlock()
-        if !sent {
+        if !room {
+            rtUnlock()
             return err(closed {})
         }
+        if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
+        const len = rtLoadInt(rtOffset(ch, 24))
+        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtStoreInt(rtOffset(ch, 24), len + 1)
+        rtNotify(rtAddrInt(ch))
+        rtUnlock()
     }
 }
 
@@ -1180,8 +1181,8 @@ impl<T> receiver<T> {
         var more = true
         while more {
             const v = self.recv()
-            switch v {
-                case some(x): out.push!(x)
+            switch sink v {
+                case some(x): out.push!(sink x)
                 case none: more = false
             }
         }
@@ -1534,8 +1535,8 @@ impl<T> coroutine<T> {
         var more = true
         while more {
             const v = self.next()
-            switch v {
-                case some(x): out.push!(x)
+            switch sink v {
+                case some(x): out.push!(sink x)
                 case none: more = false
             }
         }

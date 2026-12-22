@@ -481,6 +481,21 @@ fn the_language_heap_serves_huge_blocks() {
     assert!(err.contains("unknown value"), "{err}");
 }
 
+/// A box is freed straight into the lane of its size: blocks of different sizes are reused and stay apart.
+#[test]
+fn boxes_of_several_sizes_are_freed_and_reused() {
+    let src = "struct big {\n    a: [int; 40]\n}\nfn main() {\n    var t = 0\n    for i of 0..2000 {\n        const s = box(i)\n        const m = box((i, i, i))\n        const l = box(big { a: [i; 40] })\n        t += s.get() + m.get().2 + l.get().a[39]\n    }\n    print(t)\n}\n";
+    for flags in [
+        &["--native", "--heap=pelago"][..],
+        &["--native", "--heap=pelago", "--no-opt"],
+        &["--heap=pelago", "--interp"],
+    ] {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(out, "5997000\n", "{flags:?} {err}");
+        assert_eq!(code, 0, "{flags:?} {err}");
+    }
+}
+
 /// A program that starts no thread keeps none of the language heap's locked code.
 #[cfg(target_os = "linux")]
 #[test]

@@ -147,6 +147,79 @@ pub fn check_path(path: &str) {
     }
 }
 
+/// `check` of several projects in one program: what they share is parsed and checked once. After the
+/// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
+/// fails on an error in its own code or in anything it imports.
+pub fn check_paths(paths: &[String]) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut program = crate::package::Program::with_core();
+    let mut shared = BTreeMap::new();
+    let mut roots = Vec::new();
+    // Every project is added before any dependency, so one that another depends on is loaded once.
+    for path in paths {
+        let dir = std::path::Path::new(path);
+        let added = std::fs::canonicalize(dir)
+            .map_err(|e| format!("{path}: {e}"))
+            .and_then(|abs| match shared.get(&abs) {
+                Some(id) => Ok(*id),
+                None => {
+                    let id = program.add_package_alone(dir)?;
+                    shared.insert(abs, id);
+                    Ok(id)
+                }
+            });
+        roots.push(added.map_err(|e| eprintln!("{e}")).ok());
+    }
+    for (path, root) in paths.iter().zip(&mut roots) {
+        if let Some(id) = *root {
+            let dir = std::path::Path::new(path);
+            if let Err(e) = program.add_dependencies_shared(dir, id, &mut shared) {
+                eprintln!("{e}");
+                *root = None;
+            }
+        }
+    }
+    let resolved = crate::resolve::resolve(&program);
+    let typed = crate::typecheck::check(&program, &resolved);
+    let mut diags = typed.diagnostics.clone();
+    diags.extend(crate::values::check(&program, &resolved, &typed));
+    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.dedup();
+    let mut broken = BTreeSet::new();
+    for d in &diags {
+        let module = program.module(d.module);
+        let index = LineIndex::new(&module.src);
+        let (line, col) = index.line_col(&module.src, d.span.start);
+        let kind = if d.warning { "warning" } else { "error" };
+        let package = &program.package(module.package).name;
+        eprintln!(
+            "{package}: {}:{line}:{col}: {kind}: {}",
+            module.path, d.message
+        );
+        if !d.warning {
+            broken.insert(module.package.0);
+        }
+    }
+    let mut failed = false;
+    for (path, root) in paths.iter().zip(&roots) {
+        let ok = root.is_some_and(|id| {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![id]);
+            while let Some(p) = todo.pop() {
+                if seen.insert(p.0) {
+                    let p = program.package(p);
+                    todo.extend(p.imports.values().chain(p.majors.values()).copied());
+                }
+            }
+            seen.is_disjoint(&broken)
+        });
+        failed |= !ok;
+        println!("checked {path}: {}", if ok { "ok" } else { "failed" });
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
 /// Checks the program, lowers it to the IR, verifies it and prints it.
 pub fn ir_or_run(
     path: &str,

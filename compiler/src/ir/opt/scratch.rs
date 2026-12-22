@@ -90,7 +90,7 @@ fn stays_local(f: &Func, r: Value, dead: &mut HashSet<usize>) -> bool {
                 Op::Store(_, v) => !derived.contains(v),
                 Op::MemCopy(_, _, n) => !derived.contains(n),
                 Op::PtrAdd(..) => true,
-                Op::Free(p) => {
+                Op::Free(p, _) => {
                     if derived.contains(p) {
                         // Only the block's own address is freed.
                         if *p != r {

@@ -1331,3 +1331,13 @@ fn foreign_functions_are_checked() {
         "written `...` alone",
     );
 }
+
+#[test]
+fn very_deep_nesting_is_one_error() {
+    for open in ["(", "["] {
+        let src = format!("fn main() {{\n  const x = {}1\n}}\n", open.repeat(100_000));
+        let errors = parse_source(&src).0.errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].message, "this is nested too deeply");
+    }
+}
