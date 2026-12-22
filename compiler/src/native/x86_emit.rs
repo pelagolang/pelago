@@ -709,7 +709,10 @@ impl Em<'_, '_> {
             }
             op::REP_MOVSB => self.env.a.rep_movsb(),
             op::DATAADDR => {
-                let off = self.env.data_off[imm(&ops[1]) as usize];
+                let mut off = self.env.data_off[imm(&ops[1]) as usize];
+                if let Some(more) = ops.get(2) {
+                    off += imm(more) as u32;
+                }
                 self.env.a.lea_sect(gpr(phys(&ops[0])), Sect::Data, off);
             }
             op::FUNCADDR => {
