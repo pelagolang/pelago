@@ -19,9 +19,11 @@
 //!   and sums are reassociated only for integers, where wrapping addition is associative.
 //! - The vector loop runs while `i < n - (2 * U - 1) * step`, so every iteration it covers is one the
 //!   original loop would have run; the original loop is kept and finishes the last few iterations.
-//! - Memory: the loads are the ones the original loop would do a few passes later, and a loop that
-//!   stores only reads and writes through one base address with the test counter as index, so a lane
-//!   only ever touches its own element and the order between lanes does not matter.
+//! - Memory: the loads are the ones the original loop would do a few passes later. A loop that stores
+//!   reads and writes with the test counter as index, so through one base address a lane only ever
+//!   touches its own element. With more than one base a test in front of the loop sends arrays that
+//!   overlap by less than a pass (and are not the same) to the original loop. Such a loop is taken only
+//!   with a constant bound.
 //! - A *checked* sum (`t += xs[i]` stops on overflow) is vectorised only behind a guard that makes
 //!   overflow impossible: the start value of the sum, the first index and the bound are in a range
 //!   where `n` additions of elements below 2^29 in absolute value cannot overflow, and the vector
@@ -41,6 +43,8 @@ use crate::ir::*;
 /// Vectors per pass, so iterations per pass are `2 * U`.
 const U: usize = 2;
 const MIN_TRIPS: i128 = 256;
+/// Arrays a loop that stores may reach: each pair costs a test in front of the loop.
+const MAX_BASES: usize = 3;
 /// Vectors that may be alive in the loop (the allocator has 14 registers).
 const MAX_LIVE: usize = 14;
 /// Elements of a checked sum stay below `2^ELEM_BITS` in absolute value, the bound below `2^TRIP_BITS`
@@ -281,7 +285,9 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     // `i * 8`, and the addresses made from it: only for a test counter that steps by one.
     let mut idx_muls: HashSet<Value> = HashSet::default();
     let mut addrs: HashSet<Value> = HashSet::default();
-    let mut bases: HashSet<Value> = HashSet::default();
+    let mut bases: Vec<Value> = Vec::new();
+    let mut stored: Vec<Value> = Vec::new();
+    let mut base_of: HashMap<Value, Value> = HashMap::default();
     let updates: HashSet<Value> = back.args.iter().copied().collect();
     for &k in &bb.insts {
         let inst = &f.insts[k];
@@ -322,7 +328,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                     && uses.get(&inst.result?).is_some_and(|&n| n <= 2) =>
             {
                 addrs.insert(inst.result?);
-                bases.insert(*base);
+                base_of.insert(inst.result?, *base);
+                if !bases.contains(base) {
+                    bases.push(*base);
+                }
                 scalar_ops += 1;
             }
             Op::Load(IrTy::Int(64), q) if addrs.contains(q) => {
@@ -331,6 +340,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 scalar_ops += 1;
             }
             Op::Store(q, x) if addrs.contains(q) && f.ty(*x) == i64t => {
+                let base = base_of[q];
+                if !stored.contains(&base) {
+                    stored.push(base);
+                }
                 stores += 1;
                 work += 1;
                 scalar_ops += 1;
@@ -347,9 +360,15 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     if idx_muls.iter().map(|m| uses[m]).sum::<usize>() != address_reads {
         return None;
     }
-    // A loop that stores keeps to one array, with no sum that can stop (it could not run again). One that
+    // A loop that stores may reach a few arrays (the guard tells them apart), with no sum that can stop (it could not run again). One that
     // only fills (stores and reads nothing) is the fill pass's, and memory-bound anyway.
-    if stores > 0 && (bases.len() != 1 || guarded || loads == 0) {
+    if stores > 0 && (bases.len() > MAX_BASES || guarded || loads == 0) {
+        return None;
+    }
+    // A second array means an overlap test and a second copy of the loop. That pays only for a long
+    // loop, and only a constant bound shows one (checked against `MIN_TRIPS` above): short copies ran
+    // slower as vectors (`bench/programs/levenshtein`), and the others grew for no gain.
+    if stored.iter().any(|d| bases.iter().any(|s| s != d)) && bound.is_none() {
         return None;
     }
     // A checked sum adds up elements the guard can bound: loads, or a value masked small.
@@ -832,22 +851,90 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
         }),
     );
     let f = cx.f;
+    let mut gates = Vec::new();
+    let entry = gate(f, h, pre, &tys, &stored, &bases, &mut gates);
     // Everything that entered the loop from outside goes through the entry block.
     let preds = f.predecessors();
     for p in preds[h.0 as usize].clone() {
-        if p == b || p == exit {
+        if p == b || p == exit || gates.contains(&p) {
             continue;
         }
         if let Some(t) = &mut f.blocks[p.0 as usize].term {
             for tg in t.targets_mut() {
                 if tg.block == h {
-                    tg.block = pre;
+                    tg.block = entry;
                 }
             }
         }
     }
     let _ = (yes, no);
     Some(h2)
+}
+
+/// The tests a loop that stores into one of several arrays passes before the vector loop's set-up: two
+/// arrays may be the same one, or lie a whole pass apart, but not overlap more closely, or an element
+/// would be read before the earlier iteration that writes it. Each test is a block of its own that goes
+/// on or falls back to the original loop. Gives the block to enter the loop by (`pre` itself when there
+/// is nothing to test) and lists the new blocks in `gates`. (Branches, not a `select`: one fused with
+/// its comparison needs four registers at once.)
+#[allow(clippy::too_many_arguments)]
+fn gate(
+    f: &mut Func,
+    h: BlockId,
+    pre: BlockId,
+    tys: &[IrTy],
+    stored: &[Value],
+    bases: &[Value],
+    gates: &mut Vec<BlockId>,
+) -> BlockId {
+    let mut pairs = Vec::new();
+    for (k, &d) in stored.iter().enumerate() {
+        // A pair of stored arrays is tested once.
+        pairs.extend(
+            bases
+                .iter()
+                .filter(|&&s| s != d && !stored[..k].contains(&s))
+                .map(|&s| (d, s)),
+        );
+    }
+    if pairs.is_empty() {
+        return pre;
+    }
+    let t = IrTy::I64;
+    let entry = f.new_block(tys);
+    let args = f.blocks[entry.0 as usize].params.clone();
+    let to = |block, args: &[Value]| Target {
+        block,
+        args: args.to_vec(),
+    };
+    let op = |f: &mut Func, at: BlockId, op: Op, ty: IrTy| {
+        f.emit(at, op, Some(ty))
+            .expect("an operation makes a value")
+    };
+    let konst =
+        |f: &mut Func, at: BlockId, c: i128| op(f, at, Op::Const(IrTy::I64, Const::Int(c)), t);
+    let mut at = entry;
+    gates.push(at);
+    let pass = 2 * U as i128 * ELEM;
+    for (d, s) in pairs {
+        let di = op(f, at, Op::Cast(CastKind::PtrToInt, d, t), t);
+        let si = op(f, at, Op::Cast(CastKind::PtrToInt, s, t), t);
+        let apart = op(f, at, Op::Bin(BinOp::Sub, di, si), t);
+        // `-(pass - 1) <= apart < pass`, in bytes, is one unsigned test.
+        let by = konst(f, at, pass - 1);
+        let shifted = op(f, at, Op::Bin(BinOp::Add, apart, by), t);
+        let width = konst(f, at, 2 * pass - 1);
+        let near = op(f, at, Op::Cmp(CmpOp::ULt, shifted, width), IrTy::Bool);
+        let (close, next) = (f.new_block(&[]), f.new_block(&[]));
+        f.terminate(at, Term::Branch(near, to(close, &[]), to(next, &[])));
+        let zero = konst(f, close, 0);
+        let same = op(f, close, Op::Cmp(CmpOp::Eq, apart, zero), IrTy::Bool);
+        f.terminate(close, Term::Branch(same, to(next, &[]), to(h, &args)));
+        gates.extend([close, next]);
+        at = next;
+    }
+    f.terminate(at, Term::Jump(to(pre, &args)));
+    entry
 }
 
 /// Whether the instruction makes `i * 8` for an address.

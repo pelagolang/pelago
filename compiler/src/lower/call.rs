@@ -189,7 +189,7 @@ impl<'a> Lowerer<'a> {
         };
         if self.src_text(name.span) != "pushStr"
             || !matches!(base.kind, ExprKind::Name(_))
-            || !parts.iter().any(|p| matches!(p, StrPart::Interp(_)))
+            || !parts.iter().any(|p| matches!(p, StrPart::Interp(..)))
         {
             return None;
         }
@@ -204,8 +204,8 @@ impl<'a> Lowerer<'a> {
                     let bytes = self.unescape(self.src_text(*sp));
                     self.push_static(out, &bytes);
                 }
-                StrPart::Interp(x) => {
-                    if !self.show_expr(x, out) {
+                StrPart::Interp(x, spec) => {
+                    if !self.format_expr(x, *spec, out) {
                         return Some(Res::Never);
                     }
                 }

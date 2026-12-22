@@ -1,8 +1,10 @@
 name: conventional-commits
 
+# New and updated pull requests are checked by the first step of the `check` job in `ci.yml`. This is for edits only.
+
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [edited]
 
 permissions:
   contents: read
@@ -16,45 +18,11 @@ jobs:
   title:
     runs-on: ubuntu-latest
     steps:
-      - uses: amannn/action-semantic-pull-request@v5.5.3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            perf
-            refactor
-            docs
-            test
-            chore
-            ci
-            build
-            revert
-          requireScope: false
-          subjectPattern: ^[^A-Z].*[^.]$
-          subjectPatternError: |
-            The summary "{subject}" must start with a lowercase letter and must not end with a period.
-            See docs/contributing/commits.md.
-
-  commits:
-    runs-on: ubuntu-latest
-    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Check commit subjects
+      - name: Check the pull request title and commit subjects
         env:
+          TITLE: ${{ github.event.pull_request.title }}
           RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
-        run: |
-          pattern='^(feat|fix|perf|refactor|docs|test|chore|ci|build|revert)(\([a-z0-9._/-]+\))?!?: [^A-Z].*[^.]$|^Revert "'
-          bad=0
-          while IFS= read -r line; do
-            sha=${line%% *}
-            subject=${line#* }
-            if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
-              echo "::error::${sha}: \"${subject}\" is not a conventional commit subject (see docs/contributing/commits.md)"
-              bad=1
-            fi
-          done < <(git log --no-merges --format='%h %s' "$RANGE")
-          exit $bad
+        run: bash tools/ci/check_subjects.sh

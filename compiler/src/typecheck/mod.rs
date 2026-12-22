@@ -187,7 +187,10 @@ impl Typed {
     pub fn may_own(&self, t: Ty) -> bool {
         let t = self.types.shallow(t);
         match self.types.kind(t) {
-            TyKind::Param(_) => true,
+            // A `floating` or `integer` parameter is always a number.
+            TyKind::Param(d) => {
+                !self.types.float_params.contains(d) && !self.types.int_params.contains(d)
+            }
             TyKind::Array(e, _) | TyKind::Option(e) | TyKind::Range(e) => self.may_own(*e),
             TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts.iter().any(|x| self.may_own(*x)),
             TyKind::Result(a, b) => self.may_own(*a) || self.may_own(*b),
@@ -444,6 +447,7 @@ pub(crate) struct Checker<'p> {
     core_ifaces: HashMap<String, DefId>,
     pat_ctors: HashMap<(ModuleId, u32, u32), exhaust::PatCtor>,
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
+    formats: Vec<(ModuleId, Ty, FmtSpec)>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
     given: std::collections::HashSet<(ModuleId, u32, u32)>,
@@ -545,6 +549,7 @@ impl<'p> Checker<'p> {
             param_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
+            formats: Vec::new(),
             core_ifaces: HashMap::new(),
             pat_ctors: HashMap::new(),
             pending_matches: Vec::new(),
@@ -563,6 +568,7 @@ impl<'p> Checker<'p> {
         self.flush_bounds();
         self.flush_matches();
         self.flush_sinks();
+        self.flush_formats();
         let mut tys = HashMap::new();
         let entries = std::mem::take(&mut self.expr_tys);
         for (f, s, e, t) in entries {
@@ -2039,6 +2045,16 @@ impl<'p> Checker<'p> {
         self.flush_sinks();
         let lits = std::mem::take(&mut self.lits);
         for l in lits {
+            let t = self.tt.shallow(l.ty);
+            if matches!(self.tt.kind_of(t), TyKind::Param(_)) && (l.negative || l.magnitude > 127) {
+                let saved_file = self.file;
+                self.file = l.file;
+                self.err(
+                    l.span,
+                    "in generic code an integer literal must be `0` to `127`, which fits every width",
+                );
+                self.file = saved_file;
+            }
             if let Some(k) = self.tt.int_kind(l.ty) {
                 let fits = match l.big {
                     Some(w) => {

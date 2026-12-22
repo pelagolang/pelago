@@ -16,11 +16,26 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Nearly all of a job's time is `cargo test` running the compiler and interpreter, so they are built optimised. Debug
+# assertions and overflow checks stay on.
+env:
+  CARGO_PROFILE_DEV_OPT_LEVEL: 2
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Here, not in a job of their own: a few seconds of work would wait for a runner as long as the tests do.
+      # `conventional-commits.yml` checks again when only the title or description is edited.
+      - name: Check the pull request title and commit subjects
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: bash tools/ci/check_subjects.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -64,6 +79,23 @@ jobs:
   macos:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
     runs-on: macos-latest
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      # Tells `macos-fallback` that a runner took this job.
+      - id: start
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all
+
+  # GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends after about an hour without
+  # having run. Only then the same tests run on a Blacksmith Mac, which is paid by the minute. A failing test does
+  # not start this, and neither does a run that a newer push cancels.
+  macos-fallback:
+    needs: macos
+    if: ${{ !cancelled() && needs.macos.outputs.started != 'true' && (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')) }}
+    runs-on: blacksmith-6vcpu-macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
