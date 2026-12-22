@@ -22,15 +22,21 @@
 //! | 176 | 1 once an operating system thread has been started: from then on `alloc`, `free`, `realloc` and `print` run under the lock |
 //! | 184 | that lock (0 free, 1 held) |
 //! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
+//! | 232, 240 | the two words of the main thread's own (`OsKind::ThreadWord`) when the program starts no thread; Windows: of every thread that has no block of its own |
+//! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
 use super::x86::*;
 use super::{Os, Uses};
 
-pub const STATE_SIZE: usize = 208;
+pub const STATE_SIZE: usize = 248;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
+/// Windows: where the three address-wait functions are kept (see the table above).
+pub(super) const WAIT_ON_ADDRESS: u32 = 208;
+/// The main thread's two words of its own (`OsKind::ThreadWord`) where there are no thread blocks.
+pub(super) const THREAD_WORD: u32 = 232;
 /// How many chunks the table holds (16 bytes each: the chunk's base and where carving stopped; the table is 64 KiB): about 4 GiB of
 /// small blocks; chunks beyond that are never given back.
 pub(super) const CHUNK_TABLE_ENTRIES: i32 = 4095;
@@ -54,7 +60,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 36] = [
+pub const IMPORTS: [&str; 39] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -90,6 +96,9 @@ pub const IMPORTS: [&str; 36] = [
     "GetComputerNameW",
     "CreateSymbolicLinkW",
     "DeviceIoControl",
+    "CreateThread",
+    "LoadLibraryA",
+    "GetProcAddress",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -115,7 +124,10 @@ pub(super) const IMP_GET_PID: usize = 31;
 pub(super) const IMP_COMPUTER_NAME: usize = 32;
 pub(super) const IMP_SYMLINK: usize = 33;
 pub(super) const IMP_IOCTL: usize = 34;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 35;
+pub(super) const IMP_CREATE_THREAD: usize = 35;
+pub(super) const IMP_LOAD_LIBRARY: usize = 36;
+pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 38;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -443,7 +455,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 25],
+    pub os: [Label; 26],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -499,7 +511,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 25].map(|_| a.new_label()),
+        os: [(); 26].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -1802,6 +1814,224 @@ fn map_failed(a: &mut Asm, r: Reg, oom: Label, win: bool) {
 #[inline(never)]
 /// `threads`: with several threads allowed (Linux), the main thread's block in `.data` and the routine that
 /// returns a thread's cache to the shared heap.
+/// Windows threads. `thread_start(code = rdi, arg = rsi, stack_top = rdx)` is `CreateThread` on a small routine that
+/// moves to the given stack, calls `code(arg)`, and then clears and wakes the word at `stack_top - 8` (the same
+/// contract as the Linux call: the word is 1 while the thread lives, and the stack may be freed once it is 0). The
+/// waits are `WaitOnAddress` and `WakeByAddress*`, looked up with `GetProcAddress` at the first wait (so an image
+/// that never waits does not import them, and a system without them falls back to a short `Sleep` and a re-check).
+fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
+    let thunk = a.new_label();
+    let resolve = a.new_label();
+    let failed = a.new_label();
+    // ---- thread_start ----------------------------------------------------------------------------------
+    a.bind(rt.os[19]);
+    state(a, R11, 176);
+    a.store_imm(mem(R11, 0), 1, 8); // from now on the heap and the output buffer are locked
+    a.alu_ri(Alu::And, RDX, -16, 8);
+    a.store_imm(mem(RDX, -8), 1, 8); // the word
+    a.store(mem(RDX, -24), RDI, 8); // the code
+    a.store(mem(RDX, -32), RSI, 8); // the argument
+    a.lea(R9, mem(RDX, -32));
+    win_call(a, IMP_CREATE_THREAD, |a| {
+        a.alu_rr(Alu::Xor, RCX, RCX, 4);
+        a.alu_rr(Alu::Xor, RDX, RDX, 4);
+        a.lea_label(R8, thunk);
+        a.store_imm(mem(RSP, 32), 0, 8);
+        state(a, RAX, 160);
+        a.store(mem(RSP, 40), RAX, 8);
+    });
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::E, failed);
+    a.mov_rr(RCX, RAX, 8);
+    win_call(a, IMP_CLOSE_HANDLE, |_| {});
+    a.mov_ri(RAX, 1);
+    a.ret();
+    a.bind(failed);
+    a.mov_ri(RAX, -3);
+    a.ret();
+
+    // ---- the routine the new thread starts in: rcx = the block at the top of its stack -----------------
+    a.bind(thunk);
+    for r in [RBX, RBP, RDI, RSI, R12, R13, R14, R15] {
+        a.push(r);
+    }
+    a.mov_rr(RBX, RSP, 8);
+    a.mov_rr(RAX, RCX, 8);
+    a.load(RDI, mem(RAX, 0), 8);
+    a.load(R12, mem(RAX, 8), 8);
+    a.lea(R13, mem(RAX, 24));
+    // The thread's two words of its own sit just below the block and are what the TEB points to; the stack
+    // starts under them.
+    a.lea(RDX, mem(RAX, -16));
+    a.store_imm(mem(RDX, 0), 0, 8);
+    a.store_imm(mem(RDX, 8), 0, 8);
+    a.bytes(&[0x65, 0x48, 0x89, 0x14, 0x25, 0x78, 0x16, 0, 0]); // mov gs:[0x1678], rdx (TlsSlots[63])
+    a.mov_rr(RSP, RDX, 8);
+    a.alu_rr(Alu::Xor, RBP, RBP, 4);
+    a.call_reg(R12);
+    a.mov_rr(RSP, RBX, 8);
+    a.store_imm(mem(R13, 0), 0, 8);
+    let skip = a.new_label();
+    state(a, RAX, WAIT_ON_ADDRESS);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.alu_ri(Alu::Cmp, RAX, 0, 8);
+    a.jcc(Cc::Le, skip);
+    a.alu_ri(Alu::And, RSP, -16, 8);
+    a.alu_ri(Alu::Sub, RSP, 48, 8);
+    a.mov_rr(RCX, R13, 8);
+    state(a, RAX, WAIT_ON_ADDRESS + 16);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.call_reg(RAX);
+    a.bind(skip);
+    a.mov_rr(RSP, RBX, 8);
+    for r in [R15, R14, R13, R12, RSI, RDI, RBP, RBX] {
+        a.pop(r);
+    }
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.ret();
+
+    // ---- resolve: the wait functions into the state, or -1 in the first word -----------------------------
+    let (over, names, rfail, rdone) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    let strs = [
+        &b"kernelbase.dll\0"[..],
+        b"WaitOnAddress\0",
+        b"WakeByAddressSingle\0",
+        b"WakeByAddressAll\0",
+    ];
+    let name_labels: Vec<Label> = strs.iter().map(|_| a.new_label()).collect();
+    a.bind(resolve);
+    // Called from `futex_wait` with the stack 16-byte aligned before the call: one push and 40 keep it aligned.
+    a.push(RBX);
+    a.alu_ri(Alu::Sub, RSP, 40, 8);
+    a.jmp(over);
+    a.bind(names);
+    for (l, s) in name_labels.iter().zip(strs) {
+        a.bind(*l);
+        a.bytes(s);
+    }
+    a.bind(over);
+    a.lea_label(RCX, name_labels[0]);
+    a.call_mem_sect(Sect::Idata, super::pe::iat_slot(IMP_LOAD_LIBRARY));
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::E, rfail);
+    a.mov_rr(RBX, RAX, 8);
+    // The wake functions first and `WaitOnAddress` last: the first word is what the other threads test, and a thread
+    // that sees it set must find the others set too.
+    for (i, l) in name_labels.iter().enumerate().skip(1).rev() {
+        a.mov_rr(RCX, RBX, 8);
+        a.lea_label(RDX, *l);
+        a.call_mem_sect(Sect::Idata, super::pe::iat_slot(IMP_GET_PROC_ADDRESS));
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, rfail);
+        state(a, RDX, WAIT_ON_ADDRESS + 8 * (i as u32 - 1));
+        a.store(mem(RDX, 0), RAX, 8);
+    }
+    a.jmp(rdone);
+    a.bind(rfail);
+    state(a, RDX, WAIT_ON_ADDRESS);
+    a.mov_ri(RAX, -1);
+    a.store(mem(RDX, 0), RAX, 8);
+    a.bind(rdone);
+    a.alu_ri(Alu::Add, RSP, 40, 8);
+    a.pop(RBX);
+    a.ret();
+
+    // ---- futex_wait(address = rdi, expected = rsi, nanoseconds = rdx) -----------------------------------
+    let (resolved, poll, inf, ms_ok, wdone) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    a.bind(rt.os[20]);
+    a.push(RBP);
+    a.mov_rr(RBP, RSP, 8);
+    a.push(R12);
+    a.push(R13);
+    a.push(R14);
+    a.mov_rr(R12, RDI, 8);
+    a.mov_rr(R13, RSI, 8);
+    a.mov_rr(R14, RDX, 8);
+    state(a, RAX, WAIT_ON_ADDRESS);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::Ne, resolved);
+    a.call(resolve);
+    state(a, RAX, WAIT_ON_ADDRESS);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.bind(resolved);
+    a.alu_ri(Alu::Cmp, RAX, -1, 8);
+    a.jcc(Cc::E, poll);
+    a.test_rr(R14, R14, 8);
+    a.jcc(Cc::S, inf);
+    a.lea(RAX, mem(R14, 999_999));
+    a.alu_rr(Alu::Xor, RDX, RDX, 4);
+    a.mov_ri(RCX, 1_000_000);
+    a.div(RCX, 8);
+    a.mov_ri(RCX, 0xFFFF_FFFE);
+    a.alu_rr(Alu::Cmp, RAX, RCX, 8);
+    a.jcc(Cc::Be, ms_ok);
+    a.mov_rr(RAX, RCX, 8);
+    a.jmp(ms_ok);
+    a.bind(inf);
+    a.mov_ri(RAX, 0xFFFF_FFFF);
+    a.bind(ms_ok);
+    a.mov_rr(R9, RAX, 8);
+    a.alu_ri(Alu::And, RSP, -16, 8);
+    a.alu_ri(Alu::Sub, RSP, 48, 8);
+    a.store(mem(RSP, 32), R13, 8);
+    a.mov_rr(RCX, R12, 8);
+    a.lea(RDX, mem(RSP, 32));
+    a.mov_ri(R8, 8);
+    state(a, RAX, WAIT_ON_ADDRESS);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.call_reg(RAX);
+    a.jmp(wdone);
+    // No wait function: look once, sleep a millisecond, and let the caller look again.
+    a.bind(poll);
+    a.load(RAX, mem(R12, 0), 8);
+    a.alu_rr(Alu::Cmp, RAX, R13, 8);
+    a.jcc(Cc::Ne, wdone);
+    a.mov_ri(RCX, 1);
+    win_call(a, IMP_SLEEP, |_| {});
+    a.bind(wdone);
+    a.lea(RSP, mem(RBP, -24));
+    a.pop(R14);
+    a.pop(R13);
+    a.pop(R12);
+    a.pop(RBP);
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.ret();
+
+    // ---- futex_wake(address = rdi, count = rsi) ---------------------------------------------------------
+    let (one, go, none) = (a.new_label(), a.new_label(), a.new_label());
+    a.bind(rt.os[21]);
+    state(a, RAX, WAIT_ON_ADDRESS);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.alu_ri(Alu::Cmp, RAX, 0, 8);
+    a.jcc(Cc::Le, none);
+    a.alu_ri(Alu::Cmp, RSI, 1, 8);
+    a.jcc(Cc::E, one);
+    state(a, RAX, WAIT_ON_ADDRESS + 16);
+    a.jmp(go);
+    a.bind(one);
+    state(a, RAX, WAIT_ON_ADDRESS + 8);
+    a.bind(go);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.mov_rr(RCX, RDI, 8);
+    a.push(RBP);
+    a.mov_rr(RBP, RSP, 8);
+    a.alu_ri(Alu::And, RSP, -16, 8);
+    a.alu_ri(Alu::Sub, RSP, 48, 8);
+    a.call_reg(RAX);
+    a.mov_rr(RSP, RBP, 8);
+    a.pop(RBP);
+    a.bind(none);
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.ret();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
@@ -2268,6 +2498,34 @@ fn emit_os(
     a.xchg_mem(mem(RDI, 0), RSI);
     a.mov_rr(RAX, RSI, 8);
     a.ret();
+    // thread_word(): the address of this thread's two words (`OsKind::ThreadWord`). Linux with threads: the thread's
+    // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the
+    // block the thread routine put in the last thread-local slot of the thread's TEB (`gs:[0x1678]`, `TlsSlots[63]`; `ArbitraryUserPointer` is used by the loader), the static words
+    // for the main thread; anywhere else the static words.
+    a.bind(rt.os[25]);
+    if win {
+        let have = a.new_label();
+        a.bytes(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x78, 0x16, 0, 0]); // mov rax, gs:[0x1678]
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::Ne, have);
+        state(a, RAX, THREAD_WORD);
+        a.bind(have);
+        a.ret();
+    } else if mt {
+        let tls = a.new_label();
+        state(a, R11, 176);
+        a.alu_mi(Alu::Cmp, mem(R11, 0), 0, 8);
+        a.jcc(Cc::Ne, tls);
+        a.lea_sect(RAX, Sect::Data, main_tb as u32 + 16);
+        a.ret();
+        a.bind(tls);
+        a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+        a.lea(RAX, mem(R10, 16));
+        a.ret();
+    } else {
+        state(a, RAX, THREAD_WORD);
+        a.ret();
+    }
     if !win {
         // thread_start(code = rdi, arg = rsi, stack_top = rdx): `clone` sharing the address space, files, handlers
         // and thread group. The top of the stack holds, from `stack_top - 8` down, the thread's word (the kernel
@@ -2373,10 +2631,14 @@ fn emit_os(
         a.syscall();
         a.ret();
     } else {
-        for i in [19, 20, 21] {
-            a.bind(rt.os[i]);
-            a.mov_ri(RAX, -3);
-            a.ret();
+        if win {
+            emit_win_threads(a, rt);
+        } else {
+            for i in [19, 20, 21] {
+                a.bind(rt.os[i]);
+                a.mov_ri(RAX, -3);
+                a.ret();
+            }
         }
     }
     if !win && io {

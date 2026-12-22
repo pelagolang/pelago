@@ -1,0 +1,13 @@
+1 2
+{"a":1,"b":2}
+{
+    "a": 1,
+    "b": 2
+}
+error 1:17: $.b: expected text, found an integer
+t 2 none some(true) 1 3
+{"title":"t","items":[1.5,2.5],"last":null,"index":{"k":true},"both":{"a":0.5,"b":1},"fixed":{"a":3,"b":4}}
+error 1:47: $.index.k: expected a boolean, found an integer
+{"failed":{"code":7,"detail":9}}
+"nothing"
+{"value":"v"}

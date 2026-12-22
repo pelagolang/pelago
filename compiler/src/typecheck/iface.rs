@@ -49,6 +49,19 @@ impl<'p> Checker<'p> {
                     if self.is_linear_word(file, b) {
                         self.linear.insert(d);
                     } else {
+                        if let TypeKind::Path { args, .. } = &b.kind {
+                            let iface = self.iface_of_type(file, b);
+                            if !args.is_empty() && iface.is_some_and(|i| self.is_operator_iface(i))
+                            {
+                                let saved = self.file;
+                                self.file = file;
+                                self.err(
+                                    b.span,
+                                    "a bound on an operator interface takes no type arguments yet: `T: mul` means the same type on both sides",
+                                );
+                                self.file = saved;
+                            }
+                        }
                         self.param_bounds.entry(d).or_default().push(b);
                     }
                 }
@@ -205,7 +218,6 @@ impl<'p> Checker<'p> {
             TyKind::Unknown | TyKind::Var(_) | TyKind::Never | TyKind::Error => true,
             TyKind::Param(g) => self.bounds_of(g).contains(&iface),
             TyKind::Any(i) => self.iface_closure(i).contains(&iface),
-            TyKind::Adt(d, _) if self.relaxed_ops.contains(&(d, iface)) => false,
             TyKind::Adt(d, args) => self.adt_provides(t, d, &args, iface, depth),
             _ => self.builtin_provides(t, iface, depth) || self.impl_provides(t, iface, depth),
         }
@@ -357,6 +369,10 @@ impl<'p> Checker<'p> {
                 continue;
             };
             if i != iface {
+                continue;
+            }
+            // `impl mul<int> for t` is for the operator only: a generic bound `T: mul` assumes `Self` on both sides.
+            if self.is_operator_iface(i) && !self.impls[idx].iface_args.is_empty() {
                 continue;
             }
             let span = self.def(iface).span;
@@ -820,7 +836,11 @@ impl<'p> Checker<'p> {
             self.orphan_rule(idx);
             if let Some(i) = self.impls[idx].iface {
                 let args = self.impls[idx].iface_args.clone();
-                self.conforms(self_ty, i, &args, decl.target.span);
+                if self.is_operator_iface(i) && !args.is_empty() {
+                    self.conforms_operator_impl(idx, i, decl.target.span);
+                } else {
+                    self.conforms(self_ty, i, &args, decl.target.span);
+                }
             }
             self.file = saved;
         }
@@ -974,21 +994,7 @@ impl<'p> Checker<'p> {
                 let b = self.tt.subst(found.sig.ret, &found.map);
                 ok &= self.tt.unify(a, b);
             }
-            // An operator may take another type on the right and give another type back (`duration * int`,
-            // `later - earlier`). Such an impl works for the operator, but the type then no longer provides the
-            // interface for a generic bound, which assumes `Self` on both sides.
-            let relaxed = !ok
-                && matches!(name.as_str(), "add" | "sub" | "mul" | "div" | "rem")
-                && self.is_core_def(iface)
-                && want.params.len() == 1
-                && found.sig.params.len() == 1
-                && want.has_self
-                && found.sig.has_self;
-            if relaxed {
-                if let TyKind::Adt(d, _) = self.kind_of(self_ty) {
-                    self.relaxed_ops.insert((d, iface));
-                }
-            } else if !ok {
+            if !ok {
                 let w = self.sig_text(&want, &imap);
                 let g = self.sig_text(&found.sig, &found.map);
                 self.err(
@@ -1018,6 +1024,104 @@ impl<'p> Checker<'p> {
         format!("fn({}) -> {}", parts.join(", "), self.show(r))
     }
 
+    /// `add`, `sub`, `mul`, `div` or `rem` of `core`.
+    pub(crate) fn is_operator_iface(&self, iface: DefId) -> bool {
+        self.is_core_def(iface)
+            && matches!(
+                self.def(iface).name.as_str(),
+                "add" | "sub" | "mul" | "div" | "rem"
+            )
+    }
+
+    /// `impl mul<R> for T` and `impl sub<R, Out> for T`: the method takes an `R` on the right and gives an `Out`
+    /// (the type itself when `Out` is left out).
+    fn conforms_operator_impl(&mut self, idx: usize, iface: DefId, span: Span) {
+        let (self_ty, args) = (self.impls[idx].self_ty, self.impls[idx].iface_args.clone());
+        if self.tt.is_unknown(self_ty) {
+            return;
+        }
+        let inn = self.def(iface).name.clone();
+        let tn = self.show(self_ty);
+        if args.len() > 2 {
+            self.err(
+                span,
+                format!(
+                    "`{inn}` takes at most two type arguments: the right-hand type and the result"
+                ),
+            );
+            return;
+        }
+        let Some(&m) = self.impls[idx].methods.get(&inn) else {
+            self.err(
+                span,
+                format!("`{tn}` does not implement `{inn}`, which `{inn}` promises"),
+            );
+            return;
+        };
+        let Some(sig) = self.fn_sig(m) else { return };
+        if !sig.has_self || sig.params.len() != 1 {
+            self.err(
+                span,
+                format!("`{inn}` of `{tn}` must take `self` and one more value"),
+            );
+            return;
+        }
+        let want_rhs = args[0];
+        let want_out = args.get(1).copied().unwrap_or(self_ty);
+        let mark = self.tt.snapshot();
+        let ok = self.tt.unify(sig.params[0].ty, want_rhs) && self.tt.unify(sig.ret, want_out);
+        self.tt.rollback(mark);
+        if !ok {
+            let (r, o) = (self.show(want_rhs), self.show(want_out));
+            let (g, gr) = (self.show(sig.params[0].ty), self.show(sig.ret));
+            self.err(
+                span,
+                format!("`{inn}` of `{tn}` does not match `impl {inn}<{r}, {o}>`: it takes `{g}` and gives `{gr}`"),
+            );
+        }
+    }
+
+    /// Every method named `name` that `impl <iface> ... for` gives the type `recv`.
+    fn operator_candidates(
+        &mut self,
+        recv: Ty,
+        iface: DefId,
+        name: &str,
+        span: Span,
+    ) -> Vec<call::Method> {
+        self.settle_literal(recv);
+        let r = self.tt.shallow(recv);
+        let mut out = Vec::new();
+        let Some(h) = self.head_of(r) else {
+            return out;
+        };
+        let candidates = self.impl_by_head.get(&h).cloned().unwrap_or_default();
+        for idx in candidates {
+            if self.impls[idx].iface != Some(iface) {
+                continue;
+            }
+            let Some(&mdef) = self.impls[idx].methods.get(name) else {
+                continue;
+            };
+            let gens = self.impls[idx].generics.clone();
+            let map = self.fresh_map(&gens, span);
+            let inst = self.tt.subst(self.impls[idx].self_ty, &map);
+            let mark = self.tt.snapshot();
+            let fits = self.tt.unify(inst, r);
+            self.tt.rollback(mark);
+            if fits {
+                if let Some(sig) = self.fn_sig(mdef) {
+                    out.push(call::Method {
+                        def: mdef,
+                        sig,
+                        map,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// The interface that stands for an operator on user types.
     pub(crate) fn operator_iface(op: Punct) -> Option<&'static str> {
         Some(match op {
@@ -1041,6 +1145,37 @@ impl<'p> Checker<'p> {
             );
             return self.tt.unknown;
         };
+        // Several impls of the operator (`mul<int>` and `mul<float>`): pick by the type on the right.
+        if let Some(iface) = self.core_iface(name) {
+            let cands = self.operator_candidates(lt, iface, name, e.span);
+            if cands.len() > 1 {
+                let rt = self.check_expr(rhs, Exp::Any);
+                let mut offered = Vec::new();
+                for m in cands {
+                    if m.sig.params.len() != 1 {
+                        continue;
+                    }
+                    let want = self.tt.subst(m.sig.params[0].ty, &m.map);
+                    let mark = self.tt.snapshot();
+                    if self.tt.unify(want, rt) {
+                        self.note_call(e.span, m.def, &m.map);
+                        return self.tt.subst(m.sig.ret, &m.map);
+                    }
+                    self.tt.rollback(mark);
+                    offered.push(self.show(want));
+                }
+                let (rs, tn2) = (self.show(rt), self.show(lt));
+                self.err(
+                    e.span,
+                    format!(
+                        "`{}` on `{tn2}` does not take `{rs}` on the right; it takes {}",
+                        op.as_str(),
+                        offered.join(" or ")
+                    ),
+                );
+                return self.tt.unknown;
+            }
+        }
         match self.lookup_method(lt, name, e.span) {
             Some(m) if m.sig.params.len() == 1 => {
                 self.note_call(e.span, m.def, &m.map);

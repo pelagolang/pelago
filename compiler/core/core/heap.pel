@@ -3,7 +3,7 @@
 /// One reserved range is cut into lanes, one lane per block size: 16 bytes, 32, 64, and so on (each the double of the one
 /// before). A block's address says which lane, and so which size, it is in: no header, no table, no search. Each lane has a
 /// free list and a bump position, kept in the 64 words of static data the library owns: word `2 * lane` is the list head,
-/// word `2 * lane + 1` the bytes handed out by bumping, word 60 the start of the range, word 61 the lane size as a shift.
+/// word `2 * lane + 1` the bytes handed out by bumping, word 60 the start of the range, word 61 the lane size as a shift, word 62 the lock and word 63 the "a thread has started" flag (see `heap_threads_on`).
 /// Fresh memory is zero; a reused block is zeroed when it is handed out, so every block starts zero.
 
 const HEAP_LANES: int = 24
@@ -49,8 +49,7 @@ fn heap_init_slow() {
     heap_st(heap_words() +% 488, shift)
 }
 
-//~ Zeroed memory of `n` bytes, 16-byte aligned; stops when there is none.
-pub fn heap_alloc(n: int) -> int {
+fn heap_alloc_raw(n: int) -> int {
     const w = heap_words()
     if heap_ld(w +% 480) == 0 { heap_init_slow() }
     var k = 0
@@ -88,23 +87,69 @@ fn heap_lane(p: int) -> int {
     (p -% heap_ld(w +% 480)) >> (heap_ld(w +% 488) & 63)
 }
 
-//~ Gives a block back (`p` is a block from `heap_alloc` or `0`).
-pub fn heap_free(p: int) {
+fn heap_free_raw(p: int) {
     if p == 0 { return }
     const e = heap_words() +% heap_lane(p) *% 16
     heap_st(p, heap_ld(e))
     heap_st(e, p)
 }
 
-//~ A block of `n` bytes holding the first bytes of `p` (`0` allocates), the rest zero; `p` is dead afterwards.
-pub fn heap_realloc(p: int, n: int) -> int {
-    if p == 0 { return heap_alloc(n) }
+fn heap_realloc_raw(p: int, n: int) -> int {
+    if p == 0 { return heap_alloc_raw(n) }
     const size = 16 << (heap_lane(p) & 63)
     if n <= size { return p }
-    const q = heap_alloc(n)
+    const q = heap_alloc_raw(n)
     rtCopy(rtIntAddr(q), rtIntAddr(p), size)
-    heap_free(p)
+    heap_free_raw(p)
     q
+}
+
+/// Threads. Word 62 is the lock and word 63 says that a thread has been started (`heap_threads_on`, called by the
+/// compiler in front of every thread start). Until then the three entry points below jump to the routines above: a
+/// program with one thread pays a load and a branch. After it they hold the lock around the routine, a spin lock that
+/// waits with plain reads so the waiting threads do not bounce its cache line.
+pub fn heap_threads_on() {
+    heap_st(heap_words() +% 504, 1)
+}
+
+fn heap_lock() {
+    const l = rtDataWord(62)
+    while rtAtomicCas(l, 0, 1) != 0 {
+        while rtAtomicAdd(l, 0) != 0 {}
+    }
+}
+
+fn heap_unlock() {
+    rtAtomicSwap(rtDataWord(62), 0)
+}
+
+//~ Zeroed memory of `n` bytes, 16-byte aligned; stops when there is none.
+pub fn heap_alloc(n: int) -> int {
+    if heap_ld(heap_words() +% 504) == 0 { return heap_alloc_raw(n) }
+    heap_lock()
+    const r = heap_alloc_raw(n)
+    heap_unlock()
+    r
+}
+
+//~ Gives a block back (`p` is a block from `heap_alloc` or `0`).
+pub fn heap_free(p: int) {
+    if heap_ld(heap_words() +% 504) == 0 {
+        heap_free_raw(p)
+        return
+    }
+    heap_lock()
+    heap_free_raw(p)
+    heap_unlock()
+}
+
+//~ A block of `n` bytes holding the first bytes of `p` (`0` allocates), the rest zero; `p` is dead afterwards.
+pub fn heap_realloc(p: int, n: int) -> int {
+    if heap_ld(heap_words() +% 504) == 0 { return heap_realloc_raw(p, n) }
+    heap_lock()
+    const r = heap_realloc_raw(p, n)
+    heap_unlock()
+    r
 }
 
 //~ Gives the whole range back and forgets the state (for the end of a program or a test). Blocks in it are dead.

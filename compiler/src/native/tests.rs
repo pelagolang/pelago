@@ -654,7 +654,7 @@ mod a64_run {
         match os() {
             Os::Linux => elf::write_a64(&a, elf::BASE, &ro, &data, 0, Some(&[])).unwrap(),
             Os::Windows => pe::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
-            Os::MacOs => macho::write_a64(&a, &ro, &data, 0).unwrap(),
+            Os::MacOs => macho::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
         }
     }
 

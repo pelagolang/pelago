@@ -350,8 +350,6 @@ pub(crate) struct Checker<'p> {
     adt_generics: HashMap<DefId, Vec<DefId>>,
     /// The declaration of each `obj`, for the rules of inheritance.
     obj_items: HashMap<DefId, &'p Item>,
-    /// `(type, operator interface)` pairs whose impl takes another right-hand type or gives another result type.
-    relaxed_ops: std::collections::HashSet<(DefId, DefId)>,
     field_tys: HashMap<DefId, Ty>,
     variant_fields: HashMap<DefId, Vec<(Option<String>, Ty)>>,
     alias_tys: HashMap<DefId, (Vec<DefId>, Ty)>,
@@ -465,7 +463,6 @@ impl<'p> Checker<'p> {
             sig_busy: Vec::new(),
             adt_generics: HashMap::new(),
             obj_items: HashMap::new(),
-            relaxed_ops: std::collections::HashSet::new(),
             field_tys: HashMap::new(),
             variant_fields: HashMap::new(),
             alias_tys: HashMap::new(),
@@ -1247,11 +1244,14 @@ impl<'p> Checker<'p> {
                 continue;
             }
             let Some(sp) = named.next() else { break };
-            if !matches!(p.mode, None | Some(Mode::Let)) {
-                self.err(
+            match p.mode {
+                None | Some(Mode::Let) => {}
+                // C gets the address of a copy; the copy is written back after the call.
+                Some(Mode::Inout) => {}
+                Some(_) => self.err(
                     p.name.span,
-                    "a foreign parameter is passed by value: `inout` and `sink` are not supported for foreign functions yet",
-                );
+                    "a foreign parameter is passed by value or, with `inout`, by address: `sink` does not apply",
+                ),
             }
             if !self.ffi_type_ok(sp.ty, false) {
                 let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);

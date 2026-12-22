@@ -484,7 +484,7 @@ impl Parser<'_> {
             return;
         }
         if let Some(variants) = variants {
-            variants.push(self.parse_variant(docs));
+            variants.push(self.parse_variant(docs, attrs));
             return;
         }
         let name = self.ident("a field name");
@@ -508,7 +508,7 @@ impl Parser<'_> {
         }));
     }
 
-    fn parse_variant(&mut self, docs: Vec<Span>) -> Variant {
+    fn parse_variant(&mut self, docs: Vec<Span>, attrs: Vec<Attr>) -> Variant {
         let name = self.ident("a case name");
         let mut fields = Vec::new();
         if self.at(Punct::LParen) {
@@ -544,6 +544,7 @@ impl Parser<'_> {
         };
         Variant {
             docs,
+            attrs,
             span: name
                 .span
                 .to(Span::new(name.span.start, self.prev_end.max(name.span.end))),

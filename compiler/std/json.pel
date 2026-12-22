@@ -495,6 +495,57 @@ fn problem(sink message: string, at: [int]) -> json_error {
 //~ A decode error at the place `at` names, for decoders written by hand (and by `@derive(fromJson)`).
 pub fn failure(sink message: string, at: [int]) -> json_error = problem(sink message, at)
 
+//~ The value an object key stands for when the map's key type is not `string`: `kind` 1 reads whole numbers, 2 reads `true` and
+//~ `false`, anything else keeps the text (a case name of an enum, say). Used by `@derive(fromJson)`; a key that does not fit stays text,
+//~ so the key type's own reader reports it.
+pub fn keyValue(k: str, kind: int) -> value {
+    if kind == 1 {
+        switch k.parseInt() {
+            case ok(n): return value.integer(n)
+            case err(_):
+        }
+    }
+    if kind == 2 {
+        if k == "true" { return value.flag(true) }
+        if k == "false" { return value.flag(false) }
+    }
+    value.text("#k")
+}
+
+//~ The object key a map key is written as: digits, `true` or `false`, or the text itself. Used by `@derive(toJson)`.
+pub fn keyText(v: value) -> string {
+    switch v {
+        case .integer(n): "#n"
+        case .flag(b): b ? "true" : "false"
+        case .text(t): copy t
+        case _: ""
+    }
+}
+
+//~ The reader of an `int`, for the extra arguments of a generic type's derived `Decode`: `pairDecode<int>(text, json.readInt)`.
+pub fn readInt(v: value, inout at: [int]) -> int ! json_error = v.toInt(at)
+
+//~ The reader of a `float`.
+pub fn readFloat(v: value, inout at: [int]) -> float ! json_error = v.toFloat(at)
+
+//~ The reader of a `string`.
+pub fn readText(v: value, inout at: [int]) -> string ! json_error = v.toText(at)
+
+//~ The reader of a `bool`.
+pub fn readBool(v: value, inout at: [int]) -> bool ! json_error = v.toBool(at)
+
+//~ The writer of an `int`, for the extra arguments of a generic type's derived `Encode`: `pairEncode(p, json.writeInt)`.
+pub fn writeInt(x: int) -> value = value.integer(x)
+
+//~ The writer of a `float`.
+pub fn writeFloat(x: float) -> value = value.number(x)
+
+//~ The writer of a `string`.
+pub fn writeText(x: string) -> value = value.text(copy x)
+
+//~ The writer of a `bool`.
+pub fn writeBool(x: bool) -> value = value.flag(x)
+
 /// The place `trail` names in `root`, written `$.servers[2].port`.
 fn pathOf(root: value, trail: [int]) -> string {
     var out = "$"

@@ -89,6 +89,46 @@ fn main() {
 }
 "#;
 
+/// `inout` parameters: C gets the address of a copy and the copy is written back after the call.
+const OUTPARAMS: &str = r#"
+@link("m")
+ext "C" fn frexp(x: float64, e!: int32) -> float64
+@link("m")
+ext "C" fn modf(x: float64, ip!: float64) -> float64
+
+fn main() {
+    var e: int32 = 0
+    const m = unsafe { frexp(8.0, e!) }
+    print(m)
+    print(e)
+    var ip = 0.0
+    const f = unsafe { modf(3.75, ip!) }
+    print(f)
+    print(ip)
+}
+"#;
+
+const OUTPARAMS_OUT: &str = "0.5\n4\n0.75\n3\n";
+
+/// `std.ffi`: the C type aliases, a C string, and the error number.
+const STD_FFI: &str = r#"
+import std.ffi
+
+ext "C" fn strlen(s: ptr) -> ffi.csize
+ext "C" fn abs(x: ffi.cint) -> ffi.cint
+
+fn main() {
+    if ffi.cstr("pelago") is some(s) {
+        print(unsafe { strlen(s.ptr()) })
+    }
+    print(unsafe { abs(-5) })
+    print(ffi.cstr("a\0b") is none)
+    print(ffi.errno())
+}
+"#;
+
+const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
@@ -108,6 +148,20 @@ mod linux_x86_64 {
         assert_eq!(code, 0, "{err}");
         // The C library's own buffer is written when the program ends, so it comes last.
         assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
+    }
+
+    #[test]
+    fn inout_parameters_are_copied_in_and_out() {
+        let (out, err, code, _) = pelago(&["run"], OUTPARAMS);
+        assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn std_ffi_works() {
+        let (out, err, code, _) = pelago(&["run"], STD_FFI);
+        assert_eq!(out, STD_FFI_OUT, "{err}");
+        assert_eq!(code, 0);
     }
 
     #[test]
@@ -187,6 +241,24 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn inout_parameters_are_copied_in_and_out() {
+        let Some((out, err, code)) = run_built(OUTPARAMS) else {
+            return;
+        };
+        assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn std_ffi_works() {
+        let Some((out, err, code)) = run_built(STD_FFI) else {
+            return;
+        };
+        assert_eq!(out, STD_FFI_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn a_variadic_call_and_the_c_library_exit() {
         let Some((out, err, code)) = run_built(VARIADIC) else {
             return;
@@ -202,6 +274,20 @@ mod linux_aarch64 {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn inout_parameters_are_copied_in_and_out() {
+        let (out, err, code, _) = pelago(&["run"], OUTPARAMS);
+        assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn std_ffi_works() {
+        let (out, err, code, _) = pelago(&["run"], STD_FFI);
+        assert_eq!(out, STD_FFI_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
 
     #[test]
     fn calls_run_through_the_import_table() {
@@ -249,6 +335,38 @@ fn main() {
         let (out, err, code, _) = pelago(&["run"], src);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "12\n118\n50\n107\n-1\n", "{err}");
+    }
+}
+
+/// macOS programs (Apple Silicon): built to a file and run, as the loader (dyld) sets up the library words.
+/// The variadic call passes its arguments on the stack, as Apple's convention has it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos {
+    use super::*;
+
+    fn run_built(src: &str) -> (String, String, i32) {
+        let (_, err, code, dir) = pelago(&["build", "-o", "prog"], src);
+        assert_eq!(code, 0, "{err}");
+        let out = Command::new(dir.join("prog")).output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+        )
+    }
+
+    #[test]
+    fn calls_run_through_the_loader() {
+        let (out, err, code) = run_built(NUMBERS);
+        assert_eq!(out, NUMBERS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_variadic_call_and_the_c_library_exit() {
+        let (out, err, code) = run_built(VARIADIC);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "12\n118\n50\n107\nfrom C\n", "{err}");
     }
 }
 

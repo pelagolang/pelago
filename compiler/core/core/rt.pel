@@ -93,6 +93,9 @@ pub ext fn rtAtomicSwap(p: ptr, v: int) -> int
 pub ext fn rtThreadStart(code: ptr, arg: int, stackTop: int) -> int
 pub ext fn rtFutexWait(p: ptr, expected: int, nanos: int) -> int
 pub ext fn rtFutexWake(p: ptr, n: int) -> int
+//~ The address (as an int) of this thread's two words of its own, 16 bytes, zero when the thread starts: the library keeps
+//~ the running task and the running coroutine there. The same address on every call in a thread.
+pub ext fn rtThreadWord() -> int
 pub ext fn rtOsFs(op: int, path: ptr, aux: int) -> int
 pub ext fn rtOsDents(fd: int, buf: ptr, n: int) -> int
 pub ext fn rtOsIo(op: int, fd: int, arg: int) -> int

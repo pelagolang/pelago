@@ -14,9 +14,6 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
-    if opts.target == Os::MacOs && super::uses_foreign(m) {
-        return Err(super::FOREIGN_REFUSED.to_string());
-    }
     let main_fn = m
         .funcs
         .iter()
@@ -78,7 +75,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             opts.symbols.then_some(&syms[..]),
         ),
         Os::Windows => super::pe::write_a64(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
-        Os::MacOs => super::macho::write_a64(&g.a, &g.ro, &g.data, 0),
+        Os::MacOs => super::macho::write_a64(&g.a, &g.ro, &g.data, 0, &super::macos_imports(m)),
     }
 }
 
