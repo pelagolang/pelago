@@ -364,6 +364,12 @@ impl<'a> Checker<'a> {
             "a function or a variable",
             self,
         );
+        if m.ext_abi.is_some() && is_decl {
+            self.error(
+                span,
+                "C global variables are not supported yet: only `ext \"C\" fn`",
+            );
+        }
         bad(m.is_meta, "meta", is_fn, "a function", self);
         bad(m.is_unsafe, "unsafe", is_fn, "a function", self);
         if m.vis != Vis::Default && matches!(kind, ItemKind::Impl(_) | ItemKind::Test { .. }) {
