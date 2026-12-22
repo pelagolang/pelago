@@ -25,6 +25,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
     ("core.numbers", include_str!("../core/core/numbers.pel")),
     ("core.wide", include_str!("../core/core/wide.pel")),
     ("core.softfloat", include_str!("../core/core/softfloat.pel")),
+    ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
     ("core.arena", include_str!("../core/core/arena.pel")),
