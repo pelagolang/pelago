@@ -2412,6 +2412,7 @@ fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
     a.mov_ri(X4, 0);
     a.mov_ri(X5, 0);
     sys(a, os, Sys::ThreadRegister);
+    a.str(X0, SP, 40, 8); // PROBE
     a.ldp(X0, X1, SP, 16);
     a.ldr(X2, SP, 32, 8);
     assert!(a.and_ri(X10, X2, !15u64));
@@ -2429,11 +2430,14 @@ fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
     a.mov_rr(X3, X12); // the thread's own block
     a.mov_ri(X4, 0x0100_0000); // PTHREAD_START_CUSTOM
     sys(a, os, Sys::Clone);
+    a.ldr(X9, SP, 40, 8); // PROBE
     a.ldp_post(LR, XZR, SP, 48);
     a.cmp_ri(X0, 0);
     a.b_cond(Cond::Le, failed);
     a.bind(parent);
+    a.mov_ri(X10, 1000); // PROBE: 1 - 1000 * (the registration's result)
     a.mov_ri(X0, 1);
+    a.msub(X0, X9, X10, X0);
     a.ret();
     a.bind(failed);
     a.mov_ri(X0, -3);
