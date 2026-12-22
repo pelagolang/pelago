@@ -146,7 +146,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "JSON and regular expressions",
         &["json", "regex", "regexunicode"],
     ),
-    ("net", "Networking", "addresses and sockets", &["net.ip"]),
+    (
+        "net",
+        "Networking",
+        "addresses, sockets, host names",
+        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys"],
+    ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
 
