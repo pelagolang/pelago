@@ -36,11 +36,12 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 11] = [
+const KNOWN_ATTRS: [&str; 12] = [
     "c",
     "link",
     "symbol",
     "indirect",
+    "export",
     "derive",
     "json",
     "regex",
@@ -461,6 +462,34 @@ impl<'a> Checker<'a> {
                 if n == "link" || n == "symbol" || n == "indirect" {
                     self.error(a.name.span, format!("`@{n}` belongs on an `ext \"C\" fn`"));
                 }
+            }
+        }
+        if let Some(a) = i.attrs.iter().find(|a| self.name(&a.name) == "export") {
+            let named = a
+                .args
+                .first()
+                .map(|e| &self.src[e.span.start as usize..e.span.end as usize]);
+            let good = |n: &str| {
+                let n = n.trim_matches('"');
+                n.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            };
+            if a.args.len() > 1
+                || a.args.iter().any(|e| !matches!(e.kind, ExprKind::Str(_)))
+                || named.is_some_and(|n| !good(n))
+            {
+                self.error(
+                    a.span,
+                    "`@export` or `@export(\"c_name\")`: the name is one C can call",
+                );
+            }
+            if foreign || in_type || i.mods.is_async || matches!(f.body, FnBody::None) {
+                self.error(
+                    a.span,
+                    "`@export` belongs on a top-level `fn` with a body, not `async`",
+                );
             }
         }
         // Parameters.

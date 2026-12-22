@@ -91,6 +91,9 @@ pub struct Uses {
     pub c_exit: Option<u32>,
     /// Threads are made by the C library.
     pub c_threads: Option<CThreads>,
+    /// A shared library: the start code is an initialiser that returns, and exported functions are
+    /// entered under a lock.
+    pub library: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -99,6 +102,20 @@ pub const PROCESS_REFUSED: &str = "the operating system layer is not built for t
 /// What a program that calls a foreign function cannot yet be built for.
 pub const FOREIGN_REFUSED: &str =
     "calling foreign functions (`ext \"C\" fn`) is not built for this target yet";
+
+/// What a shared library cannot yet be.
+pub fn check_library(m: &crate::ir::Module, os: Os) -> Result<(), String> {
+    if os != Os::Linux {
+        return Err("`--lib` builds Linux x86-64 libraries only so far".to_string());
+    }
+    if m.exports.is_empty() {
+        return Err("a library needs at least one `@export` function".to_string());
+    }
+    if starts_threads(m) {
+        return Err("a library cannot start threads yet".to_string());
+    }
+    Ok(())
+}
 
 /// Whether the module calls a foreign function.
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
@@ -344,6 +361,7 @@ impl Uses {
         state: true,
         c_exit: None,
         c_threads: None,
+        library: false,
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.

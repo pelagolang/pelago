@@ -3,7 +3,7 @@
 //! The system's loader finds the function when the program starts; nothing here knows how.
 
 use super::*;
-use crate::ir::{AbiLoc, ForeignFn};
+use crate::ir::{AbiLoc, Export, ForeignFn};
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -133,18 +133,32 @@ impl<'a> Lowerer<'a> {
         };
         let own: Vec<IrTy> = sig.ir_params[1..].to_vec();
         let ret_signed = self.is_signed(sig.ret);
-        let wire: Vec<IrTy> = own.iter().map(|t| Self::wire(*t)).collect();
-        let ret_wire = Self::wire(sig.ir_ret);
         let name = self.unique_name(format!(
             "{} as callback",
             self.module.funcs[target.0 as usize].name
         ));
-        let mut func = Func::new(&name, &wire, ret_wire);
+        let id = self.c_wrapper(target, &own, sig.ir_ret, ret_signed, &name)?;
+        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+    }
+
+    /// A function that C can call (`c_callback`) and that calls `target`: narrow values are cleaned up on
+    /// the way in and extended on the way out.
+    fn c_wrapper(
+        &mut self,
+        target: FuncId,
+        own: &[IrTy],
+        ir_ret: IrTy,
+        ret_signed: bool,
+        name: &str,
+    ) -> Option<FuncId> {
+        let wire: Vec<IrTy> = own.iter().map(|t| Self::wire(*t)).collect();
+        let ret_wire = Self::wire(ir_ret);
+        let mut func = Func::new(name, &wire, ret_wire);
         func.c_callback = true;
         let entry = func.entry();
         let params = func.block_params(entry).to_vec();
         let mut args = Vec::new();
-        for (v, t) in params.into_iter().zip(&own) {
+        for (v, t) in params.into_iter().zip(own) {
             // C passes a narrow value in the low bits and may leave the rest dirty.
             let v = match *t {
                 IrTy::Bool => {
@@ -172,9 +186,9 @@ impl<'a> Lowerer<'a> {
         let result = func.emit(
             entry,
             Op::Call(target, args),
-            (sig.ir_ret != IrTy::Void).then_some(sig.ir_ret),
+            (ir_ret != IrTy::Void).then_some(ir_ret),
         );
-        let result = match (result, sig.ir_ret) {
+        let result = match (result, ir_ret) {
             (Some(v), IrTy::Bool) => {
                 let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;
                 let zero =
@@ -192,8 +206,109 @@ impl<'a> Lowerer<'a> {
             (r, _) => r,
         };
         func.terminate(entry, Term::Return(result));
-        let id = self.module.add(func);
-        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+        Some(self.module.add(func))
+    }
+
+    /// The `@export` functions: each gets a C-callable wrapper, listed in the module for the builder of a
+    /// shared library.
+    pub(crate) fn exports(&mut self) {
+        let mut found: Vec<DefId> = self
+            .fns
+            .keys()
+            .copied()
+            .filter(|d| self.has_attr(*d, "export"))
+            .collect();
+        found.sort();
+        for def in found {
+            let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
+                continue;
+            };
+            let at = self.fns[&def].decl.name.span;
+            if !info.generics.is_empty() || info.has_self {
+                self.unsupported(at, "exporting a generic function or a method");
+                continue;
+            }
+            let symbol = self
+                .attr_text(def, "export")
+                .unwrap_or_else(|| self.res.def(def).name.clone());
+            let ret = self.conc(info.ret);
+            let ret_c = match self.kind(ret) {
+                TyKind::Void => Some((IrTy::Void, "void")),
+                _ => self.c_type(ret),
+            };
+            let params: Vec<_> = info
+                .params
+                .iter()
+                .map(|p| {
+                    let t = self.conc(p.ty);
+                    (p.name.clone(), self.c_type(t), p.mode)
+                })
+                .collect();
+            let Some((ir_ret, ret_name)) = ret_c else {
+                self.unsupported(
+                    at,
+                    "an exported result that is not a number, a `bool` or a `ptr`",
+                );
+                continue;
+            };
+            if params.len() > 4 || params.iter().any(|p| p.1.is_none() || p.2.is_some()) {
+                self.unsupported(
+                    at,
+                    "an exported function takes at most four numbers, `bool`s or `ptr`s, without `inout` or `sink`",
+                );
+                continue;
+            }
+            let ret_signed = self.is_signed(ret);
+            let Some(target) = self.request_fn(def, &HashMap::new()) else {
+                self.unsupported(at, "exporting this function");
+                continue;
+            };
+            let own: Vec<IrTy> = params.iter().filter_map(|p| p.1.map(|c| c.0)).collect();
+            let name = self.unique_name(format!("{symbol} as export"));
+            let Some(id) = self.c_wrapper(target, &own, ir_ret, ret_signed, &name) else {
+                continue;
+            };
+            if self.module.exports.iter().any(|e| e.symbol == symbol) {
+                self.unsupported(at, "two functions exported under one name");
+                continue;
+            }
+            let args: Vec<String> = params
+                .iter()
+                .filter_map(|p| p.1.map(|c| format!("{} {}", c.1, p.0)))
+                .collect();
+            let args = if args.is_empty() {
+                "void".to_string()
+            } else {
+                args.join(", ")
+            };
+            self.module.exports.push(Export {
+                declaration: format!("{ret_name} {symbol}({args});"),
+                func: self.module.funcs[id.0 as usize].name.clone(),
+                symbol,
+            });
+        }
+    }
+
+    /// The IR type and the C name of a type an exported function may take or give.
+    fn c_type(&mut self, t: Ty) -> Option<(IrTy, &'static str)> {
+        let ir = self.scalar_of(t)?;
+        let signed = self.is_signed(t);
+        let name = match (ir, signed) {
+            (IrTy::Bool, _) => "bool",
+            (IrTy::Int(8), true) => "int8_t",
+            (IrTy::Int(8), false) => "uint8_t",
+            (IrTy::Int(16), true) => "int16_t",
+            (IrTy::Int(16), false) => "uint16_t",
+            (IrTy::Int(32), true) => "int32_t",
+            (IrTy::Int(32), false) => "uint32_t",
+            (IrTy::I64, true) => "int64_t",
+            (IrTy::I64, false) => "uint64_t",
+            (IrTy::F32, _) => "float",
+            (IrTy::F64, _) => "double",
+            (IrTy::Ptr, _) => "void *",
+            _ => return None,
+        };
+        Some((ir, name))
     }
 
     /// Whether the declaration carries the attribute `name` (`@indirect` takes no argument).

@@ -541,6 +541,82 @@ fn a_library_path_that_is_not_there_is_refused() {
 mod linux_x86_64 {
     use super::*;
 
+    /// `build --lib`: a C program includes the header, links the library and calls it, also from several
+    /// threads at once.
+    #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        let Some(cc) = ["cc", "gcc", "clang"]
+            .into_iter()
+            .find(|c| Command::new(c).arg("--version").output().is_ok())
+        else {
+            assert!(std::env::var_os("CI").is_none(), "no C compiler");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("calc.pel"),
+            "@export\nfn pel_add(a: int, b: int) -> int = a + b\n\n@export(\"pel_half\")\nfn half(x: float64) -> float64 = x / 2.0\n\n@export\nfn pel_squares(n: int) {\n    var xs: [int] = []\n    for i of 0..n { xs.push!(i * i) }\n    print(xs)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.c"),
+            r#"#include <stdio.h>
+#include <pthread.h>
+#include "calc.h"
+static void *work(void *p) {
+    long sum = 0;
+    for (long i = 0; i < 100000; i++) sum += pel_add(i, 1);
+    *(long *)p = sum;
+    return 0;
+}
+int main(void) {
+    printf("%ld %g\n", (long)pel_add(2, 3), pel_half(3.0));
+    fflush(stdout);
+    pel_squares(4);
+    pthread_t t[4];
+    long sum[4];
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &sum[i]);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    for (int i = 0; i < 4; i++) printf("%ld\n", sum[i]);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib", "-o", "libcalc.so", "calc.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let linked = Command::new(cc)
+            .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let out = Command::new(dir.join("main"))
+            .env("LD_LIBRARY_PATH", &dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "5 1.5\n[0, 1, 4, 9]\n5000050000\n5000050000\n5000050000\n5000050000\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0));
+    }
+
     #[test]
     fn a_library_of_the_programs_own_is_found() {
         if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libpelt.so") {

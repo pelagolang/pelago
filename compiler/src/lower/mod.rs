@@ -278,6 +278,8 @@ fn lower_inner(
         lw.request_fn(d, &HashMap::new());
     }
     lw.run_jobs();
+    lw.exports();
+    lw.run_jobs();
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS
             .into_iter()

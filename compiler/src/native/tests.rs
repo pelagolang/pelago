@@ -517,6 +517,7 @@ fn slots_read_as_zero_unless_overwritten() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();

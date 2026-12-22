@@ -762,6 +762,17 @@ pub struct ForeignFn {
     pub variadic: bool,
 }
 
+/// One `@export` function.
+#[derive(Clone, Debug)]
+pub struct Export {
+    /// The name the library gives it.
+    pub symbol: String,
+    /// The name of its C-callable wrapper among the module's functions.
+    pub func: String,
+    /// Its declaration for the C header.
+    pub declaration: String,
+}
+
 /// Where an operand of a foreign call, or a piece of its result, is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AbiLoc {
@@ -786,6 +797,8 @@ pub struct Module {
     pub funcs: Vec<Func>,
     /// The foreign functions the program calls (see `Op::CallForeign`).
     pub foreign: Vec<ForeignFn>,
+    /// The `@export` functions (what a shared library gives its users).
+    pub exports: Vec<Export>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.

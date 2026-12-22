@@ -50,6 +50,8 @@ pub struct Options {
     pub lib_path: Vec<String>,
     /// The program is kept and may have its own libraries beside it.
     pub beside: bool,
+    /// Build a shared library of the `@export` functions under this file name, not a program.
+    pub lib: Option<String>,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -93,15 +95,21 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, Os::Linux | Os::Windows) && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m, opts.target)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -109,7 +117,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &used_files(m),
     );
     g.rt = Some(rt);
@@ -150,8 +158,34 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             size: (g.a.here() - start) as u64,
         });
     }
+    let mut exported = Vec::new();
+    if library {
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            g.a.align(16, 15);
+            exported.push((e.symbol.clone(), g.a.here() as u64));
+            g.export_entry(g.funcs[body]);
+        }
+    }
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
+    if let Some(name) = &opts.lib {
+        let mut dynamic = super::dynamic_imports(
+            m,
+            Os::Linux,
+            &super::search_dirs(m, Os::Linux, &opts.lib_path, true),
+        );
+        if !super::uses_foreign(m) {
+            dynamic.libs.clear();
+            dynamic.syms.clear();
+        }
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
+    }
     match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
@@ -238,6 +272,38 @@ impl<'m> Gen<'m> {
             stop_at,
             traps: Default::default(),
         }
+    }
+
+    /// What a library's user calls for an `@export` function (the System V convention, at most four
+    /// parameters): the library's lock around the C-callable wrapper `body`.
+    pub(super) fn export_entry(&mut self, body: Label) {
+        let (enter, leave) = self.rt().library.expect("a library has its lock");
+        let a = &mut self.a;
+        for r in [RDI, RSI, RDX, RCX] {
+            a.push(r);
+        }
+        a.alu_ri(Alu::Sub, RSP, 40, 8);
+        for k in 0..4u8 {
+            a.fstore(mem(RSP, 8 * i32::from(k)), Xmm(k), true);
+        }
+        a.call(enter);
+        for k in 0..4u8 {
+            a.fload(Xmm(k), mem(RSP, 8 * i32::from(k)), true);
+        }
+        a.alu_ri(Alu::Add, RSP, 40, 8);
+        for r in [RCX, RDX, RSI, RDI] {
+            a.pop(r);
+        }
+        a.alu_ri(Alu::Sub, RSP, 8, 8);
+        a.call(body);
+        a.alu_ri(Alu::Sub, RSP, 16, 8);
+        a.store(mem(RSP, 0), RAX, 8);
+        a.fstore(mem(RSP, 8), Xmm(0), true);
+        a.call(leave);
+        a.load(RAX, mem(RSP, 0), 8);
+        a.fload(Xmm(0), mem(RSP, 8), true);
+        a.alu_ri(Alu::Add, RSP, 24, 8);
+        a.ret();
     }
 
     /// The entry C calls on Windows x64 for a callback (at most four parameters): it keeps `rsi`, `rdi` and
