@@ -4532,3 +4532,39 @@ fn one_word_values_move_in_registers() {
         (IrTy::I64, &[IrTy::I64][..])
     );
 }
+
+#[test]
+fn str_find_agrees_with_looking_at_every_position() {
+    // Lengths around the eight bytes looked at together, bytes next to the wanted one (which the
+    // word test may also mark), high bytes, and parts longer than the text.
+    let src = r#"fn slow(text: str, part: str) -> int {
+    const t = text.bytes().toList()
+    const p = part.bytes().toList()
+    if p.len() == 0 { return 0 }
+    var i = 0
+    while i + p.len() <= t.len() {
+        var k = 0
+        while k < p.len() && t[i + k] == p[k] { k += 1 }
+        if k == p.len() { return i }
+        i += 1
+    }
+    -1
+}
+fn main() {
+    const parts = ["", "a", "b", "`a", "ab", "é", "aaaaaaaaab", "zzz"]
+    var text = ""
+    var checked = 0
+    var wrong = 0
+    for round in 0..40 {
+        for part in parts {
+            if (text.find(part) ?? -1) != slow(text, part) { wrong += 1 }
+            checked += 1
+        }
+        text.pushStr!(round % 7 == 3 ? "b" : round % 11 == 5 ? "é" : "`a")
+    }
+    print(checked, wrong)
+}
+"#;
+    assert_eq!(output_of(src), "320 0\n");
+    agree(src);
+}
