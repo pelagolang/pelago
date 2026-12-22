@@ -47,9 +47,17 @@ const RT_BUCKETS = 4096
 //~ The wait list of `select`, and the mark of a task that waits for the clock alone.
 const RT_ANY = 4096
 const RT_TIME = 4097
-//~ Tasks that can go on, first in first out: pushed onto `rtReadyIn`, taken from `rtReadyOut`.
-pub var rtReadyIn: [int] = []
-pub var rtReadyOut: [int] = []
+//~ Tasks that can go on: a queue for each worker, first in first out (pushed onto `rtReadyIn[w]`, taken from
+//~ `rtReadyOut[w]`). A worker queues what it wakes or starts on its own queue and takes from it first, so tasks
+//~ that talk to each other stay on one thread; one with nothing to do steals from the others.
+pub var rtReadyIn: [[int]] = []
+pub var rtReadyOut: [[int]] = []
+//~ How many tasks all the queues hold, and how many each has ever given out: a queue that holds a task and has
+//~ given none out since the last look belongs to a worker that is busy.
+pub var rtQueued: int = 0
+pub var rtTaken: [int] = []
+//~ The number of the idle worker that looks again after a while, 0 when none does.
+pub var rtWatcher: int = 0
 //~ Waiting tasks with a deadline: while there are none, the scheduler never reads the clock.
 pub var rtTimed: [int] = []
 //~ The scopes with unfinished tasks, and how many each has.
@@ -111,34 +119,62 @@ fn rtWakeMain() {
     }
 }
 
-//~ Queues a task that can go on.
+//~ The number of the running thread's worker (0: `main`'s).
+fn rtSelf() -> int {
+    if rtWorkers == 1 { return 0 }
+    rtLoadInt(rtOffset(rtW(), 32))
+}
+
+//~ Queues a task that can go on. A second task in one queue wakes an idle worker at once; a lone one is left to
+//~ its worker, which usually turns to it next, unless the watching worker finds it still there later.
 fn rtPushReady(t: int) {
     if rtWorkers > 1 && t == rtMainT {
         rtMainReady = 1
         rtWakeMain()
         return
     }
-    rtReadyIn.push!(t)
+    const w = rtSelf()
+    rtReadyIn[w].push!(t)
+    rtQueued += 1
     if rtWorkers > 1 {
-        rtWakeIdle(1)
-        /// `main`, waiting, runs tasks too.
-        rtWakeMain()
+        if rtReadyIn[w].len() + rtReadyOut[w].len() > 1 {
+            rtWakeIdle(1)
+        } else if rtWatcher == 0 {
+            rtWakeIdle(1)
+        }
     }
 }
 
-//~ The task that has waited longest to run, or 0.
-fn rtPopReady() -> int {
-    if rtReadyOut.len() == 0 {
-        while rtReadyIn.len() > 0 {
-            rtReadyOut.push!(rtReadyIn[rtReadyIn.len() - 1])
-            rtReadyIn.pop!()
+//~ The task that has waited longest in queue `w`, or 0.
+fn rtPopQueue(w: int) -> int {
+    if rtReadyOut[w].len() == 0 {
+        while rtReadyIn[w].len() > 0 {
+            const last = rtReadyIn[w][rtReadyIn[w].len() - 1]
+            rtReadyOut[w].push!(last)
+            rtReadyIn[w].pop!()
         }
     }
-    const n = rtReadyOut.len()
+    const n = rtReadyOut[w].len()
     if n == 0 { return 0 }
-    const t = rtReadyOut[n - 1]
-    rtReadyOut.pop!()
+    const t = rtReadyOut[w][n - 1]
+    rtReadyOut[w].pop!()
+    rtTaken[w] += 1
+    rtQueued -= 1
     t
+}
+
+//~ A task for this worker: its own next one, else one stolen from another queue (`lone`: also a queue's only
+//~ task, else only from queues that hold several); 0 when there is none.
+fn rtPopReady(lone: bool) -> int {
+    const me = rtSelf()
+    const own = rtPopQueue(me)
+    if own != 0 || rtQueued == 0 { return own }
+    for k of 1..rtReadyIn.len() {
+        const w = (me + k) % rtReadyIn.len()
+        const n = rtReadyIn[w].len() + rtReadyOut[w].len()
+        if n > 1 || (lone && n == 1) { return rtPopQueue(w) }
+    }
+    0
 }
 
 fn rtNext(t: int) -> int = rtLoadInt(rtOffset(rtCast<int, ptr>(t), 104))
@@ -230,7 +266,17 @@ fn rtStackGive(p: ptr) {
     }
 }
 
+//~ A queue for each worker up to `n`.
+fn rtQueuesFor(n: int) {
+    while rtReadyIn.len() < n {
+        rtReadyIn.push!([])
+        rtReadyOut.push!([])
+        rtTaken.push!(0)
+    }
+}
+
 fn rtMainInit() {
+    rtQueuesFor(1)
     if rtHeads.len() == 0 {
         for _ of 0..=RT_ANY {
             rtHeads.push!(0)
@@ -398,21 +444,38 @@ fn rtRunTask(t: int) {
     }
 }
 
-//~ Nothing to run: sleeps until something happens or the earliest deadline. `main`: this is `main`'s thread.
-fn rtIdleWait(main: bool) {
+//~ Nothing to run: sleeps until something happens or the earliest deadline. `main`: this is `main`'s thread. While
+//~ a task is running, one idle worker watches: it wakes after a while, a longer one each time it finds nothing,
+//~ and steals a task that its worker has left queued all that time. True when such a task may be there.
+fn rtIdleWait(main: bool, nap: int) -> bool {
     const wake = rtOffset(rtCast<int, ptr>(rtSched), if main { 24 } else { 8 })
     const seen = rtAtomicAdd(wake, 0)
-    const ns = rtUntilDeadline()
+    var ns = rtUntilDeadline()
+    const watch = !main && rtWatcher == 0 && rtRunning > 0
+    var taken = 0
+    if watch {
+        rtWatcher = rtSelf()
+        if ns < 0 || ns > nap { ns = nap }
+        for n of rtTaken { taken += n }
+    }
     if main { rtMainIdle = 1 } else { rtIdle += 1 }
     rtUnlock()
     rtFutexWait(wake, seen % 4294967296, ns)
     rtLock()
     if main { rtMainIdle = 0 } else { rtIdle -= 1 }
+    if !watch { return false }
+    rtWatcher = 0
+    var now_taken = 0
+    for n of rtTaken { now_taken += n }
+    rtQueued > 0 && now_taken == taken
 }
 
 //~ The loop of a worker thread; `until` is `main`'s block when `main` waits (the loop ends when `main` can go on),
 //~ 0 for a worker thread (ends when `main` has ended). Holds the big lock.
 fn rtLoop(until: int) {
+    /// `lone`: a queued task has waited long enough to be taken from a queue that holds only it.
+    var lone = false
+    var nap = 20000
     while true {
         rtExpire()
         if until != 0 && rtMainReady != 0 {
@@ -423,14 +486,23 @@ fn rtLoop(until: int) {
             rtUnlock()
             return
         }
-        const t = if rtStop == 0 { rtPopReady() } else { 0 }
+        /// `main`'s thread, waiting, has nothing else to do: it takes any task at once only when no worker can.
+        const t = if rtStop == 0 { rtPopReady(lone) } else { 0 }
+        lone = false
         if t != 0 {
+            nap = 20000
+            /// More is queued: another worker takes it.
+            if rtQueued > 0 { rtWakeIdle(1) }
             rtRunTask(t)
         } else {
             if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 {
-                panic("deadlock: every task is waiting")
+                if rtQueued == 0 { panic("deadlock: every task is waiting") }
+                /// Nothing runs and something is queued: take it.
+                lone = true
+            } else {
+                lone = rtIdleWait(until != 0, nap)
+                if nap < 1000000 { nap = nap * 2 }
             }
-            rtIdleWait(until != 0)
         }
     }
 }
@@ -469,7 +541,7 @@ fn rtYieldM() -> bool {
     const cur = rtCast<int, ptr>(rtCurGet())
     rtExpire()
     if rtAddrInt(cur) == rtMainT {
-        const t = rtPopReady()
+        const t = rtPopReady(true)
         if t != 0 {
             rtRunning -= 1
             rtRunTask(t)
@@ -583,6 +655,7 @@ pub fn workers(n: int) -> int {
     rtStoreInt(rtOffset(rtCast<int, ptr>(rtMainT), 80), 1)
     rtStoreInt(rtOffset(w0, 8), rtMainT)
     rtRunning = 1
+    rtQueuesFor(count)
     rtWorkers = count
     var started = 1
     var k = 1
@@ -622,7 +695,7 @@ fn rtSwitchNext() -> bool {
     if rtWorkers > 1 { return rtYieldM() }
     while true {
         rtExpire()
-        const t = rtPopReady()
+        const t = rtPopReady(true)
         if t == rtCur { return true }
         if t != 0 {
             rtSwitchTo(t)
@@ -731,7 +804,7 @@ fn rtTaskExit() {
     var next = 0
     while next == 0 {
         rtExpire()
-        next = rtPopReady()
+        next = rtPopReady(true)
         if next == 0 {
             if rtTimed.len() == 0 {
                 /// Nothing is ready: `main` looks at what it waits for again, and reports the deadlock.
@@ -807,6 +880,9 @@ fn rtClearQueues() {
     rtTails = []
     rtReadyIn = []
     rtReadyOut = []
+    rtTaken = []
+    rtQueued = 0
+    rtWatcher = 0
     rtTimed = []
     rtScopeIds = []
     rtScopeCounts = []
