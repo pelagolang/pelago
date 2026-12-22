@@ -30,7 +30,7 @@ pub fn run(m: &mut Module) -> bool {
 }
 
 /// For each function and each parameter: may the callee keep the address it is given?
-fn escape_analysis(m: &Module) -> Vec<Vec<bool>> {
+pub(super) fn escape_analysis(m: &Module) -> Vec<Vec<bool>> {
     let mut esc: Vec<Vec<bool>> = m
         .funcs
         .iter()
@@ -66,7 +66,7 @@ fn escape_analysis(m: &Module) -> Vec<Vec<bool>> {
 /// from it, and a direct call whose parameter does not escape are known to be harmless. Every other use
 /// (a store of the address, a cast, a block argument, a return, an indirect call, a new operation added
 /// later) counts as keeping it, so a case the analysis does not know can only turn the pass off.
-fn param_escapes(f: &Func, p: Value, esc: &[Vec<bool>]) -> bool {
+pub(super) fn param_escapes(f: &Func, p: Value, esc: &[Vec<bool>]) -> bool {
     let mut derived: HashSet<Value> = [p].into_iter().collect();
     loop {
         let before = derived.len();

@@ -820,7 +820,7 @@ impl<'p> Resolver<'p> {
             | ExprKind::Error => None,
             ExprKind::Str(parts) => {
                 for p in parts {
-                    if let StrPart::Interp(inner) = p {
+                    if let StrPart::Interp(inner, _) = p {
                         self.resolve_expr(inner);
                     }
                 }

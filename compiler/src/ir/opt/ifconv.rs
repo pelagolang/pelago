@@ -100,7 +100,7 @@ fn try_block(f: &mut Func, h: usize, preds: &[usize]) -> bool {
     let Some(Term::Branch(c, t, e)) = f.blocks[h].term.clone() else {
         return false;
     };
-    if t.block == e.block || periodic(f, c) {
+    if t.block == e.block {
         return false;
     }
     let (st, se) = (side(f, &t, h, preds), side(f, &e, h, preds));
@@ -136,6 +136,10 @@ fn try_block(f: &mut Func, h: usize, preds: &[usize]) -> bool {
         if a != b && matches!(f.ty(*a), IrTy::F32 | IrTy::F64) {
             return false;
         }
+    }
+    // The tests above are cheap; these two walk the whole function, so they come last.
+    if periodic(f, c) {
+        return false;
     }
     // A side that hands a known value to a join that tests it is better threaded than selected.
     for s in [&st, &se].into_iter().flatten() {

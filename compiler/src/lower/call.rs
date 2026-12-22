@@ -189,7 +189,7 @@ impl<'a> Lowerer<'a> {
         };
         if self.src_text(name.span) != "pushStr"
             || !matches!(base.kind, ExprKind::Name(_))
-            || !parts.iter().any(|p| matches!(p, StrPart::Interp(_)))
+            || !parts.iter().any(|p| matches!(p, StrPart::Interp(..)))
         {
             return None;
         }
@@ -204,8 +204,8 @@ impl<'a> Lowerer<'a> {
                     let bytes = self.unescape(self.src_text(*sp));
                     self.push_static(out, &bytes);
                 }
-                StrPart::Interp(x) => {
-                    if !self.show_expr(x, out) {
+                StrPart::Interp(x, spec) => {
+                    if !self.format_expr(x, *spec, out) {
                         return Some(Res::Never);
                     }
                 }
@@ -239,6 +239,9 @@ impl<'a> Lowerer<'a> {
         let _ = mark;
         let (def, map) = self.resolve_dispatch(def, map);
         if let Some(r) = self.glue_method_call(e, def, &map, recv, args, dst) {
+            return r;
+        }
+        if let Some(r) = self.fused_consumer(e, def, recv, args, dst) {
             return r;
         }
         if self.is_intrinsic(def) {
@@ -721,7 +724,7 @@ impl<'a> Lowerer<'a> {
 
     /// A call through an interface method is resolved to the type's own method (or the interface's
     /// default).
-    fn resolve_dispatch(
+    pub(crate) fn resolve_dispatch(
         &mut self,
         def: DefId,
         map: HashMap<DefId, Ty>,
