@@ -32,21 +32,21 @@ pub fn heap_class(n: int) -> int {
 }
 
 //~ Out of memory: stops the program.
-fn heap_stop() {
+fn heap_stop_slow() {
     panic("out of memory")
 }
 
 //~ The whole pages that hold `n` bytes and the 16 in front of them.
 fn heap_map_len(n: int) -> int {
-    if n > 1 << 46 { heap_stop() }
+    if n > 1 << 46 { heap_stop_slow() }
     (n +% 16 +% 4095) & -4096
 }
 
 //~ A block with a mapping of its own: zeroed, as fresh pages are.
-fn heap_large(n: int) -> int {
+fn heap_large_slow(n: int) -> int {
     const len = heap_map_len(n)
     const m = rtOsReserve(len)
-    if m <= 0 || rtOsCommit(rtIntAddr(m), len) != 0 { heap_stop() }
+    if m <= 0 || rtOsCommit(rtIntAddr(m), len) != 0 { heap_stop_slow() }
     heap_st(m, len)
     m +% 16
 }
@@ -76,14 +76,14 @@ fn heap_init_slow() {
         r = rtOsReserve(HEAP_LANES << (shift & 63))
     }
     const size = HEAP_LANES << (shift & 63)
-    if r <= 0 { heap_stop() }
+    if r <= 0 { heap_stop_slow() }
     rtOsAdviseNohuge(rtIntAddr(r), size)
     heap_st(heap_words() +% 480, r)
     heap_st(heap_words() +% 488, shift)
 }
 
 fn heap_alloc_raw(n: int) -> int {
-    if n > HEAP_SMALL_MAX { return heap_large(n) }
+    if n > HEAP_SMALL_MAX { return heap_large_slow(n) }
     const w = heap_words()
     if heap_ld(w +% 480) == 0 { heap_init_slow() }
     var k = 0
@@ -106,12 +106,12 @@ fn heap_alloc_raw(n: int) -> int {
     const r = heap_ld(w +% 480)
     const shift = heap_ld(w +% 488)
     const used = heap_ld(e +% 8)
-    if used +% size > 1 << (shift & 63) { return heap_large(n) }
+    if used +% size > 1 << (shift & 63) { return heap_large_slow(n) }
     heap_st(e +% 8, used +% size)
     const at = r +% (k << (shift & 63))
     const lo = (used +% 1048575) & -1048576
     const hi = (used +% size +% 1048575) & -1048576
-    if hi > lo && rtOsCommit(rtIntAddr(at +% lo), hi -% lo) != 0 { heap_stop() }
+    if hi > lo && rtOsCommit(rtIntAddr(at +% lo), hi -% lo) != 0 { heap_stop_slow() }
     at +% used
 }
 
@@ -140,7 +140,7 @@ fn heap_realloc_raw(p: int, n: int) -> int {
         /// The system moves or copies the mapping; the new bytes are zero.
         const len = heap_map_len(n)
         const m = rtOsRemap(rtIntAddr(p -% 16), heap_ld(p -% 16), len)
-        if m <= 0 { heap_stop() }
+        if m <= 0 { heap_stop_slow() }
         heap_st(m, len)
         return m +% 16
     }
