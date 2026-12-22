@@ -3,8 +3,10 @@
 /// One reserved range is cut into lanes, one lane per block size: 16 bytes, 32, 64, and so on (each the double of the one
 /// before) up to 64 KiB. A bigger block (or one whose lane is full) gets a mapping of its own, with its length in the 16
 /// bytes in front of it, which goes back to the system when the block is freed. A block's address says which lane, and so which size, it is in: no header, no table, no search. Each lane has a
-/// free list and a bump position, kept in the 64 words of static data the library owns: word `2 * lane` is the list head,
-/// word `2 * lane + 1` the bytes handed out by bumping, word 60 the start of the range, word 61 the lane size as a shift, word 62 the lock and word 63 the "a thread has started" flag (see `heap_threads_on`).
+/// free list and a bump position, kept in the upper half of the static data the library owns (`rtDataWord` 64 to 127, so that words 0 to 63 stay free
+/// for other code). Counted from word 64: word `2 * lane` is the list head, word `2 * lane + 1` the bytes handed out by
+/// bumping, word 60 the start of the range, word 61 the lane size as a shift, word 62 the lock and word 63 the "a thread
+/// has started" flag (see `heap_threads_on`).
 /// Fresh memory is zero; a reused block is zeroed when it is handed out, so every block starts zero.
 
 const HEAP_LANES: int = 13
@@ -18,7 +20,7 @@ pub fn heap_st(a: int, v: int) {
     rtStoreInt(rtIntAddr(a), v)
 }
 
-fn heap_words() -> int = rtAddrInt(rtDataWord(0))
+fn heap_words() -> int = rtAddrInt(rtDataWord(64))
 
 //~ The lane (size class) for `n` bytes: the smallest `k` with `16 << k` at least `n`.
 pub fn heap_class(n: int) -> int {
@@ -188,14 +190,14 @@ pub fn heap_threads_on() {
 }
 
 fn heap_lock() {
-    const l = rtDataWord(62)
+    const l = rtDataWord(126)
     while rtAtomicCas(l, 0, 1) != 0 {
         while rtAtomicAdd(l, 0) != 0 {}
     }
 }
 
 fn heap_unlock() {
-    rtAtomicSwap(rtDataWord(62), 0)
+    rtAtomicSwap(rtDataWord(126), 0)
 }
 
 //~ Zeroed memory of `n` bytes, 16-byte aligned; stops when there is none.

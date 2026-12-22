@@ -409,7 +409,7 @@ fn threads_give_the_same_output_natively() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/");
         let src = std::fs::read_to_string(format!("{dir}{name}.pel")).unwrap();
         let want = std::fs::read_to_string(format!("{dir}{name}.out")).unwrap();
-        for flags in [&[][..], &["--no-opt"]] {
+        for flags in [&[][..], &["--no-opt"], &["--heap=pelago"]] {
             let (out, err, code) = run(flags, &src);
             assert_eq!(out, want, "{name} {flags:?} {err}");
             assert_eq!(code, 0, "{name} {flags:?} {err}");
@@ -459,7 +459,11 @@ fn the_language_heap_is_safe_with_threads() {
 #[test]
 fn the_language_heap_serves_huge_blocks() {
     let src = "fn main() {\n    var xs: [int] = []\n    for i of 0..20_000_000 { xs.push!(i) }\n    var s = \"\"\n    for i of 0..100_000 { s.pushStr!(\"ab\") }\n    print(xs.len(), xs[19_999_999], s.len())\n}\n";
-    for flags in [&["--heap=pelago"][..], &["--heap=pelago", "--no-opt"]] {
+    // `--native`: on macOS a plain `run` is the interpreter, which would not finish this loop.
+    for flags in [
+        &["--native", "--heap=pelago"][..],
+        &["--native", "--heap=pelago", "--no-opt"],
+    ] {
         let (out, err, code) = run(flags, src);
         assert_eq!(out, "20000000 19999999 200000\n", "{flags:?} {err}");
         assert_eq!(code, 0, "{flags:?} {err}");

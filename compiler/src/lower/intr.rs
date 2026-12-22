@@ -134,7 +134,7 @@ impl<'a> Lowerer<'a> {
                 else {
                     return self.unsupported(
                         sp,
-                        "`rtDataWord` needs a number literal below 64 (`DATA_WORDS`)",
+                        "`rtDataWord` needs a number literal below 128 (`DATA_WORDS`)",
                     );
                 };
                 let d = self.module.word_block();
