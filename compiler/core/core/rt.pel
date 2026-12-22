@@ -117,6 +117,7 @@ pub ext fn rtSqrt(a: float) -> float
 //~ The static table of powers of five behind the fast float parsing, and the `float` with these bits.
 pub ext fn rtPow5Table() -> ptr
 pub ext fn rtFloatFromBits(bits: int) -> float
+pub ext fn rtFloatToBits(x: float) -> int
 pub ext fn rtFloor(a: float) -> float
 pub ext fn rtCeil(a: float) -> float
 pub ext fn rtToChar(n: int) -> char
