@@ -347,6 +347,9 @@ pub fn heap_alloc_dirty(n: int) -> int {
     heap_shared_get(n)
 }
 
+//~ `heap_alloc_dirty` for a program that starts no thread, so that none of the locked code is kept for it.
+fn heap_alloc_dirty_raw(n: int) -> int = heap_get(n) & -2
+
 //~ Gives a block back (`p` is a block from `heap_alloc` or `0`).
 pub fn heap_free(p: int) {
     if heap_ld(heap_words() +% 504) == 0 {
