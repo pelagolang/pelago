@@ -137,6 +137,14 @@ impl<'a> Lowerer<'a> {
                 self.emit(Op::Store(slot, bits), None, sp);
                 self.wrap(Op::Load(IrTy::F64, slot), IrTy::F64, sp)
             }
+            "rtFloatToBits" => {
+                let Some(x) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let slot = self.slot_bytes(8, 8);
+                self.emit(Op::Store(slot, x), None, sp);
+                self.wrap(Op::Load(IrTy::I64, slot), IrTy::I64, sp)
+            }
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.
