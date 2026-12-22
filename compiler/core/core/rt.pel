@@ -50,6 +50,7 @@ pub ext fn rtLoadPtr(p: ptr) -> ptr
 pub ext fn rtStorePtr(p: ptr, v: ptr)
 pub ext fn rtLoadFloat(p: ptr) -> float
 pub ext fn rtStoreFloat(p: ptr, v: float)
+pub ext fn rtToF32(x: float) -> float32
 pub ext fn rtLoadChar(p: ptr) -> char
 pub ext fn rtStoreChar(p: ptr, v: char)
 pub ext fn rtLoadBool(p: ptr) -> bool

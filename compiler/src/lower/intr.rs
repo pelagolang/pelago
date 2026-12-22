@@ -294,6 +294,12 @@ impl<'a> Lowerer<'a> {
                     Res::Never
                 }
             }
+            "rtToF32" => {
+                let Some(n) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                self.wrap(Op::Cast(CastKind::FloatResize, n, IrTy::F32), IrTy::F32, sp)
+            }
             "rtFma" => {
                 let (Some(a), Some(b), Some(c)) = (
                     self.arg_scalar(args, 0),

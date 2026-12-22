@@ -407,3 +407,58 @@ impl uint64 {
         result
     }
 }
+
+impl float {
+    //~ `self` as a `float32`, rounded to the nearest; a value too large becomes infinity.
+    fn toFloat32(self) -> float32 = rtToF32(self)
+}
+
+/// `float32` has the same roots and roundings as `float`: going through `float` is exact, and rounding its square
+/// root once more gives the correctly rounded `float32` one.
+impl float32 {
+    fn abs(self) -> float32 = (self to float).abs().toFloat32()
+    fn min(self, other: float32) -> float32 = self < other ? self : other
+    fn max(self, other: float32) -> float32 = self > other ? self : other
+    fn sqrt(self) -> float32 = (self to float).sqrt().toFloat32()
+    fn floor(self) -> float32 = (self to float).floor().toFloat32()
+    fn ceil(self) -> float32 = (self to float).ceil().toFloat32()
+    fn round(self) -> float32 = (self to float).round().toFloat32()
+
+    //~ The whole number below `self` toward zero.
+    fn trunc(self) -> float32 = self < 0.0 ? self.ceil() : self.floor()
+}
+
+impl int {
+    //~ `self` written in `base` (2 to 36), digits `0-9` then `a-z`, with a `-` for a negative number.
+    fn toRadix(self, base: int) -> string {
+        if base < 2 || base > 36 { panic("toRadix: the base must be 2 to 36") }
+        /// Digits are taken from the negative side, which holds one more value than the positive one.
+        var n = self < 0 ? self : 0 - self
+        var digits: [char] = []
+        while true {
+            const d = 0 - (n % base)
+            digits.push!(rtToChar(d < 10 ? 48 + d : 87 + d))
+            n /= base
+            if n == 0 { break }
+        }
+        var out = self < 0 ? "-" : ""
+        var i = digits.len() - 1
+        while i >= 0 {
+            out.pushChar!(digits[i])
+            i -= 1
+        }
+        out
+    }
+
+    //~ The quotient that goes with `remEuclid`: `self == q * d + self.remEuclid(d)`.
+    fn divEuclid(self, d: int) -> int {
+        const q = self / d
+        self % d < 0 ? (d > 0 ? q - 1 : q + 1) : q
+    }
+
+    //~ The remainder that is never negative: `0 <= r < |d|`.
+    fn remEuclid(self, d: int) -> int {
+        const r = self % d
+        r < 0 ? (d < 0 ? r - d : r + d) : r
+    }
+}
