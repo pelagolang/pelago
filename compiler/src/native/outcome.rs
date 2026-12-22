@@ -8,45 +8,13 @@
 //! no allocation and no lock between `fork` and the program, which is what makes forking from a process
 //! with other threads safe.
 //!
-//! Linux only (the loader is); other hosts get an error and keep using `pelago run`.
+//! On Linux the program is loaded into this process and forked (`outcome_fork.rs`); on every host a built
+//! executable can be run as a child ([`run_exe`]).
 
-use std::ffi::c_void;
-use std::os::fd::AsRawFd;
-use std::time::{Duration, Instant};
-
-extern "C" {
-    fn fork() -> i32;
-    fn pipe(fds: *mut i32) -> i32;
-    fn dup2(old: i32, new: i32) -> i32;
-    fn close(fd: i32) -> i32;
-    fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
-    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-    fn _exit(code: i32) -> !;
-    fn poll(fds: *mut PollFd, n: u64, timeout_ms: i32) -> i32;
-    fn setrlimit(resource: i32, lim: *const RLimit) -> i32;
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-#[repr(C)]
-struct RLimit {
-    cur: u64,
-    max: u64,
-}
-
-const POLLIN: i16 = 1;
 const SIGKILL: i32 = 9;
-const RLIMIT_CPU: i32 = 0;
-const RLIMIT_AS: i32 = 9;
-const F_SETFD: i32 = 2;
-const FD_CLOEXEC: i32 = 1;
+
+#[cfg(target_os = "linux")]
+pub use super::outcome_fork::{run_captured, run_entry, run_entry_with};
 
 /// What the operating system is asked to enforce. `None` means no limit of that kind.
 #[derive(Clone, Debug)]
@@ -131,149 +99,241 @@ fn json_string(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs `image`, built for the window `base` (see `load::reserve`), in a child process.
-pub fn run_captured(image: &[u8], base: u64, limits: &Limits) -> Result<Outcome, String> {
-    let entry = super::load::map(image, Some(base)).inspect_err(|_| super::load::release(base))?;
-    let result = fork_and_wait(entry, limits, || {});
-    super::load::release(base);
-    result
-}
-
-/// Runs the code at `entry` (already mapped in this process) in a child process. The caller owns the
-/// window and gives it back afterwards.
-pub fn run_entry(entry: usize, limits: &Limits) -> Result<Outcome, String> {
-    fork_and_wait(entry, limits, || {})
-}
-
-/// Like [`run_entry`]; `before` runs in the child just before the program starts (the tiered runtime
-/// starts its watching thread there: a fork keeps only the thread that forked).
-pub fn run_entry_with(
-    entry: usize,
+/// Runs the built executable at `path` as a child process and reports what happened. Works on every host:
+/// the wall-clock and output limits are enforced here (the child is killed), CPU time and memory by the
+/// system where it has a way (resource limits on Unix, a job object on Windows).
+pub fn run_exe(
+    path: &std::path::Path,
+    args: &[String],
     limits: &Limits,
-    before: impl FnOnce(),
 ) -> Result<Outcome, String> {
-    fork_and_wait(entry, limits, before)
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new(path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    limits_for_child(&mut cmd, limits);
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start the program: {e}"))?;
+    #[cfg(windows)]
+    let _job = windows_job::confine(&child, limits);
+    let total = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    let mut streams: Vec<Arc<Mutex<Vec<u8>>>> = Vec::new();
+    for pipe in [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ] {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        streams.push(sink.clone());
+        let total = total.clone();
+        let max = limits.max_output;
+        readers.push(std::thread::spawn(move || {
+            let Some(mut p) = pipe else { return };
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = p.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let before = total.fetch_add(n, Ordering::SeqCst);
+                if let Ok(mut v) = sink.lock() {
+                    let room = max.saturating_sub(before).min(n);
+                    v.extend_from_slice(&buf[..room]);
+                }
+            }
+        }));
+    }
+    let deadline = limits.wall_ms.map(|ms| started + Duration::from_millis(ms));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break exit_status(st),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot wait for the program: {e}")),
+        }
+        if total.load(Ordering::SeqCst) > limits.max_output {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Status::OutputLimit;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Status::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for r in readers {
+        let _ = r.join();
+    }
+    let take = |s: &Arc<Mutex<Vec<u8>>>| s.lock().map(|v| v.clone()).unwrap_or_default();
+    Ok(Outcome {
+        stdout: take(&streams[0]),
+        stderr: take(&streams[1]),
+        status,
+        millis: started.elapsed().as_millis() as u64,
+    })
 }
 
-fn fork_and_wait(entry: usize, limits: &Limits, before: impl FnOnce()) -> Result<Outcome, String> {
-    let mut out_p = [0i32; 2];
-    let mut err_p = [0i32; 2];
-    // SAFETY: plain system calls on descriptors this function owns; the child touches nothing but
-    // them and the mapped image (see the module docs).
-    unsafe {
-        if pipe(out_p.as_mut_ptr()) != 0 {
-            return Err("cannot make a pipe".into());
+fn exit_status(st: std::process::ExitStatus) -> Status {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = st.signal() {
+            return Status::Signaled(sig);
         }
-        if pipe(err_p.as_mut_ptr()) != 0 {
-            close(out_p[0]);
-            close(out_p[1]);
-            return Err("cannot make a pipe".into());
-        }
-        // Opened here: the child may not allocate. The child's copy is closed there, ours below.
-        let devnull = std::fs::File::open("/dev/null");
-        let null = devnull.as_ref().map_or(-1, |f| f.as_raw_fd());
-        let started = Instant::now();
-        let pid = fork();
-        if pid < 0 {
-            for fd in [out_p[0], out_p[1], err_p[0], err_p[1]] {
-                close(fd);
-            }
-            return Err("cannot start a child process".into());
-        }
-        if pid == 0 {
-            // The child: standard input is empty, output and error are the pipes.
-            if null >= 0 {
-                dup2(null, 0);
-                close(null);
-            }
-            dup2(out_p[1], 1);
-            dup2(err_p[1], 2);
-            for fd in [out_p[0], out_p[1], err_p[0], err_p[1]] {
-                close(fd);
-            }
-            if let Some(s) = limits.cpu_secs {
-                let l = RLimit { cur: s, max: s };
-                setrlimit(RLIMIT_CPU, &l);
-            }
-            if let Some(b) = limits.address_space {
-                let l = RLimit { cur: b, max: b };
-                setrlimit(RLIMIT_AS, &l);
-            }
-            before();
-            let main: extern "C" fn() -> ! = std::mem::transmute(entry);
-            main();
-        }
-        close(out_p[1]);
-        close(err_p[1]);
-        for fd in [out_p[0], err_p[0]] {
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-        }
-        let mut buf = vec![0u8; 64 << 10];
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut open_fds = [true, true];
-        let mut forced = None;
-        while open_fds[0] || open_fds[1] {
-            let left = match limits.wall_ms {
-                Some(ms) => {
-                    let spent = started.elapsed();
-                    if spent >= Duration::from_millis(ms) {
-                        forced = Some(Status::TimedOut);
-                        break;
-                    }
-                    (Duration::from_millis(ms) - spent).as_millis().min(1 << 30) as i32 + 1
+    }
+    let code = st.code().unwrap_or(1);
+    // A Windows crash is an NTSTATUS (0xC0000005 for an access violation): a signal, not an exit.
+    if cfg!(windows) && (code as u32) >= 0xC000_0000 {
+        return Status::Signaled(code);
+    }
+    Status::Exited(code)
+}
+
+/// The resource-limit call, declared once for the Unix hosts.
+#[cfg(unix)]
+pub(super) mod sys {
+    #[repr(C)]
+    pub struct RLimit {
+        pub cur: u64,
+        pub max: u64,
+    }
+    extern "C" {
+        pub fn setrlimit(resource: i32, lim: *const RLimit) -> i32;
+    }
+}
+
+/// The limits the system enforces on a child started with `cmd` (Unix: resource limits set between fork
+/// and exec; Windows: see `windows_job`, applied after the start).
+fn limits_for_child(cmd: &mut std::process::Command, limits: &Limits) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use sys::{setrlimit, RLimit};
+        // RLIMIT_CPU is 0 on Linux and macOS; RLIMIT_AS is 9 on Linux and not enforced on macOS.
+        let (cpu, mem) = (limits.cpu_secs, limits.address_space);
+        // SAFETY: only `setrlimit`, which is async-signal-safe, runs between the fork and the exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(c) = cpu {
+                    setrlimit(0, &RLimit { cur: c, max: c });
                 }
-                None => -1,
-            };
-            let mut fds = [
-                PollFd {
-                    fd: if open_fds[0] { out_p[0] } else { -1 },
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: if open_fds[1] { err_p[0] } else { -1 },
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            if poll(fds.as_mut_ptr(), 2, left) < 0 {
-                continue;
-            }
-            for (i, f) in fds.iter().enumerate() {
-                if f.revents == 0 {
-                    continue;
+                #[cfg(target_os = "linux")]
+                if let Some(m) = mem {
+                    setrlimit(9, &RLimit { cur: m, max: m });
                 }
-                let n = read(f.fd, buf.as_mut_ptr() as *mut c_void, buf.len());
-                if n <= 0 {
-                    open_fds[i] = false;
-                } else {
-                    let dst = if i == 0 { &mut stdout } else { &mut stderr };
-                    dst.extend_from_slice(&buf[..n as usize]);
-                }
-            }
-            if stdout.len() + stderr.len() > limits.max_output {
-                forced = Some(Status::OutputLimit);
-                break;
-            }
+                #[cfg(not(target_os = "linux"))]
+                let _ = mem;
+                Ok(())
+            });
         }
-        if forced.is_some() {
-            kill(pid, SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = (cmd, limits);
+}
+
+/// A Windows job object: the child cannot use more memory or CPU time than asked, and dies with the job.
+#[cfg(windows)]
+mod windows_job {
+    use super::Limits;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Extended {
+        basic: Basic,
+        io: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut u8, name: *const u16) -> isize;
+        fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: *mut u8) -> i32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+
+    const LIMIT_PROCESS_TIME: u32 = 0x2;
+    const LIMIT_PROCESS_MEMORY: u32 = 0x100;
+    const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    /// Keeps the job open while the child runs; closing it ends the child if it still runs.
+    pub struct Job(isize);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from `CreateJobObjectW` and is closed once.
+            unsafe { CloseHandle(self.0) };
         }
-        close(out_p[0]);
-        close(err_p[0]);
-        let mut st = 0i32;
-        while waitpid(pid, &mut st, 0) < 0 {}
-        let status = forced.unwrap_or(if st & 0x7f == 0 {
-            Status::Exited((st >> 8) & 0xff)
-        } else {
-            Status::Signaled(st & 0x7f)
-        });
-        Ok(Outcome {
-            stdout,
-            stderr,
-            status,
-            millis: started.elapsed().as_millis() as u64,
-        })
+    }
+
+    pub fn confine(child: &std::process::Child, limits: &Limits) -> Option<Job> {
+        let mut info = Extended::default();
+        info.basic.flags = LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(s) = limits.cpu_secs {
+            info.basic.flags |= LIMIT_PROCESS_TIME;
+            info.basic.per_process_user_time = (s as i64).saturating_mul(10_000_000);
+        }
+        if let Some(m) = limits.address_space {
+            info.basic.flags |= LIMIT_PROCESS_MEMORY;
+            info.process_memory_limit = m as usize;
+        }
+        // SAFETY: plain calls with a structure of the size the call is told; the process handle is the child's.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let ok = SetInformationJobObject(
+                job,
+                EXTENDED_LIMIT_INFORMATION,
+                &info as *const Extended as *const u8,
+                std::mem::size_of::<Extended>() as u32,
+            ) != 0
+                && AssignProcessToJobObject(job, child.as_raw_handle() as *mut u8) != 0;
+            if !ok {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Job(job))
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_job_structure_has_the_size_windows_expects() {
+        assert_eq!(std::mem::size_of::<Extended>(), 144);
     }
 }
 
@@ -290,5 +350,40 @@ mod tests {
             millis: 1,
         };
         assert!(o.to_json().contains("\"stdout\":\"a\\\"b\\n\""));
+    }
+
+    #[test]
+    fn an_executable_runs_as_a_child_and_its_output_is_captured() {
+        let (path, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd"),
+                vec!["/C".to_string(), "echo hi".to_string()],
+            )
+        } else {
+            (
+                std::path::PathBuf::from("sh"),
+                vec![
+                    "-c".to_string(),
+                    "echo hi; echo oops >&2; exit 3".to_string(),
+                ],
+            )
+        };
+        let o = run_exe(&path, &args, &Limits::default()).unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).starts_with("hi"));
+        if !cfg!(windows) {
+            assert_eq!(o.status, Status::Exited(3));
+            assert_eq!(o.stderr, b"oops\n");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_child_that_runs_too_long_is_killed() {
+        let limits = Limits {
+            wall_ms: Some(200),
+            ..Limits::default()
+        };
+        let o = run_exe(std::path::Path::new("sleep"), &["5".to_string()], &limits).unwrap();
+        assert_eq!(o.status, Status::TimedOut);
     }
 }

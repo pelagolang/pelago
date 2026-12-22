@@ -6,6 +6,10 @@ use std::process::Command;
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn run(flags: &[&str], src: &str) -> (String, String, i32) {
+    run_env(flags, &[], src)
+}
+
+fn run_env(flags: &[&str], env: &[(&str, &str)], src: &str) -> (String, String, i32) {
     let dir = std::env::temp_dir().join(format!(
         "pelago-run-cli-{}-{}",
         std::process::id(),
@@ -16,6 +20,7 @@ fn run(flags: &[&str], src: &str) -> (String, String, i32) {
     std::fs::write(&file, src).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
         .arg("run")
+        .envs(env.iter().copied())
         .args(flags)
         .arg(&file)
         .output()
@@ -777,5 +782,54 @@ fn standard_input_crosses_buffer_chunks() {
             format!("some(\"head\")\n3001 {total}\nok(3001)\n0 0\n"),
             "{flags:?}"
         );
+    }
+}
+
+/// A hot function and a hot loop inside one call: what the tiered runtime promotes and replaces.
+const HOT: &str = "fn fib(n: int) -> int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn main() {
+    var sum = 0
+    var i = 0
+    while i < 300000 {
+        sum = sum + i % 7
+        i = i + 1
+    }
+    print(fib(22))
+    print(sum)
+}
+";
+
+/// The tiered runtime (the baseline tier, and promotion to optimised code with on-stack replacement
+/// forced at the lowest thresholds) prints what a plain run prints, on every host that has it.
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, target_arch = "x86_64")
+))]
+fn the_tiered_runtime_agrees_with_a_plain_run() {
+    let (want, _, code) = run(&[], HOT);
+    assert_eq!(code, 0);
+    assert!(want.contains("17711"), "{want}");
+    let low = [("PELAGO_TIER2_AFTER", "2"), ("PELAGO_OSR_AFTER", "100")];
+    for flags in [&["--tier=1"][..], &["--tier=auto"]] {
+        let (out, err, code) = run_env(flags, &low, HOT);
+        assert_eq!((out.as_str(), code), (want.as_str(), 0), "{flags:?}: {err}");
+    }
+}
+
+/// `--outcome` reports a run as one JSON object, with the program's output in it, on every host.
+#[test]
+fn an_outcome_is_reported_as_json() {
+    let src = "fn main() {\n    print(\"hi\")\n}\n";
+    for flags in [&["--outcome"][..], &["--outcome", "--spawn"]] {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(code, 0, "{flags:?}: {err}");
+        assert!(out.contains("\"status\":\"exited\""), "{out}");
+        assert!(out.contains("\"stdout\":\"hi"), "{out}");
     }
 }
