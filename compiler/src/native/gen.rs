@@ -171,6 +171,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
     if let Some(name) = &opts.lib {
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
         let dynamic = super::library_imports(m, &opts.lib_path);
         let shared = elf::Shared {
             name: name.clone(),
@@ -270,7 +278,40 @@ impl<'m> Gen<'m> {
     /// parameters): the library's lock around the C-callable wrapper `body`.
     pub(super) fn export_entry(&mut self, body: Label) {
         let (enter, leave) = self.rt().library.expect("a library has its lock");
+        let win = self.win;
         let a = &mut self.a;
+        if win {
+            // `body` follows C's convention itself; the lock's code changes `rsi` and `rdi`.
+            const INTS: [Reg; 4] = [RCX, RDX, R8, R9];
+            a.push(RBP);
+            a.mov_rr(RBP, RSP, 8);
+            a.push(RDI);
+            a.push(RSI);
+            a.alu_ri(Alu::Sub, RSP, 64, 8);
+            for (k, r) in INTS.into_iter().enumerate() {
+                a.store(mem(RSP, 8 * k as i32), r, 8);
+                a.fstore(mem(RSP, 32 + 8 * k as i32), Xmm(k as u8), true);
+            }
+            a.call(enter);
+            for (k, r) in INTS.into_iter().enumerate() {
+                a.load(r, mem(RSP, 8 * k as i32), 8);
+                a.fload(Xmm(k as u8), mem(RSP, 32 + 8 * k as i32), true);
+            }
+            // 32 bytes for the callee to use, as the convention asks.
+            a.alu_ri(Alu::Sub, RSP, 32, 8);
+            a.call(body);
+            a.store(mem(RSP, 0), RAX, 8);
+            a.fstore(mem(RSP, 8), Xmm(0), true);
+            a.call(leave);
+            a.load(RAX, mem(RSP, 0), 8);
+            a.fload(Xmm(0), mem(RSP, 8), true);
+            a.alu_ri(Alu::Add, RSP, 96, 8);
+            a.pop(RSI);
+            a.pop(RDI);
+            a.pop(RBP);
+            a.ret();
+            return;
+        }
         for r in [RDI, RSI, RDX, RCX] {
             a.push(r);
         }

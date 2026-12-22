@@ -406,8 +406,8 @@ pub fn ir_or_run(
     }
 }
 
-/// The file name a library is built under: that of `-o`, else `lib<source>.so`.
-fn library_name(out: Option<&str>, path: &str) -> String {
+/// The file name a library is built under: that of `-o`, else `lib<source>.so` or `<source>.dll`.
+fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String {
     let name = |p: &str| {
         std::path::Path::new(p)
             .file_name()
@@ -417,7 +417,10 @@ fn library_name(out: Option<&str>, path: &str) -> String {
         let stem = std::path::Path::new(path)
             .file_stem()
             .map_or("a".to_string(), |s| s.to_string_lossy().into_owned());
-        format!("lib{stem}.so")
+        match os {
+            crate::native::Os::Windows => format!("{stem}.dll"),
+            _ => format!("lib{stem}.so"),
+        }
     })
 }
 
@@ -561,7 +564,7 @@ fn native_build(
         beside: build,
         lib: flags
             .contains(&"--lib")
-            .then(|| library_name(out_name.as_deref(), path)),
+            .then(|| library_name(out_name.as_deref(), path, os)),
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
@@ -729,7 +732,9 @@ fn native_build(
     use std::os::unix::fs::PermissionsExt;
     let target = match (&out_name, build) {
         (Some(o), _) => std::path::PathBuf::from(o),
-        (None, true) if opts.lib.is_some() => std::path::PathBuf::from(library_name(None, path)),
+        (None, true) if opts.lib.is_some() => {
+            std::path::PathBuf::from(library_name(None, path, os))
+        }
         (None, true) => {
             let stem = std::path::Path::new(path)
                 .file_stem()

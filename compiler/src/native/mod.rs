@@ -115,8 +115,8 @@ pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynam
 
 /// What a shared library cannot yet be.
 pub fn check_library(m: &crate::ir::Module, os: Os) -> Result<(), String> {
-    if os != Os::Linux {
-        return Err("`--lib` builds Linux libraries only so far".to_string());
+    if os == Os::MacOs {
+        return Err("`--lib` does not build macOS libraries yet".to_string());
     }
     if m.exports.is_empty() {
         return Err("a library needs at least one `@export` function".to_string());

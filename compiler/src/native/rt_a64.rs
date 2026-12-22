@@ -680,13 +680,26 @@ pub fn emit_for(
     let saved = [(X19, X20), (X21, X22), (X23, X24), (X25, X26), (X27, X28)];
     if uses.library {
         // The loader calls this like `main(argc, argv, envp)` when the library is loaded, and it returns.
+        // Windows calls `DllMain(module, reason, reserved)`, also when a thread comes or goes: only the
+        // loading (reason 1) sets up.
+        if win {
+            let attach = a.new_label();
+            a.mov_ri(X9, 1);
+            a.cmp_rr(X1, X9);
+            a.b_cond(Cond::Eq, attach);
+            a.mov_ri(X0, 1);
+            a.ret();
+            a.bind(attach);
+        }
         a.stp_pre(FP, LR, SP, -96);
         for (k, (r, s)) in saved.into_iter().enumerate() {
             a.stp(r, s, SP, 16 + 16 * k as i32);
         }
-        a.sub_ri(X9, X1, 8);
-        state(a, X10, 168);
-        a.str(X9, X10, 0, 8);
+        if os == Os::Linux {
+            a.sub_ri(X9, X1, 8);
+            state(a, X10, 168);
+            a.str(X9, X10, 0, 8);
+        }
     } else if os == Os::Linux {
         // The kernel's start block (argument count, arguments, environment) is where the stack starts.
         a.mov_from_sp(X9);
@@ -863,6 +876,9 @@ pub fn emit_for(
             a.ldp(r, s, SP, 16 + 16 * k as i32);
         }
         a.ldp_post(FP, LR, SP, 96);
+        if win {
+            a.mov_ri(X0, 1);
+        }
         a.ret();
     } else {
         a.bl(main);
@@ -935,7 +951,16 @@ pub fn emit_for(
             let (retry, wait, inside, done) =
                 (a.new_label(), a.new_label(), a.new_label(), a.new_label());
             a.bind(enter);
-            a.word(0xD53B_D049); // mrs x9, tpidr_el0
+            // Who is calling: the thread pointer (`mrs x9, tpidr_el0`), or on Windows the thread's id in
+            // the block `x18` points at.
+            let who = |a: &mut Asm| {
+                if win {
+                    a.ldr(X9, Reg(18), 0x48, 8);
+                } else {
+                    a.word(0xD53B_D049);
+                }
+            };
+            who(a);
             state(a, X10, words);
             a.ldr(X11, X10, 0, 8);
             a.cmp_rr(X11, X9);
@@ -948,9 +973,16 @@ pub fn emit_for(
             a.b(inside);
             a.bind(wait);
             a.clrex();
-            a.mov_ri(X8, 124); // sched_yield
-            a.word(0xD400_0001); // svc #0
-            a.word(0xD53B_D049);
+            if win {
+                a.stp_pre(FP, LR, SP, -16);
+                a.mov_ri(X0, 0);
+                win_call(a, super::rt::IMP_SLEEP);
+                a.ldp_post(FP, LR, SP, 16);
+            } else {
+                a.mov_ri(X8, 124); // sched_yield
+                a.word(0xD400_0001); // svc #0
+            }
+            who(a);
             state(a, X10, words);
             a.b(retry);
             a.bind(inside);

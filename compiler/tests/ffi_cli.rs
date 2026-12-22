@@ -896,6 +896,86 @@ mod windows {
         }
     }
 
+    /// `build --lib`: a Pelago program loads the DLL and calls it. (`run_exporting` is the C side.)
+    #[test]
+    fn a_dll_of_pelago_functions_is_called() {
+        let dir = std::env::temp_dir().join(format!("pelago-ffi-dll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("calc.pel"), EXPORTING).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib", "-o", "calc.dll", "calc.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let path = dir
+            .join("calc.dll")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let user = CALLING_A_DLL.replace("OPEN", &format!("\"{path}\""));
+        std::fs::write(dir.join("user.pel"), user).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--native", "user.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+            "hello from pelago 3\n42\n10\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const CALLING_A_DLL: &str = r#"
+import std.ffi.library
+
+@indirect
+ext "C" fn add(at: ptr, a: int, b: int) -> int
+@indirect
+ext "C" fn scale(at: ptr, x: float64, n: int32) -> float64
+@indirect
+ext "C" fn hello(at: ptr, n: int)
+
+fn main() {
+    switch library.open(OPEN) {
+        case ok(m): {
+            switch m.symbol("pel_hello") {
+                case some(at): unsafe { hello(at, 3) }
+                case none: print("no hello")
+            }
+            switch m.symbol("pel_add") {
+                case some(at): print(unsafe { add(at, 40, 2) })
+                case none: print("no add")
+            }
+            switch m.symbol("pel_scale") {
+                case some(at): print(unsafe { scale(at, 2.5, 4) })
+                case none: print("no scale")
+            }
+        }
+        case err(why): print(why)
+    }
+}
+"#;
+
+    const EXPORTING: &str = r#"
+@export
+fn pel_add(a: int, b: int) -> int = a + b
+
+@export
+fn pel_scale(x: float64, n: int32) -> float64 = x * (n to float64)
+
+@export
+fn pel_hello(times: int) {
+    print("hello from pelago ", times)
+}
+"#;
+
     #[test]
     fn a_library_is_loaded_while_running() {
         if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {

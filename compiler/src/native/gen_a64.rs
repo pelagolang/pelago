@@ -71,6 +71,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             exported.push((e.symbol.clone(), g.a.here() as u64));
             g.export_entry(g.funcs[body]);
         }
+        if opts.target == Os::Windows {
+            let dll = super::pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
         let shared = elf::Shared {
             name: name.clone(),
             exports: exported,

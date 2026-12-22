@@ -698,11 +698,21 @@ pub fn emit_for(
     if uses.library {
         // The loader calls this like `main(argc, argv, envp)` when the library is loaded, on its own
         // stack, and it returns. The start block is what lies around `argv`.
-        for r in [RBP, RBX, R12, R13, R14, R15] {
+        // Windows calls `DllMain(module, reason, reserved)`, also when a thread comes or goes: only the
+        // loading (reason 1) sets up.
+        let attach = a.new_label();
+        if win {
+            a.alu_ri(Alu::Cmp, RDX, 1, 4);
+            a.jcc(Cc::E, attach);
+            a.mov_ri(RAX, 1);
+            a.ret();
+        }
+        a.bind(attach);
+        for r in [RBP, RBX, RDI, RSI, R12, R13, R14, R15] {
             a.push(r);
         }
         a.alu_ri(Alu::Sub, RSP, 8, 8);
-        if uses.os {
+        if uses.os && !win {
             a.lea(RAX, mem(RSI, -8));
             state(a, RCX, 168);
             a.store(mem(RCX, 0), RAX, 8);
@@ -895,8 +905,11 @@ pub fn emit_for(
     }
     if uses.library {
         a.alu_ri(Alu::Add, RSP, 8, 8);
-        for r in [R15, R14, R13, R12, RBX, RBP] {
+        for r in [R15, R14, R13, R12, RSI, RDI, RBX, RBP] {
             a.pop(r);
+        }
+        if win {
+            a.mov_ri(RAX, 1);
         }
         a.ret();
     } else {
@@ -980,7 +993,12 @@ pub fn emit_for(
             let words = data.add_zero(16, 8);
             let (retry, inside, held, done) =
                 (a.new_label(), a.new_label(), a.new_label(), a.new_label());
-            let thread_pointer = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]; // mov rax, fs:[0]
+            // `mov rax, fs:[0]`, or on Windows the thread's id, `mov rax, gs:[0x48]`.
+            let thread_pointer = if win {
+                [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0]
+            } else {
+                [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]
+            };
             a.bind(enter);
             a.bytes(&thread_pointer);
             a.lea_sect(RCX, Sect::Data, words);
@@ -993,8 +1011,13 @@ pub fn emit_for(
             a.lea_sect(RCX, Sect::Data, words);
             a.lock_cmpxchg(mem(RCX, 0), R10);
             a.jcc(Cc::E, inside);
-            a.mov_ri(RAX, 24); // sched_yield
-            a.syscall();
+            if win {
+                a.alu_rr(Alu::Xor, RCX, RCX, 4);
+                win_call(a, IMP_SLEEP, |_| {});
+            } else {
+                a.mov_ri(RAX, 24); // sched_yield
+                a.syscall();
+            }
             a.jmp(retry);
             a.bind(inside);
             a.alu_mi(Alu::Add, mem(RCX, 8), 1, 8);
