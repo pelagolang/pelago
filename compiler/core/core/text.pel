@@ -202,3 +202,156 @@ impl list<string> {
         out
     }
 }
+
+/// ---- Formats: `#(x:>8.2)` ------------------------------------------------------------------------------------
+/// The value is written to the end of the string first; these rework what follows `start`.
+
+/// Takes the bytes of the string at `out` from `start` on, leaving the string that much shorter.
+fn rtFmtTake(out: ptr, start: int) -> [byte] {
+    const n = rtLoadInt(rtOffset(out, 8))
+    const data = rtLoadPtr(out)
+    var tail: [byte] = []
+    for i of start..n { tail.push!(rtLoadByte(rtOffset(data, i))) }
+    rtStoreInt(rtOffset(out, 8), start)
+    tail
+}
+
+/// Pads to `width` characters with `fill`. `align` is 0 left, 1 centre, 2 right; `flags` is 1 for `+` and 2
+/// for zeros after the sign.
+pub fn rtFmtPad(out: ptr, start: int, width: int, fill: int, align: int, flags: int) {
+    var tail = rtFmtTake(out, start)
+    const minus = tail.len() > 0 && tail[0] == 45
+    if (flags & 1) != 0 && !minus { tail.insert!(0, 43) }
+    var chars = 0
+    for b of tail {
+        if (b & 0xc0) != 0x80 { chars += 1 }
+    }
+    const missing = width > chars ? width - chars : 0
+    var from = 0
+    if (flags & 2) != 0 {
+        /// Zeros go between the sign and the digits, whatever the alignment.
+        if tail.len() > 0 && (tail[0] == 43 || tail[0] == 45) {
+            rtPushByte(out, tail[0] to int)
+            from = 1
+        }
+        for i of 0..missing { rtPushByte(out, 48) }
+        for i of from..tail.len() { rtPushByte(out, tail[i] to int) }
+        return
+    }
+    const before = align == 0 ? 0 : (align == 1 ? missing / 2 : missing)
+    for i of 0..before { rtFmtCode(out, fill) }
+    for b of tail { rtPushByte(out, b to int) }
+    for i of 0..missing - before { rtFmtCode(out, fill) }
+}
+
+/// The UTF-8 bytes of the character with code `c`.
+fn rtFmtCode(out: ptr, c: int) {
+    if c < 0x80 {
+        rtPushByte(out, c)
+        return
+    }
+    const more = c < 0x800 ? 1 : (c < 0x10000 ? 2 : 3)
+    const lead = more == 1 ? 0xc0 : (more == 2 ? 0xe0 : 0xf0)
+    rtPushByte(out, lead | (c >> (6 * more)))
+    var i = more - 1
+    while i >= 0 {
+        rtPushByte(out, 0x80 | ((c >> (6 * i)) & 0x3f))
+        i -= 1
+    }
+}
+
+/// Keeps at most `most` characters.
+pub fn rtFmtTruncate(out: ptr, start: int, most: int) {
+    const tail = rtFmtTake(out, start)
+    var chars = 0
+    for b of tail {
+        if (b & 0xc0) != 0x80 { chars += 1 }
+        if chars > most { break }
+        rtPushByte(out, b to int)
+    }
+}
+
+/// A whole number in base 2, 8 or 16, a minus sign in front of a negative signed one.
+pub fn rtFmtRadix(out: ptr, n: int, signed: int, base: int, upper: int) {
+    var bits = rtCast<int, uint64>(n)
+    if signed != 0 && n < 0 {
+        rtPushByte(out, 45)
+        bits = 0 -% bits
+    }
+    const radix = rtCast<int, uint64>(base)
+    var digits: [byte] = []
+    while true {
+        const d = rtCast<uint64, int>(bits % radix)
+        digits.push!((d < 10 ? 48 + d : (upper != 0 ? 55 + d : 87 + d)).wrapToByte())
+        bits = bits / radix
+        if bits == 0 { break }
+    }
+    while digits.len() > 0 { rtPushByte(out, digits.remove!(digits.len() - 1) to int) }
+}
+
+/// The exact decimal expansion of the float whose bits are at `x` (8 exponent bits for `float32`, 11 for
+/// `float`), rounded half to even after `places` decimals.
+pub fn rtFmtFixed(out: ptr, x: ptr, eb: int, mb: int, places: int) {
+    const raw = rtLoadInt(x)
+    const exponent = (raw >> mb) & ((1 << eb) - 1)
+    var mantissa = raw & ((1 << mb) - 1)
+    const negative = ((raw >> (eb + mb)) & 1) == 1
+    if exponent == (1 << eb) - 1 {
+        rtFloatShow(out, x, 1, eb, mb)
+        return
+    }
+    const bias = (1 << (eb - 1)) - 1
+    var two = (exponent == 0 ? 1 : exponent) - bias - mb
+    if exponent != 0 { mantissa = mantissa | (1 << mb) }
+    /// The digits, least first, of `mantissa * 2^two` times `10^point`.
+    var digits: [int] = []
+    while mantissa > 0 {
+        digits.push!(mantissa % 10)
+        mantissa /= 10
+    }
+    const factor = two < 0 ? 5 : 2
+    const times = two < 0 ? 0 - two : two
+    const point = two < 0 ? times : 0
+    for i of 0..times {
+        var carry = 0
+        for k of 0..digits.len() {
+            const v = digits[k] * factor + carry
+            digits[k] = v % 10
+            carry = v / 10
+        }
+        if carry > 0 { digits.push!(carry) }
+    }
+    /// Cut to `places` decimals, rounding on what is cut.
+    var drop = point - places
+    if drop > 0 {
+        while digits.len() < drop { digits.push!(0) }
+        const first = digits[drop - 1]
+        var rest = false
+        for k of 0..drop - 1 {
+            if digits[k] != 0 { rest = true }
+        }
+        const odd = drop < digits.len() && digits[drop] % 2 == 1
+        var up = first > 5 || (first == 5 && (rest || odd))
+        var kept: [int] = []
+        for k of drop..digits.len() { kept.push!(digits[k]) }
+        var k = 0
+        while up {
+            if k == kept.len() { kept.push!(0) }
+            kept[k] += 1
+            up = kept[k] == 10
+            if up { kept[k] = 0 }
+            k += 1
+        }
+        digits = kept
+    }
+    var have = point < places ? point : places
+    while digits.len() <= have { digits.push!(0) }
+    if negative { rtPushByte(out, 45) }
+    var i = digits.len() - 1
+    while i >= 0 {
+        rtPushByte(out, 48 + digits[i])
+        if i == have && places > 0 { rtPushByte(out, 46) }
+        i -= 1
+    }
+    for k of have..places { rtPushByte(out, 48) }
+}

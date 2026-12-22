@@ -78,7 +78,7 @@ pub fn keyword(k: Keyword) -> Option<Doc> {
         K::Return => doc("Leaves the function with a value.", ""),
         K::Defer => doc("Runs code when the current block is left, however it is left.", "defer close(file)"),
         K::Become => doc("A guaranteed tail call: the call reuses this function's stack frame.", "become sum(n - 1, acc + n)"),
-        K::Yield => doc("Gives a value out of a coroutine.", ""),
+        K::Yield => doc("Gives the next value of a generator, a function returning `iter<T>`.", ""),
         K::Is => doc("Tests a value against a pattern.", "if shape is .circle(r) { print(r) }"),
         K::True | K::False => doc("A `bool` value.", ""),
         K::None => doc("The absent value of an optional (`T?`). Pelago has no null.", "var cache: int? = none"),

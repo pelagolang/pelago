@@ -13,6 +13,10 @@
 //! with `w` the size of the stored value and `N * w` the size of the slot, so every byte is written.
 //! Every other use of the slot, or of an address made from it, must lie in a block that `X` dominates,
 //! that is, after the loop has run to its end. `X` has no other way in, so the loop cannot be skipped.
+//!
+//! A small slot qualifies another way: on every path from the `Slot`, stores and copies cover every
+//! byte of it before anything else reads it or is given its address (`written_first`). A struct built
+//! after a call or a test is the common case.
 
 use super::dom::Dom;
 use super::fx::HashSet;
@@ -20,17 +24,31 @@ use crate::ir::*;
 
 /// Clearing a small slot is a few moves; only big ones are worth looking at.
 const BIG: u32 = 4096;
+/// The biggest slot followed byte by byte, and the most blocks one walk visits.
+const SMALL: u32 = 128;
+const MAX_WALK: usize = 64;
 
 /// The `Slot` instructions (by instruction number) whose clearing is not needed.
 pub fn filled_slots(f: &Func) -> HashSet<usize> {
     let mut out = HashSet::default();
     let mut slots = Vec::new();
+    let mut small = Vec::new();
     for b in &f.blocks {
         for &i in &b.insts {
             if let (Op::Slot(size, _), Some(r)) = (&f.insts[i].op, f.insts[i].result) {
                 if *size >= BIG {
                     slots.push((i, r, *size as i128));
+                } else if *size > 0 && *size <= SMALL {
+                    small.push((i, r, *size as usize));
                 }
+            }
+        }
+    }
+    if !small.is_empty() {
+        let defs = f.defs();
+        for (i, s, size) in small {
+            if written_first(f, &defs, i, s, size) {
+                out.insert(i);
             }
         }
     }
@@ -46,6 +64,110 @@ pub fn filled_slots(f: &Func) -> HashSet<usize> {
         }
     }
     out
+}
+
+/// Is every byte of the slot `s` (made by instruction `id`) written, on every path from there,
+/// before anything but a store or a copy into it sees it? A path that ends without reading it is as
+/// good. Every use this does not know counts as a read, the block's way out included.
+fn written_first(f: &Func, defs: &[Option<usize>], id: usize, s: Value, size: usize) -> bool {
+    // The addresses made from the slot, with their offsets (`None`: not known).
+    let mut at: Vec<(Value, Option<i128>)> = vec![(s, Some(0))];
+    let mut k = 0;
+    while k < at.len() {
+        let (from, off) = at[k];
+        k += 1;
+        for inst in &f.insts {
+            if let (Op::PtrAdd(a, o), Some(r)) = (&inst.op, inst.result) {
+                if *a == from && !at.iter().any(|x| x.0 == r) {
+                    at.push((r, off.zip(int_of(f, defs, *o)).map(|(x, y)| x + y)));
+                }
+            }
+        }
+    }
+    let find = |v: Value| at.iter().find(|x| x.0 == v).map(|x| x.1);
+    let Some(home) = f.blocks.iter().position(|b| b.insts.contains(&id)) else {
+        return false;
+    };
+    let first = f.blocks[home]
+        .insts
+        .iter()
+        .position(|&j| j == id)
+        .unwrap_or(0)
+        + 1;
+    // Blocks still to walk: where to start in them and which bytes are written by then.
+    let mut work = vec![(home, first, vec![false; size])];
+    let mut seen: Vec<(usize, Vec<bool>)> = Vec::new();
+    while let Some((bi, from, mut written)) = work.pop() {
+        let b = &f.blocks[bi];
+        let mut done = false;
+        for &j in &b.insts[from..] {
+            if j == id {
+                // Round a loop: a new use of the slot starts here, walked from the top already.
+                done = true;
+                break;
+            }
+            let mut cover = |p: Value, len: i128| -> bool {
+                let Some(Some(off)) = find(p) else {
+                    return false;
+                };
+                if off < 0 || len < 0 || off + len > size as i128 {
+                    return false;
+                }
+                written[off as usize..(off + len) as usize].fill(true);
+                true
+            };
+            match &f.insts[j].op {
+                Op::Store(p, x) if find(*x).is_none() => {
+                    if find(*p).is_some() && !cover(*p, bytes(f.ty(*x))) {
+                        return false;
+                    }
+                }
+                Op::MemCopy(d, src, n) if find(*src).is_none() && find(*n).is_none() => {
+                    if find(*d).is_some() {
+                        match int_of(f, defs, *n) {
+                            Some(len) if cover(*d, len) => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                // Making an address reads nothing.
+                Op::PtrAdd(_, o) if find(*o).is_none() => {}
+                op => {
+                    let mut used = false;
+                    op.for_each_value(|v| used |= find(v).is_some());
+                    if used {
+                        return false;
+                    }
+                }
+            }
+            if written.iter().all(|w| *w) {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            continue;
+        }
+        let Some(term) = &b.term else {
+            return false;
+        };
+        let mut used = false;
+        term.for_each_value(|v| used |= find(v).is_some());
+        if used {
+            return false;
+        }
+        for next in f.successors(BlockId(bi as u32)) {
+            let entry = (next.0 as usize, written.clone());
+            if !seen.contains(&entry) {
+                if seen.len() >= MAX_WALK {
+                    return false;
+                }
+                seen.push(entry);
+                work.push((next.0 as usize, 0, written.clone()));
+            }
+        }
+    }
+    true
 }
 
 fn int_of(f: &Func, defs: &[Option<usize>], v: Value) -> Option<i128> {
