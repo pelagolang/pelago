@@ -30,59 +30,6 @@ impl signed for float {
     fn signValue(self) -> float = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
 }
 
-impl signed for int8 {
-    fn absValue(self) -> int8 = self.abs()
-    fn signValue(self) -> int8 = self < 0 ? -1 : (self > 0 ? 1 : 0)
-}
-
-impl signed for int16 {
-    fn absValue(self) -> int16 = self.abs()
-    fn signValue(self) -> int16 = self < 0 ? -1 : (self > 0 ? 1 : 0)
-}
-
-impl signed for int32 {
-    fn absValue(self) -> int32 = self.abs()
-    fn signValue(self) -> int32 = self < 0 ? -1 : (self > 0 ? 1 : 0)
-}
-
-impl signed for int128 {
-    fn absValue(self) -> int128 = self.abs()
-    fn signValue(self) -> int128 = self < 0 ? -1 : (self > 0 ? 1 : 0)
-}
-
-impl signed for int256 {
-    fn absValue(self) -> int256 = self.abs()
-    fn signValue(self) -> int256 = self < 0 ? -1 : (self > 0 ? 1 : 0)
-}
-
-impl signed for float16 {
-    fn absValue(self) -> float16 = self.abs()
-    fn signValue(self) -> float16 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
-}
-
-impl signed for float32 {
-    fn absValue(self) -> float32 = self.abs()
-    fn signValue(self) -> float32 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
-}
-
-impl signed for float128 {
-    fn absValue(self) -> float128 = self.abs()
-    fn signValue(self) -> float128 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
-}
-
-impl signed for float256 {
-    fn absValue(self) -> float256 = self.abs()
-    fn signValue(self) -> float256 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
-}
-
-//~ Every float width, `float16` to `float256`. A generic body may use `+ - * / %`, unary `-`, the
-//~ comparisons, float literals (rounded to `T`) and `n to T` from an integer. Built in: no `impl`.
-pub interface floating : signed, order, show, add, sub, mul, div, rem, neg {}
-
-//~ Every integer width, signed and unsigned. A generic body may use `+ - * / %`, the comparisons and
-//~ the literals `0` to `127`, which fit every width. Built in: no `impl`.
-pub interface integer : order, hash, show, add, sub, mul, div, rem {}
-
 //~ The smaller of two values of any ordered type (`int`, `float`, the wide numbers, ...). A NaN is not
 //~ special-cased for floats: the comparison decides.
 pub fn min<T: order>(a: T, b: T) -> T = b < a ? b : a
@@ -317,3 +264,56 @@ pub fn atan(x: float) -> float = x.atan()
 
 //~ The angle of the point (`x`, `y`), from -pi to pi.
 pub fn atan2(y: float, x: float) -> float = y.atan2(x)
+
+impl signed for int8 {
+    fn absValue(self) -> int8 = self.abs()
+    fn signValue(self) -> int8 = self < 0 ? -1 : (self > 0 ? 1 : 0)
+}
+
+impl signed for int16 {
+    fn absValue(self) -> int16 = self.abs()
+    fn signValue(self) -> int16 = self < 0 ? -1 : (self > 0 ? 1 : 0)
+}
+
+impl signed for int32 {
+    fn absValue(self) -> int32 = self.abs()
+    fn signValue(self) -> int32 = self < 0 ? -1 : (self > 0 ? 1 : 0)
+}
+
+impl signed for int128 {
+    fn absValue(self) -> int128 = self.abs()
+    fn signValue(self) -> int128 = self < 0 ? -1 : (self > 0 ? 1 : 0)
+}
+
+impl signed for int256 {
+    fn absValue(self) -> int256 = self.abs()
+    fn signValue(self) -> int256 = self < 0 ? -1 : (self > 0 ? 1 : 0)
+}
+
+impl signed for float16 {
+    fn absValue(self) -> float16 = self.abs()
+    fn signValue(self) -> float16 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
+}
+
+impl signed for float32 {
+    fn absValue(self) -> float32 = self.abs()
+    fn signValue(self) -> float32 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
+}
+
+impl signed for float128 {
+    fn absValue(self) -> float128 = self.abs()
+    fn signValue(self) -> float128 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
+}
+
+impl signed for float256 {
+    fn absValue(self) -> float256 = self.abs()
+    fn signValue(self) -> float256 = self < 0.0 ? -1.0 : (self > 0.0 ? 1.0 : self)
+}
+
+//~ Every float width, `float16` to `float256`. A generic body may use `+ - * / %`, unary `-`, the
+//~ comparisons, float literals (rounded to `T`) and `n to T` from an integer. Built in: no `impl`.
+pub interface floating : signed, order, show, add, sub, mul, div, rem, neg {}
+
+//~ Every integer width, signed and unsigned. A generic body may use `+ - * / %`, the comparisons and
+//~ the literals `0` to `127`, which fit every width. Built in: no `impl`.
+pub interface integer : order, hash, show, add, sub, mul, div, rem {}
