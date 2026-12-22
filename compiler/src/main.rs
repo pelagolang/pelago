@@ -160,6 +160,7 @@ fn real_main() {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");
                     eprintln!("       pelago run [--no-opt] <path>    build natively and run (the default where supported)");
                     eprintln!("       pelago run --cache <path>       keep the executable and run it again while nothing changed");
+                    eprintln!("       pelago build --cache <path>     reuse the optimiser's work on functions that did not change");
                     eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
                     eprintln!("       --lib-path=<dir>                also look for the libraries of `ext \"C\"` functions here");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");

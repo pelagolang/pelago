@@ -1,0 +1,50 @@
+//~ Chain endings and `take` walk a generator in place, so an endless one can end in them.
+fn naturals() -> iter<int> {
+    defer print("left")
+    var n = 0
+    loop {
+        yield n
+        n += 1
+    }
+}
+
+fn upTo(limit: int) -> iter<int> {
+    for i of 0..limit { yield i }
+}
+
+struct tracer {
+    name: string,
+    deinit() { print("drop #(self.name)") }
+}
+
+fn words() -> iter<string> {
+    const t = tracer { name: "words" }
+    var i = 0
+    loop {
+        yield "w#(i)"
+        i += 1
+    }
+}
+
+fn main() {
+    print(naturals().any(x ~> x > 3))
+    print(naturals().all(x ~> x < 3))
+    print(naturals().take(4).sum())
+    print(naturals().map(x ~> x * x).filter(x ~> x % 2 == 1).take(3).toList())
+    print(naturals().take(5).filter(x ~> x % 2 == 0).count())
+    print(naturals().take(0).count())
+    print(upTo(5).fold(10, (a, x) ~> a + x))
+    print(upTo(100).take(2).toList())
+    naturals().take(2).each(x ~> print(x))
+    for x of naturals().take(3) { print(x) }
+    for i, x of upTo(9).take(2) { print("#i:#x") }
+    for x of naturals().take(5).map(x ~> x + 10).take(2) { print(x) }
+    print(words().any(w ~> w == "w2"))
+    print(words().take(3).count())
+    var seen = 0
+    for w of words().take(2) {
+        print(w)
+        seen += 1
+    }
+    print(seen, upTo(3).sum(), upTo(0).any(x ~> true))
+}

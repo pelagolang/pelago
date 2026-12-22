@@ -50,15 +50,7 @@ fn run_only(flag: &str) -> bool {
 
 fn key(program: &Program, flags: &[&str]) -> u128 {
     let mut h = Hash::new();
-    h.field(crate::version::version_verbose().as_bytes());
-    // A rebuilt compiler with the same version must not use what the old one made.
-    let exe = std::env::current_exe().and_then(std::fs::metadata);
-    if let Ok(m) = exe {
-        h.field(&m.len().to_le_bytes());
-        let modified = m.modified().ok();
-        let age = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        h.field(&age.map_or(0, |d| d.as_nanos()).to_le_bytes());
-    }
+    compiler(&mut h);
     let mut kept: Vec<&str> = flags.iter().copied().filter(|f| !run_only(f)).collect();
     kept.sort_unstable();
     for f in kept {
@@ -124,6 +116,31 @@ fn private_dir(dir: &Path) -> bool {
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir).is_ok()
+    }
+}
+
+/// Where the module cache keeps its `.pmir` files, and the stamp of this compiler that they carry.
+/// `None` when there is no private folder for them.
+pub fn module_cache() -> Option<(PathBuf, Vec<u8>)> {
+    let dir = cache_dir()?.join("mir");
+    if !private_dir(&dir) {
+        return None;
+    }
+    let mut h = Hash::new();
+    compiler(&mut h);
+    Some((dir, h.0.to_le_bytes().to_vec()))
+}
+
+/// The version of this compiler, and the size and time of its file: a rebuilt compiler with the same
+/// version must not use what the old one made.
+fn compiler(h: &mut Hash) {
+    h.field(crate::version::version_verbose().as_bytes());
+    let exe = std::env::current_exe().and_then(std::fs::metadata);
+    if let Ok(m) = exe {
+        h.field(&m.len().to_le_bytes());
+        let modified = m.modified().ok();
+        let age = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        h.field(&age.map_or(0, |d| d.as_nanos()).to_le_bytes());
     }
 }
 
