@@ -18,6 +18,8 @@
 /// `+%`, `^` and rotations touch the data. Checked against `cryptography`'s ChaCha20 and an independent reference
 /// (`compiler/std/tests/gen_crypto.py`).
 
+import std.secret
+
 const magic: [uint32] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
 
 fn rotl(x: uint32, n: int) -> uint32 = (x << n) | (x >> (32 - n))
@@ -65,7 +67,7 @@ fn setup(key: [byte], counter: int, nonce: [byte]) -> [uint32] {
 
 //~ The 64-byte keystream block number `counter` for a 32-byte `key` and a 12-byte `nonce`.
 pub fn block(key: [byte], counter: int, nonce: [byte]) -> [byte] {
-    const s = setup(key, counter, nonce)
+    var s = setup(key, counter, nonce)
     var x: [uint32] = copy s
     twenty(x!)
     var out: [byte] = []
@@ -73,6 +75,8 @@ pub fn block(key: [byte], counter: int, nonce: [byte]) -> [byte] {
         const w = x[i] +% s[i]
         for j of 0..4 { out.push!(((w >> (8 * j)) to int).wrapToByte()) }
     }
+    secret.wipe(s!)
+    secret.wipe(x!)
     out
 }
 
@@ -83,9 +87,10 @@ pub fn xor(key: [byte], nonce: [byte], counter: int, data: [byte]) -> [byte] {
     var at = 0
     var c = counter
     while at < data.len() {
-        const ks = block(key, c, nonce)
+        var ks = block(key, c, nonce)
         const n = data.len() - at < 64 ? data.len() - at : 64
         for i of 0..n { out.push!(data[at + i] ^ ks[i]) }
+        secret.wipe(ks!)
         at = at + 64
         c = c + 1
     }
@@ -105,6 +110,7 @@ pub fn subkey(key: [byte], nonce16: [byte]) -> [byte] {
         const w = i < 4 ? x[i] : x[i + 8]
         for j of 0..4 { out.push!(((w >> (8 * j)) to int).wrapToByte()) }
     }
+    secret.wipe(x!)
     out
 }
 
