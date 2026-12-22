@@ -63,10 +63,11 @@ jobs:
 
   macos:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'macos-ci')
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       started: ${{ steps.start.outputs.started }}
     steps:
+      - run: exit 1
       # Tells `macos-fallback` that a runner took this job.
       - id: start
         run: echo "started=true" >> "$GITHUB_OUTPUT"
