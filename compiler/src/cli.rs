@@ -586,7 +586,15 @@ fn native_build(
         let started =
             std::panic::catch_unwind(|| crate::native::jit::Jit::start(module, base, jopts));
         match started {
-            Ok(Ok(jit)) => {
+            Ok(Ok(mut jit)) => {
+                // For tests: all the optimised code at once, before anything runs (the thread gets there
+                // only when a program runs long enough).
+                if std::env::var_os("PELAGO_TIER_EAGER").is_some() {
+                    if let Err(e) = jit.force_tier2() {
+                        eprintln!("eager: {e}");
+                        std::process::exit(99);
+                    }
+                }
                 timer.lap("native code generation (tier 1)");
                 timer.report();
                 #[cfg(target_os = "linux")]
