@@ -31,6 +31,7 @@
 use super::elf::Blob;
 use super::x86::*;
 use super::{CThreads, Os, Uses};
+use crate::ir::OsKind;
 
 pub const STATE_SIZE: usize = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
@@ -601,7 +602,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 27],
+    pub os: [Label; 29],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -641,6 +642,13 @@ pub fn emit_for(
     let free_used = uses.free || uses.realloc;
     let state_at = data.add_zero(STATE_SIZE, 16);
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
+    let library = uses.library.then(|| (a.new_label(), a.new_label()));
+    let mut os_calls = [(); 29].map(|_| a.new_label());
+    // The library's lock is called like the system calls.
+    if let Some((enter, leave)) = library {
+        os_calls[os_index(OsKind::LibraryEnter)] = enter;
+        os_calls[os_index(OsKind::LibraryLeave)] = leave;
+    }
     let rt = Runtime {
         write_fd: a.new_label(),
         print: a.new_label(),
@@ -657,8 +665,8 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        library: uses.library.then(|| (a.new_label(), a.new_label())),
-        os: [(); 27].map(|_| a.new_label()),
+        library,
+        os: os_calls,
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -4094,4 +4102,9 @@ fn emit_os(
     a.jmp(other);
     a.bind(ok);
     a.ret();
+}
+
+/// Where a system call's routine is among [`Runtime::os`].
+fn os_index(kind: OsKind) -> usize {
+    OsKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)
 }

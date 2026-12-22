@@ -19,6 +19,9 @@ use super::regs::{folds, fused_cmp, small_copy, Base, Fold};
 use super::x86_mir::{self as x, call_clobbers, cc_num, op, Cc, INT_ARGS, SYM_FUNC};
 use super::x86_mir::{RAX, RCX, RDX, RSI};
 use crate::ir::Target as JumpTarget;
+
+/// Where `rcx`, `rdx`, `r8` and `r9` (Windows' argument registers) are among our own.
+const WIN_AS_OWN: [usize; 4] = [3, 2, 4, 5];
 use crate::ir::{
     AbiLoc, BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin,
     VUn, Value,
@@ -402,13 +405,30 @@ impl<'m> Sel<'m> {
         self.cur = 0;
         let params: Vec<Value> = f.block_params(f.entry()).to_vec();
         let tys: Vec<IrTy> = params.iter().map(|p| f.ty(*p)).collect();
-        let locs = classify(&tys);
-        let nstack = locs
-            .iter()
-            .filter(|l| matches!(l, ArgLoc::Stack(_)))
-            .count();
-        let incoming =
-            (nstack > 0).then(|| self.mf.new_frame(8 * nstack as u32, 8, FrameKind::Incoming));
+        // A function C calls says where C puts each parameter; the others use our own convention.
+        let locs: Vec<ArgLoc> = match &f.c_abi {
+            Some(c) => {
+                let win = self.win;
+                c.params
+                    .iter()
+                    .map(|l| match *l {
+                        AbiLoc::Int(i) if win => ArgLoc::Int(WIN_AS_OWN[usize::from(i)]),
+                        AbiLoc::Int(i) => ArgLoc::Int(usize::from(i)),
+                        AbiLoc::Float(i) | AbiLoc::Both(i) => ArgLoc::Float(usize::from(i)),
+                        AbiLoc::Stack { off, .. } => ArgLoc::Stack(off as usize / 8),
+                        AbiLoc::X8 | AbiLoc::Dest | AbiLoc::Target => {
+                            unreachable!("not where an x86-64 parameter is")
+                        }
+                    })
+                    .collect()
+            }
+            None => classify(&tys),
+        };
+        let slots = locs.iter().fold(0, |n, l| match l {
+            ArgLoc::Stack(k) => n.max(*k as u32 + 1),
+            _ => n,
+        });
+        let incoming = (slots > 0).then(|| self.mf.new_frame(8 * slots, 8, FrameKind::Incoming));
         let mut copies = Vec::new();
         for (p, loc) in params.iter().zip(&locs) {
             if self.uses[p.0 as usize] == 0 {
@@ -608,6 +628,40 @@ impl<'m> Sel<'m> {
         let next = (bi + 1 < f.blocks.len()).then_some(bi + 1);
         match t {
             Term::Return(None) => self.emit(MInst::new(op::RET, vec![]).nofall()),
+            Term::Return(Some(v)) if f.c_abi.as_ref().is_some_and(|c| !c.result.is_empty()) => {
+                // `v` is the address of a struct that C takes back in registers.
+                let regs = f
+                    .c_abi
+                    .as_ref()
+                    .map(|c| c.result.clone())
+                    .unwrap_or_default();
+                let base = self.vr(*v);
+                let (mut copies, mut uses) = (Vec::new(), Vec::new());
+                for (loc, off, t) in regs {
+                    let d = self.new_vreg_for(t);
+                    let from = Operand::Mem {
+                        base: MemBase::Reg(base),
+                        index: None,
+                        disp: off as i32,
+                    };
+                    let r = match loc {
+                        AbiLoc::Float(i) => x::xmm(i),
+                        AbiLoc::Int(0) => RAX,
+                        _ => RDX,
+                    };
+                    if t.is_float() {
+                        let dbl = Operand::Imm(i64::from(t == IrTy::F64));
+                        self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, dbl]));
+                    } else {
+                        let ops = vec![Operand::def(d), from, Operand::Imm(8)];
+                        self.emit(MInst::new(op::LOAD, ops));
+                    }
+                    copies.push((Reg::Phys(r), Operand::use_(d)));
+                    uses.push(Operand::use_(Reg::Phys(r)));
+                }
+                self.copies(copies);
+                self.emit(MInst::new(op::RET, uses).nofall());
+            }
             Term::Return(Some(v)) => {
                 let s = self.src(*v);
                 let r = if f.ty(*v).is_float() { x::xmm(0) } else { RAX };

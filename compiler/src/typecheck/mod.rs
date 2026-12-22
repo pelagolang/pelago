@@ -100,6 +100,8 @@ pub struct Typed {
     /// The type of each local, parameter, constant, field and so on.
     pub local_tys: HashMap<DefId, Ty>,
     pub types: TypeTable,
+    /// The structs written `@c struct`.
+    pub c_structs: std::collections::HashSet<DefId>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -670,6 +672,7 @@ impl<'p> Checker<'p> {
             local_tys,
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
             types: self.tt,
+            c_structs: self.c_structs,
             diagnostics,
         }
     }

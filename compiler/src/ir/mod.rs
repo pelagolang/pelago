@@ -443,10 +443,15 @@ pub enum OsKind {
     /// `(address, size)`: ask the system to use huge pages for a range that is being filled (only a hint; gives 0 and
     /// does nothing where there is no such call).
     AdviseHuge,
+    /// `()`: in a shared library, take the lock an exported function runs under (the same thread may
+    /// take it again).
+    LibraryEnter,
+    /// `()`: give it back; output is written when the outermost call leaves.
+    LibraryLeave,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 27] = [
+    pub const ALL: [OsKind; 29] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -474,6 +479,8 @@ impl OsKind {
         OsKind::Io,
         OsKind::ThreadWord,
         OsKind::AdviseHuge,
+        OsKind::LibraryEnter,
+        OsKind::LibraryLeave,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -524,13 +531,19 @@ impl OsKind {
             OsKind::Io => "os_io",
             OsKind::ThreadWord => "os_thread_word",
             OsKind::AdviseHuge => "os_advise_huge",
+            OsKind::LibraryEnter => "library_enter",
+            OsKind::LibraryLeave => "library_leave",
         }
     }
 
     /// How many operands the call reads (the others are not looked at).
     pub fn arity(self) -> usize {
         match self {
-            OsKind::Argv | OsKind::State | OsKind::ThreadWord => 0,
+            OsKind::Argv
+            | OsKind::State
+            | OsKind::ThreadWord
+            | OsKind::LibraryEnter
+            | OsKind::LibraryLeave => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close => 1,
             OsKind::Commit
             | OsKind::Release
@@ -690,6 +703,9 @@ pub struct Func {
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
     /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
     pub c_callback: bool,
+    /// For an `@export` wrapper: where C puts the arguments and takes the result. Without it a callback
+    /// is placed like any call of the compiler's own.
+    pub c_abi: Option<Box<CAbi>>,
     /// The pointer parameters that are `let` parameters passed in memory: what they reach is not written during
     /// the call. Set by lowering.
     pub let_ptrs: Vec<Value>,
@@ -762,6 +778,16 @@ pub struct ForeignFn {
     pub variadic: bool,
 }
 
+/// The C convention of one function that C calls.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct CAbi {
+    /// Per parameter.
+    pub params: Vec<AbiLoc>,
+    /// For a struct that goes back in registers: the function returns its address, and each register
+    /// gets the piece of this type at this offset.
+    pub result: Vec<(AbiLoc, u32, IrTy)>,
+}
+
 /// One `@export` function.
 #[derive(Clone, Debug)]
 pub struct Export {
@@ -799,6 +825,8 @@ pub struct Module {
     pub foreign: Vec<ForeignFn>,
     /// The `@export` functions (what a shared library gives its users).
     pub exports: Vec<Export>,
+    /// The `typedef`s of the `@c struct`s the exports use, each after those it holds.
+    pub c_types: Vec<String>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.
@@ -866,6 +894,7 @@ impl Func {
             inline_always: None,
             leaf: None,
             c_callback: false,
+            c_abi: None,
             let_ptrs: Vec::new(),
             frozen: std::collections::HashSet::new(),
             vars: Vec::new(),

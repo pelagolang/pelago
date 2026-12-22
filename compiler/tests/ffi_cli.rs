@@ -539,45 +539,18 @@ fn a_library_path_that_is_not_there_is_refused() {
 
 /// `build --lib`: a C program includes the header, links the library and calls it, also from several
 /// threads at once. `runner` is the emulator of a cross build.
-#[cfg(unix)]
 fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     let library = if cfg!(target_os = "macos") {
         "libcalc.dylib"
+    } else if cfg!(windows) {
+        "calc.dll"
     } else {
         "libcalc.so"
     };
     let dir = std::env::temp_dir().join(format!("pelago-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("calc.pel"),
-        "@export\nfn pel_add(a: int, b: int) -> int = a + b\n\n@export(\"pel_half\")\nfn half(x: float64) -> float64 = x / 2.0\n\n@export\nfn pel_squares(n: int) {\n    var xs: [int] = []\n    for i of 0..n { xs.push!(i * i) }\n    print(xs)\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("main.c"),
-        r#"#include <stdio.h>
-#include <pthread.h>
-#include "calc.h"
-static void *work(void *p) {
-long sum = 0;
-for (long i = 0; i < 100000; i++) sum += pel_add(i, 1);
-*(long *)p = sum;
-return 0;
-}
-int main(void) {
-printf("%ld %g\n", (long)pel_add(2, 3), pel_half(3.0));
-fflush(stdout);
-pel_squares(4);
-pthread_t t[4];
-long sum[4];
-for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, &sum[i]);
-for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
-for (int i = 0; i < 4; i++) printf("%ld\n", sum[i]);
-return 0;
-}
-"#,
-    )
-    .unwrap();
+    std::fs::write(dir.join("calc.pel"), include_str!("ffi/exports.pel")).unwrap();
+    std::fs::write(dir.join("main.c"), include_str!("ffi/exports.c")).unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
         .args(["build", "--lib"])
         .args(flags)
@@ -604,36 +577,50 @@ return 0;
         "{}",
         String::from_utf8_lossy(&quiet.stderr)
     );
-    let linked = Command::new(cc)
-        .args(["main.c", "-L.", "-lcalc", "-lpthread", "-o", "main"])
-        .arg(format!("-Wl,-rpath,{}", dir.display()))
-        .current_dir(&dir)
-        .output()
-        .unwrap();
+    let mut link = Command::new(cc);
+    link.current_dir(&dir).arg("main.c");
+    if cfg!(windows) {
+        // MinGW links against the DLL itself.
+        link.arg(library);
+    } else {
+        link.args(["-L.", "-lcalc"])
+            .arg(format!("-Wl,-rpath,{}", dir.display()));
+    }
+    let linked = link.args(["-lpthread", "-o", "main"]).output().unwrap();
     assert!(
         linked.status.success(),
         "{}",
         String::from_utf8_lossy(&linked.stderr)
     );
-    let mut run = match runner.split_first() {
-        Some((first, rest)) => {
-            let mut c = Command::new(first);
-            c.args(rest)
-                .arg("-E")
-                .arg(format!("LD_LIBRARY_PATH={}", dir.display()))
-                .arg(dir.join("main"));
-            c
-        }
-        None => Command::new(dir.join("main")),
+    let program = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
+    let run = |args: &[&str]| {
+        let mut c = match runner.split_first() {
+            Some((first, rest)) => {
+                let mut c = Command::new(first);
+                c.args(rest)
+                    .arg("-E")
+                    .arg(format!("LD_LIBRARY_PATH={}", dir.display()))
+                    .arg(&program);
+                c
+            }
+            None => Command::new(&program),
+        };
+        c.args(args).env("LD_LIBRARY_PATH", &dir).output().unwrap()
     };
-    let out = run.env("LD_LIBRARY_PATH", &dir).output().unwrap();
+    let out = run(&[]);
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "5 1.5\n[0, 1, 4, 9]\n5000050000\n5000050000\n5000050000\n5000050000\n",
+        String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+        "1275\n10936\n11 22\n2 4 19 5 12\n8 5\n[hello, bob] 4 0\nfirst second \n6 0 2 4 6 14\n\
+         4999950000\n4999950000\n4999950000\n4999950000\ndone\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.status.code(), Some(0));
+    // A stop ends the host with the message and status 1.
+    let out = run(&["trap"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("stopped: arithmetic overflow"), "{err}");
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -913,6 +900,13 @@ mod windows {
     fn a_library_of_the_programs_own_is_found() {
         if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
             find_own_library(&dir, "pelt.dll", &[], &[]);
+        }
+    }
+
+    #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        if Command::new("gcc").arg("--version").output().is_ok() {
+            run_exporting("gcc", &[], &[]);
         }
     }
 

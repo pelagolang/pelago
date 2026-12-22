@@ -192,6 +192,10 @@ impl<'m> Sel<'m> {
         self.mf.blocks[b].insts.push(i);
     }
 
+    fn new_vreg_for(&mut self, t: IrTy) -> Reg {
+        self.mf.new_vreg(class_of(t))
+    }
+
     fn new_vreg(&mut self) -> Reg {
         self.mf.new_vreg(Class::Int)
     }
@@ -365,27 +369,48 @@ impl<'m> Sel<'m> {
         self.cur = 0;
         let params: Vec<Value> = f.block_params(f.entry()).to_vec();
         let tys: Vec<IrTy> = params.iter().map(|p| f.ty(*p)).collect();
-        let locs = classify(&tys);
-        let nstack = locs
-            .iter()
-            .filter(|l| matches!(l, ArgLoc::Stack(_)))
-            .count();
-        let incoming =
-            (nstack > 0).then(|| self.mf.new_frame(8 * nstack as u32, 8, FrameKind::Incoming));
+        // A function C calls says where C puts each parameter; the others use our own convention.
+        let locs: Vec<AbiLoc> = match &f.c_abi {
+            Some(c) => c.params.clone(),
+            None => classify(&tys)
+                .into_iter()
+                .map(|l| match l {
+                    ArgLoc::Int(i) => AbiLoc::Int(i as u8),
+                    ArgLoc::Float(i) => AbiLoc::Float(i as u8),
+                    ArgLoc::Stack(k) => AbiLoc::Stack {
+                        off: 8 * k as u32,
+                        bytes: 8,
+                    },
+                })
+                .collect(),
+        };
+        let end = locs.iter().fold(0, |end, l| match l {
+            AbiLoc::Stack { off, bytes } => end.max(off + u32::from(*bytes)),
+            _ => end,
+        });
+        let incoming = (end > 0).then(|| {
+            self.mf
+                .new_frame(end.div_ceil(8) * 8, 8, FrameKind::Incoming)
+        });
         let mut copies = Vec::new();
         for (p, loc) in params.iter().zip(&locs) {
             if self.uses[p.0 as usize] == 0 {
                 continue;
             }
             let r = self.reg_of(*p);
-            match loc {
-                ArgLoc::Int(i) => copies.push((r, Operand::use_(Reg::Phys(INT_ARGS[*i])))),
-                ArgLoc::Float(i) => copies.push((r, Operand::use_(Reg::Phys(x::v(*i as u8))))),
-                ArgLoc::Stack(k) => {
+            match *loc {
+                AbiLoc::Int(i) => {
+                    copies.push((r, Operand::use_(Reg::Phys(INT_ARGS[usize::from(i)]))))
+                }
+                AbiLoc::X8 => copies.push((r, Operand::use_(Reg::Phys(x::x(8))))),
+                AbiLoc::Float(i) | AbiLoc::Both(i) => {
+                    copies.push((r, Operand::use_(Reg::Phys(x::v(i)))));
+                }
+                AbiLoc::Stack { off, bytes } => {
                     let m = Operand::Mem {
                         base: MemBase::Frame(incoming.expect("stack parameters")),
                         index: None,
-                        disp: 8 * *k as i32,
+                        disp: off as i32,
                     };
                     if class_of(f.ty(*p)) == Class::Float {
                         self.emit(MInst::new(
@@ -397,12 +422,11 @@ impl<'m> Sel<'m> {
                             ],
                         ));
                     } else {
-                        self.emit(MInst::new(
-                            op::LOAD,
-                            vec![Operand::def(r), m, Operand::Imm(8)],
-                        ));
+                        let width = Operand::Imm(i64::from(bytes));
+                        self.emit(MInst::new(op::LOAD, vec![Operand::def(r), m, width]));
                     }
                 }
+                AbiLoc::Dest | AbiLoc::Target => unreachable!("not where a parameter is"),
             }
         }
         self.copies(copies);
@@ -551,6 +575,40 @@ impl<'m> Sel<'m> {
         let next = (bi + 1 < f.blocks.len()).then_some(bi + 1);
         match t {
             Term::Return(None) => self.emit(MInst::new(op::RET, vec![]).nofall()),
+            Term::Return(Some(v)) if f.c_abi.as_ref().is_some_and(|c| !c.result.is_empty()) => {
+                // `v` is the address of a struct that C takes back in registers.
+                let regs = f
+                    .c_abi
+                    .as_ref()
+                    .map(|c| c.result.clone())
+                    .unwrap_or_default();
+                let base = self.vr(*v);
+                let (mut copies, mut uses) = (Vec::new(), Vec::new());
+                for (loc, off, t) in regs {
+                    let d = self.new_vreg_for(t);
+                    let from = Operand::Mem {
+                        base: MemBase::Reg(base),
+                        index: None,
+                        disp: off as i32,
+                    };
+                    let r = match loc {
+                        AbiLoc::Float(i) => x::v(i),
+                        AbiLoc::Int(i) => x::x(i),
+                        _ => unreachable!("results come back in registers"),
+                    };
+                    if t.is_float() {
+                        let dbl = Operand::Imm(i64::from(t == IrTy::F64));
+                        self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, dbl]));
+                    } else {
+                        let ops = vec![Operand::def(d), from, Operand::Imm(8)];
+                        self.emit(MInst::new(op::LOAD, ops));
+                    }
+                    copies.push((Reg::Phys(r), Operand::use_(d)));
+                    uses.push(Operand::use_(Reg::Phys(r)));
+                }
+                self.copies(copies);
+                self.emit(MInst::new(op::RET, uses).nofall());
+            }
             Term::Return(Some(v)) => {
                 let s = self.src(*v);
                 let r = if f.ty(*v).is_float() {

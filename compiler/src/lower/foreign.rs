@@ -3,7 +3,7 @@
 //! The system's loader finds the function when the program starts; nothing here knows how.
 
 use super::*;
-use crate::ir::{AbiLoc, Export, ForeignFn};
+use crate::ir::{AbiLoc, ForeignFn};
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -13,7 +13,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The first text argument of the attribute `name` on the function, without its quotes.
-    fn attr_text(&self, def: DefId, name: &str) -> Option<String> {
+    pub(super) fn attr_text(&self, def: DefId, name: &str) -> Option<String> {
         let entry = self.fns.get(&def)?;
         let src = &self.program.module(entry.file).src;
         let a = entry.attrs.iter().find(|a| {
@@ -28,7 +28,7 @@ impl<'a> Lowerer<'a> {
     /// The type a value has in the registers of a call: narrow integers and `bool` travel as 32-bit values,
     /// extended by the caller (Apple's convention requires it, clang-built callees assume it, and on the other
     /// systems it is harmless). This is not C's default argument promotion, which only variadic arguments get.
-    fn wire(t: IrTy) -> IrTy {
+    pub(super) fn wire(t: IrTy) -> IrTy {
         match t {
             IrTy::Bool => IrTy::I32,
             IrTy::Int(b) if b < 32 => IrTy::I32,
@@ -57,7 +57,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// How C sees a `@c struct`: its size and every scalar in it, arrays and inner structs spread out.
-    fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
+    pub(super) fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
         let size = self.layout(t).size;
         let mut leaves = Vec::new();
         self.leaves(t, 0, &mut leaves);
@@ -80,7 +80,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A struct crosses the boundary as whole 8-byte words, so it is copied into a slot that has them.
-    fn word_slot(&mut self, size: u32) -> Value {
+    pub(super) fn word_slot(&mut self, size: u32) -> Value {
         self.slot_bytes(super::ty::align_up(size.max(1), 8), 8)
     }
 
@@ -209,110 +209,8 @@ impl<'a> Lowerer<'a> {
         Some(self.module.add(func))
     }
 
-    /// The `@export` functions: each gets a C-callable wrapper, listed in the module for the builder of a
-    /// shared library.
-    pub(crate) fn exports(&mut self) {
-        let mut found: Vec<DefId> = self
-            .fns
-            .keys()
-            .copied()
-            .filter(|d| self.has_attr(*d, "export"))
-            .collect();
-        found.sort();
-        for def in found {
-            let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
-                continue;
-            };
-            let at = self.fns[&def].decl.name.span;
-            if !info.generics.is_empty() || info.has_self {
-                self.unsupported(at, "exporting a generic function or a method");
-                continue;
-            }
-            let symbol = self
-                .attr_text(def, "export")
-                .unwrap_or_else(|| self.res.def(def).name.clone());
-            let ret = self.conc(info.ret);
-            let ret_c = match self.kind(ret) {
-                TyKind::Void => Some((IrTy::Void, "void")),
-                _ => self.c_type(ret),
-            };
-            let params: Vec<_> = info
-                .params
-                .iter()
-                .map(|p| {
-                    let t = self.conc(p.ty);
-                    (p.name.clone(), self.c_type(t), p.mode)
-                })
-                .collect();
-            let Some((ir_ret, ret_name)) = ret_c else {
-                self.unsupported(
-                    at,
-                    "an exported result that is not a number, a `bool` or a `ptr`",
-                );
-                continue;
-            };
-            if params.len() > 4 || params.iter().any(|p| p.1.is_none() || p.2.is_some()) {
-                self.unsupported(
-                    at,
-                    "an exported function takes at most four numbers, `bool`s or `ptr`s, without `inout` or `sink`",
-                );
-                continue;
-            }
-            let ret_signed = self.is_signed(ret);
-            let Some(target) = self.request_fn(def, &HashMap::new()) else {
-                self.unsupported(at, "exporting this function");
-                continue;
-            };
-            let own: Vec<IrTy> = params.iter().filter_map(|p| p.1.map(|c| c.0)).collect();
-            let name = self.unique_name(format!("{symbol} as export"));
-            let Some(id) = self.c_wrapper(target, &own, ir_ret, ret_signed, &name) else {
-                continue;
-            };
-            if self.module.exports.iter().any(|e| e.symbol == symbol) {
-                self.unsupported(at, "two functions exported under one name");
-                continue;
-            }
-            let args: Vec<String> = params
-                .iter()
-                .filter_map(|p| p.1.map(|c| format!("{} {}", c.1, p.0)))
-                .collect();
-            let args = if args.is_empty() {
-                "void".to_string()
-            } else {
-                args.join(", ")
-            };
-            self.module.exports.push(Export {
-                declaration: format!("{ret_name} {symbol}({args});"),
-                func: self.module.funcs[id.0 as usize].name.clone(),
-                symbol,
-            });
-        }
-    }
-
-    /// The IR type and the C name of a type an exported function may take or give.
-    fn c_type(&mut self, t: Ty) -> Option<(IrTy, &'static str)> {
-        let ir = self.scalar_of(t)?;
-        let signed = self.is_signed(t);
-        let name = match (ir, signed) {
-            (IrTy::Bool, _) => "bool",
-            (IrTy::Int(8), true) => "int8_t",
-            (IrTy::Int(8), false) => "uint8_t",
-            (IrTy::Int(16), true) => "int16_t",
-            (IrTy::Int(16), false) => "uint16_t",
-            (IrTy::Int(32), true) => "int32_t",
-            (IrTy::Int(32), false) => "uint32_t",
-            (IrTy::I64, true) => "int64_t",
-            (IrTy::I64, false) => "uint64_t",
-            (IrTy::F32, _) => "float",
-            (IrTy::F64, _) => "double",
-            (IrTy::Ptr, _) => "void *",
-            _ => return None,
-        };
-        Some((ir, name))
-    }
-
     /// Whether the declaration carries the attribute `name` (`@indirect` takes no argument).
-    fn has_attr(&self, def: DefId, name: &str) -> bool {
+    pub(super) fn has_attr(&self, def: DefId, name: &str) -> bool {
         self.fns.get(&def).is_some_and(|entry| {
             let src = &self.program.module(entry.file).src;
             entry

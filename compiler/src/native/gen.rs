@@ -6,7 +6,7 @@ use super::elf::{self, Blob, Symbol};
 use super::rt::{self, Runtime};
 use super::x86::*;
 use super::{pe, Os};
-use crate::ir::{Func, IrTy, Module};
+use crate::ir::{AbiLoc, Func, IrTy, Module};
 
 const INT_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub(super) const MAX_FLOAT_REGS: usize = 8;
@@ -148,7 +148,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         let public = g.funcs[i];
         if f.c_callback && g.win {
             g.funcs[i] = g.a.new_label();
-            g.callback_entry(public, g.funcs[i], &f.params);
+            g.callback_entry(public, g.funcs[i], f);
         }
         g.function(i, mfuncs[i].take().expect("every function is prepared"));
         g.funcs[i] = public;
@@ -163,9 +163,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         for e in &m.exports {
             let body = m.funcs.iter().position(|f| f.name == e.func);
             let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
-            g.a.align(16, 15);
-            exported.push((e.symbol.clone(), g.a.here() as u64));
-            g.export_entry(g.funcs[body]);
+            exported.push((e.symbol.clone(), syms[body].offset));
         }
     }
     // After the functions, so only the stubs that a check jumps to are emitted.
@@ -274,75 +272,10 @@ impl<'m> Gen<'m> {
         }
     }
 
-    /// What a library's user calls for an `@export` function (the System V convention, at most four
-    /// parameters): the library's lock around the C-callable wrapper `body`.
-    pub(super) fn export_entry(&mut self, body: Label) {
-        let (enter, leave) = self.rt().library.expect("a library has its lock");
-        let win = self.win;
-        let a = &mut self.a;
-        if win {
-            // `body` follows C's convention itself; the lock's code changes `rsi` and `rdi`.
-            const INTS: [Reg; 4] = [RCX, RDX, R8, R9];
-            a.push(RBP);
-            a.mov_rr(RBP, RSP, 8);
-            a.push(RDI);
-            a.push(RSI);
-            a.alu_ri(Alu::Sub, RSP, 64, 8);
-            for (k, r) in INTS.into_iter().enumerate() {
-                a.store(mem(RSP, 8 * k as i32), r, 8);
-                a.fstore(mem(RSP, 32 + 8 * k as i32), Xmm(k as u8), true);
-            }
-            a.call(enter);
-            for (k, r) in INTS.into_iter().enumerate() {
-                a.load(r, mem(RSP, 8 * k as i32), 8);
-                a.fload(Xmm(k as u8), mem(RSP, 32 + 8 * k as i32), true);
-            }
-            // 32 bytes for the callee to use, as the convention asks.
-            a.alu_ri(Alu::Sub, RSP, 32, 8);
-            a.call(body);
-            a.store(mem(RSP, 0), RAX, 8);
-            a.fstore(mem(RSP, 8), Xmm(0), true);
-            a.call(leave);
-            a.load(RAX, mem(RSP, 0), 8);
-            a.fload(Xmm(0), mem(RSP, 8), true);
-            a.alu_ri(Alu::Add, RSP, 96, 8);
-            a.pop(RSI);
-            a.pop(RDI);
-            a.pop(RBP);
-            a.ret();
-            return;
-        }
-        for r in [RDI, RSI, RDX, RCX] {
-            a.push(r);
-        }
-        a.alu_ri(Alu::Sub, RSP, 40, 8);
-        for k in 0..4u8 {
-            a.fstore(mem(RSP, 8 * i32::from(k)), Xmm(k), true);
-        }
-        a.call(enter);
-        for k in 0..4u8 {
-            a.fload(Xmm(k), mem(RSP, 8 * i32::from(k)), true);
-        }
-        a.alu_ri(Alu::Add, RSP, 40, 8);
-        for r in [RCX, RDX, RSI, RDI] {
-            a.pop(r);
-        }
-        a.alu_ri(Alu::Sub, RSP, 8, 8);
-        a.call(body);
-        a.alu_ri(Alu::Sub, RSP, 16, 8);
-        a.store(mem(RSP, 0), RAX, 8);
-        a.fstore(mem(RSP, 8), Xmm(0), true);
-        a.call(leave);
-        a.load(RAX, mem(RSP, 0), 8);
-        a.fload(Xmm(0), mem(RSP, 8), true);
-        a.alu_ri(Alu::Add, RSP, 24, 8);
-        a.ret();
-    }
-
     /// The entry C calls on Windows x64 for a callback (at most four parameters): it keeps `rsi`, `rdi` and
     /// `xmm6` to `xmm15`, which C expects back and our code may change, and puts the arguments, which C
     /// passes by position, where our convention has them.
-    fn callback_entry(&mut self, public: Label, body: Label, params: &[IrTy]) {
+    fn callback_entry(&mut self, public: Label, body: Label, f: &Func) {
         const WIN_INT: [Reg; 4] = [RCX, RDX, R8, R9];
         const OWN_INT: [Reg; 4] = [RDI, RSI, RDX, RCX];
         let a = &mut self.a;
@@ -355,8 +288,30 @@ impl<'m> Gen<'m> {
         for k in 0..10u8 {
             a.movups_store(mem(RSP, 16 * i32::from(k)), Xmm(6 + k));
         }
+        // A function with a C convention of its own reads the registers where C left them; its stack
+        // arguments, past the 32 bytes above the return address, move down to where it looks for them.
+        let stack = f.c_abi.as_ref().map_or(0, |c| {
+            c.params
+                .iter()
+                .filter(|l| matches!(l, AbiLoc::Stack { .. }))
+                .count()
+        });
+        // Their places are numbered by position, so the first one is the fifth.
+        let moved = if stack == 0 {
+            0
+        } else {
+            (8 * (4 + stack as i32) + 15) & !15
+        };
+        if moved > 0 {
+            a.alu_ri(Alu::Sub, RSP, moved, 8);
+            for k in 0..stack as i32 {
+                a.load(RAX, mem(RBP, 48 + 8 * k), 8);
+                a.store(mem(RSP, 8 * (4 + k)), RAX, 8);
+            }
+        }
         // Each destination is written after every later position has its source still in place.
         let (mut ints, mut floats) = (0, 0u8);
+        let params: &[IrTy] = if f.c_abi.is_some() { &[] } else { &f.params };
         for (pos, t) in params.iter().enumerate() {
             if t.is_float() {
                 if usize::from(floats) != pos {
@@ -369,6 +324,9 @@ impl<'m> Gen<'m> {
             }
         }
         a.call(body);
+        if moved > 0 {
+            a.alu_ri(Alu::Add, RSP, moved, 8);
+        }
         for k in 0..10u8 {
             a.movups_load(Xmm(6 + k), mem(RSP, 16 * i32::from(k)));
         }

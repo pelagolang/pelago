@@ -22,6 +22,7 @@ mod closure;
 mod cmp;
 mod coll;
 mod ctl;
+mod export;
 mod expr;
 mod foreign;
 mod func;

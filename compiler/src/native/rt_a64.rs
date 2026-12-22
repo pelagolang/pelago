@@ -34,6 +34,7 @@ use super::rt::{
     WAIT_ON_ADDRESS,
 };
 use super::{CThreads, Os, Uses};
+use crate::ir::OsKind;
 
 pub use super::rt::STATE_SIZE;
 
@@ -212,7 +213,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 27],
+    pub os: [Label; 29],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -613,6 +614,13 @@ pub fn emit_for(
     let locks = uses.threads;
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    let library = uses.library.then(|| (a.new_label(), a.new_label()));
+    let mut os_calls = [(); 29].map(|_| a.new_label());
+    // The library's lock is called like the system calls.
+    if let Some((enter, leave)) = library {
+        os_calls[os_index(OsKind::LibraryEnter)] = enter;
+        os_calls[os_index(OsKind::LibraryLeave)] = leave;
+    }
     let rt = Runtime {
         write_fd: a.new_label(),
         print: l_print,
@@ -631,8 +639,8 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        library: uses.library.then(|| (a.new_label(), a.new_label())),
-        os: [(); 27].map(|_| a.new_label()),
+        library,
+        os: os_calls,
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -4753,4 +4761,9 @@ fn emit_os(
     a.b(other);
     a.bind(ok);
     a.ret();
+}
+
+/// Where a system call's routine is among [`Runtime::os`].
+fn os_index(kind: OsKind) -> usize {
+    OsKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)
 }

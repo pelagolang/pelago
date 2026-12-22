@@ -67,9 +67,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         for e in &m.exports {
             let body = m.funcs.iter().position(|f| f.name == e.func);
             let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
-            g.a.align(16);
-            exported.push((e.symbol.clone(), g.a.here() as u64));
-            g.export_entry(g.funcs[body]);
+            exported.push((e.symbol.clone(), syms[body].offset));
         }
         if opts.target == Os::Windows {
             let dll = super::pe::Dll {
@@ -214,39 +212,6 @@ impl<'m> Gen<'m> {
         let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
         self.data_off = offs;
         zeroed
-    }
-
-    /// What a library's user calls for an `@export` function (at most four parameters): the library's lock
-    /// around the C-callable wrapper `body`.
-    pub(super) fn export_entry(&mut self, body: Label) {
-        let (enter, leave) = self
-            .rt
-            .as_ref()
-            .and_then(|r| r.library)
-            .expect("a library has its lock");
-        let a = &mut self.a;
-        a.stp_pre(FP, LR, SP, -16);
-        a.sub_ri(SP, SP, 64);
-        for (k, r) in [X0, X1, X2, X3].into_iter().enumerate() {
-            a.str(r, SP, 8 * k as i32, 8);
-            a.str_f(V(k as u8), SP, 32 + 8 * k as i32, 8);
-        }
-        a.bl(enter);
-        for (k, r) in [X0, X1, X2, X3].into_iter().enumerate() {
-            a.ldr(r, SP, 8 * k as i32, 8);
-            a.ldr_f(V(k as u8), SP, 32 + 8 * k as i32, 8);
-        }
-        a.add_ri(SP, SP, 64);
-        a.bl(body);
-        a.sub_ri(SP, SP, 16);
-        a.str(X0, SP, 0, 8);
-        a.str_f(V(0), SP, 8, 8);
-        a.bl(leave);
-        a.ldr(X0, SP, 0, 8);
-        a.ldr_f(V(0), SP, 8, 8);
-        a.add_ri(SP, SP, 16);
-        a.ldp_post(FP, LR, SP, 16);
-        a.ret();
     }
 
     /// Selects and allocates `f`; also gives the registers a call of it destroys.
