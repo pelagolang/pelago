@@ -281,7 +281,7 @@ fn lower_inner(
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS
             .into_iter()
-            .chain(["heap_threads_on"])
+            .chain(["heap_threads_on", "heap_alloc_dirty"])
         {
             if let Some(def) = lw.core_fn(name) {
                 lw.request_fn(def, &HashMap::new());

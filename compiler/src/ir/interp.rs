@@ -1958,6 +1958,12 @@ impl Machine<'_> {
                 let a = addr(&get(p))?;
                 self.read(*t, a)?
             }
+            Op::Scan(kind, p) => {
+                let a = addr(&get(p))?;
+                self.check(a, 16)?;
+                let at = self.mem[a..a + 16].iter().position(|&b| kind.picks(b));
+                Val::Int(at.unwrap_or(16) as _)
+            }
             Op::Store(p, x) => {
                 let a = addr(&get(p))?;
                 let t = ty(x);

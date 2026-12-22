@@ -209,6 +209,8 @@ pub fn build_and_run_a64(m: &crate::ir::Module, leak_check: bool) -> Option<Ran>
             target,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = super::gen_a64::compile(m, "main", &opts)
             .unwrap_or_else(|e| panic!("the AArch64 build failed: {e}"));

@@ -1,0 +1,11 @@
+/// `exp`, the logarithms, real powers and the trigonometric functions: the same bits natively and in the interpreter.
+fn main() {
+    print(math.exp(1.0), math.exp(-20.5), 1000.0.exp(), (-1000.0).exp())
+    print(math.ln(2.0), math.log2(1024.0), math.log10(1000.0), math.log(81.0, 3.0))
+    print(0.0.ln(), (-1.0).ln(), math.ln(1e-320))
+    print(math.pow(2.0, 0.5), math.pow(2.0, -2.0), math.pow(-8.0, 3.0), math.pow(-8.0, 0.5), math.pow(10.0, 308.5))
+    print(math.sin(1.0), math.cos(1.0), math.tan(1.0))
+    print(math.sin(1e22), math.cos(-1e300), math.tan(823550.0))
+    print(math.sin(math.pi), math.cos(math.pi))
+    print(math.asin(0.5), math.acos(0.5), math.atan(1.0), math.atan2(1.0, -1.0))
+}

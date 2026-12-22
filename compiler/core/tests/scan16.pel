@@ -1,0 +1,20 @@
+/// The 16-byte scans against a byte at a time, with every byte value at every place.
+fn textStop(b: int) -> bool = b == 34 || b == 92 || b < 32
+fn notSpace(b: int) -> bool = b != 32 && b != 9 && b != 10 && b != 13
+
+fn main() {
+    const buf = rtAlloc(16)
+    var wrong = 0
+    for at in 0..16 {
+        for c in 0..256 {
+            for i in 0..16 { rtStoreByte(rtOffset(buf, i), rtToByte(97)) }
+            rtStoreByte(rtOffset(buf, at), rtToByte(c))
+            if rtScanText(buf) != (textStop(c) ? at : 16) { wrong += 1 }
+            for i in 0..16 { rtStoreByte(rtOffset(buf, i), rtToByte(32)) }
+            rtStoreByte(rtOffset(buf, at), rtToByte(c))
+            if rtScanSpace(buf) != (notSpace(c) ? at : 16) { wrong += 1 }
+        }
+    }
+    rtFree(buf)
+    print(wrong)
+}

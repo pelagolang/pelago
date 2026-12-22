@@ -26,6 +26,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--lib-path=",
         ],
     ),
     (
@@ -39,6 +40,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--lib-path=",
             "--interp",
             "--stats",
             "--native",
@@ -87,6 +89,8 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
+            // Checked where it is used: it has to be a directory.
+            "--lib-path=" => continue,
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -167,6 +171,9 @@ pub fn ir_or_run(
     }
     let run = cmd == "run";
     let build = cmd == "build";
+    if run {
+        add_to_windows_path(&lib_path(flags));
+    }
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
     // step count only the interpreter has) ask for the interpreter.
     let interp = sandboxed || flags.contains(&"--interp") || flags.contains(&"--stats");
@@ -395,9 +402,47 @@ pub fn ir_or_run(
     }
 }
 
+/// The directories of `--lib-path=<dir>`, made absolute. A directory that is not there stops the command.
+fn lib_path(flags: &[&str]) -> Vec<String> {
+    flags
+        .iter()
+        .filter_map(|f| f.strip_prefix("--lib-path="))
+        .map(|dir| {
+            let full = std::path::absolute(dir)
+                .ok()
+                .filter(|p| p.is_dir())
+                .and_then(|p| p.into_os_string().into_string().ok());
+            match full {
+                // `:` separates the entries of a search path on Linux.
+                Some(d) if cfg!(windows) || !d.contains(':') => d,
+                _ => {
+                    eprintln!("`--lib-path={dir}`: not a directory that can be searched");
+                    std::process::exit(2);
+                }
+            }
+        })
+        .collect()
+}
+
+/// Windows has no search path in the program: a program that `run` starts finds its libraries through `PATH`,
+/// which it takes over from this process.
+fn add_to_windows_path(dirs: &[String]) {
+    if !cfg!(windows) || dirs.is_empty() {
+        return;
+    }
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let all = dirs
+        .iter()
+        .map(std::path::PathBuf::from)
+        .chain(std::env::split_paths(&old));
+    if let Ok(path) = std::env::join_paths(all) {
+        std::env::set_var("PATH", path);
+    }
+}
+
 /// Which heap a program gets: the one written in Pelago (`core/heap.pel`) or the one written in assembly.
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
-/// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
+/// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
         // `check_flags` has already refused any other name.
@@ -470,6 +515,10 @@ fn native_build(
         target: os,
         symbols: flags.contains(&"--symbols"),
         base: None,
+        lib_path: lib_path(flags),
+        // A program run from a temporary file has nothing of its own beside it (and the temporary
+        // directory is shared).
+        beside: build,
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,

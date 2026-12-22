@@ -515,6 +515,8 @@ fn slots_read_as_zero_unless_overwritten() {
             target: super::Os::Linux,
             symbols: false,
             base: None,
+            lib_path: Vec::new(),
+            beside: false,
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
@@ -654,7 +656,7 @@ mod a64_run {
         match os() {
             Os::Linux => elf::write_a64(&a, elf::BASE, &ro, &data, 0, Some(&[])).unwrap(),
             Os::Windows => pe::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
-            Os::MacOs => macho::write_a64(&a, &ro, &data, 0, &[]).unwrap(),
+            Os::MacOs => macho::write_a64(&a, &ro, &data, 0, &[], &[]).unwrap(),
         }
     }
 
