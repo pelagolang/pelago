@@ -84,7 +84,16 @@ pub var rtMainIdle: int = 0
 //~ to the worker's loop and whoever resumes it holds it. Nothing to do with one worker.
 pub fn rtLock() {
     if rtWorkers == 1 { return }
-    const l = rtCast<int, ptr>(rtSched)
+    rtAcquire(rtCast<int, ptr>(rtSched))
+}
+
+pub fn rtUnlock() {
+    if rtWorkers == 1 { return }
+    rtRelease(rtCast<int, ptr>(rtSched))
+}
+
+//~ A futex lock on the word at `l`: 0 free, 1 held, 2 held with a thread asleep on it.
+fn rtAcquire(l: ptr) {
     var c = rtAtomicCas(l, 0, 1)
     while c != 0 {
         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
@@ -92,13 +101,72 @@ pub fn rtLock() {
     }
 }
 
-pub fn rtUnlock() {
-    if rtWorkers == 1 { return }
-    const l = rtCast<int, ptr>(rtSched)
+fn rtRelease(l: ptr) {
     if rtAtomicAdd(l, -1) != 1 {
         rtAtomicSwap(l, 0)
         rtFutexWake(l, 1)
     }
+}
+
+//~ Each channel has a lock of its own, so that tasks using different channels do not wait for each other. Taken
+//~ before the scheduler's lock, never while holding it.
+fn rtChanLock(ch: ptr) {
+    if rtWorkers > 1 { rtAcquire(rtOffset(ch, 64)) }
+}
+
+fn rtChanUnlock(ch: ptr) {
+    if rtWorkers > 1 { rtRelease(rtOffset(ch, 64)) }
+}
+
+//~ How many events there have been: with several workers, a word that is counted without a lock.
+fn rtEventsNow() -> int {
+    if rtWorkers == 1 { return rtEvents }
+    rtAtomicAdd(rtOffset(rtCast<int, ptr>(rtSched), 40), 0)
+}
+
+fn rtEventsBump() {
+    if rtWorkers == 1 {
+        rtEvents += 1
+    } else {
+        rtAtomicAdd(rtOffset(rtCast<int, ptr>(rtSched), 40), 1)
+    }
+}
+
+//~ `rtNotify` for a channel, without the scheduler's lock held: taken only when somebody may be waiting. A waiter
+//~ registers while it holds the channel's lock (a `select` checks the count of events again once registered), so
+//~ one that is not seen here sees the change itself.
+fn rtNotifyChan(ch: ptr) {
+    const key = rtAddrInt(ch)
+    if rtWorkers == 1 {
+        rtNotify(key)
+        return
+    }
+    /// The count is for `select`, and a shared word every thread writes is slow: not counted until there is one.
+    /// A `select` sets the flag before it takes a channel's lock to look.
+    if rtLoadInt(rtOffset(rtCast<int, ptr>(rtSched), 48)) != 0 { rtEventsBump() }
+    if rtHeads.len() == 0 { return }
+    if rtHeads[rtBucket(key)] != 0 || rtHeads[RT_ANY] != 0 {
+        rtLock()
+        rtDrain(rtBucket(key))
+        rtDrain(RT_ANY)
+        rtUnlock()
+    }
+}
+
+//~ Waits for something to happen to the channel `ch`; called and left with the channel's lock held.
+fn rtWaitChan(ch: ptr, what: string) {
+    if rtWorkers == 1 {
+        rtWait(rtAddrInt(ch), what)
+        return
+    }
+    rtLock()
+    rtStoreInt(rtOffset(rtW(), 40), rtAddrInt(ch))
+    const ok = rtPark(rtBucket(rtAddrInt(ch)), 0)
+    rtUnlock()
+    if !ok {
+        panic("deadlock: waiting for #what that nobody can provide")
+    }
+    rtChanLock(ch)
 }
 
 //~ Wakes `n` of the workers that have nothing to do.
@@ -208,7 +276,8 @@ fn rtBucket(key: int) -> int = (key / 8 + key / 32768 * 2) % RT_BUCKETS
 
 //~ Something happened to `key` that could let a waiting task go on.
 fn rtNotify(key: int) {
-    rtEvents += 1
+    /// Counted here and not through a call: with one worker this is on the path of every channel operation.
+    if rtWorkers == 1 { rtEvents += 1 } else { rtEventsBump() }
     rtDrain(rtBucket(key))
     rtDrain(RT_ANY)
 }
@@ -528,11 +597,20 @@ fn rtWorkerMain() {
 
 //~ `main` or a task waits (the big lock is held).
 fn rtParkM(list: int, deadline: int, seen: int) -> bool {
-    /// Something happened since a `select` looked: it looks again.
-    if seen != 0 && rtEvents != seen - 1 { return true }
     const cur = rtCast<int, ptr>(rtCurGet())
     const me = rtAddrInt(cur)
     rtBlock(me, list, deadline)
+    /// Registered: a channel whose lock this task holds may now be changed.
+    const held = rtLoadInt(rtOffset(rtW(), 40))
+    if held != 0 {
+        rtStoreInt(rtOffset(rtW(), 40), 0)
+        rtChanUnlock(rtCast<int, ptr>(held))
+    }
+    /// Something happened since a `select` looked: it looks again.
+    if seen != 0 && rtEventsNow() != seen - 1 {
+        rtUnblock(me)
+        return true
+    }
     rtRunning -= 1
     if me == rtMainT {
         rtLoop(rtMainT)
@@ -772,8 +850,10 @@ pub fn rtSelectWait(deadline: int) -> bool {
 //~ look and the wait (made by a task on another worker) is not lost.
 fn rtSelectLook() {
     if rtWorkers > 1 {
+        const used = rtOffset(rtCast<int, ptr>(rtSched), 48)
+        if rtLoadInt(used) == 0 { rtAtomicSwap(used, 1) }
         const cur = rtOffset(rtCast<int, ptr>(rtCurGet()), 88)
-        if rtLoadInt(cur) == 0 { rtStoreInt(cur, rtEvents + 1) }
+        if rtLoadInt(cur) == 0 { rtStoreInt(cur, rtEventsNow() + 1) }
     }
 }
 
@@ -954,19 +1034,19 @@ pub fn rtTimeoutAt<D>(sink d: D) -> int = rtNow() + rtCast<D, int>(sink d)
 
 //~ Can a receive on this channel finish now: a value is queued, or no sender is left?
 pub fn rtChanReady(ch: ptr) -> bool {
-    rtLock()
     rtSelectLook()
+    rtChanLock(ch)
     const r = rtLoadInt(rtOffset(ch, 24)) > 0 || rtLoadInt(rtOffset(ch, 32)) == 0
-    rtUnlock()
+    rtChanUnlock(ch)
     r
 }
 //~ Whether a send into the channel would not wait: it has room, no bound, or nobody is receiving.
 pub fn rtChanRoom(ch: ptr) -> bool {
-    rtLock()
     rtSelectLook()
+    rtChanLock(ch)
     const bound = rtLoadInt(rtOffset(ch, 48))
     const r = bound == 0 || rtLoadInt(rtOffset(ch, 24)) < bound || rtLoadInt(rtOffset(ch, 40)) == 0
-    rtUnlock()
+    rtChanUnlock(ch)
     r
 }
 
@@ -1114,11 +1194,15 @@ pub struct sender<T> {
     ch: ptr
 
     deinit {
-        rtLock()
+        rtChanLock(self.ch)
         const n = rtLoadInt(rtOffset(self.ch, 32)) - 1
         rtStoreInt(rtOffset(self.ch, 32), n)
+        /// Under the lock, so that only the end that goes last frees.
+        const last = n == 0 && rtLoadInt(rtOffset(self.ch, 40)) == 0
+        rtChanUnlock(self.ch)
+        rtLock()
         rtNotify(rtAddrInt(self.ch))
-        if n == 0 && rtLoadInt(rtOffset(self.ch, 40)) == 0 { rtChanFree<T>(self.ch) }
+        if last { rtChanFree<T>(self.ch) }
         rtUnlock()
     }
 }
@@ -1127,10 +1211,13 @@ pub struct receiver<T> {
     ch: ptr
 
     deinit {
-        rtLock()
+        rtChanLock(self.ch)
         rtStoreInt(rtOffset(self.ch, 40), 0)
+        const last = rtLoadInt(rtOffset(self.ch, 32)) == 0
+        rtChanUnlock(self.ch)
+        rtLock()
         rtNotify(rtAddrInt(self.ch))
-        if rtLoadInt(rtOffset(self.ch, 32)) == 0 { rtChanFree<T>(self.ch) }
+        if last { rtChanFree<T>(self.ch) }
         rtUnlock()
     }
 }
@@ -1160,7 +1247,8 @@ pub fn rtChanFree<T>(ch: ptr) {
 //~ A channel: a sender end and a receiver end. With a capacity, `send` waits while that many values are queued;
 //~ a capacity of 0 means unbounded.
 pub fn chan<T>(capacity: int = 0) -> (sender<T>, receiver<T>) {
-    const ch = rtAlloc(64)
+    const ch = rtAlloc(72)
+    rtStoreInt(rtOffset(ch, 64), 0)
     const slot = if rtSizeOf<T>() == 0 { 8 } else { rtSizeOf<T>() }
     const cap = if capacity > 0 { capacity } else { 8 }
     rtStorePtr(ch, rtAlloc(cap * slot))
@@ -1189,9 +1277,60 @@ fn rtChanGrow(ch: ptr) {
     rtStoreInt(rtOffset(ch, 16), 0)
 }
 
+//~ With several workers the channel operations go through its own lock. With one they stay as short as they can,
+//~ in the methods themselves.
+pub fn rtSendShared<T>(ch: ptr, sink value: T) -> void ! closed {
+    rtChanLock(ch)
+    var sent = false
+    while !sent && rtLoadInt(rtOffset(ch, 40)) != 0 {
+        const bound = rtLoadInt(rtOffset(ch, 48))
+        if bound == 0 || rtLoadInt(rtOffset(ch, 24)) < bound {
+            sent = true
+        } else {
+            rtWaitChan(ch, "room in a channel")
+        }
+    }
+    if sent {
+        if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
+        const len = rtLoadInt(rtOffset(ch, 24))
+        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtStoreInt(rtOffset(ch, 24), len + 1)
+    }
+    rtChanUnlock(ch)
+    if sent { rtNotifyChan(ch) }
+    if !sent {
+        return err(closed {})
+    }
+}
+
+pub fn rtTryRecvShared<T>(ch: ptr) -> T? {
+    rtChanLock(ch)
+    const took = rtLoadInt(rtOffset(ch, 24)) > 0
+    const v = rtTakeQuiet<T>(ch)
+    rtChanUnlock(ch)
+    if took { rtNotifyChan(ch) }
+    return v
+}
+
+pub fn rtRecvShared<T>(ch: ptr) -> T? {
+    rtChanLock(ch)
+    while rtLoadInt(rtOffset(ch, 24)) == 0 {
+        if rtLoadInt(rtOffset(ch, 32)) == 0 {
+            rtChanUnlock(ch)
+            return none
+        }
+        rtWaitChan(ch, "a value")
+    }
+    const v = rtTakeQuiet<T>(ch)
+    rtChanUnlock(ch)
+    rtNotifyChan(ch)
+    return v
+}
+
 impl<T> sender<T> {
     //~ Queues the value; waits while a bounded channel is full. `closed` when the receiver is gone.
     fn send(self, sink value: T) -> void ! closed {
+        if rtWorkers > 1 { return rtSendShared<T>(self.ch, sink value) }
         rtLock()
         const ch = self.ch
         var room = false
@@ -1219,9 +1358,9 @@ impl<T> sender<T> {
 //~ More senders: `copy tx`.
 impl<T> clone for sender<T> {
     fn clone(self) -> sender<T> {
-        rtLock()
+        rtChanLock(self.ch)
         rtStoreInt(rtOffset(self.ch, 32), rtLoadInt(rtOffset(self.ch, 32)) + 1)
-        rtUnlock()
+        rtChanUnlock(self.ch)
         sender<T> { ch: self.ch }
     }
 }
@@ -1237,8 +1376,19 @@ fn rtTake<T>(ch: ptr) -> T? {
     return v
 }
 
+//~ Takes the first queued value, if any (the channel's lock is held; the caller notifies).
+fn rtTakeQuiet<T>(ch: ptr) -> T? {
+    const len = rtLoadInt(rtOffset(ch, 24))
+    if len == 0 { return none }
+    const v = rtRead<T>(rtChanSlot(ch, 0))
+    rtStoreInt(rtOffset(ch, 16), (rtLoadInt(rtOffset(ch, 16)) + 1) % rtLoadInt(rtOffset(ch, 8)))
+    rtStoreInt(rtOffset(ch, 24), len - 1)
+    return v
+}
+
 impl<T> receiver<T> {
     fn tryRecv(self) -> T? {
+        if rtWorkers > 1 { return rtTryRecvShared<T>(self.ch) }
         rtLock()
         const v = rtTake<T>(self.ch)
         rtUnlock()
@@ -1247,6 +1397,7 @@ impl<T> receiver<T> {
 
     //~ Waits for a value: other tasks run while the queue is empty. `none` when every sender is gone.
     fn recv(self) -> T? {
+        if rtWorkers > 1 { return rtRecvShared<T>(self.ch) }
         rtLock()
         while rtLoadInt(rtOffset(self.ch, 24)) == 0 {
             if rtLoadInt(rtOffset(self.ch, 32)) == 0 {
@@ -1464,7 +1615,11 @@ impl atomic {
 
     fn swap(self, v: int) -> int = rtAtomicSwap(self.p, v)
 
-    fn compareSwap(self, expected: int, desired: int) -> bool = rtAtomicCas(self.p, expected, desired) == expected
+    fn compareSwap(self, expected: int, desired: int) -> bool = rtAtomicCas(
+        self.p,
+        expected,
+        desired,
+    ) == expected
 }
 
 impl clone for atomic {
