@@ -3507,6 +3507,7 @@ fn library_test_suites() {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "pel"))
             .filter(|p| p.to_string_lossy().contains("fs_trees"))
+            .filter(|p| p.to_string_lossy().contains("fs_trees"))
             .collect();
         files.sort();
         for f in files {

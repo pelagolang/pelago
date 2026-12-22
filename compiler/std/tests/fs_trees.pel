@@ -1,10 +1,13 @@
 /// Whole trees: `fs.walk`, `fs.removeAll`, and temporary files and directories that delete themselves.
 import std.fs
 import std.path
+import std.env
 
 fn make(inout gone: [string]) -> void ! io_error {
     print("in make")
+    print("one")
     var d = fs.tempDir("pelago-trees")?
+    print("two", d.path)
     print("tempdir")
     const root = copy d.path
     fs.createDirs(path.join(root, "b/inner"))?
@@ -39,7 +42,12 @@ fn make(inout gone: [string]) -> void ! io_error {
 fn main() -> void ! io_error {
     print("start")
     var gone: [string] = []
-    make(gone!)?
+    print("tmp", env.tempDir(), env.get("TEMP") ?? "unset")
+    switch make(gone!) {
+        case ok(_): print("made")
+        case err(e): { print("failed", e.message, e.code)
+            return ok() }
+    }
     print(fs.exists(gone[0]), fs.exists(gone[1]), fs.exists(gone[2]))
     fs.removeFile(gone[0])?
 }

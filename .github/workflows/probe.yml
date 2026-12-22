@@ -9,7 +9,5 @@ jobs:
       - uses: actions/checkout@v4
       - shell: pwsh
         run: |
-          cargo test --release --lib library_test_suites -- --nocapture 2>&1 | Select-String -Pattern "PROBE|panicked|left|right|result" | % { $_.Line }
-          Get-ChildItem probe-*.exe
-          foreach ($e in Get-ChildItem probe-*.exe) { & $e.FullName; "exit $LASTEXITCODE"; cmd /c "`"$($e.FullName)`" < NUL > out.txt 2> err.txt"; "exit $LASTEXITCODE"; Get-Content out.txt; Get-Content err.txt }
+          cargo test --release --lib library_test_suites -- --nocapture 2>&1 | Select-Object -Last 60
           exit 0
