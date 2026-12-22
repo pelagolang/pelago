@@ -17,7 +17,8 @@
 //! What is recognised: an innermost-or-outer loop `while i < n` with `n` made outside it, one latch
 //! that sends `i + step` back (a constant step of at most 2^20), no calls to the outside world in
 //! the way of a length, and tests that stop with `index out of range` on `x >=u len`, where `x` is
-//! `i + k`, a constant, or a value made outside the loop, and `len` is a constant, a value made
+//! `i + k`, `v + c * i + d` (`v` made outside the loop, `c >= 0`), a constant, or a value made
+//! outside the loop, and `len` is a constant, a value made
 //! outside, or a load of one from an address made outside. That last kind is hoisted only when the
 //! loop has no call, no allocation, and stores that are all of the form `base + c * i + d` (`c >= 0`):
 //! the guard then also compares the addresses, so no store of the loop can reach the length. The
@@ -55,6 +56,8 @@ const MSG: &str = "index out of range";
 /// A loop of more passes than this takes the checked copy.
 const MAX_TRIPS: i128 = 1 << 32;
 const MAX_STEP: i128 = 1 << 20;
+/// The largest size of the outside part of an index like `row * n + j`.
+const MAX_BASE: i128 = 1 << 40;
 /// A loop known to run fewer passes than this keeps its tests.
 const MIN_TRIPS: i128 = 16;
 /// Bytes between two elements, and constant offsets, that the guard reasons about.
@@ -76,6 +79,8 @@ enum Idx {
     Konst(i64),
     /// Made outside the loop.
     Inv(Value),
+    /// `v + c * i + d`, `v` made outside the loop and `c >= 0`: `a[row * n + j]`, `b[k * n + j]`.
+    Rel(Value, i64, i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -265,6 +270,36 @@ impl Facts<'_> {
         }
     }
 
+    /// `v` as `c * i + d` plus at most one value made outside the loop.
+    fn relative(&self, i: Value, v: Value, depth: u32) -> Option<(i128, Option<Value>, i128)> {
+        if let Some((c, d)) = self.affine(i, v, 0) {
+            return Some((c, None, d));
+        }
+        if !self.inside(v) {
+            return Some((0, Some(v), 0));
+        }
+        if depth > 4 {
+            return None;
+        }
+        let (a, b, sub) = match self.op(v)? {
+            Op::Bin(BinOp::Add, a, b) | Op::Checked(BinOp::Add, true, a, b) => (*a, *b, false),
+            Op::Bin(BinOp::Sub, a, b) | Op::Checked(BinOp::Sub, true, a, b) => (*a, *b, true),
+            _ => return None,
+        };
+        let (x, y) = (
+            self.relative(i, a, depth + 1)?,
+            self.relative(i, b, depth + 1)?,
+        );
+        let inv = match (x.1, y.1) {
+            (inv, None) => inv,
+            (None, inv) if !sub => inv,
+            _ => return None,
+        };
+        let sign = if sub { -1 } else { 1 };
+        let (c, d) = (x.0 + sign * y.0, x.2 + sign * y.2);
+        (c.abs() <= MAX_COEF && d.abs() <= 1 << 40).then_some((c, inv, d))
+    }
+
     /// An address as `base + c * i + d`, `base` made outside the loop.
     fn address(&self, i: Value, v: Value, depth: u32) -> Option<(Value, i128, i128)> {
         if !self.inside(v) {
@@ -405,9 +440,12 @@ fn analyse(f: &Func, dom: &Dom, lp: &Loop) -> Option<Plan> {
             Some((0, k)) => Idx::Konst(i64::try_from(k).ok()?),
             _ if !facts.inside(x) => Idx::Inv(x),
             // A masked or widened byte stays below a constant: the test is `bound <u len`.
-            _ => match facts.bound(x) {
-                Some(m) => Idx::Konst(m),
-                None => continue,
+            _ => match (facts.bound(x), facts.relative(counter.i, x, 0)) {
+                (Some(m), _) => Idx::Konst(m),
+                (None, Some((c @ 0.., Some(v), d))) if f.ty(v) == IrTy::I64 => {
+                    Idx::Rel(v, i64::try_from(c).ok()?, i64::try_from(d).ok()?)
+                }
+                _ => continue,
             },
         };
         let len = if let Some(k) = facts.konst(len) {
@@ -1233,6 +1271,27 @@ fn apply(f: &mut Func, lp: &Loop, plan: Plan) {
             }
             Idx::Konst(k) => g.k(k as i128),
             Idx::Inv(v) => v,
+            Idx::Rel(v, c, d) => {
+                // `v` is small enough that none of the sums below can overflow; `c >= 0`, so the
+                // first index is the lowest and `v + c * (n - 1) + d` is at least the highest.
+                let bias = g.k(MAX_BASE);
+                let biased = g.bin(BinOp::Add, v, bias);
+                let span = g.k(2 * MAX_BASE);
+                let small = g.cmp(CmpOp::ULt, biased, span);
+                g.require(small);
+                let c = g.k(c as i128);
+                let d = g.k(d as i128);
+                let base = g.bin(BinOp::Add, v, d);
+                let from = g.bin(BinOp::Mul, c, start);
+                let first = g.bin(BinOp::Add, base, from);
+                let zero = g.k(0);
+                let low = g.cmp(CmpOp::Ge, first, zero);
+                g.require(low);
+                let less = g.k(-1);
+                let top = g.bin(BinOp::Add, n, less);
+                let to = g.bin(BinOp::Mul, c, top);
+                g.bin(BinOp::Add, base, to)
+            }
         };
         let ok = g.cmp(CmpOp::ULt, x, len);
         g.require(ok);

@@ -241,6 +241,9 @@ impl<'a> Lowerer<'a> {
     /// Moves (or copies) the value of a variable to an address.
     pub(crate) fn move_local_into(&mut self, def: DefId, dst: Value, t: Ty, span: Span) {
         match self.f.locals.get(&def).copied() {
+            Some(Local::Slot { ptr, .. }) if self.copies_by_clone(t) => {
+                self.clone_into(ptr, dst, t)
+            }
             Some(Local::Val(v)) => self.store_scalar_ty(dst, v),
             Some(Local::Slot { ptr, ty, flag }) => match self.repr(ty) {
                 Repr::Scalar(s) => {
