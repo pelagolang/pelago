@@ -50,6 +50,45 @@ use crate::ir::Module;
 use std::collections::HashMap;
 
 const PAGE: u64 = 0x1000;
+#[cfg(windows)]
+const HOST_OS: Os = Os::Windows;
+#[cfg(not(windows))]
+const HOST_OS: Os = Os::Linux;
+/// Bytes of the import address table (Windows): every system function the runtime calls has a word.
+#[cfg(windows)]
+const IDATA_BYTES: u64 = super::pe::iat_slot(super::rt::IMPORTS.len() - 1) as u64 + 16;
+#[cfg(not(windows))]
+const IDATA_BYTES: u64 = 0;
+
+/// Looks up the system functions the runtime calls and writes their addresses where its calls expect them.
+#[cfg(windows)]
+fn fill_imports(idata_at: u64) -> Result<(), String> {
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> isize;
+        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> usize;
+    }
+    // SAFETY: plain lookups with zero-terminated names; the words are inside the data pages made writable
+    // by the caller.
+    unsafe {
+        let kernel = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        let advapi = LoadLibraryA(b"advapi32.dll\0".as_ptr());
+        if kernel == 0 || advapi == 0 {
+            return Err("cannot find the system libraries".into());
+        }
+        let last = super::rt::IMPORTS.len() - 1;
+        for (i, name) in super::rt::IMPORTS.iter().enumerate() {
+            let cname = format!("{name}\0");
+            let addr = GetProcAddress(if i == last { advapi } else { kernel }, cname.as_ptr());
+            if addr == 0 {
+                return Err(format!("the system has no function `{name}`"));
+            }
+            let word = (idata_at + u64::from(super::pe::iat_slot(i))) as *mut usize;
+            std::ptr::write_unaligned(word, addr);
+        }
+    }
+    Ok(())
+}
 const PROT_R: i32 = 1;
 const PROT_W: i32 = 2;
 const PROT_X: i32 = 4;
@@ -103,6 +142,8 @@ struct Shared {
     /// Offsets in `.data` of the function table and of the entry counters.
     slots: u32,
     counters: u32,
+    /// Where the system's functions are (Windows; 0 elsewhere).
+    idata_at: u64,
 }
 
 impl Shared {
@@ -164,6 +205,10 @@ impl Shared {
         {
             g.a.pad_jumps = true;
         }
+        #[cfg(windows)]
+        {
+            g.win = true;
+        }
         g.rt = Some(self.rt.clone());
         g.data_off = self.data_off.clone();
         g.slots = Some(self.slots);
@@ -190,7 +235,7 @@ impl Shared {
             text: self.cursor,
             rodata: self.ro_at,
             data: self.data_at,
-            idata: 0,
+            idata: self.idata_at,
         };
         let code = chunk.finish(addrs)?;
         // The constants first: the code may name what this function just added.
@@ -261,6 +306,10 @@ impl Jit {
             .position(|f| f.name == "main")
             .ok_or("no function `main`")?;
         let mut g = Gen::new(m);
+        #[cfg(windows)]
+        {
+            g.win = true;
+        }
         let main_label = g.funcs[main_fn];
         let rt = rt_arch::emit_for(
             &mut g.a,
@@ -268,7 +317,7 @@ impl Jit {
             &mut g.data,
             main_label,
             false,
-            Os::Linux,
+            HOST_OS,
             super::Uses::ALL,
             &used_files(m),
         );
@@ -276,7 +325,7 @@ impl Jit {
         let nslots = m.funcs.len() + SPARE_SLOTS;
         let slots = g.data.add_zero(8 * nslots, 8);
         let counters = g.data.add_zero(4 * nslots, 8);
-        let bss = g.place_data(true);
+        let bss = g.place_data(!cfg!(windows));
         // `_start` calls `main` straight; here that call lands on a jump through the table.
         #[cfg(target_arch = "x86_64")]
         {
@@ -295,7 +344,14 @@ impl Jit {
         let ro_at = base;
         let data_at = base + RO_CAPACITY;
         let data_len = g.data.bytes.len() as u64 + bss as u64;
-        let code_at = up(data_at + data_len, 0x1_0000);
+        // Windows: the words the runtime's calls into the system go through (the import address table).
+        let idata_at = up(data_at + data_len, PAGE);
+        let idata_len = if cfg!(windows) {
+            up(IDATA_BYTES, PAGE)
+        } else {
+            0
+        };
+        let code_at = up(idata_at + idata_len, 0x1_0000);
         if code_at + (1 << 20) > base + WINDOW_SIZE {
             return Err("the program's data does not fit its window".into());
         }
@@ -308,11 +364,13 @@ impl Jit {
                 g.data.bytes.len(),
             );
         }
+        #[cfg(windows)]
+        fill_imports(idata_at)?;
         let addrs = SectAddrs {
             text: code_at,
             rodata: ro_at,
             data: data_at,
-            idata: 0,
+            idata: idata_at,
         };
         let rt_code = g.a.finish(addrs)?;
         let mut sh = Shared {
@@ -328,6 +386,7 @@ impl Jit {
             end: base + WINDOW_SIZE,
             slots,
             counters,
+            idata_at,
         };
         sh.install(&rt_code)?;
         let live = reachable(m, main_fn);
