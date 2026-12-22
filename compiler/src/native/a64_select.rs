@@ -1018,7 +1018,8 @@ impl<'m> Sel<'m> {
                 self.call_foreign(*id, args, res);
             }
             Op::Os(k, a, b, c) => {
-                let ops = [self.src(*a), self.src(*b), self.src(*c)];
+                let given = [*a, *b, *c];
+                let ops: Vec<_> = (0..k.arity()).map(|i| self.src(given[i])).collect();
                 let args = (0..k.arity())
                     .map(|i| (x::x(i as u8), ops[i].clone()))
                     .collect();

@@ -410,10 +410,15 @@ pub enum OsKind {
     /// call yet, and for any other failure; the operations on a terminal or a pipe that cannot seek give
     /// the system's error number, negated).
     Io,
+    /// `()`: the address of this thread's two words of its own (16 bytes, zero at the start of every thread): the
+    /// library keeps the running task and the running coroutine there. The same address on every call in a thread,
+    /// a different one in each thread. In the interpreter, which has one thread, it is a block it makes on the
+    /// first call.
+    ThreadWord,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 25] = [
+    pub const ALL: [OsKind; 26] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -439,6 +444,7 @@ impl OsKind {
         OsKind::Discard,
         OsKind::State,
         OsKind::Io,
+        OsKind::ThreadWord,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -487,13 +493,14 @@ impl OsKind {
             OsKind::Discard => "os_discard",
             OsKind::State => "os_state",
             OsKind::Io => "os_io",
+            OsKind::ThreadWord => "os_thread_word",
         }
     }
 
     /// How many operands the call reads (the others are not looked at).
     pub fn arity(self) -> usize {
         match self {
-            OsKind::Argv | OsKind::State => 0,
+            OsKind::Argv | OsKind::State | OsKind::ThreadWord => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close => 1,
             OsKind::Commit
             | OsKind::Release

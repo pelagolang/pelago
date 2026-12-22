@@ -1076,7 +1076,8 @@ impl<'m> Sel<'m> {
                 self.runtime(op::RT_REALLOC, vec![(x::RDI, a), (RSI, b)], res);
             }
             Op::Os(k, a, b, c) => {
-                let ops = [self.src(*a), self.src(*b), self.src(*c)];
+                let given = [*a, *b, *c];
+                let ops: Vec<_> = (0..k.arity()).map(|i| self.src(given[i])).collect();
                 let regs = [x::RDI, RSI, RDX];
                 let args = (0..k.arity()).map(|i| (regs[i], ops[i].clone())).collect();
                 let which = op::RT_OS + OsKind::ALL.iter().position(|x| x == k).unwrap() as i64;
