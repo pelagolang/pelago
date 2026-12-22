@@ -1,0 +1,53 @@
+/// The fast float parsing against the big-integer routine it falls back to.
+fn slow(t: str) -> int {
+    const dst = rtAlloc(8)
+    wZero(dst, 1)
+    if !rtFloatParse(dst, rtHdrData(rtAddrOf(t)), t.len(), 1, 11, 52) {
+        rtFree(dst)
+        return -1
+    }
+    const r = rtLoadInt(dst)
+    rtFree(dst)
+    r
+}
+
+fn differs(t: str, inout tally: int) -> bool {
+    const fast = rtFloatFast(rtHdrData(rtAddrOf(t)), t.len())
+    if fast == -1 {
+        tally += 1
+        return false
+    }
+    fast != slow(t)
+}
+
+fn main() {
+    var undecided = 0
+    var wrong = 0
+    var seed = 88172645463325252
+    for k in 0..40 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ rtUShr(seed, 7)
+        seed = seed ^ (seed << 17)
+        const m = rtUShr(seed, 1 + rtURem(k, 60))
+        const e = rtURem(rtUShr(seed, 3), 680) - 350
+        const t = "#(m)e#e"
+        if differs(t, inout undecided) {
+            wrong += 1
+            print("differs", t)
+        }
+    }
+    const edges = [
+        "0", "-0.0", "1", "1.5", "65.613616999999977", "43.420273000000009", "9007199254740993", "1e23",
+        "8.988465674311580e307", "1.7976931348623157e308", "1.7976931348623159e308", "4.9e-324", "2.47e-324",
+        "2.4703282292062327e-324", "2.2250738585072011e-308", "2.2250738585072014e-308", "1e-400", "1e400",
+        "0.3000000000000000166533453693773481063544750213623046875", "123456789012345678901234567890",
+        "18446744073709551615", "18446744073709551616", "000000000000000000000000.1", "5e-324",
+    ]
+    for t in edges {
+        if differs(t, inout undecided) {
+            wrong += 1
+            print("differs", t)
+        }
+    }
+    print(wrong, undecided < 5)
+}
