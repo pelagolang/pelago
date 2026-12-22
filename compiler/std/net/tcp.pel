@@ -22,6 +22,7 @@
 import std.io
 import std.net.ip
 import std.net.sys
+import std.time
 
 fn anywhere() -> ip.endpoint = ip.endpoint { address: ip.any(), port: 0 }
 
@@ -33,16 +34,37 @@ fn failed(code: int, verb: str, what: str) -> io_error {
     io.failure(code, verb, what)
 }
 
-fn deadlineAfter(millis: int) -> int = millis <= 0 ? 0 : rtNow() + millis * 1000000
+fn nanosAt(at: time.instant?) -> int {
+    switch at {
+        case some(when): {
+            switch time.now() {
+                case ok(now): sys.deadlineIn(when.since(now).asNanos())
+                case err(_): 0
+            }
+        }
+        case none: 0
+    }
+}
+
+fn late(verb: str, what: str) -> io_error = failed(0 - sys.eTimedOut, verb, what)
+
+//~ How `listenWith` sets up its socket.
+pub struct listen_options {
+    pub backlog: int
+    //~ An IPv6 listener takes IPv4 connections too unless this is set.
+    pub v6Only: bool
+    //~ Several listeners share the port, the system spreading connections over them (not on Windows).
+    pub reusePort: bool
+}
 
 //~ A socket that takes connections.
 pub struct listener {
     fd: int
-    limit: int
+    until: int
 
     init(fd: int) {
         self.fd = fd
-        self.limit = 0
+        self.until = 0
     }
 
     deinit {
@@ -53,11 +75,13 @@ pub struct listener {
 //~ One connection. It is an `io.reader` and an `io.writer`.
 pub struct stream {
     fd: int
-    limit: int
+    readBy: int
+    writeBy: int
 
     init(fd: int) {
         self.fd = fd
-        self.limit = 0
+        self.readBy = 0
+        self.writeBy = 0
     }
 
     deinit {
@@ -67,20 +91,27 @@ pub struct stream {
 
 //~ Listens on the address, port 0 for one the system picks (`local` tells which). `ip.any()` takes connections
 //~ from every interface, `ip.localhost()` only from this machine.
-pub fn listen(at: ip.endpoint) -> listener ! io_error {
+pub fn listen(at: ip.endpoint) -> listener ! io_error =
+    listenWith(at, listen_options { backlog: 1024, v6Only: false, reusePort: false })
+
+//~ Like `listen`, with the backlog and the sharing of the port chosen.
+pub fn listenWith(at: ip.endpoint, options: listen_options) -> listener ! io_error {
     const up = sys.startUp()
     if up < 0 { return err(failed(up, "listening on", "#at")) }
     const fd = sys.open(at, false)
     if fd < 0 { return err(failed(fd, "listening on", "#at")) }
     const made = listener(fd)
     sys.reuseAddress(fd)
-    var rc = sys.bind(fd, at)
-    if rc >= 0 { rc = sys.listen(fd, 1024) }
+    var rc = 0
+    if at.address.bits() == 128 { rc = sys.v6Only(fd, options.v6Only) }
+    if rc >= 0 && options.reusePort { rc = sys.reusePort(fd) }
+    if rc >= 0 { rc = sys.bind(fd, at) }
+    if rc >= 0 { rc = sys.listen(fd, options.backlog) }
     if rc < 0 { return err(failed(rc, "listening on", "#at")) }
     ok(sink made)
 }
 
-fn dial(at: ip.endpoint, millis: int) -> stream ! io_error {
+fn dial(at: ip.endpoint, deadline: int) -> stream ! io_error {
     const up = sys.startUp()
     if up < 0 { return err(failed(up, "connecting to", "#at")) }
     const fd = sys.open(at, false)
@@ -88,7 +119,7 @@ fn dial(at: ip.endpoint, millis: int) -> stream ! io_error {
     const made = stream(fd)
     var rc = sys.connect(fd, at)
     if rc == 0 - sys.eInProgress || rc == 0 - sys.eAgain || rc == 0 - sys.eInterrupted {
-        rc = sys.wait(fd, true, deadlineAfter(millis))
+        rc = sys.wait(fd, true, deadline)
         if rc == 0 { rc = sys.pending(fd) }
     }
     if rc < 0 { return err(failed(rc, "connecting to", "#at")) }
@@ -98,23 +129,24 @@ fn dial(at: ip.endpoint, millis: int) -> stream ! io_error {
 //~ Connects to a listener, waiting as long as the system does.
 pub fn connect(at: ip.endpoint) -> stream ! io_error = dial(at, 0)
 
-//~ Connects to a listener, giving up after `millis` milliseconds with a `timedOut` error.
-pub fn connectWithin(
-    at: ip.endpoint,
-    millis: int,
-) -> stream ! io_error = dial(at, millis < 1 ? 1 : millis)
+//~ Connects to a listener, giving up at `deadline` with a `timedOut` error.
+pub fn connectBy(at: ip.endpoint, deadline: time.instant) -> stream ! io_error = dial(
+    at,
+    nanosAt(deadline),
+)
 
 impl listener {
     //~ The next connection; waits for one.
     pub fn accept(inout self) -> stream ! io_error {
-        const deadline = deadlineAfter(self.limit)
+        if sys.passed(self.until) { return err(late("accepting on", "a socket")) }
         while true {
             const fd = sys.accept(self.fd)
             if fd >= 0 { return ok(stream(fd)) }
             if fd == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, false, deadline)
+                const rc = sys.wait(self.fd, false, self.until)
                 if rc < 0 { return err(failed(rc, "accepting on", "a socket")) }
-            } else if fd != 0 - sys.eInterrupted {
+            } else if fd != 0 - sys.eInterrupted && fd != -103 {
+                /// A connection that died while it waited in the queue (-103) is passed over.
                 return err(failed(fd, "accepting on", "a socket"))
             }
         }
@@ -129,9 +161,9 @@ impl listener {
         ok(at)
     }
 
-    //~ Each later `accept` gives up after `millis` milliseconds; 0 takes the limit away.
-    pub fn timeout(inout self, millis: int) {
-        self.limit = millis
+    //~ Every later `accept` gives up at this point in time with a `timedOut` error; `none` takes it away.
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
     }
 }
 
@@ -152,10 +184,39 @@ impl stream {
         ok(at)
     }
 
-    //~ Each later read or write gives up after `millis` milliseconds with a `timedOut` error; 0 takes the limit
-    //~ away.
-    pub fn timeout(inout self, millis: int) {
-        self.limit = millis
+    //~ Every later read and write gives up at this point in time with a `timedOut` error, however fast the other
+    //~ end trickles bytes; `none` takes it away.
+    pub fn deadline(inout self, at: time.instant?) {
+        const nanos = nanosAt(at)
+        self.readBy = nanos
+        self.writeBy = nanos
+    }
+
+    //~ Like `deadline`, for reads only.
+    pub fn readDeadline(inout self, at: time.instant?) {
+        self.readBy = nanosAt(at)
+    }
+
+    //~ Like `deadline`, for writes only.
+    pub fn writeDeadline(inout self, at: time.instant?) {
+        self.writeBy = nanosAt(at)
+    }
+
+    //~ Sends small writes at once instead of gathering them.
+    pub fn nodelay(inout self, on: bool) -> void ! io_error {
+        const rc = sys.noDelay(self.fd, on)
+        if rc < 0 { return err(failed(rc, "setting", "a connection")) }
+    }
+
+    //~ Probes a connection that has been quiet for `idle` (at least a second), so that a vanished peer is
+    //~ noticed; `none` stops it.
+    pub fn keepAlive(inout self, idle: time.duration?) -> void ! io_error {
+        const seconds = switch idle {
+            case some(d): d.asSeconds() < 1 ? 1 : d.asSeconds()
+            case none: 0
+        }
+        const rc = sys.keepAlive(self.fd, seconds)
+        if rc < 0 { return err(failed(rc, "setting", "a connection")) }
     }
 
     //~ Says that nothing more will be written: the other end reads to the end, and can still answer.
@@ -170,12 +231,12 @@ impl io.reader for stream {
         const want = buf.len()
         if want == 0 { return ok(0) }
         const dst = rtHdrData(rtAddrOf(buf))
-        const deadline = deadlineAfter(self.limit)
+        if sys.passed(self.readBy) { return err(late("reading", "a connection")) }
         while true {
             const n = sys.receive(self.fd, dst, want)
             if n >= 0 { return ok(n) }
             if n == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, false, deadline)
+                const rc = sys.wait(self.fd, false, self.readBy)
                 if rc < 0 { return err(failed(rc, "reading", "a connection")) }
             } else if n != 0 - sys.eInterrupted {
                 return err(failed(n, "reading", "a connection"))
@@ -190,12 +251,12 @@ impl io.writer for stream {
         const want = data.len()
         if want == 0 { return ok(0) }
         const src = rtHdrData(rtAddrOf(data))
-        const deadline = deadlineAfter(self.limit)
+        if sys.passed(self.writeBy) { return err(late("writing", "a connection")) }
         while true {
             const n = sys.send(self.fd, src, want)
             if n >= 0 { return ok(n) }
             if n == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, true, deadline)
+                const rc = sys.wait(self.fd, true, self.writeBy)
                 if rc < 0 { return err(failed(rc, "writing", "a connection")) }
             } else if n != 0 - sys.eInterrupted {
                 return err(failed(n, "writing", "a connection"))

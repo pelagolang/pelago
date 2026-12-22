@@ -22,6 +22,7 @@ import std.net.ip
 import std.net.sys
 import std.net.tcp
 import std.net.udp
+import std.time
 import std.random
 
 fn failed(name: str, what: str) -> io_error =
@@ -216,11 +217,13 @@ fn readReply(data: [byte], asked: [byte]) -> reply {
 
 const patience = 2000
 
+fn soon(millis: int) -> time.instant ! io_error = time.deadline(time.millis(millis))
+
 fn overUdp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
     const from = server.address.bits() == 32 ? ip.any() : ip.any6()
     var s = udp.bind(ip.endpoint { address: from, port: 0 })?
+    s.deadline!(soon(patience)?)
     s.sendTo!(asked, server)?
-    s.timeout!(patience)
     var buf: [byte] = []
     for _ of 0..1500 { buf.push!(0) }
     /// Datagrams from elsewhere, or for another question, are not the answer.
@@ -236,8 +239,9 @@ fn overUdp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
 }
 
 fn overTcp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
-    var c = tcp.connectWithin(server, patience)?
-    c.timeout!(patience)
+    const by = soon(patience)?
+    var c = tcp.connectBy(server, by)?
+    c.deadline!(by)
     var framed: [byte] = []
     push16(inout framed, asked.len())
     for b of asked { framed.push!(b) }
@@ -359,8 +363,10 @@ meta if target.os == windows {
 pub fn connect(name: str, port: uint16) -> tcp.stream ! io_error {
     const found = lookup(name)?
     var last = unknown(name)
+    /// One limit for all the addresses together.
+    const by = soon(30000)?
     for a of found {
-        switch tcp.connectWithin(ip.endpoint { address: a, port: port }, 10000) {
+        switch tcp.connectBy(ip.endpoint { address: a, port: port }, by) {
             case ok(c): return ok(c)
             case err(e): last = copy e
         }

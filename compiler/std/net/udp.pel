@@ -19,6 +19,7 @@
 import std.io
 import std.net.ip
 import std.net.sys
+import std.time
 
 fn failed(code: int, verb: str, what: str) -> io_error {
     if code == -3 {
@@ -30,11 +31,11 @@ fn failed(code: int, verb: str, what: str) -> io_error {
 //~ A bound datagram socket.
 pub struct socket {
     fd: int
-    limit: int
+    until: int
 
     init(fd: int) {
         self.fd = fd
-        self.limit = 0
+        self.until = 0
     }
 
     deinit {
@@ -49,7 +50,10 @@ pub fn bind(at: ip.endpoint) -> socket ! io_error {
     const fd = sys.open(at, true)
     if fd < 0 { return err(failed(fd, "binding", "#at")) }
     const made = socket(fd)
-    const rc = sys.bind(fd, at)
+    /// An IPv6 socket takes IPv4 too, on every system.
+    var rc = 0
+    if at.address.bits() == 128 { rc = sys.v6Only(fd, false) }
+    if rc >= 0 { rc = sys.bind(fd, at) }
     if rc < 0 { return err(failed(rc, "binding", "#at")) }
     ok(sink made)
 }
@@ -59,12 +63,12 @@ impl socket {
     pub fn sendTo(inout self, data: [byte..], to_: ip.endpoint) -> int ! io_error {
         const n = data.len()
         const src = rtHdrData(rtAddrOf(data))
-        const deadline = self.deadline()
+        if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "sending to", "#to_")) }
         while true {
             const k = sys.sendTo(self.fd, src, n, to_)
             if k >= 0 { return ok(k) }
             if k == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, true, deadline)
+                const rc = sys.wait(self.fd, true, self.until)
                 if rc < 0 { return err(failed(rc, "sending to", "#to_")) }
             } else if k != 0 - sys.eInterrupted {
                 return err(failed(k, "sending to", "#to_"))
@@ -76,13 +80,13 @@ impl socket {
     //~ The next datagram: how many bytes of it are in `buf`, and who sent it. What does not fit is dropped.
     pub fn receiveFrom(inout self, buf!: [byte..]) -> (int, ip.endpoint) ! io_error {
         const dst = rtHdrData(rtAddrOf(buf))
-        const deadline = self.deadline()
+        if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "receiving on", "a socket")) }
         var from = ip.endpoint { address: ip.any(), port: 0 }
         while true {
             const n = sys.receiveFrom(self.fd, dst, buf.len(), inout from)
             if n >= 0 { return ok((n, from)) }
             if n == 0 - sys.eAgain {
-                const rc = sys.wait(self.fd, false, deadline)
+                const rc = sys.wait(self.fd, false, self.until)
                 if rc < 0 { return err(failed(rc, "receiving on", "a socket")) }
             } else if n != 0 - sys.eInterrupted {
                 return err(failed(n, "receiving on", "a socket"))
@@ -99,11 +103,17 @@ impl socket {
         ok(at)
     }
 
-    //~ Each later send or receive gives up after `millis` milliseconds with a `timedOut` error; 0 takes the limit
+    //~ Every later send and receive gives up at this point in time with a `timedOut` error; `none` takes it
     //~ away.
-    pub fn timeout(inout self, millis: int) {
-        self.limit = millis
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = switch at {
+            case some(when): {
+                switch time.now() {
+                    case ok(now): sys.deadlineIn(when.since(now).asNanos())
+                    case err(_): 0
+                }
+            }
+            case none: 0
+        }
     }
-
-    fn deadline(self) -> int = self.limit <= 0 ? 0 : rtNow() + self.limit * 1000000
 }

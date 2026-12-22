@@ -225,11 +225,12 @@ meta if target.os == linux {
 
     pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetpeername, fd, inout at)
 
-    pub fn reuseAddress(fd: int) {
-        const one = zeroed(8)
-        put(one, 0, 1)
-        unsafe { linux.syscall5(sysSetsockopt, fd, solSocket, soReuseAddress, rtAddrInt(one), 4) }
-        rtFree(one)
+    pub fn setOption(fd: int, level: int, name: int, value: int) -> int {
+        const p = zeroed(8)
+        for i of 0..4 { put(p, i, value >> (8 * i)) }
+        const r = unsafe { linux.syscall5(sysSetsockopt, fd, level, name, rtAddrInt(p), 4) }
+        rtFree(p)
+        r
     }
 
     //~ The error a socket is holding (how a connection that was under way ended): 0 when there is none.
@@ -282,11 +283,12 @@ meta if target.os == macos {
         unsafe { macos.syscall1(macos.sysClose, fd) }
     }
 
-    fn setOption(fd: int, level: int, name: int) {
-        const one = zeroed(8)
-        put(one, 0, 1)
-        unsafe { macos.syscall5(sysSetsockopt, fd, level, name, rtAddrInt(one), 4) }
-        rtFree(one)
+    pub fn setOption(fd: int, level: int, name: int, value: int) -> int {
+        const p = zeroed(8)
+        for i of 0..4 { put(p, i, value >> (8 * i)) }
+        const r = unsafe { macos.syscall5(sysSetsockopt, fd, level, name, rtAddrInt(p), 4) }
+        rtFree(p)
+        r
     }
 
     /// Non-blocking, closed in a program that is run from this one, and no `SIGPIPE` when the peer is gone.
@@ -296,7 +298,7 @@ meta if target.os == macos {
             macos.syscall3(macos.sysFcntl, fd, 2, 1)
         }
         /// `SO_NOSIGPIPE`
-        setOption(fd, solSocket, 4130)
+        setOption(fd, solSocket, 4130, 1)
     }
 
     pub fn open(at: ip.endpoint, datagram: bool) -> int {
@@ -374,8 +376,6 @@ meta if target.os == macos {
     pub fn localEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetsockname, fd, inout at)
 
     pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(sysGetpeername, fd, inout at)
-
-    pub fn reuseAddress(fd: int) { setOption(fd, solSocket, soReuseAddress) }
 
     pub fn pending(fd: int) -> int {
         const value = zeroed(8)
@@ -469,6 +469,10 @@ meta if target.os == windows {
     ext "C" fn winGetOption(s: int, level: int32, name: int32, value: ptr, size: ptr) -> int32
 
     @link("ws2_32")
+    @symbol("setsockopt")
+    ext "C" fn winSetOption(s: int, level: int32, name: int32, value: ptr, size: int32) -> int32
+
+    @link("ws2_32")
     @symbol("shutdown")
     ext "C" fn winShutdown(s: int, how: int32) -> int32
 
@@ -524,6 +528,11 @@ meta if target.os == windows {
         if e == 10004 { return 0 - eInterrupted }
         if e == 10013 { return -13 }
         if e == 10048 { return -98 }
+        if e == 10049 { return -99 }
+        if e == 10051 { return -101 }
+        if e == 10065 { return -113 }
+        if e == 10057 { return -107 }
+        if e == 10024 { return -24 }
         if e == 10054 { return -104 }
         if e == 10060 { return 0 - eTimedOut }
         if e == 10061 { return -111 }
@@ -640,8 +649,13 @@ meta if target.os == windows {
 
     pub fn peerEnd(fd: int, inout at: ip.endpoint) -> int = nameCall(true, fd, inout at)
 
-    //~ Windows lets a port be taken again without asking, and its option of the same name means something else.
-    pub fn reuseAddress(fd: int) {}
+    pub fn setOption(fd: int, level: int, name: int, value: int) -> int {
+        const p = zeroed(8)
+        for i of 0..4 { put(p, i, value >> (8 * i)) }
+        const r = answer(unsafe { winSetOption(fd, level.wrapToInt32(), name.wrapToInt32(), p, 4) })
+        rtFree(p)
+        r
+    }
 
     pub fn pending(fd: int) -> int {
         const value = zeroed(8)
@@ -673,6 +687,57 @@ meta if target.os == windows {
         r
     }
 }
+
+//~ The options `std.net` sets. A level or a name differs between the systems; a name of -1 is one the system
+//~ does not have.
+meta if target.os == linux {
+    const soKeepAlive = 9
+    const soReusePort = 15
+    const tcpKeepIdle = 4
+    const v6OnlyName = 26
+}
+meta if target.os == macos {
+    const soKeepAlive = 8
+    const soReusePort = 512
+    const tcpKeepIdle = 16
+    const v6OnlyName = 27
+}
+meta if target.os == windows {
+    const soKeepAlive = 8
+    const soReusePort = -1
+    const tcpKeepIdle = 3
+    const v6OnlyName = 27
+}
+
+//~ Lets a listener take a port that connections of an earlier run still hold. Windows does that without being
+//~ asked, and its option of the same name means something else.
+pub fn reuseAddress(fd: int) {
+    meta if target.os != windows {
+        setOption(fd, solSocket, soReuseAddress, 1)
+    }
+}
+
+pub fn reusePort(fd: int) -> int {
+    if soReusePort < 0 { return -22 }
+    setOption(fd, solSocket, soReusePort, 1)
+}
+
+//~ Whether an IPv6 socket takes IPv4 too; set either way, since the systems differ.
+pub fn v6Only(fd: int, on: bool) -> int = setOption(fd, 41, v6OnlyName, on ? 1 : 0)
+
+pub fn noDelay(fd: int, on: bool) -> int = setOption(fd, 6, 1, on ? 1 : 0)
+
+//~ Probes a quiet connection after `seconds` (0: not at all).
+pub fn keepAlive(fd: int, seconds: int) -> int {
+    const r = setOption(fd, solSocket, soKeepAlive, seconds > 0 ? 1 : 0)
+    if r < 0 || seconds <= 0 { return r }
+    setOption(fd, 6, tcpKeepIdle, seconds)
+}
+
+//~ A point on the monotonic clock as `wait` takes it, from how far off it is.
+pub fn deadlineIn(nanos: int) -> int = rtNow() + (nanos < 1 ? 1 : nanos)
+
+pub fn passed(deadline: int) -> bool = deadline != 0 && rtNow() >= deadline
 
 //~ Waits until the socket is ready, letting other tasks go on meanwhile. `deadline` is on the monotonic clock in
 //~ nanoseconds (0: none). 0 when ready, `-eTimedOut` when the time passed first.

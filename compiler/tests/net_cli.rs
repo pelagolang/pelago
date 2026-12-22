@@ -9,6 +9,7 @@ import std.net.dns
 import std.net.ip
 import std.net.tcp
 import std.net.udp
+import std.time
 
 fn anyPort() -> ip.endpoint = ip.endpoint { address: ip.localhost(), port: 0 }
 
@@ -68,7 +69,7 @@ fn datagrams() -> void ! io_error {
     var buf: [byte; 64] = [0; 64]
     const (n, from) = b.receiveFrom!(buf[..]!)?
     print(n, from == a.local()?)
-    b.timeout!(50)
+    b.deadline!(time.deadline(time.millis(50))?)
     switch b.receiveFrom!(buf[..]!) {
         case ok(_): print("unexpected")
         case err(e): print(e.kind == io_kind.timedOut)
@@ -78,7 +79,47 @@ fn datagrams() -> void ! io_error {
 fn refused() {
     switch tcp.connect(ip.endpoint { address: ip.localhost(), port: 1 }) {
         case ok(_): print("unexpected")
-        case err(_): print("refused")
+        case err(e): print(e.kind == io_kind.connectionRefused)
+    }
+}
+
+/// A passed deadline, a taken port, options, and one IPv6 listener serving IPv4.
+fn extras() -> void ! io_error {
+    /// A machine without IPv6 runs the rest over IPv4.
+    const six = tcp.listen(ip.endpoint { address: ip.any6(), port: 0 }).isOk()
+    const every = six ? ip.any6() : ip.any()
+    var server = tcp.listen(ip.endpoint { address: every, port: 0 })?
+    const bound = server.local()?
+    const port = bound.port
+    server.deadline!(time.deadline(time.millis(30))?)
+    switch server.accept!() {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.timedOut)
+    }
+    server.deadline!(none)
+    switch tcp.listen(ip.endpoint { address: every, port: port }) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.addressInUse)
+    }
+    var four = tcp.connect(ip.endpoint { address: ip.localhost(), port: port })?
+    var peer = server.accept!()?
+    const first = peer.peer()?
+    print(first.address.unmapped() == ip.localhost())
+    four.nodelay!(true)?
+    four.keepAlive!(time.seconds(30))?
+    if six {
+        var c = tcp.connect(ip.endpoint { address: ip.localhost6(), port: port })?
+        var other = server.accept!()?
+        const second = other.peer()?
+        print(second.address == ip.localhost6())
+    } else {
+        print(true)
+    }
+    four.deadline!(time.deadline(time.millis(30))?)
+    var buf: [byte; 4] = [0; 4]
+    switch four.read!(buf[..]!) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.timedOut)
     }
 }
 
@@ -130,6 +171,7 @@ fn all() -> void ! io_error {
     bulk()?
     datagrams()?
     refused()
+    extras()?
     names()?
 }
 
@@ -142,7 +184,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\nrefused\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ndone\n";
 
 #[test]
 fn sockets_over_loopback() {
