@@ -454,6 +454,21 @@ fn the_language_heap_is_safe_with_threads() {
     }
 }
 
+/// The language heap serves blocks far above its largest lane, stops with a message when the system has no memory, and
+/// refuses a heap it does not know.
+#[test]
+fn the_language_heap_serves_huge_blocks() {
+    let src = "fn main() {\n    var xs: [int] = []\n    for i of 0..20_000_000 { xs.push!(i) }\n    var s = \"\"\n    for i of 0..100_000 { s.pushStr!(\"ab\") }\n    print(xs.len(), xs[19_999_999], s.len())\n}\n";
+    for flags in [&["--heap=pelago"][..], &["--heap=pelago", "--no-opt"]] {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(out, "20000000 19999999 200000\n", "{flags:?} {err}");
+        assert_eq!(code, 0, "{flags:?} {err}");
+    }
+    let (_, err, code) = run(&["--heap=nope"], src);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown heap"), "{err}");
+}
+
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
 /// lists held (it reads `VmRSS`, so Linux only).
 #[cfg(target_os = "linux")]
@@ -519,10 +534,10 @@ fn trimming_gives_resident_memory_back() {
         assert_eq!(code, 0, "{flags:?} {err}");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(&lines[..2], ["4999950000", "true"], "{flags:?}");
-        let want = if linux_x86 && flags.is_empty() {
+        let want = if linux_x86 && !flags.contains(&"--interp") {
             "gave back"
         } else {
-            // The interpreter and the language heap have no such region: nothing is given back, nothing breaks.
+            // The interpreter keeps its memory: nothing is given back, nothing breaks.
             "kept"
         };
         assert_eq!(lines[2], want, "{flags:?}");

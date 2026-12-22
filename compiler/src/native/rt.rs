@@ -2190,12 +2190,26 @@ fn emit_os(
         a.syscall();
         a.jmp(os_error);
     }
-    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    // discard(addr, size): the pages are dead and read as zero afterwards. Linux: `MADV_DONTNEED`. Windows:
+    // decommit and commit again.
     a.bind(rt.os[22]);
     page_aligned(a, RDI, bad);
     page_size(a, RSI, bad);
     if win {
-        a.mov_ri(RAX, -3);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x4000); // decommit
+        win_call(a, IMP_VIRTUAL_FREE, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x1000); // commit
+        a.mov_ri(R9, 4); // read and write
+        win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
         a.ret();
     } else {
         a.mov_ri(RDX, 4); // MADV_DONTNEED

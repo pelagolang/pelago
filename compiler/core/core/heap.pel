@@ -1,12 +1,14 @@
 /// The heap, written in the language. It is small on purpose, for chips with little room.
 ///
 /// One reserved range is cut into lanes, one lane per block size: 16 bytes, 32, 64, and so on (each the double of the one
-/// before). A block's address says which lane, and so which size, it is in: no header, no table, no search. Each lane has a
+/// before) up to 64 KiB. A bigger block (or one whose lane is full) gets a mapping of its own, with its length in the 16
+/// bytes in front of it, which goes back to the system when the block is freed. A block's address says which lane, and so which size, it is in: no header, no table, no search. Each lane has a
 /// free list and a bump position, kept in the 64 words of static data the library owns: word `2 * lane` is the list head,
 /// word `2 * lane + 1` the bytes handed out by bumping, word 60 the start of the range, word 61 the lane size as a shift, word 62 the lock and word 63 the "a thread has started" flag (see `heap_threads_on`).
 /// Fresh memory is zero; a reused block is zeroed when it is handed out, so every block starts zero.
 
-const HEAP_LANES: int = 24
+const HEAP_LANES: int = 13
+const HEAP_SMALL_MAX: int = 65536
 const HEAP_SHIFT: int = 32
 const HEAP_SHIFT_MIN: int = 24
 
@@ -29,9 +31,40 @@ pub fn heap_class(n: int) -> int {
     k
 }
 
-//~ Out of memory: stops the program with a store through the null address (no message yet).
+//~ Out of memory: stops the program.
 fn heap_stop() {
-    rtStoreInt(rtNull(), 1)
+    panic("out of memory")
+}
+
+//~ The whole pages that hold `n` bytes and the 16 in front of them.
+fn heap_map_len(n: int) -> int {
+    if n > 1 << 46 { heap_stop() }
+    (n +% 16 +% 4095) & -4096
+}
+
+//~ A block with a mapping of its own: zeroed, as fresh pages are.
+fn heap_large(n: int) -> int {
+    const len = heap_map_len(n)
+    const m = rtOsReserve(len)
+    if m <= 0 || rtOsCommit(rtIntAddr(m), len) != 0 { heap_stop() }
+    heap_st(m, len)
+    m +% 16
+}
+
+//~ Whether `p` lies in the lanes (else it has a mapping of its own).
+fn heap_in_lanes(p: int) -> bool {
+    const w = heap_words()
+    const r = heap_ld(w +% 480)
+    r != 0 && p >= r && p -% r < HEAP_LANES << (heap_ld(w +% 488) & 63)
+}
+
+//~ The bytes the block at `p` can hold.
+fn heap_usable(p: int) -> int {
+    if heap_in_lanes(p) {
+        16 << (heap_lane(p) & 63)
+    } else {
+        heap_ld(p -% 16) -% 16
+    }
 }
 
 //~ Reserves the range on first use (no access): as much as the system grants, halving the lane size until it agrees. Lanes are made usable one MiB step at a time as they grow (see `heap_alloc`).
@@ -50,6 +83,7 @@ fn heap_init_slow() {
 }
 
 fn heap_alloc_raw(n: int) -> int {
+    if n > HEAP_SMALL_MAX { return heap_large(n) }
     const w = heap_words()
     if heap_ld(w +% 480) == 0 { heap_init_slow() }
     var k = 0
@@ -72,7 +106,7 @@ fn heap_alloc_raw(n: int) -> int {
     const r = heap_ld(w +% 480)
     const shift = heap_ld(w +% 488)
     const used = heap_ld(e +% 8)
-    if k >= HEAP_LANES || used +% size > 1 << (shift & 63) { heap_stop() }
+    if used +% size > 1 << (shift & 63) { return heap_large(n) }
     heap_st(e +% 8, used +% size)
     const at = r +% (k << (shift & 63))
     const lo = (used +% 1048575) & -1048576
@@ -89,6 +123,10 @@ fn heap_lane(p: int) -> int {
 
 fn heap_free_raw(p: int) {
     if p == 0 { return }
+    if !heap_in_lanes(p) {
+        rtOsRelease(rtIntAddr(p -% 16), heap_ld(p -% 16))
+        return
+    }
     const e = heap_words() +% heap_lane(p) *% 16
     heap_st(p, heap_ld(e))
     heap_st(e, p)
@@ -96,12 +134,49 @@ fn heap_free_raw(p: int) {
 
 fn heap_realloc_raw(p: int, n: int) -> int {
     if p == 0 { return heap_alloc_raw(n) }
-    const size = 16 << (heap_lane(p) & 63)
+    const size = heap_usable(p)
     if n <= size { return p }
+    if !heap_in_lanes(p) {
+        /// The system moves or copies the mapping; the new bytes are zero.
+        const len = heap_map_len(n)
+        const m = rtOsRemap(rtIntAddr(p -% 16), heap_ld(p -% 16), len)
+        if m <= 0 { heap_stop() }
+        heap_st(m, len)
+        return m +% 16
+    }
     const q = heap_alloc_raw(n)
     rtCopy(rtIntAddr(q), rtIntAddr(p), size)
     heap_free_raw(p)
     q
+}
+
+//~ Gives the pages of every lane whose blocks are all free back to the system and starts the lane over. Gives the bytes
+//~ of those lanes; a system that cannot drop pages keeps the lane as it is.
+fn heap_release_raw() -> int {
+    const w = heap_words()
+    const r = heap_ld(w +% 480)
+    if r == 0 { return 0 }
+    const shift = heap_ld(w +% 488)
+    var total = 0
+    var k = 0
+    while k < HEAP_LANES {
+        const e = w +% k *% 16
+        const used = heap_ld(e +% 8)
+        var free = 0
+        var at = heap_ld(e)
+        while at != 0 {
+            free = free +% (16 << (k & 63))
+            at = heap_ld(at)
+        }
+        const len = (used +% 1048575) & -1048576
+        if used > 0 && free == used && rtOsDiscard(rtIntAddr(r +% (k << (shift & 63))), len) == 0 {
+            heap_st(e, 0)
+            heap_st(e +% 8, 0)
+            total = total +% used
+        }
+        k = k +% 1
+    }
+    total
 }
 
 /// Threads. Word 62 is the lock and word 63 says that a thread has been started (`heap_threads_on`, called by the
@@ -148,6 +223,15 @@ pub fn heap_realloc(p: int, n: int) -> int {
     if heap_ld(heap_words() +% 504) == 0 { return heap_realloc_raw(p, n) }
     heap_lock()
     const r = heap_realloc_raw(p, n)
+    heap_unlock()
+    r
+}
+
+//~ Gives free memory back to the system (`std.os.trimMemory`); the bytes given back. Large blocks went back when freed.
+pub fn heap_release() -> int {
+    if heap_ld(heap_words() +% 504) == 0 { return heap_release_raw() }
+    heap_lock()
+    const r = heap_release_raw()
     heap_unlock()
     r
 }

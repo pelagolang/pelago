@@ -1,4 +1,4 @@
-/// The allocator written in the language, driven directly: lanes, reuse, big blocks, realloc.
+/// The allocator written in the language, driven directly: lanes, reuse, big blocks, realloc, release.
 fn main() {
     print(
         heap_class(1),
@@ -38,5 +38,20 @@ fn main() {
     print(heap_realloc(0, 10) != 0)
     heap_free(big2)
     heap_free(small2)
+    /// Above 64 KiB a block has a mapping of its own: it grows with its bytes kept and the rest zero.
+    var huge = heap_alloc(70000)
+    heap_st(huge, 11)
+    heap_st(huge + 69992, 12)
+    huge = heap_realloc(huge, 4000000)
+    print(huge % 16, heap_ld(huge), heap_ld(huge + 69992), heap_ld(huge + 3999992))
+    heap_free(huge)
+    /// Every block of a lane free: its pages go back and the lane starts over, zeroed.
+    const d = heap_alloc(3000)
+    heap_st(d + 8, 5)
+    heap_free(d)
+    print(heap_release() > 0)
+    const e = heap_alloc(3000)
+    print(e == d, heap_ld(e + 8))
+    heap_free(e)
     heap_trim()
 }

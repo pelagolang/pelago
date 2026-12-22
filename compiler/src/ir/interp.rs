@@ -245,6 +245,8 @@ struct Machine<'m> {
     heap: BTreeMap<usize, (usize, bool)>,
     /// The block `OsKind::ThreadWord` gives (0 until the first call).
     thread_word: usize,
+    /// The bases `os_reserve` gave.
+    reserved: Vec<usize>,
     out: Vec<u8>,
     os: OsState,
     steps: u64,
@@ -389,6 +391,7 @@ fn run_inner(
         heap_base,
         heap: BTreeMap::new(),
         thread_word: 0,
+        reserved: Vec::new(),
         out: Vec::new(),
         os: OsState {
             argv: os.argv,
@@ -464,7 +467,11 @@ fn run_inner(
         status = mc.os.exit.unwrap_or(0);
         result = Ok(Val::Unit);
     }
-    for own in [mc.os.block, mc.thread_word] {
+    // A reservation is address space, not an allocation: the language heap keeps its own to the end.
+    for own in [mc.os.block, mc.thread_word]
+        .into_iter()
+        .chain(std::mem::take(&mut mc.reserved))
+    {
         if own != 0 {
             if let Some(b) = mc.heap.get_mut(&own) {
                 b.1 = false;
@@ -1063,7 +1070,9 @@ impl Machine<'_> {
                     while !(self.mem.len() + 16).is_multiple_of(PAGE as usize) {
                         self.mem.push(0);
                     }
-                    self.alloc(a as usize) as i64
+                    let base = self.alloc(a as usize);
+                    self.reserved.push(base);
+                    base as i64
                 }
             }
             // Nothing is resident in the interpreter's memory to give back, and it keeps no state words.
@@ -1079,6 +1088,10 @@ impl Machine<'_> {
                 if !sized(b) || a % PAGE != 0 || a <= 0 || !inside(self, a, b) {
                     OS_BAD
                 } else {
+                    // Discarded pages read as zero.
+                    if k == OsKind::Discard {
+                        self.mem[a as usize..(a + b) as usize].fill(0);
+                    }
                     0
                 }
             }
