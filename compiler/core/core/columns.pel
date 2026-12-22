@@ -62,29 +62,36 @@ pub fn rtColClear<F>(h: ptr) {
 }
 
 impl<T> soa<T> {
+    //~ The number of rows.
     fn len(self) -> int = rtSoaLen<T>(rtAddrOf(self))
+    //~ Are there no rows?
     fn isEmpty(self) -> bool = rtSoaLen<T>(rtAddrOf(self)) == 0
 
+    //~ Appends a row at the end.
     fn push(inout self, sink item: T) {
         rtSoaPush<T>(rtAddrOf(self), sink item)
     }
 
+    //~ Inserts a row before position `index`.
     fn insert(inout self, index: int, sink item: T) {
         if index < 0 || index > self.len() { panic("insert: index out of range") }
         rtSoaInsert<T>(rtAddrOf(self), index, sink item)
     }
 
+    //~ Removes and returns the row at `index`.
     fn remove(inout self, index: int) -> T {
         if index < 0 || index >= self.len() { panic("remove: index out of range") }
         rtSoaRemove<T>(rtAddrOf(self), index)
     }
 
+    //~ Removes and returns the last row, or `none`.
     fn pop(inout self) -> T? {
         const n = self.len()
         if n == 0 { return none }
         return self.remove!(n - 1)
     }
 
+    //~ Removes every row.
     fn clear(inout self) {
         rtSoaClear<T>(rtAddrOf(self))
     }

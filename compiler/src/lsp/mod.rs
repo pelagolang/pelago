@@ -11,6 +11,7 @@
 //! when the document is inside it, otherwise the single file.
 
 pub mod analysis;
+pub mod docs;
 pub mod json;
 #[cfg(test)]
 mod tests;
@@ -700,10 +701,7 @@ impl Server {
                 Some(obj(vec![
                     (
                         "contents",
-                        obj(vec![
-                            ("kind", text("markdown")),
-                            ("value", text(format!("```pelago\n{info}\n```"))),
-                        ]),
+                        obj(vec![("kind", text("markdown")), ("value", text(info))]),
                     ),
                     (
                         "range",
@@ -1239,7 +1237,19 @@ impl Server {
                 Some(Json::Arr(
                     items
                         .into_iter()
-                        .map(|(label, kind)| obj(vec![("label", text(label)), ("kind", num(kind))]))
+                        .map(|c| {
+                            let mut fields = vec![("label", text(c.label)), ("kind", num(c.kind))];
+                            if !c.detail.is_empty() {
+                                fields.push(("detail", text(c.detail)));
+                            }
+                            if !c.doc.is_empty() {
+                                fields.push((
+                                    "documentation",
+                                    obj(vec![("kind", text("markdown")), ("value", text(c.doc))]),
+                                ));
+                            }
+                            obj(fields)
+                        })
                         .collect(),
                 ))
             }

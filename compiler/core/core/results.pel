@@ -1,6 +1,7 @@
 /// `option` and `result`.
 
 impl<T> option<T> {
+    //~ Does it hold a value?
     fn isSome(self) -> bool {
         switch self {
             case some(_): true
@@ -8,8 +9,10 @@ impl<T> option<T> {
         }
     }
 
+    //~ Is it `none`?
     fn isNone(self) -> bool = !self.isSome()
 
+    //~ The value, or `fallback` when it is `none` (also written `??`).
     fn unwrapOr(self, fallback: T) -> T {
         switch self {
             case some(v): rtClone<T>(rtAddrOf(v))
@@ -17,6 +20,7 @@ impl<T> option<T> {
         }
     }
 
+    //~ `some(f(value))`, or `none` when there is no value.
     fn map<U>(self, f: fn(T) -> U) -> U? {
         switch self {
             case some(v): f(rtClone<T>(rtAddrOf(v)))
@@ -79,6 +83,7 @@ impl<T> option<T> {
         }
     }
 
+    //~ `ok(value)`, or `err(e)` when it is `none`.
     fn orErr<E>(self, e: E) -> T ! E {
         switch self {
             case some(v): ok(rtClone<T>(rtAddrOf(v)))
@@ -88,6 +93,7 @@ impl<T> option<T> {
 }
 
 impl<T, E> result<T, E> {
+    //~ The success value, or `none` for a failure.
     fn ok(self) -> T? {
         switch self {
             case ok(v): return rtClone<T>(rtAddrOf(v))
@@ -95,6 +101,7 @@ impl<T, E> result<T, E> {
         }
     }
 
+    //~ Is it a success?
     fn isOk(self) -> bool {
         switch self {
             case ok(_): true
@@ -102,8 +109,10 @@ impl<T, E> result<T, E> {
         }
     }
 
+    //~ Is it a failure?
     fn isErr(self) -> bool = !self.isOk()
 
+    //~ The success value, or `fallback` for a failure.
     fn or(self, fallback: T) -> T {
         switch self {
             case ok(v): rtClone<T>(rtAddrOf(v))
@@ -119,6 +128,7 @@ impl<T, E> result<T, E> {
         }
     }
 
+    //~ Applies `f` to the success value; a failure passes through.
     fn map<U>(self, f: fn(T) -> U) -> U ! E {
         switch self {
             case ok(v): ok(f(rtClone<T>(rtAddrOf(v))))
@@ -150,6 +160,7 @@ impl<T, E> result<T, E> {
         }
     }
 
+    //~ Is it a success whose value satisfies `f`?
     fn isOkAnd(self, f: fn(T) -> bool) -> bool {
         switch self {
             case ok(v): f(rtClone<T>(rtAddrOf(v)))
@@ -157,6 +168,7 @@ impl<T, E> result<T, E> {
         }
     }
 
+    //~ Applies `f` to the failure; a success passes through.
     fn mapErr<F>(self, f: fn(E) -> F) -> T ! F {
         switch self {
             case ok(v): ok(rtClone<T>(rtAddrOf(v)))
