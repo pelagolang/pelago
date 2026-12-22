@@ -67,6 +67,22 @@ pub fn ir_or_run(
         std::process::exit(2);
     }
     timer.lap("load program (read, lex, parse)");
+    // `run --cache`: an unchanged program is run from the executable made for it before.
+    let wants_cache =
+        flags.contains(&"--cache") || std::env::var_os("PELAGO_CACHE").is_some_and(|v| v == "1");
+    let cacheable = run
+        && native
+        && !flags.iter().any(|f| f.starts_with("--tier="))
+        && !flags.contains(&"--stats")
+        && std::env::var_os("PELAGO_MIR_DUMP").is_none();
+    let cached = (wants_cache && cacheable)
+        .then(|| crate::runcache::Entry::new(&program, flags))
+        .flatten();
+    if let Some(entry) = cached.as_ref().filter(|e| e.exists()) {
+        timer.lap("cache hit");
+        timer.report();
+        run_built(entry.path(), flags, &prog_args, false);
+    }
     let resolved = crate::resolve::resolve(&program);
     timer.lap("resolve names");
     let typed = crate::typecheck::check(&program, &resolved);
@@ -193,8 +209,17 @@ pub fn ir_or_run(
         if failed {
             std::process::exit(1);
         }
+        // A hit prints no diagnostics, so a program with warnings or notes is not cached.
+        let quiet = diags.is_empty() && lowered.diagnostics.is_empty();
         native_build(
-            &module, path, build, flags, out_name, &mut timer, &prog_args,
+            &module,
+            path,
+            build,
+            flags,
+            out_name,
+            cached.filter(|_| quiet),
+            &mut timer,
+            &prog_args,
         );
         timer.report();
         return;
@@ -256,12 +281,14 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
 }
 
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
+#[allow(clippy::too_many_arguments)]
 fn native_build(
     module: &crate::ir::Module,
     path: &str,
     build: bool,
     flags: &[&str],
     out_name: Option<String>,
+    cached: Option<crate::runcache::Entry>,
     timer: &mut PhaseTimer,
     prog_args: &[String],
 ) {
@@ -308,6 +335,7 @@ fn native_build(
     let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag))
         && !build
         && out_name.is_none()
+        && cached.is_none()
         && !flags.contains(&"--spawn")
         && !crate::native::uses_process(module)
         && !crate::native::uses_foreign(module);
@@ -428,6 +456,17 @@ fn native_build(
             };
         }
     }
+    if let Some(entry) = &cached {
+        match entry.store(&image) {
+            Ok(()) => {
+                timer.lap("write cache entry");
+                timer.report();
+                run_built(entry.path(), flags, prog_args, false);
+            }
+            // The temporary file below runs the program all the same.
+            Err(e) => eprintln!("note: not using the run cache: {e}"),
+        }
+    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let target = match (&out_name, build) {
@@ -465,12 +504,21 @@ fn native_build(
         println!("wrote {} ({} bytes)", target.display(), image.len());
         return;
     }
+    run_built(&target, flags, prog_args, true);
+}
+
+/// Runs a built program as a child process and exits with its status; `remove` deletes the file after.
+fn run_built(target: &std::path::Path, flags: &[&str], prog_args: &[String], remove: bool) -> ! {
+    let cleanup = || {
+        if remove {
+            let _ = std::fs::remove_file(target);
+        }
+    };
     if flags.contains(&"--outcome") {
         // A built program as a child process: what happened is printed as one JSON object (the way
         // every host without the in-process loader reports an outcome).
-        timer.report();
-        let result = crate::native::outcome::run_exe(&target, prog_args, &outcome_limits(flags));
-        let _ = std::fs::remove_file(&target);
+        let result = crate::native::outcome::run_exe(target, prog_args, &outcome_limits(flags));
+        cleanup();
         match result {
             Ok(o) => {
                 println!("{}", o.to_json());
@@ -485,8 +533,8 @@ fn native_build(
             }
         }
     }
-    let status = std::process::Command::new(&target).args(prog_args).status();
-    let _ = std::fs::remove_file(&target);
+    let status = std::process::Command::new(target).args(prog_args).status();
+    cleanup();
     match status {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(e) => {
