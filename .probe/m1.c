@@ -38,6 +38,14 @@ __attribute__((noreturn, no_stack_protector)) static void start(struct block *b,
     for (;;) SYS(1, 99, 0, 0, 0, 0, 0);
 }
 
+static long msg2(long data, long opts, long bits_size, long ports, long voucher_id, long desc_rcv, long rsize, long timeout) {
+    register long x0 __asm__("x0") = data, x1 __asm__("x1") = opts, x2 __asm__("x2") = bits_size, x3 __asm__("x3") = ports;
+    register long x4 __asm__("x4") = voucher_id, x5 __asm__("x5") = desc_rcv, x6 __asm__("x6") = rsize, x7 __asm__("x7") = timeout;
+    register long x16 __asm__("x16") = -47;
+    __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7), "r"(x16) : "memory", "cc");
+    return x0;
+}
+static int legacy, quiet;
 static long mach(long n) { return sys6(n, 0, 0, 0, 0, 0, 0, 0, 0); }
 
 static long spawn(void *stack_top, struct block *b, long fault) {
@@ -50,7 +58,12 @@ static long spawn(void *stack_top, struct block *b, long fault) {
     uint64_t *st = (uint64_t *)&m[10];
     st[0] = (uint64_t)b; st[1] = fault;
     st[31] = (uint64_t)stack_top; st[32] = (uint64_t)&start;
-    long kr = sys6(-31, (long)m, 3, 312, sizeof m, reply, 0, 0, 0);
+    if (!quiet) { num("task port ", task); num("reply port ", reply); say("sending\n"); }
+    long kr = legacy ? sys6(-31, (long)m, 3, 312, sizeof m, reply, 0, 0, 0)
+        : msg2((long)m, 3 | (1L << 33), 0x1513 | (312L << 32), (uint32_t)task | ((long)reply << 32),
+               0 | (3412L << 32), (long)reply << 32, sizeof m, 0);
+    if (!quiet) { num("msg returned ", kr); num("reply id ", m[5]); num("retcode word ", (int32_t)m[8]); }
+    quiet = 1;
     long code = 0;
     if (kr) code = kr;
     else if (!(m[0] & 0x80000000u)) code = (int32_t)m[8]; // error reply: NDR then RetCode
@@ -59,7 +72,9 @@ static long spawn(void *stack_top, struct block *b, long fault) {
 }
 
 int main(int argc, char **argv) {
-    int fault = argc > 1;
+    int fault = argc > 1 && argv[1][0] == 'f';
+    legacy = argc > 1 && argv[1][0] == 'l';
+    say("start\n");
     long stack = SYS(197, 0, 1 << 20, 3, 0x1002, -1, 0);
     long blk = SYS(197, 0, 16384, 3, 0x1002, -1, 0);
     struct block *b = (struct block *)blk;

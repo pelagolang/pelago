@@ -12,5 +12,6 @@ jobs:
           sw_vers -productVersion
           clang -O1 -o /tmp/m1 .probe/m1.c
           for i in 1 2 3; do st=0; /tmp/m1 || st=$?; echo "status=$st"; done
+          echo "== legacy mach_msg"; st=0; /tmp/m1 legacy || st=$?; echo "status=$st"
           echo "== fault on the new thread"; st=0; /tmp/m1 fault || st=$?; echo "status=$st"
           echo "== hardened runtime"; codesign --force --options runtime -s - /tmp/m1; st=0; /tmp/m1 || st=$?; echo "status=$st"
