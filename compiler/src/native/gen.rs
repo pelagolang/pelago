@@ -132,7 +132,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         g.a.align(64, 63);
         g.a.nops(48);
         let start = g.a.here();
+        // On Windows C's convention is not the one our functions use: a callback gets an entry that
+        // moves the arguments over, and the body follows it.
+        let public = g.funcs[i];
+        if f.c_callback && g.win {
+            g.funcs[i] = g.a.new_label();
+            g.callback_entry(public, g.funcs[i], &f.params);
+        }
         g.function(i, mfuncs[i].take().expect("every function is prepared"));
+        g.funcs[i] = public;
         syms.push(Symbol {
             name: f.name.clone(),
             offset: start as u64,
@@ -227,6 +235,46 @@ impl<'m> Gen<'m> {
             stop_at,
             traps: Default::default(),
         }
+    }
+
+    /// The entry C calls on Windows x64 for a callback (at most four parameters): it keeps `rsi`, `rdi` and
+    /// `xmm6` to `xmm15`, which C expects back and our code may change, and puts the arguments, which C
+    /// passes by position, where our convention has them.
+    fn callback_entry(&mut self, public: Label, body: Label, params: &[IrTy]) {
+        const WIN_INT: [Reg; 4] = [RCX, RDX, R8, R9];
+        const OWN_INT: [Reg; 4] = [RDI, RSI, RDX, RCX];
+        let a = &mut self.a;
+        a.bind(public);
+        a.push(RBP);
+        a.mov_rr(RBP, RSP, 8);
+        a.push(RDI);
+        a.push(RSI);
+        a.alu_ri(Alu::Sub, RSP, 160, 8);
+        for k in 0..10u8 {
+            a.movups_store(mem(RSP, 16 * i32::from(k)), Xmm(6 + k));
+        }
+        // Each destination is written after every later position has its source still in place.
+        let (mut ints, mut floats) = (0, 0u8);
+        for (pos, t) in params.iter().enumerate() {
+            if t.is_float() {
+                if usize::from(floats) != pos {
+                    a.fmov_rr(Xmm(floats), Xmm(pos as u8));
+                }
+                floats += 1;
+            } else {
+                a.mov_rr(OWN_INT[ints], WIN_INT[pos], 8);
+                ints += 1;
+            }
+        }
+        a.call(body);
+        for k in 0..10u8 {
+            a.movups_load(Xmm(6 + k), mem(RSP, 16 * i32::from(k)));
+        }
+        a.alu_ri(Alu::Add, RSP, 160, 8);
+        a.pop(RSI);
+        a.pop(RDI);
+        a.pop(RBP);
+        a.ret();
     }
 
     fn rt(&self) -> &Runtime {

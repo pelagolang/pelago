@@ -1318,7 +1318,24 @@ impl<'p> Checker<'p> {
                 ),
             }
             let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
-            if !self.ffi_type_ok(sp.ty, false) {
+            if let TyKind::Fn(ps, r, once) = self.tt.kind_of(sp.ty).clone() {
+                let scalar = |t: Ty| {
+                    self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
+                };
+                let params_ok = !once
+                    && ps.len() <= 4
+                    && ps
+                        .iter()
+                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && scalar(p.ty));
+                let ret_ok =
+                    scalar(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
+                if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
+                    self.err(
+                        at,
+                        "a callback takes at most four numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
+                    );
+                }
+            } else if !self.ffi_type_ok(sp.ty, false) {
                 self.err(at, what);
             } else if variadic
                 && p.mode != Some(Mode::Inout)
@@ -1330,6 +1347,37 @@ impl<'p> Checker<'p> {
         if let Some(t) = &f.ret {
             if !self.ffi_type_ok(ret, true) {
                 self.err(t.span, what);
+            }
+        }
+    }
+
+    /// C gets the address of one function for a callback parameter, so the argument names a top-level
+    /// function: there is nowhere to put what a closure captured.
+    pub(crate) fn check_callback_args(&mut self, def: DefId, args: &[Arg]) {
+        if !self.foreign_fns.contains(&def) {
+            return;
+        }
+        let Some(sig) = self.fn_sig(def) else { return };
+        for (a, p) in args.iter().zip(sig.params.iter()) {
+            if !matches!(self.tt.kind_of(p.ty), TyKind::Fn(..)) {
+                continue;
+            }
+            let named = match &a.value.kind {
+                ExprKind::Name(id) => self.res.use_at(self.file, id.span.start),
+                _ => None,
+            };
+            let ok = named.is_some_and(|d| {
+                matches!(self.def(d).kind, DefKind::Fn)
+                    && !self.async_fns_decl.contains(&d)
+                    && self
+                        .fn_sig(d)
+                        .is_some_and(|s| s.generics.is_empty() && !s.has_self)
+            });
+            if !ok {
+                self.err(
+                    a.value.span,
+                    "a callback is the name of a top-level function (not a closure, a method, a generic or an `async fn`); to carry data, pass C's `ptr` argument for it",
+                );
             }
         }
     }

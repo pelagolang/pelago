@@ -3871,6 +3871,45 @@ fn arena_stale_handle_stops() {
 }
 
 #[test]
+fn arena_release_makes_only_newer_handles_stale() {
+    let head = "fn main() {\n var a = arena()\n const m = a.mark!()\n const x = a.new!(1)\n const n = a.mark!()\n const y = a.new!(2)\n";
+    let good = format!(
+        "{head} a.release!(n)\n a.new!(3)\n print(a.get(x))\n a.release!(n)\n print(a.get(x)) }}\n"
+    );
+    assert_eq!(output_of(&good), "1\n1\n");
+    for (body, say) in [
+        (
+            "a.release!(n)\n print(a.get(y))",
+            "used a handle after the arena was reset",
+        ),
+        (
+            "a.release!(n)\n a.new!(4)\n print(a.get(y))",
+            "used a handle after the arena was reset",
+        ),
+        (
+            "a.release!(n)\n a.release!(m)\n print(a.get(x))",
+            "used a handle after the arena was reset",
+        ),
+        (
+            "a.release!(m)\n a.release!(n)",
+            "a mark that is no longer in the arena",
+        ),
+        (
+            "a.reset!()\n a.release!(n)",
+            "a mark that is no longer in the arena",
+        ),
+        (
+            "var b = arena()\n b.new!(1)\n b.release!(n)",
+            "a mark that is no longer in the arena",
+        ),
+    ] {
+        let o = run_main(&format!("{head} {body} }}\n"));
+        assert!(o.result.is_err(), "{body}");
+        assert!(o.output.contains(say), "{body}: {}", o.output);
+    }
+}
+
+#[test]
 fn for_over_chars_decodes_in_place() {
     let src = "fn main() {\n var n = 0\n var last = 'a'\n for c of \"aé€😀z\".chars() { n += 1\n last = c\n if c == 'é' { continue }\n print(c) }\n print(n, last)\n const s = \"hi\".chars().toList()\n print(s.len())\n var t = \"abc\"\n for c of t.chars() { if c == 'b' { break }\n print(c) } }\n";
     assert_eq!(output_of(src), "a\n€\n😀\nz\n5 z\n2\na\n");

@@ -654,6 +654,9 @@ pub struct Func {
     /// Set for a function written `@leaf`: a promise that, once optimised, it makes no calls and keeps
     /// no stack slot, so the code generator needs no frame for it; the build fails otherwise.
     pub leaf: Option<(u32, Span)>,
+    /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
+    /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
+    pub c_callback: bool,
     /// The pointer parameters that are `let` parameters passed in memory: what they reach is not written during
     /// the call. Set by lowering.
     pub let_ptrs: Vec<Value>,
@@ -814,6 +817,7 @@ impl Func {
             checkfree: None,
             inline_always: None,
             leaf: None,
+            c_callback: false,
             let_ptrs: Vec::new(),
             frozen: std::collections::HashSet::new(),
             vars: Vec::new(),

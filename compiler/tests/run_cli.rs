@@ -962,7 +962,7 @@ fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
     // A misspelled limit is refused, not ignored.
     let (out, err) = run("fn main() {}\n", &["--fule=5"]);
     assert!(
-        out.is_empty() && err.contains("is not a flag"),
+        out.is_empty() && err.contains("unknown option"),
         "{out}{err}"
     );
     std::fs::remove_dir_all(&dir).unwrap();

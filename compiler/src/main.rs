@@ -84,7 +84,17 @@ fn real_main() {
             }
         },
         Some("check") => match args.next() {
-            Some(path) => pelago::cli::check_path(&path),
+            Some(path) => {
+                if let Some(extra) = args.next() {
+                    eprintln!("pelago: `check` takes one path and no options, found `{extra}`");
+                    std::process::exit(2);
+                }
+                if path.len() > 1 && path.starts_with('-') {
+                    eprintln!("pelago: unknown option `{path}`");
+                    std::process::exit(2);
+                }
+                pelago::cli::check_path(&path)
+            }
             None => {
                 eprintln!("usage: pelago check <file or directory>");
                 std::process::exit(2);
@@ -109,12 +119,22 @@ fn real_main() {
                 }
                 rest.remove(i);
             }
-            let flags: Vec<&str> = rest
-                .iter()
-                .filter(|a| a.starts_with("--"))
-                .map(|a| a.as_str())
-                .collect();
-            match rest.iter().find(|a| !a.starts_with("--")) {
+            // `-` alone is standard input; anything else that starts with a dash is an option.
+            let is_flag = |a: &&String| a.len() > 1 && a.starts_with('-');
+            let flags: Vec<&str> = rest.iter().filter(is_flag).map(|a| a.as_str()).collect();
+            if let Err(message) = pelago::cli::check_flags(cmd, &flags) {
+                eprintln!("pelago: {message}");
+                std::process::exit(2);
+            }
+            let inputs: Vec<&String> = rest.iter().filter(|a| !is_flag(a)).collect();
+            if inputs.len() > 1 {
+                eprintln!(
+                    "pelago: only one input is accepted, found `{}` and `{}`",
+                    inputs[0], inputs[1]
+                );
+                std::process::exit(2);
+            }
+            match inputs.first() {
                 Some(path) => pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args),
                 None => {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");

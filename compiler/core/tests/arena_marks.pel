@@ -1,0 +1,42 @@
+/// `release!` frees what was made after a mark and leaves the rest; marks nest and can be used again.
+
+struct held {
+    name: string
+    deinit { print("drop #(self.name)") }
+}
+
+fn main() {
+    var a = arena()
+    const early = a.mark!()
+    const x = a.new!(1)
+    const s = a.new!("outer")
+    const h = a.new!(held { name: "h1" })
+    const m = a.mark!()
+    var i = 0
+    while i < 3 {
+        const t = a.new!("temp #i")
+        a.new!(held { name: "h2 #i" })
+        const inner = a.mark!()
+        a.new!(held { name: "h3 #i" })
+        a.release!(inner)
+        print(a.get(t), a.get(x), a.get(s))
+        a.release!(m)
+        i += 1
+    }
+    print(a.get(x), a.get(s), a.used())
+    const y = a.new!(2)
+    a.release!(m)
+    const z = a.new!(3)
+    print(a.get(z), a.get(x))
+    a.release!(early)
+    print("used #(a.used())")
+    a.new!(held { name: "h4" })
+    const last = a.mark!()
+    a.new!(held { name: "h5" })
+    a.reset!()
+    const w = a.new!(9)
+    print(a.get(w))
+    a.new!(held { name: "h6" })
+    a.mark!()
+    print("end")
+}
