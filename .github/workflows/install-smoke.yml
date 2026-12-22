@@ -6,8 +6,6 @@ name: install-smoke
 on:
   workflow_call:
   workflow_dispatch:
-  push:
-    branches: [claude/ci/install-smoke]
 
 permissions:
   contents: read
