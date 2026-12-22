@@ -46,6 +46,10 @@ pub struct Options {
     /// Where the Linux image is loaded (`None`: the usual `elf::BASE`). `pelago run` picks an address
     /// the kernel gave it, so the image never collides with the compiler's own mappings.
     pub base: Option<u64>,
+    /// `--lib-path`: more directories to look for libraries in (see [`super::search_dirs`]).
+    pub lib_path: Vec<String>,
+    /// The program is kept and may have its own libraries beside it.
+    pub beside: bool,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -156,7 +160,11 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             &g.data,
             bss,
             opts.symbols.then_some(&syms[..]),
-            &super::dynamic_imports(m, Os::Linux),
+            &super::dynamic_imports(
+                m,
+                Os::Linux,
+                &super::search_dirs(m, Os::Linux, &opts.lib_path, opts.beside),
+            ),
         ),
         Os::Linux => elf::write(
             &g.a,

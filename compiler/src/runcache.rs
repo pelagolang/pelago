@@ -63,6 +63,11 @@ fn key(program: &Program, flags: &[&str]) -> u128 {
     kept.sort_unstable();
     for f in kept {
         h.field(f.as_bytes());
+        // The executable holds the directory in full, so a relative one depends on where `run` is.
+        if let Some(dir) = f.strip_prefix("--lib-path=") {
+            let full = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+            h.field(full.as_os_str().as_encoded_bytes());
+        }
     }
     h.field(
         std::env::var("PELAGO_REG_LIMIT")

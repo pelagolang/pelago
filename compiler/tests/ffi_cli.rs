@@ -452,9 +452,101 @@ fn run_against(
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// A program that names a library which is not the system's (`@link("pelt")`).
+const OWN_LIBRARY: &str = r#"
+@link("pelt")
+ext "C" fn nine(a: float32, b: float32, c: float32, d: float32, e: float32, f: float32, g: float32, h: float32, i: float32, j: float32) -> float32
+
+fn main() {
+    print(unsafe { nine(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0) })
+}
+"#;
+
+/// The library `file` in `dir` is found with `--lib-path`, and beside a built program without it.
+fn find_own_library(dir: &std::path::Path, file: &str, flags: &[&str], runner: &[&str]) {
+    let source = dir.join("own.pel");
+    std::fs::write(&source, OWN_LIBRARY).unwrap();
+    let lib_path = format!("--lib-path={}", dir.display());
+    let apart = dir.join("apart");
+    std::fs::create_dir_all(&apart).unwrap();
+    let exe_name = if cfg!(windows) { "own.exe" } else { "own" };
+    let check = |mut cmd: Command| {
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "328\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let build = |extra: &[&str], exe: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .args(flags)
+            .args(extra)
+            .arg("-o")
+            .arg(exe)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let start = |exe: &std::path::Path| match runner.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(exe);
+            c
+        }
+        None => Command::new(exe),
+    };
+    // Windows keeps no search path in a program.
+    if !cfg!(windows) {
+        let exe = apart.join(exe_name);
+        build(&[&lib_path], &exe);
+        check(start(&exe));
+    }
+    if runner.is_empty() {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_pelago"));
+        run.arg("run");
+        // Plain `run` interprets on macOS, and the interpreter makes no foreign calls.
+        if cfg!(target_os = "macos") {
+            run.arg("--native");
+        }
+        run.args(flags).arg(&lib_path).arg(&source);
+        check(run);
+    }
+    let beside = dir.join("beside");
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::copy(dir.join(file), beside.join(file)).unwrap();
+    let exe = beside.join(exe_name);
+    build(&[], &exe);
+    check(start(&exe));
+}
+
+#[test]
+fn a_library_path_that_is_not_there_is_refused() {
+    let (_, err, code, _) = pelago(
+        &["build", "--lib-path=no-such-directory", "-o", "p"],
+        NUMBERS,
+    );
+    assert!(err.contains("--lib-path"), "{err}");
+    assert_eq!(code, 2);
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
+
+    #[test]
+    fn a_library_of_the_programs_own_is_found() {
+        if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libpelt.so") {
+            find_own_library(&dir, "libpelt.so", &[], &[]);
+        }
+    }
 
     #[test]
     fn calls_run_through_the_loader() {
@@ -604,6 +696,25 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn a_library_of_the_programs_own_is_found() {
+        let Some(runner) = runner() else { return };
+        let cc: &[&str] = if cfg!(target_arch = "aarch64") {
+            &["cc", "gcc", "clang"]
+        } else if Command::new("aarch64-linux-gnu-gcc")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            &["aarch64-linux-gnu-gcc"]
+        } else {
+            return;
+        };
+        if let Some(dir) = c_library(cc, "libpelt.so") {
+            find_own_library(&dir, "libpelt.so", &["--arch=aarch64"], &runner);
+        }
+    }
+
+    #[test]
     fn inout_parameters_are_copied_in_and_out() {
         let Some((out, err, code)) = run_built(OUTPARAMS) else {
             return;
@@ -646,6 +757,13 @@ mod linux_aarch64 {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn a_library_of_the_programs_own_is_found() {
+        if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
+            find_own_library(&dir, "pelt.dll", &[], &[]);
+        }
+    }
 
     #[test]
     fn inout_parameters_are_copied_in_and_out() {
@@ -732,6 +850,13 @@ mod macos {
             String::from_utf8_lossy(&out.stderr).into_owned(),
             out.status.code().unwrap_or(-1),
         )
+    }
+
+    #[test]
+    fn a_library_of_the_programs_own_is_found() {
+        if let Some(dir) = c_library(&["cc", "clang"], "libpelt.dylib") {
+            find_own_library(&dir, "libpelt.dylib", &[], &[]);
+        }
     }
 
     #[test]
