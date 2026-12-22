@@ -346,6 +346,13 @@ impl<'a> Lowerer<'a> {
                 let n = self.layout(t).size;
                 Res::Val(self.i64c(n as i64))
             }
+            "rtAlignOf" => {
+                let Some(t) = self.intr_type(def, map) else {
+                    return self.unsupported(sp, "`rtAlignOf` of an unknown type");
+                };
+                let n = self.layout(t).align;
+                Res::Val(self.i64c(n as i64))
+            }
             "rtSlotOff" => {
                 let Some(t) = self.intr_type(def, map) else {
                     return self.unsupported(sp, "`rtSlotOff` of an unknown type");

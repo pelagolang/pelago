@@ -245,7 +245,7 @@ impl<'a> Lowerer<'a> {
             return self.intrinsic_call(e, def, &map, recv, args, dst);
         }
         if self.is_foreign(def) {
-            return self.foreign_call(e, def, args);
+            return self.foreign_call(e, def, args, dst);
         }
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");
