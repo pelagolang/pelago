@@ -515,13 +515,15 @@ pub fn rtFind(text: str, part: str) -> int {
     const n = text.len()
     const pn = part.len()
     if pn == 0 { return 0 }
+    const hay = rtHdrData(rtAddrOf(text))
+    const needle = rtHdrData(rtAddrOf(part))
+    /// Most places differ at the first byte, which is much cheaper to see than by comparing.
+    const first = rtLoadByte(needle)
     var i = 0
     while i + pn <= n {
-        if rtBytesEq(
-            rtOffset(rtHdrData(rtAddrOf(text)), i),
-            rtHdrData(rtAddrOf(part)),
-            pn,
-        ) { return i }
+        if rtLoadByte(rtOffset(hay, i)) == first && rtBytesEq(rtOffset(hay, i), needle, pn) {
+            return i
+        }
         i += 1
     }
     -1
