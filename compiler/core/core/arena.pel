@@ -144,8 +144,16 @@ impl arena {
     fn isNone<T>(self, r: aref<T>) -> bool = r.bits == 0
 }
 
-/// The `arenamarks` of an arena whose block exists, or a null address.
+/// The `arenamarks` of an arena whose block exists, or a null address. Its block starts with the epoch and the
+/// limit of the oldest span (-1 and 0 for none): the values kept from before every release, read without a search.
 fn rtArenaMarksAt(a: arena) -> ptr = rtRead<ptr>(rtOffset(a.base, 8))
+
+fn rtArenaMarksIn(p: ptr) -> ptr = rtOffset(p, 16)
+
+fn rtArenaCacheOldest(p: ptr, epoch: int, limit: int) {
+    rtWrite<int>(p, epoch)
+    rtWrite<int>(rtOffset(p, 8), limit)
+}
 
 //~ A handle from another epoch: good if `release` left its value standing, otherwise the program stops.
 pub fn rtArenaOldSlow(a: arena, bits: int) {
@@ -153,7 +161,8 @@ pub fn rtArenaOldSlow(a: arena, bits: int) {
     const at = bits & 4294967295
     if a.cap & 1 != 0 && rtRead<int>(rtOffset(a.base, 8)) != 0 {
         const p = rtArenaMarksAt(a)
-        const s = rtRead<arenamarks>(p)
+        if epoch == rtRead<int>(p) && at < rtRead<int>(rtOffset(p, 8)) { return }
+        const s = rtRead<arenamarks>(rtArenaMarksIn(p))
         var lo = 0
         var hi = s.spans.len()
         while lo < hi {
@@ -165,7 +174,7 @@ pub fn rtArenaOldSlow(a: arena, bits: int) {
             }
         }
         const good = lo < s.spans.len() && s.spans[lo].epoch == epoch && at < s.spans[lo].limit
-        rtWrite<arenamarks>(p, sink s)
+        rtWrite<arenamarks>(rtArenaMarksIn(p), sink s)
         if good { return }
     }
     panic("used a handle after the arena was reset")
@@ -175,12 +184,13 @@ pub fn rtArenaMarkSlow(inout a: arena) -> arenamark {
     if a.cap == 1 { panic("an arena cannot be marked while it is dropping its values") }
     if a.cap == 0 { rtArenaGrowSlow(inout a, rtArenaStart) }
     if rtRead<int>(rtOffset(a.base, 8)) == 0 {
-        const p = rtAlloc(rtSizeOf<arenamarks>())
-        rtWrite<arenamarks>(p, arenamarks { from: rtArenaStart, points: [], spans: [] })
+        const p = rtAlloc(16 + rtSizeOf<arenamarks>())
+        rtArenaCacheOldest(p, -1, 0)
+        rtWrite<arenamarks>(rtArenaMarksIn(p), arenamarks { from: rtArenaStart, points: [], spans: [] })
         rtWrite<ptr>(rtOffset(a.base, 8), p)
         a.cap = a.cap | 1
     }
-    const p = rtArenaMarksAt(a)
+    const p = rtArenaMarksIn(rtArenaMarksAt(a))
     var s = rtRead<arenamarks>(p)
     const n = s.points.len()
     var id = 0
@@ -199,7 +209,8 @@ pub fn rtArenaMarkSlow(inout a: arena) -> arenamark {
 pub fn rtArenaReleaseSlow(inout a: arena, m: arenamark) {
     if a.cap == 1 { panic("an arena cannot be released while it is dropping its values") }
     if a.cap & 1 == 0 || rtRead<int>(rtOffset(a.base, 8)) == 0 { rtArenaNoMark() }
-    const p = rtArenaMarksAt(a)
+    const marks = rtArenaMarksAt(a)
+    const p = rtArenaMarksIn(marks)
     var s = rtRead<arenamarks>(p)
     while s.points.len() > 0 && s.points[s.points.len() - 1].id != m.id { s.points.pop!() }
     if s.points.len() == 0 { rtArenaNoMark() }
@@ -216,6 +227,11 @@ pub fn rtArenaReleaseSlow(inout a: arena, m: arenamark) {
         if n > 0 && s.spans[n - 1].limit > top { s.spans[n - 1].limit = top }
     }
     s.from = top
+    if s.spans.len() > 0 {
+        rtArenaCacheOldest(marks, s.spans[0].epoch, s.spans[0].limit)
+    } else {
+        rtArenaCacheOldest(marks, -1, 0)
+    }
     rtWrite<arenamarks>(p, sink s)
     rtArenaEpoch = rtArenaEpoch + 1
     a.epoch = rtArenaEpoch & 2147483647
@@ -229,7 +245,9 @@ fn rtArenaNoMark() -> never { panic("released to a mark that is no longer in the
 pub fn rtArenaResetSlow(inout a: arena) {
     if a.cap == 1 { panic("an arena cannot be reset while it is dropping its values") }
     if rtRead<int>(rtOffset(a.base, 8)) != 0 {
-        const p = rtArenaMarksAt(a)
+        const marks = rtArenaMarksAt(a)
+        rtArenaCacheOldest(marks, -1, 0)
+        const p = rtArenaMarksIn(marks)
         var s = rtRead<arenamarks>(p)
         s.from = rtArenaStart
         s.points.clear!()
@@ -244,7 +262,7 @@ pub fn rtArenaEndSlow(inout a: arena) {
     rtArenaResetSlow(inout a)
     if rtRead<int>(rtOffset(a.base, 8)) != 0 {
         const p = rtArenaMarksAt(a)
-        rtDropAt<arenamarks>(p)
+        rtDropAt<arenamarks>(rtArenaMarksIn(p))
         rtFree(p)
     }
     a.cap = a.cap - (a.cap & 1)
