@@ -66,6 +66,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("os.windows", include_str!("../std/os/windows.pel")),
     ("env", include_str!("../std/env.pel")),
     ("process", include_str!("../std/process.pel")),
+    ("signal", include_str!("../std/signal.pel")),
     ("time", include_str!("../std/time.pel")),
     ("calendar", include_str!("../std/calendar.pel")),
     ("tzdata", include_str!("../std/tzdata.pel")),

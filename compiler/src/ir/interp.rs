@@ -5,6 +5,7 @@
 //! comparison, shifts, checked arithmetic) read them as signed or unsigned.
 
 mod process;
+mod signal;
 
 use super::*;
 use std::collections::BTreeMap;
@@ -1539,6 +1540,7 @@ impl Machine<'_> {
                 0
             }
             OsKind::Fs if (20..=23).contains(&a) => return self.process_op(a, b, c),
+            OsKind::Fs if (24..=26).contains(&a) => return self.signal_op(a, b, c),
             OsKind::Fs => {
                 // The calls that take no path: the current directory (6), the process id (8) and the system's
                 // identification record, whose second field is the host name (9).

@@ -361,6 +361,7 @@ fn stopNow(handle: int) -> int {
 
 /// Linux and macOS: the kernel is called directly (no C library). The numbers of the calls differ by target.
 meta if target.os == linux && target.arch == x86_64 {
+    const callMask = 14
     const callRead = 0
     const callWrite = 1
     const callClose = 3
@@ -378,6 +379,7 @@ meta if target.os == linux && target.arch == x86_64 {
 }
 
 meta if target.os == linux && target.arch == aarch64 {
+    const callMask = 135
     const callRead = 63
     const callWrite = 64
     const callClose = 57
@@ -617,6 +619,9 @@ meta if target.os != windows {
             if modes[i] == toOutput { from = 1 }
             if from >= 0 { moves.push!(call(callDup, from, i, 0, 0)) }
         }
+        /// The program starts with no signal blocked or ignored, whatever `std.signal` did here.
+        var scraps: [ptr] = []
+        resetSignals(inout moves, inout scraps)
         const enter = call(callChdir, rtAddrInt(folder), 0, 0, 0)
         const exec = call(callExec, rtAddrInt(file), rtAddrInt(args), rtAddrInt(envs), 0)
         const why = rtAlloc(8)
@@ -640,6 +645,7 @@ meta if target.os != windows {
             rtSyscall(leave)
         }
         for m in moves { rtFree(m) }
+        for m in scraps { rtFree(m) }
         rtFree(enter)
         rtFree(exec)
         rtFree(tell)
@@ -683,6 +689,13 @@ meta if target.os != windows {
 }
 
 meta if target.os == linux {
+    /// `rt_sigprocmask(SIG_SETMASK, empty)`.
+    fn resetSignals(inout moves: [ptr], inout scraps: [ptr]) {
+        const empty = rtAlloc(8)
+        rtStoreInt(empty, 0)
+        moves.push!(call(callMask, 2, rtAddrInt(empty), 0, 8))
+        scraps.push!(empty)
+    }
     fn newFile() -> int = 194
     fn makePair(raw: ptr) -> int = system(
         if openAt { 59 } else { 293 },
@@ -698,6 +711,13 @@ meta if target.os == linux {
 }
 
 meta if target.os == macos {
+    /// `sigaction(n, SIG_DFL)` for the signals `notify` ignores (2 int, 15 term, 1 hup, 30 and 31 user).
+    fn resetSignals(inout moves: [ptr], inout scraps: [ptr]) {
+        const action = rtAlloc(24)
+        for i in 0..3 { rtStoreInt(rtOffset(action, 8 * i), 0) }
+        for n in [2, 15, 1, 30, 31] { moves.push!(call(46, n, rtAddrInt(action), 0, 0)) }
+        scraps.push!(action)
+    }
     fn newFile() -> int = 2562
     /// The kernel gives `pipe`'s descriptors in registers, which `rtSyscall` cannot reach; a socket pair does
     /// the same through memory. Both are closed on `exec` (`fcntl`, `F_SETFD`).

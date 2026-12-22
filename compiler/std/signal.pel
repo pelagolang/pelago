@@ -1,0 +1,358 @@
+/// Being told when the system asks the program to stop (Ctrl-C, a termination request) instead of being
+/// stopped by it.
+///
+/// ```
+/// import std.signal
+///
+/// fn main() -> void ! io_error {
+///     var stop = signal.notify([signal.kind.interrupt, signal.kind.terminate])?
+///     const got = stop.recv!()?
+///     print("stopping")
+/// }
+/// ```
+///
+/// Signals are taken by asking (`recv`, `tryRecv`): no code of the program runs in a signal handler. A program
+/// that never calls `notify` keeps the system's behaviour. Call it before `workers(n)`, so that the threads
+/// made afterwards leave the signals to it (Linux refuses otherwise). Several of one kind that arrive before
+/// they are taken may be told as one.
+///
+/// Windows has `interrupt` (Ctrl-C) and `terminate` (Ctrl-Break, closing the window, which gives the program
+/// only a few seconds) and no others.
+
+import std.fs
+import std.io
+
+//~ The signals a program can ask for.
+pub enum kind {
+    interrupt
+    terminate
+    hangup
+    user1
+    user2
+}
+
+//~ The signals `notify` was asked for, waiting to be taken.
+pub struct listener {
+    handle: int
+    wanted: int
+}
+
+/// The position of a kind in the words of flags.
+fn indexOf(k: kind) -> int {
+    switch k {
+        case kind.interrupt: 0
+        case kind.terminate: 1
+        case kind.hangup: 2
+        case kind.user1: 3
+        case kind.user2: 4
+    }
+}
+
+fn kindAt(i: int) -> kind {
+    if i == 0 { return kind.interrupt }
+    if i == 1 { return kind.terminate }
+    if i == 2 { return kind.hangup }
+    if i == 3 { return kind.user1 }
+    kind.user2
+}
+
+fn refused(code: int, what: str) -> io_error {
+    if code == unsupportedHere { return io_error { kind: io_kind.other, code: 0, message: "#what: this system has no such signal" } }
+    if code == tooLate { return io_error { kind: io_kind.invalid, code: 0, message: "#what: call it before starting threads" } }
+    io.failure(code, what, "signal")
+}
+
+const unsupportedHere: int = -38
+const tooLate: int = -22
+
+//~ From now on these signals do not stop the program; they wait to be taken from the listener.
+pub fn notify(kinds: [kind]) -> listener ! io_error {
+    var wanted = 0
+    for k in kinds { wanted = wanted | (1 << indexOf(k)) }
+    const h = if interpreted() { rtOsFs(24, rtIntAddr(0), wanted) } else { listen(wanted) }
+    if h < 0 { return err(refused(h, "listening for")) }
+    ok(listener { handle: h, wanted: wanted })
+}
+
+impl listener {
+    //~ A signal that has arrived, `none` when none has. Does not wait.
+    pub fn tryRecv(inout self) -> kind? ! io_error {
+        const got = if interpreted() { rtOsFs(25, rtIntAddr(0), self.wanted) } else { take(self.handle, self.wanted) }
+        if got < 0 { return err(refused(got, "waiting for")) }
+        var found: kind? = none
+        if got > 0 { found = kindAt(got - 1) }
+        ok(found)
+    }
+    //~ Waits for the next signal; other tasks run meanwhile.
+    pub fn recv(inout self) -> kind ! io_error {
+        while true {
+            const got = self.tryRecv!()?
+            if got is some(k) { return ok(copy k) }
+            rtSleepNanos(10000000)
+        }
+        ok(kind.interrupt)
+    }
+}
+
+//~ Sends a signal to the process `pid` (`os.pid()` for this one). Windows can only send to itself.
+pub fn send(pid: int, what: kind) -> void ! io_error {
+    const r = if interpreted() { rtOsFs(26, rtIntAddr(pid), indexOf(what)) } else { sendNative(pid, indexOf(what)) }
+    if r < 0 { return err(refused(r, "sending a")) }
+}
+
+/// The interpreter makes no system calls of its own: it does these for the program.
+fn interpreted() -> bool = rtOsFs(20, rtIntAddr(0), 0) == 1
+
+/// Six arguments for `rtSyscall`.
+fn system6(number: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    const q = rtAlloc(56)
+    rtStoreInt(q, number)
+    rtStoreInt(rtOffset(q, 8), a)
+    rtStoreInt(rtOffset(q, 16), b)
+    rtStoreInt(rtOffset(q, 24), c)
+    rtStoreInt(rtOffset(q, 32), d)
+    rtStoreInt(rtOffset(q, 40), e)
+    rtStoreInt(rtOffset(q, 48), f)
+    const r = rtSyscall(q)
+    rtFree(q)
+    r
+}
+
+fn zeroed(n: int) -> ptr {
+    const p = rtAlloc(n)
+    for i in 0..n / 8 { rtStoreInt(rtOffset(p, 8 * i), 0) }
+    p
+}
+
+/// Linux: the signals are blocked and read from a `signalfd`.
+meta if target.os == linux && target.arch == x86_64 {
+    const callMask = 14
+    const callFd = 289
+    const callRead = 0
+    const callKill = 62
+}
+
+meta if target.os == linux && target.arch == aarch64 {
+    const callMask = 135
+    const callFd = 74
+    const callRead = 63
+    const callKill = 129
+}
+
+meta if target.os == linux {
+    fn numberAt(i: int) -> int {
+        if i == 0 { return 2 }
+        if i == 1 { return 15 }
+        if i == 2 { return 1 }
+        if i == 3 { return 10 }
+        12
+    }
+
+    fn listen(wanted: int) -> int {
+        /// A thread made before the mask would still take the signal and the program with it.
+        if fs.readDir("/proc/self/task") is ok(tasks) {
+            if tasks.len() > 1 { return tooLate }
+        }
+        var mask = 0
+        for i in 0..5 {
+            if wanted & (1 << i) != 0 { mask = mask | (1 << (numberAt(i) - 1)) }
+        }
+        const set = zeroed(8)
+        rtStoreInt(set, mask)
+        var r = system6(callMask, 0, rtAddrInt(set), 0, 8, 0, 0)
+        /// Not blocking, closed when another program starts.
+        if r >= 0 { r = system6(callFd, -1, rtAddrInt(set), 8, 526336, 0, 0) }
+        rtFree(set)
+        r
+    }
+
+    fn take(handle: int, wanted: int) -> int {
+        const info = zeroed(128)
+        const n = system6(callRead, handle, rtAddrInt(info), 128, 0, 0, 0)
+        const number = rtLoadInt(info) & 4294967295
+        rtFree(info)
+        if n == -11 || n == -4 { return 0 }
+        if n < 0 { return n }
+        for i in 0..5 {
+            if numberAt(i) == number { return i + 1 }
+        }
+        0
+    }
+
+    fn sendNative(pid: int, i: int) -> int = system6(callKill, pid, numberAt(i), 0, 0, 0, 0)
+}
+
+/// macOS: the signals are ignored and counted by a `kqueue`.
+meta if target.os == macos {
+    fn numberAt(i: int) -> int {
+        if i == 0 { return 2 }
+        if i == 1 { return 15 }
+        if i == 2 { return 1 }
+        if i == 3 { return 30 }
+        31
+    }
+
+    fn listen(wanted: int) -> int {
+        const queue = system6(362, 0, 0, 0, 0, 0, 0)
+        if queue < 0 { return queue }
+        system6(92, queue, 2, 1, 0, 0, 0)
+        /// `struct __sigaction` with the handler `SIG_IGN` (1); `struct kevent` to add `EVFILT_SIGNAL` (-6).
+        const action = zeroed(24)
+        rtStoreInt(action, 1)
+        const event = zeroed(32)
+        var r = 0
+        for i in 0..5 {
+            if wanted & (1 << i) != 0 && r >= 0 {
+                rtStoreInt(event, numberAt(i))
+                /// `filter` -6 (two bytes), `flags` EV_ADD (1), `fflags` 0.
+                rtStoreInt(rtOffset(event, 8), 65530 | (1 << 16))
+                r = system6(363, queue, rtAddrInt(event), 1, 0, 0, 0)
+                if r >= 0 { r = system6(46, numberAt(i), rtAddrInt(action), 0, 0, 0, 0) }
+            }
+        }
+        rtFree(action)
+        rtFree(event)
+        if r < 0 { return r }
+        queue
+    }
+
+    fn take(handle: int, wanted: int) -> int {
+        const event = zeroed(32)
+        const now = zeroed(16)
+        const n = system6(363, handle, 0, 0, rtAddrInt(event), 1, rtAddrInt(now))
+        const number = rtLoadInt(event)
+        rtFree(event)
+        rtFree(now)
+        if n == -4 { return 0 }
+        if n <= 0 { return n }
+        for i in 0..5 {
+            if numberAt(i) == number { return i + 1 }
+        }
+        0
+    }
+
+    fn sendNative(pid: int, i: int) -> int = system6(37, pid, numberAt(i), 0, 0, 0, 0)
+}
+
+/// Windows calls a function on a thread of its own for Ctrl-C and the like. That thread is not one of the
+/// program's, so no Pelago code runs on it: a few instructions written here set a bit in a word.
+meta if target.os == windows {
+    @link("kernel32")
+    ext "C" fn VirtualAlloc(at: ptr, size: int, kind: int, protection: int) -> ptr
+    @link("kernel32")
+    ext "C" fn VirtualProtect(at: ptr, size: int, protection: int, old: ptr) -> int32
+    @link("kernel32")
+    ext "C" fn FlushInstructionCache(process: int, at: ptr, size: int) -> int32
+    @link("kernel32")
+    ext "C" fn SetConsoleCtrlHandler(handler: ptr, add: int) -> int32
+    @link("kernel32")
+    ext "C" fn CreateThread(
+        security: ptr,
+        stack: int,
+        start: ptr,
+        parameter: int,
+        flags: int,
+        id: ptr,
+    ) -> int
+    @link("kernel32")
+    ext "C" fn WaitForSingleObject(handle: int, milliseconds: int) -> int32
+    @link("kernel32")
+    ext "C" fn CloseHandle(handle: int) -> int32
+
+    fn put(code: ptr, at: int, byte: int) {
+        rtStoreByte(rtOffset(code, at), byte.wrapToByte())
+    }
+
+    fn put64(code: ptr, at: int, v: int) {
+        for i in 0..8 { put(code, at + i, (v >> (8 * i)) & 255) }
+    }
+
+    meta if target.arch == x86_64 {
+        /// `mov rax, word; mov edx, 1; shl edx, cl; lock or [rax], edx; mov eax, 1; ret`
+        fn writeHandler(code: ptr, word: int) {
+            put(code, 0, 72)
+            put(code, 1, 184)
+            put64(code, 2, word)
+            var at = 10
+            for b in [186, 1, 0, 0, 0, 211, 226, 240, 9, 16, 184, 1, 0, 0, 0, 195] {
+                put(code, at, b)
+                at += 1
+            }
+        }
+    }
+
+    meta if target.arch == aarch64 {
+        /// `ldr x1, word; mov w2, 1; lsl w2, w2, w0; 1: ldaxr w3, [x1]; orr w3, w3, w2; stlxr w4, w3, [x1];
+        /// cbnz w4, 1b; mov w0, 1; ret`, then the address of the word.
+        fn writeHandler(code: ptr, word: int) {
+            var at = 0
+            for op in [
+                1476395329,
+                1384120354,
+                449847362,
+                2287991843,
+                704774243,
+                2282028067,
+                905969572,
+                1384120352,
+                3596551104,
+            ] {
+                for i in 0..4 { put(code, at + i, (op >> (8 * i)) & 255) }
+                at += 4
+            }
+            put64(code, 40, word)
+        }
+    }
+
+    /// The handler's word of flags (its address; 0 until `notify`) and code, for `send` to this process.
+    var flagWord: int = 0
+    var handlerCode: int = 0
+
+    fn listen(wanted: int) -> int {
+        if wanted & 28 != 0 { return unsupportedHere }
+        if flagWord != 0 { return flagWord }
+        /// Committed and reserved, writable at first and executable once written.
+        const code = unsafe { VirtualAlloc(rtIntAddr(0), 4096, 12288, 4) }
+        const word = unsafe { VirtualAlloc(rtIntAddr(0), 4096, 12288, 4) }
+        if rtAddrInt(code) == 0 || rtAddrInt(word) == 0 { return -3 }
+        writeHandler(code, rtAddrInt(word))
+        const old = zeroed(8)
+        const protected = unsafe { VirtualProtect(code, 4096, 32, old) }
+        rtFree(old)
+        if protected == 0 { return -3 }
+        unsafe { FlushInstructionCache(-1, code, 4096) }
+        if unsafe { SetConsoleCtrlHandler(code, 1) } == 0 { return -3 }
+        flagWord = rtAddrInt(word)
+        handlerCode = rtAddrInt(code)
+        flagWord
+    }
+
+    fn take(handle: int, wanted: int) -> int {
+        const word = rtIntAddr(handle)
+        /// Bit 0 is Ctrl-C, 1 Ctrl-Break, 2 the window closing.
+        const bits = rtAtomicAdd(word, 0)
+        var found = 0
+        var clear = 0
+        if bits & 1 != 0 && wanted & 1 != 0 {
+            found = 1
+            clear = 1
+        } else if bits & 6 != 0 && wanted & 2 != 0 {
+            found = 2
+            clear = bits & 6
+        }
+        if found > 0 { rtAtomicAdd(word, -clear) }
+        found
+    }
+
+    fn sendNative(pid: int, i: int) -> int {
+        if pid != rtOsFs(8, rtIntAddr(0), 0) || i > 1 || handlerCode == 0 { return unsupportedHere }
+        /// A thread that starts at the handler with the event as its argument does what the system would.
+        const thread = unsafe {
+            CreateThread(rtIntAddr(0), 0, rtIntAddr(handlerCode), i, 0, rtIntAddr(0))
+        }
+        if thread == 0 { return -3 }
+        unsafe { WaitForSingleObject(thread, -1) }
+        unsafe { CloseHandle(thread) }
+        0
+    }
+}
