@@ -450,7 +450,7 @@ impl Lowerer<'_> {
             let owned = self.positive(cap);
             self.if_then_pub(owned, |s| {
                 let data = s.load_at(slot, 0, IrTy::Ptr);
-                s.emit(Op::Free(data), None, NOWHERE);
+                s.emit(Op::Free(data, 0), None, NOWHERE);
             });
         }
 
@@ -498,7 +498,7 @@ impl Lowerer<'_> {
                 let cap = self.load_at(from, 16, IrTy::I64);
                 let owned = self.positive(cap);
                 self.if_then_pub(owned, |s| {
-                    s.emit(Op::Free(data), None, NOWHERE);
+                    s.emit(Op::Free(data, 0), None, NOWHERE);
                 });
                 Some(copy)
             }
@@ -562,7 +562,7 @@ impl Lowerer<'_> {
         let zero = self.i64c(0);
         let given = self.op(Op::Cmp(CmpOp::Ne, address, zero), IrTy::Bool);
         self.if_then_pub(given, |s| {
-            s.emit(Op::Free(text), None, NOWHERE);
+            s.emit(Op::Free(text, 0), None, NOWHERE);
         });
         self.library_lock(OsKind::LibraryLeave);
         self.terminate(Term::Return(None));
