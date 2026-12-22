@@ -29,6 +29,7 @@ pub mod frozen;
 pub(crate) mod fx;
 mod heapcalls;
 mod ifconv;
+mod initproof;
 mod inline;
 mod ivopt;
 mod ivtest;
