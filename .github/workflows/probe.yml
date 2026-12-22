@@ -1,0 +1,13 @@
+name: probe
+on:
+  push:
+    paths: [".probe/**"]
+jobs:
+  measure:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: python .probe/measure.py target/release/pelago.exe . fib38 collatz matmul nbody sieve mandelbrot levenshtein mapwork divmod
