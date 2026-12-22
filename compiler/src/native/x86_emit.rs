@@ -717,7 +717,10 @@ impl Em<'_, '_> {
             }
             op::REP_MOVSB => self.env.a.rep_movsb(),
             op::DATAADDR => {
-                let off = self.env.data_off[imm(&ops[1]) as usize];
+                let mut off = self.env.data_off[imm(&ops[1]) as usize];
+                if let Some(more) = ops.get(2) {
+                    off += imm(more) as u32;
+                }
                 self.env.a.lea_sect(gpr(phys(&ops[0])), Sect::Data, off);
             }
             op::FUNCADDR => {
@@ -958,6 +961,7 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         flags: None,
     };
     em.env.a.bind(label);
+    let start = em.env.a.mark();
     em.prologue();
     for (bi, b) in f.blocks.iter().enumerate() {
         // A loop starts on a 16-byte boundary (when that costs at most 15 bytes of no-ops: a loop whose head
@@ -973,4 +977,5 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         }
     }
     em.cold_stubs();
+    em.env.a.shorten(start);
 }
