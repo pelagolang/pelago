@@ -437,6 +437,20 @@ impl Program {
         root: &Path,
         map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
     ) -> Result<PackageId, String> {
+        self.read_package(root, map, true)
+    }
+
+    /// Like `add_package_from_path`, leaving `deps/map.yaml` unread.
+    pub(crate) fn add_package_alone(&mut self, root: &Path) -> Result<PackageId, String> {
+        self.read_package(root, |files| files, false)
+    }
+
+    fn read_package(
+        &mut self,
+        root: &Path,
+        map: impl FnOnce(Vec<(String, String)>) -> Vec<(String, String)>,
+        with_dependencies: bool,
+    ) -> Result<PackageId, String> {
         let mut files: Vec<(String, String)> = Vec::new();
         let name;
         if root.is_dir() {
@@ -466,7 +480,9 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
-        self.add_dependencies(root, pid)?;
+        if with_dependencies {
+            self.add_dependencies(root, pid)?;
+        }
         Ok(pid)
     }
 }
