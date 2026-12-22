@@ -2441,17 +2441,32 @@ fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
 
     // The thread's first code: x0 = its block, x2 = the code, x3 = the argument.
     a.bind(thunk);
-    a.stp_pre(X0, X0, SP, -16); // the kernel starts the thread on the stack we gave it (x4 is its size, not its address)
-    a.mov_rr(X9, X2);
-    a.mov_rr(X0, X3);
+    a.mov_rr(X9, X0);
+    a.mov_to_sp(X9); // the stack starts under the block, whatever the kernel left in sp
+    a.sub_ri(SP, SP, 32);
+    a.stp(X0, X2, SP, 0); // the block, the code
+    a.str(X3, SP, 16, 8); // the argument
+    let marker = |a: &mut Asm, c: i64| {
+        a.mov_ri(X10, c);
+        a.str(X10, SP, 24, 8);
+        a.mov_ri(X0, 2);
+        a.add_ri(X1, SP, 24);
+        a.mov_ri(X2, 1);
+        sys(a, os, Sys::Write);
+    };
+    marker(a, 0x41); // PROBE
+    a.ldr(X9, SP, 8, 8);
+    a.ldr(X0, SP, 16, 8);
     a.blr(X9);
-    a.ldp_post(X10, X11, SP, 16);
+    marker(a, 0x42); // PROBE
+    a.ldr(X10, SP, 0, 8);
     a.ldr(X9, X10, 8, 8);
     a.str(XZR, X9, 0, 8);
     a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
     a.mov_rr(X1, X9);
     a.mov_ri(X2, 0);
     sys(a, os, Sys::UlockWake);
+    marker(a, 0x43); // PROBE
     a.mov_ri(X0, 0);
     a.mov_ri(X1, 0);
     a.mov_ri(X2, 0);
