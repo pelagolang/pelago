@@ -93,6 +93,9 @@ fn real_main() {
                     eprintln!("pelago: unknown option `{path}`");
                     std::process::exit(2);
                 }
+                if let Some(code) = pelago::driver::hand_off(&["--check", &path]) {
+                    std::process::exit(code);
+                }
                 pelago::cli::check_path(&path)
             }
             None => {
@@ -135,7 +138,24 @@ fn real_main() {
                 std::process::exit(2);
             }
             match inputs.first() {
-                Some(path) => pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args),
+                Some(path) => {
+                    // `run` executes the program, so it stays here.
+                    if cmd != "run" {
+                        let mut pass: Vec<&str> = Vec::new();
+                        if cmd == "ir" {
+                            pass.push("--emit=ir");
+                        }
+                        pass.extend(&flags);
+                        if let Some(out) = &out_name {
+                            pass.extend(["-o", out]);
+                        }
+                        pass.push(path);
+                        if let Some(code) = pelago::driver::hand_off(&pass) {
+                            std::process::exit(code);
+                        }
+                    }
+                    pelago::cli::ir_or_run(path, cmd, &flags, out_name, prog_args)
+                }
                 None => {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");
                     eprintln!("       pelago run [--no-opt] <path>    build natively and run (the default where supported)");

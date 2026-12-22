@@ -12,6 +12,7 @@ pub mod config;
 pub mod dap;
 pub mod deps;
 pub mod derive;
+pub mod driver;
 pub mod editors;
 pub mod fmt;
 pub mod highlight;
