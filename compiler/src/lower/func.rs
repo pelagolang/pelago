@@ -2,6 +2,7 @@
 //! scopes with their drops, and early exits.
 
 use super::*;
+use crate::ir::CastKind;
 
 /// Where a name's value is.
 #[derive(Clone, Copy, Debug)]
@@ -172,7 +173,91 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn emit(&mut self, op: Op, ty: Option<IrTy>, span: Span) -> Option<Value> {
         let b = self.f.cur?;
         let loc = self.loc_of(span);
-        self.f.func.emit_at(b, op, ty, loc)
+        let call = matches!(op, Op::Call(..) | Op::CallPtr(..));
+        let callee = match &op {
+            Op::Call(id, _) => Some(*id),
+            _ => None,
+        };
+        let v = self.f.func.emit_at(b, op, ty, loc);
+        if call && self.unwinding() {
+            self.unwind_check(callee);
+        }
+        v
+    }
+
+    // ---- Unwinding (prototype, `PELAGO_UNWIND=1`) ----------------------------------------------------
+
+    fn unwinding(&self) -> bool {
+        self.unwind_off == 0
+            && std::env::var_os("PELAGO_UNWIND").is_some()
+            && !self.f.func.name.starts_with("isolateUnwind")
+    }
+
+    /// The address of the flag that says a stop is unwinding.
+    fn unwind_word(&mut self) -> Value {
+        let d = self.module.word_block();
+        let sp = Span::default();
+        let b = self.f.cur.expect("block");
+        let base = self
+            .f
+            .func
+            .emit_at(b, Op::DataAddr(d), Some(IrTy::Ptr), sp)
+            .expect("addr");
+        let off = self.i64c(120 * 8);
+        self.f
+            .func
+            .emit_at(b, Op::PtrAdd(base, off), Some(IrTy::Ptr), sp)
+            .expect("addr")
+    }
+
+    fn set_unwind(&mut self, on: bool) {
+        let w = self.unwind_word();
+        let v = self.konst(IrTy::Bool, Const::Bool(on), Span::default());
+        self.emit(Op::Store(w, v), None, Span::default());
+    }
+
+    /// After a call: when the callee is unwinding, leave this function too.
+    fn unwind_check(&mut self, callee: Option<crate::ir::FuncId>) {
+        let w = self.unwind_word();
+        let Some(on) = self.emit(Op::Load(IrTy::Bool, w), Some(IrTy::Bool), Span::default()) else {
+            return;
+        };
+        let pad = self.new_block(&[]);
+        let go = self.new_block(&[]);
+        if let Some(at) = self.f.cur {
+            let name = self.f.func.name.clone();
+            self.unwind_checks.push((name, at, callee, go));
+        }
+        self.branch(on, pad, go);
+        self.start(pad);
+        self.unwind_exit();
+        self.start(go);
+    }
+
+    /// Runs the cleanups of every open scope and returns (the result is never read).
+    fn unwind_exit(&mut self) {
+        self.unwind_off += 1;
+        self.set_unwind(false);
+        self.exit_scopes(0);
+        if self.f.cur.is_some() {
+            self.set_unwind(true);
+            let r = match self.f.func.ret {
+                IrTy::Void => None,
+                IrTy::F64 => Some(self.konst(IrTy::F64, Const::Float(0.0), Span::default())),
+                IrTy::Bool => Some(self.konst(IrTy::Bool, Const::Bool(false), Span::default())),
+                IrTy::Ptr => {
+                    let z = self.i64c(0);
+                    self.emit(
+                        Op::Cast(CastKind::IntToPtr, z, IrTy::Ptr),
+                        Some(IrTy::Ptr),
+                        Span::default(),
+                    )
+                }
+                t => Some(self.konst(t, Const::Int(0), Span::default())),
+            };
+            self.terminate(Term::Return(r));
+        }
+        self.unwind_off -= 1;
     }
 
     /// The location of a source span of the function being lowered: its file's number and its line. A span that
@@ -256,6 +341,12 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn terminate(&mut self, t: Term) {
+        if matches!(t, Term::Stop(..)) && self.f.cur.is_some() && self.unwinding() {
+            self.unwind_raisers.insert(self.f.func.name.clone());
+            self.set_unwind(true);
+            self.unwind_exit();
+            return;
+        }
         if let Some(b) = self.f.cur.take() {
             self.f.func.terminate(b, t);
         }
@@ -309,6 +400,16 @@ impl<'a> Lowerer<'a> {
 
     /// The block that stops the program with this message (one per message and function).
     pub(crate) fn stop_block(&mut self, msg: &str) -> BlockId {
+        if self.unwinding() {
+            self.unwind_raisers.insert(self.f.func.name.clone());
+            let at = self.f.cur;
+            let b = self.new_block(&[]);
+            self.f.cur = Some(b);
+            self.set_unwind(true);
+            self.unwind_exit();
+            self.f.cur = at;
+            return b;
+        }
         let key = (msg.to_string(), self.f.loc);
         if let Some(b) = self.f.stops.get(&key) {
             return *b;

@@ -148,6 +148,15 @@ pub(crate) struct GlobalEntry<'a> {
 }
 
 pub(crate) struct Lowerer<'a> {
+    unwind_off: u32,
+    /// Prototype unwinder: functions with a stop of their own, and every check after a call.
+    unwind_raisers: std::collections::HashSet<String>,
+    unwind_checks: Vec<(
+        String,
+        crate::ir::BlockId,
+        Option<FuncId>,
+        crate::ir::BlockId,
+    )>,
     pub program: &'a Program,
     pub res: &'a Resolved,
     pub typed: &'a Typed,
@@ -226,6 +235,9 @@ fn lower_inner(
     let types = typed.types.clone();
     let void = types.void;
     let mut lw = Lowerer {
+        unwind_off: 0,
+        unwind_raisers: Default::default(),
+        unwind_checks: Vec::new(),
         program,
         res,
         typed,
@@ -298,6 +310,7 @@ fn lower_inner(
         }
         lw.run_jobs();
     }
+    lw.prune_unwind_checks();
     lw.add_entry();
     Lowered {
         module: lw.module,
@@ -758,11 +771,64 @@ impl<'a> Lowerer<'a> {
 
     // ---- Running the jobs ------------------------------------------------------------------------------------
 
+    /// Drops the checks after calls to functions that cannot stop.
+    fn prune_unwind_checks(&mut self) {
+        let checks = std::mem::take(&mut self.unwind_checks);
+        let mut may = std::mem::take(&mut self.unwind_raisers);
+        loop {
+            let before = may.len();
+            for (f, _, callee, _) in &checks {
+                let can = match callee {
+                    Some(c) => may.contains(&self.module.funcs[c.0 as usize].name),
+                    None => true,
+                };
+                if can {
+                    may.insert(f.clone());
+                }
+            }
+            if may.len() == before {
+                break;
+            }
+        }
+        let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, f) in self.module.funcs.iter().enumerate() {
+            index.entry(f.name.clone()).or_default().push(i);
+        }
+        for (f, at, callee, go) in checks {
+            let Some(c) = callee else { continue };
+            if may.contains(&self.module.funcs[c.0 as usize].name) {
+                continue;
+            }
+            // Names are not always unique (closures): take the function that has this check.
+            for &i in index.get(&f).into_iter().flatten() {
+                let func = &mut self.module.funcs[i];
+                let Some(block) = func.blocks.get(at.0 as usize) else {
+                    continue;
+                };
+                let Some(crate::ir::Term::Branch(_, pad, next)) = block.term.clone() else {
+                    continue;
+                };
+                if next.block != go {
+                    continue;
+                }
+                let ty = crate::ir::IrTy::Bool;
+                let op = crate::ir::Op::Const(ty, crate::ir::Const::Bool(false));
+                if let Some(no) = func.emit(at, op, Some(ty)) {
+                    func.terminate(at, crate::ir::Term::Branch(no, pad, next));
+                }
+            }
+        }
+    }
+
     fn run_jobs(&mut self) {
         while let Some(job) = self.jobs.pop() {
             match job {
                 Job::Fn { id, def, subst } => self.lower_fn_job(id, def, subst),
-                Job::Glue { id, kind, ty } => self.lower_glue_job(id, kind, ty),
+                Job::Glue { id, kind, ty } => {
+                    self.unwind_off += 1;
+                    self.lower_glue_job(id, kind, ty);
+                    self.unwind_off -= 1;
+                }
                 Job::Closure(j) => self.lower_closure_job(j),
                 Job::Meta(j) => self.lower_meta_job(j),
                 Job::EnvDrop { id, owned } => self.lower_env_drop(id, owned),

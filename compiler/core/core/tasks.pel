@@ -1344,7 +1344,10 @@ impl<T> lock<T> {
         /// In a domain the closure allocates outside it, since what it stores outlives the domain.
         const d = rtDomSlot()
         if d != 0 { rtDomHold(d, rtAddrInt(self.p)) }
+        var done = false
+        defer { if !done { rtPoison(rtAddrInt(self.p)) } }
         const r = f(inout v)
+        done = true
         if d != 0 { rtDomUnhold(d) }
         rtLock()
         rtWrite<T>(rtOffset(self.p, 16), sink v)
@@ -1990,4 +1993,24 @@ pub fn isolate<T>(sink f: once fn() -> T) -> T? {
     const r = rtClone<T>(out)
     rtDomGive(d)
     r
+}
+
+//~ Like `isolate`, for the unwinding prototype (`PELAGO_UNWIND=1`): a stop returns up to here, running cleanups.
+pub fn isolateUnwind<T>(sink f: once fn() -> T) -> T? {
+    const r = f!!()
+    const w = rtDataWord(120)
+    if rtLoadInt(w) % 256 != 0 {
+        rtStoreInt(w, 0)
+        return none
+    }
+    r
+}
+
+//~ A lock whose holder is unwinding is poisoned.
+fn rtPoison(held: int) {
+    rtLock()
+    rtStoreInt(rtIntAddr(held), 2)
+    rtNotify(held)
+    rtNotify(held + 8)
+    rtUnlock()
 }
