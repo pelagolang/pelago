@@ -833,3 +833,50 @@ fn an_outcome_is_reported_as_json() {
         assert!(out.contains("\"stdout\":\"hi"), "{out}");
     }
 }
+
+#[test]
+fn the_run_cache_runs_an_unchanged_program_again() {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-cache-test-{}", std::process::id()));
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--cache", "--timings"])
+            .args(extra)
+            .arg(&src)
+            .env("PELAGO_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let entries = || std::fs::read_dir(&cache).unwrap().count();
+    let first = "fn main() {\n  print(\"one\")\n}\n";
+    let (out, err, code) = run(first, &[]);
+    assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");
+    assert!(!err.contains("cache hit"), "{err}");
+    let (out, err, code) = run(first, &[]);
+    assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");
+    assert!(err.contains("cache hit"), "{err}");
+    assert_eq!(entries(), 1);
+    // Another source, or a flag that changes the code, is another entry.
+    let (out, err, _) = run("fn main() {\n  print(\"two\")\n}\n", &[]);
+    assert_eq!(out, "two\n");
+    assert!(!err.contains("cache hit"), "{err}");
+    let (_, err, _) = run(first, &["--no-opt"]);
+    assert!(!err.contains("cache hit"), "{err}");
+    assert_eq!(entries(), 3);
+    // An outcome is reported for a cached program too.
+    let (out, err, _) = run(first, &["--outcome"]);
+    assert!(err.contains("cache hit"), "{err}");
+    assert!(out.starts_with('{') && out.contains("one"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
