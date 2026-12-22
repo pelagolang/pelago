@@ -4493,3 +4493,15 @@ fn a_loop_over_two_arrays_that_stores_is_vectorised() {
     });
     assert!(casts, "no overlap test, so the copy stayed scalar");
 }
+
+#[test]
+fn a_loop_reading_neighbouring_elements_is_vectorised() {
+    let src = "fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i * i % 997) }\n var t = 0\n var u = 0\n for r in 0..3 { for i in 0..xs.len() - 1 { t +%= xs[i + 1] -% xs[i] }\n for i in 1..xs.len() { u +%= xs[i - 1] & (r + 5) } }\n print(t, u) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
