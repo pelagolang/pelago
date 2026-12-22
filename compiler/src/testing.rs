@@ -218,16 +218,92 @@ fn json_str(s: &str) -> String {
     o
 }
 
+/// A name for everything a test runs: the code of every function it can reach and the data they use,
+/// along with what the program's `main` does before any test. Two builds with equal names run the same code,
+/// so a test that passed need not run again. Test numbers are left out, so adding a test renames no other.
+fn test_key(m: &crate::ir::Module, func: &str, salt: &str) -> Option<String> {
+    use crate::ir::Op;
+    let test = |name: &str| {
+        name.strip_prefix("t__")
+            .is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let start = m.funcs.iter().position(|f| f.name == func)?;
+    let main = m.funcs.iter().position(|f| f.name == "main")?;
+    let mut seen = std::collections::BTreeSet::from([start, main]);
+    let mut todo = vec![start, main];
+    let mut parts = Vec::new();
+    while let Some(i) = todo.pop() {
+        let f = &m.funcs[i];
+        let mut data = Vec::new();
+        // The generated list of tests names every one of them: its text is no part of any.
+        let mut lists_tests = false;
+        for inst in &f.insts {
+            match &inst.op {
+                Op::Call(id, _) | Op::FuncAddr(id) => {
+                    let n = id.0 as usize;
+                    // Another test is reached only through that list: only this one is followed.
+                    let another = n != start && test(&m.funcs[n].name);
+                    lists_tests |= i != start && test(&m.funcs[n].name);
+                    if !another && seen.insert(n) {
+                        todo.push(n);
+                    }
+                }
+                Op::DataAddr(d) => data.push(&m.data[*d as usize]),
+                _ => {}
+            }
+        }
+        if !lists_tests {
+            let mut text = String::new();
+            // Numbers that depend on what else is in the program are blanked.
+            for line in crate::ir::print_func(f, Some(m)).lines() {
+                let line = match line.find("data d") {
+                    Some(at) => &line[..at + 4],
+                    None => line,
+                };
+                let mut rest = line;
+                while let Some(at) = rest.find("t__") {
+                    text.push_str(&rest[..at + 3]);
+                    rest = rest[at + 3..].trim_start_matches(|c: char| c.is_ascii_digit());
+                }
+                text.push_str(rest);
+                text.push('\n');
+            }
+            for d in data {
+                text.push_str(&format!("{d:?}\n"));
+            }
+            parts.push(text);
+        }
+    }
+    parts.sort();
+    let mut all = format!("{}\n{salt}\n", crate::version::version_verbose());
+    all.push_str(&parts.concat());
+    // Two 64-bit FNV-1a passes with different starts.
+    let fnv = |mut h: u64| {
+        for b in all.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    Some(format!(
+        "{:016x}{:016x}",
+        fnv(0xcbf2_9ce4_8422_2325),
+        fnv(0x6c62_272e_07bb_0142)
+    ))
+}
+
 /// `pelago test [--filter text] [--list] [--json] <path>`; the exit code.
 pub fn command(args: &[String]) -> i32 {
     let mut filter: Option<String> = None;
     let (mut list, mut json) = (false, false);
+    let (mut cache, mut salt) = (None, String::new());
     let mut path: Option<&str> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--filter" => filter = it.next().cloned(),
             "--list" => list = true,
+            "--cache" => cache = it.next().map(std::path::PathBuf::from),
+            "--cache-salt" => salt = it.next().cloned().unwrap_or_default(),
             "--json" => json = true,
             "--native" => {
                 eprintln!(
@@ -243,7 +319,7 @@ pub fn command(args: &[String]) -> i32 {
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: pelago test [--filter text] [--list] [--json] <file or directory>");
+        eprintln!("usage: pelago test [--filter text] [--list] [--json] [--cache dir] <file or directory>");
         return 2;
     };
     let root = std::path::Path::new(path);
@@ -338,6 +414,24 @@ pub fn command(args: &[String]) -> i32 {
     let (mut passed, mut failures) = (0usize, 0usize);
     for &i in &chosen {
         let c = &cases[i];
+        let known = cache
+            .as_ref()
+            .and_then(|dir| test_key(&module, &c.func, &salt).map(|key| dir.join(key)));
+        if known.as_ref().is_some_and(|k| k.is_file()) {
+            passed += 1;
+            if json {
+                records.push(format!(
+                    "{{\"name\":{},\"module\":{},\"file\":{},\"line\":{},\"outcome\":\"passed\",\"message\":\"unchanged\",\"output\":\"\"}}",
+                    json_str(&c.name),
+                    json_str(&c.module),
+                    json_str(&file_of(&c.module)),
+                    c.line,
+                ));
+            } else {
+                println!("ok    {} (unchanged)", label(c));
+            }
+            continue;
+        }
         let env = crate::ir::OsEnv {
             argv: vec!["test".to_string(), c.func[3..].to_string()],
             ..Default::default()
@@ -362,6 +456,10 @@ pub fn command(args: &[String]) -> i32 {
         }
         if ok {
             passed += 1;
+            // Keeping the pass is only a saving: a folder that cannot be written costs a later run.
+            if let (Some(key), Some(dir)) = (&known, &cache) {
+                let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(key, ""));
+            }
         } else {
             failures += 1;
         }

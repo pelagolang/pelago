@@ -123,9 +123,18 @@ fn eval(f: &Func, op: &Op, lat: &[Lat]) -> Lat {
     }
 }
 
-fn constant(v: Val) -> Option<Const> {
+/// The constant for a folded value of type `ty`. An integer is sign-extended from the width of its
+/// type, as the lowering writes `-1`: the passes that compare constants as signed numbers would
+/// otherwise take it for the largest one.
+fn constant(v: Val, ty: IrTy) -> Option<Const> {
     match v {
-        Val::Int(u) => Some(Const::Int(u as i128)),
+        Val::Int(u) => Some(Const::Int(match ty {
+            IrTy::Int(bits) if bits < 128 => {
+                let spare = 128 - u32::from(bits);
+                ((u << spare) as i128) >> spare
+            }
+            _ => u as i128,
+        })),
         Val::Bool(b) => Some(Const::Bool(b)),
         _ => None,
     }
@@ -158,7 +167,7 @@ fn apply(f: &mut Func, lat: &[Lat], exec: &[bool]) -> bool {
                 continue;
             }
             if let (Lat::Known(v), true) = (lat[r.0 as usize], foldable(&f.insts[ii].op)) {
-                if let Some(c) = constant(v) {
+                if let Some(c) = constant(v, f.ty(r)) {
                     f.insts[ii].op = Op::Const(f.ty(r), c);
                     changed = true;
                 }
@@ -175,7 +184,7 @@ fn apply(f: &mut Func, lat: &[Lat], exec: &[bool]) -> bool {
         let mut at = 0;
         for p in f.blocks[bi].params.clone() {
             if let (Lat::Known(v), true) = (lat[p.0 as usize], uses[p.0 as usize] > 0) {
-                if let Some(c) = constant(v) {
+                if let Some(c) = constant(v, f.ty(p)) {
                     let ty = f.ty(p);
                     let nv = f.new_value(ty);
                     f.insts.push(Inst {

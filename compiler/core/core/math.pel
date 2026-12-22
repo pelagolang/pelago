@@ -32,15 +32,15 @@ impl signed for float {
 
 //~ The smaller of two values of any ordered type (`int`, `float`, the wide numbers, ...). A NaN is not
 //~ special-cased for floats: the comparison decides.
-pub fn min<T: order>(a: T, b: T) -> T = b < a ? b : a
+pub fn min<T: order>(a: T, b: T) -> T = b < a ? copy b : copy a
 
 //~ The larger of two values of any ordered type.
-pub fn max<T: order>(a: T, b: T) -> T = b > a ? b : a
+pub fn max<T: order>(a: T, b: T) -> T = b > a ? copy b : copy a
 
 //~ `x` held between `lo` and `hi`. Stops the program when `lo > hi`.
 pub fn clamp<T: order>(x: T, lo: T, hi: T) -> T {
     if lo > hi { panic("clamp: lo is above hi") }
-    return x < lo ? lo : (x > hi ? hi : x)
+    return x < lo ? copy lo : (x > hi ? copy hi : copy x)
 }
 
 //~ The absolute value of an `int` or a `float`. Stops on `int`'s lowest value, which has no positive twin.

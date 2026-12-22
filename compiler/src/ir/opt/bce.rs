@@ -30,11 +30,11 @@
 //! the values the code after the loop reads from either copy.
 
 use super::dom::Dom;
+use super::fx::{HashMap, HashSet};
 use super::licm::preheader;
 use super::loops::{self, Loop};
 use crate::ir::*;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 
 thread_local! {
     /// The function that makes room in a list (`rtGrowSlow`), while a module is optimised.
@@ -394,7 +394,7 @@ fn analyse(f: &Func, dom: &Dom, lp: &Loop) -> Option<Plan> {
                 | Op::Alloc(_)
                 | Op::Realloc(..)
                 | Op::Os(..)
-                | Op::Free(_) => calls = true,
+                | Op::Free(..) => calls = true,
                 Op::Store(a, v) => match facts.address(counter.i, *a, 0) {
                     Some((base, c, d)) if c >= 0 && stores.len() < MAX_STORES => {
                         stores.push(Store {
@@ -634,7 +634,7 @@ impl Org<'_, '_> {
                 return None;
             }
             let ix = f.blocks[bi as usize].params.iter().position(|p| *p == v)?;
-            let mut seen: HashSet<BlockId> = HashSet::new();
+            let mut seen: HashSet<BlockId> = HashSet::default();
             let mut next = None;
             for &p in &self.preds[bi as usize] {
                 if self.slow.contains(&p) || !seen.insert(p) {
@@ -756,7 +756,7 @@ fn push_plan(x: &Facts, dom: &Dom, counter: &Counter) -> Option<Push> {
         need: Value,
         ok: Vec<Value>,
     }
-    let mut slow: HashSet<BlockId> = HashSet::new();
+    let mut slow: HashSet<BlockId> = HashSet::default();
     let mut sites: Vec<Site> = Vec::new();
     let mut h: Option<Value> = None;
     let mut size: Option<i128> = None;
@@ -826,7 +826,7 @@ fn push_plan(x: &Facts, dom: &Dom, counter: &Counter) -> Option<Push> {
     }
     let (h, size) = (h?, size?);
     // Nothing else of the loop touches the header, calls out, or allocates.
-    let mut hd: HashSet<Value> = HashSet::from([h]);
+    let mut hd: HashSet<Value> = [h].into_iter().collect();
     loop {
         let mut grew = false;
         for inst in &f.insts {
@@ -854,7 +854,7 @@ fn push_plan(x: &Facts, dom: &Dom, counter: &Counter) -> Option<Push> {
                 | Op::MemCopy(..)
                 | Op::Alloc(_)
                 | Op::Realloc(..)
-                | Op::Free(_)
+                | Op::Free(..)
                 | Op::Print(..)
                 | Op::CtxInit(..)
                 | Op::CtxSwitch(..) => return None,
@@ -1074,8 +1074,8 @@ fn apply(f: &mut Func, lp: &Loop, plan: Plan) {
         .collect();
 
     // ---- the checked copy
-    let mut bmap: HashMap<BlockId, BlockId> = HashMap::new();
-    let mut vmap: HashMap<Value, Value> = HashMap::new();
+    let mut bmap: HashMap<BlockId, BlockId> = HashMap::default();
+    let mut vmap: HashMap<Value, Value> = HashMap::default();
     for &b in &s_blocks {
         let tys: Vec<IrTy> = f.blocks[b.0 as usize]
             .params
@@ -1241,8 +1241,8 @@ fn apply(f: &mut Func, lp: &Loop, plan: Plan) {
     let least = g.k(-MAX_COEF);
     let late = g.cmp(CmpOp::Ge, start, least);
     g.require(late);
-    let mut done: HashSet<(Idx, Len)> = HashSet::new();
-    let mut loaded: HashMap<(Value, i64), Value> = HashMap::new();
+    let mut done: HashSet<(Idx, Len)> = HashSet::default();
+    let mut loaded: HashMap<(Value, i64), Value> = HashMap::default();
     for c in &plan.checks {
         if !done.insert((c.idx, c.len)) {
             continue;
@@ -1299,7 +1299,7 @@ fn apply(f: &mut Func, lp: &Loop, plan: Plan) {
     if plan.loads && plan.push.is_none() {
         let last = g.k(-1);
         let top = g.bin(BinOp::Add, n, last);
-        let mut cache: HashMap<Value, Value> = HashMap::new();
+        let mut cache: HashMap<Value, Value> = HashMap::default();
         for (base, off) in loaded.keys().copied().collect::<Vec<_>>() {
             let a = g.at(base, off);
             let a = g.int(a);
@@ -1406,7 +1406,7 @@ fn apply(f: &mut Func, lp: &Loop, plan: Plan) {
         let lo = g.bin(BinOp::Add, d_int, from);
         let to = g.bin(BinOp::Mul, need, size);
         let hi = g.bin(BinOp::Add, d_int, to);
-        let mut once: HashMap<(Value, i64, IrTy), Value> = HashMap::new();
+        let mut once: HashMap<(Value, i64, IrTy), Value> = HashMap::default();
         for hz in &p.hoist {
             if let Some(v) = once.get(&(hz.base, hz.off, hz.ty)) {
                 subst.push((hz.result, *v));

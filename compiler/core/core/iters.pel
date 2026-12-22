@@ -77,7 +77,7 @@ impl<T> iter<T> {
     fn fold<A>(self, init: A, f: fn(A, T) -> A) -> A {
         const h = rtAddrOf(self)
         const size = rtSizeOf<T>()
-        var acc = init
+        var acc = copy init
         var i = 0
         const n = rtHdrLen(h)
         while i < n {
