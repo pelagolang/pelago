@@ -2439,15 +2439,14 @@ fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
     a.mov_ri(X0, -3);
     a.ret();
 
-    // The thread's first code: x0 = its block, x2 = the code, x3 = the argument, x4 = the stack.
+    // The thread's first code: x0 = its block, x2 = the code, x3 = the argument.
     a.bind(thunk);
-    a.mov_rr(X19, X0);
-    a.mov_rr(X20, X2);
+    a.stp_pre(X0, X0, SP, -16); // the kernel starts the thread on the stack we gave it (x4 is its size, not its address)
+    a.mov_rr(X9, X2);
     a.mov_rr(X0, X3);
-    a.and_ri(X9, X4, !15u64);
-    a.mov_to_sp(X9);
-    a.blr(X20);
-    a.ldr(X9, X19, 8, 8);
+    a.blr(X9);
+    a.ldp_post(X10, X11, SP, 16);
+    a.ldr(X9, X10, 8, 8);
     a.str(XZR, X9, 0, 8);
     a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
     a.mov_rr(X1, X9);

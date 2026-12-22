@@ -124,7 +124,7 @@ const RT_STACK_POOL = 16
 
 //~ A stack of `size` bytes with a page of no access below it, so running off the bottom stops the program at once
 //~ instead of writing over whatever lies there.
-const RT_GUARD = 4096
+const RT_GUARD = 16384
 
 fn rtStackNew(size: int) -> ptr {
     const r = rtOsReserve(size + RT_GUARD)
