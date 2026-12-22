@@ -245,6 +245,73 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Writes the default value of every field that has one.
+    /// The storage of a value that a struct's `init` is about to build holds nothing yet: it is zeroed,
+    /// so that a field read or changed before it is assigned is empty and not whatever was there.
+    /// Dropping an empty value does nothing, except where it would run a user's `deinit`: such a field
+    /// gets a flag, so that its first assignment drops nothing (see `FnState::init_fields`).
+    pub(crate) fn begin_init(&mut self, dst: Value, t: Ty, this: Option<DefId>) {
+        let size = self.layout(t).size;
+        let sp = Span::new(0, 0);
+        let mut off = 0;
+        for (ty, step) in [(IrTy::I64, 8), (IrTy::I32, 4), (IrTy::I8, 1)] {
+            while off + step <= size {
+                let zero = self.konst(ty, Const::Int(0), sp);
+                self.store_at(dst, off, zero);
+                off += step;
+            }
+        }
+        self.fill_defaults(dst, t);
+        let (Some(this), TyKind::Adt(d, _)) = (this, self.kind(t)) else {
+            return;
+        };
+        let fields: Vec<DefId> = self
+            .typed
+            .adts
+            .get(&d)
+            .map(|a| a.fields.iter().map(|(f, _)| *f).collect())
+            .unwrap_or_default();
+        let layouts = self.struct_fields(t);
+        let mut flags = HashMap::new();
+        for (fd, f) in fields.iter().zip(layouts.iter()) {
+            if !self.runs_deinit(f.ty, 0) {
+                continue;
+            }
+            let flag = self.slot_bytes(1, 1);
+            let set = self.field_defaults.contains_key(fd);
+            let v = self.konst(IrTy::Bool, Const::Bool(set), sp);
+            self.emit(Op::Store(flag, v), None, sp);
+            flags.insert(self.res.def(*fd).name.clone(), flag);
+        }
+        self.f.init_fields = Some((this, flags));
+    }
+
+    /// Whether dropping a zeroed value of this type calls a `deinit` written by the user.
+    fn runs_deinit(&mut self, t: Ty, depth: u32) -> bool {
+        if depth > 8 || !self.needs_drop(t) {
+            return false;
+        }
+        match self.kind(t) {
+            TyKind::Adt(d, _) if self.res.def(d).kind == DefKind::Obj => false,
+            TyKind::Adt(d, _) if self.res.member(d, "deinit").is_some() => true,
+            TyKind::Adt(d, _) if self.res.def(d).kind != DefKind::Enum => {
+                let fs = self.struct_fields(t);
+                fs.into_iter().any(|f| self.runs_deinit(f.ty, depth + 1))
+            }
+            TyKind::Adt(..) | TyKind::Option(_) | TyKind::Result(..) => {
+                let tys: Vec<Ty> = self
+                    .enum_info(t)
+                    .and_then(|e| e.variants.first().map(|v| v.iter().map(|f| f.ty).collect()))
+                    .unwrap_or_default();
+                tys.into_iter().any(|x| self.runs_deinit(x, depth + 1))
+            }
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => {
+                ts.into_iter().any(|x| self.runs_deinit(x, depth + 1))
+            }
+            TyKind::Array(e, _) => self.runs_deinit(e, depth + 1),
+            _ => false,
+        }
+    }
+
     pub(crate) fn fill_defaults(&mut self, dst: Value, t: Ty) {
         let TyKind::Adt(d, _) = self.kind(t) else {
             return;

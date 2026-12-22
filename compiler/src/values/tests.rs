@@ -587,6 +587,33 @@ fn a_type_parameter_is_copied_only_when_the_code_says_so() {
 }
 
 #[test]
+fn a_closure_or_view_does_not_outlive_what_it_points_into() {
+    const N: &str = "const n = \"a\" + \"b\"";
+    flagged(
+        &format!("fn t() {{ var fs: [fn(int) -> string] = []\n {{ {N}\n fs.push!(x ~> n + \"#x\") }}\n print(fs.len()) }}"),
+        "gone before `fs`",
+    );
+    flagged(
+        &format!("fn make() -> [fn(int) -> string] {{ {N}\n [x ~> n + \"#x\"] }}"),
+        "gone when the function ends",
+    );
+    flagged(
+        &format!("fn fill(inout out: [fn(int) -> string]) {{ {N}\n out.push!(x ~> n + \"#x\") }}"),
+        "gone before `out`",
+    );
+    flagged(
+        &format!("fn t() {{ var s: str = \"x\"\n {{ {N}\n s = n[0..] }}\n print(s) }}"),
+        "gone before `s`",
+    );
+    // Moved in, plain data, or all in one block.
+    clean(&format!(
+        "fn make() -> [fn(int) -> string] {{ {N}\n [[sink n] x ~> n + \"#x\"] }}"
+    ));
+    clean("fn make(k: int) -> [fn(int) -> int] { const m = k + 1\n [x ~> x + m] }");
+    clean(&format!("fn t() {{ var fs: [fn(int) -> string] = []\n {N}\n fs.push!(x ~> n + \"#x\")\n print(fs.len()) }}"));
+}
+
+#[test]
 fn par_for_bodies_change_nothing_from_outside() {
     flagged(
         "fn t() { var xs: [int] = []\n par_for(3, [inout xs] i ~> { xs.push!(i) }) }",
@@ -602,4 +629,19 @@ fn par_for_bodies_change_nothing_from_outside() {
     );
     clean("fn t() { const s = atomic(0)\n par_for(3, i ~> { s.add(i) }) }");
     clean("fn t() { const xs = [1, 2]\n const s = atomic(0)\n par_for(2, i ~> { s.add(xs[i]) }) }");
+}
+
+#[test]
+fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
+    const E: &str = "enum e { a(s: string), b }\n";
+    flagged(
+        &format!("{E}fn t() {{ var v: e = .a(s: \"a\" + \"1\")\n switch v {{ case .a(s): {{ v = .b\n print(s) }}\n case .b: {{}} }} }}"),
+        "`s`",
+    );
+    flagged(
+        "fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { v = none\n print(s) } }",
+        "`s`",
+    );
+    clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
+    clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
 }

@@ -27,7 +27,7 @@ impl<'a> Lowerer<'a> {
             GlueKind::Eq => (vec![IrTy::Ptr, IrTy::Ptr], IrTy::Bool),
             GlueKind::Cmp => (vec![IrTy::Ptr, IrTy::Ptr], IrTy::I64),
             GlueKind::Hash => (vec![IrTy::Ptr], IrTy::I64),
-            GlueKind::Show => (vec![IrTy::Ptr, IrTy::Ptr], IrTy::Void),
+            GlueKind::Show | GlueKind::Debug => (vec![IrTy::Ptr, IrTy::Ptr], IrTy::Void),
         };
         let label = match kind {
             GlueKind::Drop => "drop",
@@ -36,6 +36,7 @@ impl<'a> Lowerer<'a> {
             GlueKind::Cmp => "cmp",
             GlueKind::Hash => "hash",
             GlueKind::Show => "show",
+            GlueKind::Debug => "debug",
             GlueKind::ObjDrop => "objdrop",
             GlueKind::ObjClone => "objclone",
             GlueKind::BoxDrop => "boxdrop",
@@ -65,7 +66,7 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn lower_glue_job(&mut self, id: FuncId, kind: GlueKind, ty: Ty) {
-        let ty = if kind == GlueKind::Show {
+        let ty = if matches!(kind, GlueKind::Show | GlueKind::Debug) {
             ty
         } else {
             self.soa_as_tuple(ty)
@@ -102,7 +103,8 @@ impl<'a> Lowerer<'a> {
                     self.unsupported(Span::new(0, 0), "hashing this type");
                 }
             }
-            GlueKind::Show => {
+            GlueKind::Show | GlueKind::Debug => {
+                self.f.debug = kind == GlueKind::Debug;
                 self.show_body(ps[0], ps[1], ty);
                 self.terminate(Term::Return(None));
             }

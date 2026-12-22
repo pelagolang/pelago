@@ -21,10 +21,12 @@ mod call;
 mod closure;
 mod cmp;
 mod coll;
+mod consume;
 mod ctl;
 mod expr;
 mod foreign;
 mod func;
+mod generator;
 mod glue;
 mod intr;
 mod memnum;
@@ -75,6 +77,8 @@ pub(crate) enum GlueKind {
     Cmp,
     Hash,
     Show,
+    /// Like `Show`, in the form `#(x:?)` asks for.
+    Debug,
     /// The function in an object's table that drops it: takes the object's address.
     ObjDrop,
     /// The function in an object's table that copies it: the object's address, then where to put the copy.
@@ -172,6 +176,8 @@ pub(crate) struct Lowerer<'a> {
     pub fields_cache: HashMap<Ty, Vec<Field>>,
     pub enums: HashMap<Ty, Rc<EnumInfo>>,
     pub drop_cache: HashMap<Ty, bool>,
+    /// Places that are the value of a branch (`c ? a : b`, a `switch` arm, a side of `??`).
+    pub branch_places: std::collections::HashSet<(ModuleId, u32, u32)>,
     pub glue: HashMap<(GlueKind, Ty), Option<FuncId>>,
     pub obj_ids: HashMap<Ty, i64>,
     pub vtables: HashMap<Ty, u32>,
@@ -243,6 +249,7 @@ fn lower_inner(
         fields_cache: HashMap::new(),
         enums: HashMap::new(),
         drop_cache: HashMap::new(),
+        branch_places: Default::default(),
         glue: HashMap::new(),
         obj_ids: HashMap::new(),
         vtables: HashMap::new(),
@@ -874,6 +881,96 @@ impl<'a> Lowerer<'a> {
                 self.main_takes_args = true;
             }
         }
+        let mut values = Vec::new();
+        for (pass, _, _) in &sig.params {
+            values.push(match pass {
+                Pass::Skip => None,
+                _ => {
+                    next += 1;
+                    Some(ir_params[next - 1])
+                }
+            });
+        }
+        let file = self.f.file;
+        let decl_params = self.bind_params(decl, info, sig, &values);
+        // A struct's `init` builds its value in place (or in a temporary, when it can fail).
+        let mut init_tmp: Option<(Value, Ty)> = None;
+        if decl.kind == FnKind::Init && !info.has_self {
+            if let Some(st) = info.self_ty {
+                let st = self.conc(st);
+                let sd = self.res.decls.get(&(file, decl.name.span.start)).copied();
+                let ptr = if st == sig.ret {
+                    self.f.sret.unwrap_or_else(|| self.slot_for(st))
+                } else {
+                    let t = self.slot_for(st);
+                    init_tmp = Some((t, st));
+                    t
+                };
+                self.begin_init(ptr, st, sd);
+                if let Some(sd) = sd {
+                    self.bind_local(
+                        sd,
+                        Local::Slot {
+                            ptr,
+                            ty: st,
+                            flag: None,
+                        },
+                    );
+                }
+            }
+        }
+        // The body.
+        let ret = sig.ret;
+        let async_inner = self
+            .res
+            .decls
+            .get(&(file, decl.name.span.start))
+            .and_then(|d| self.typed.async_fns.get(d))
+            .copied();
+        let generated = self
+            .f
+            .cur_def
+            .and_then(|d| self.typed.generators.get(&d))
+            .copied();
+        let body_res = if let Some(inner) = async_inner {
+            self.async_fn_body(decl, sig, inner, &decl_params)
+        } else if let Some(elem) = generated {
+            self.collect_body(decl, sig, elem)
+        } else {
+            match &decl.body {
+                FnBody::Block(b) => self.block_value(b, sig.ret_pass, ret),
+                FnBody::Expr(e) => self.body_expr(e, sig.ret_pass, ret),
+                FnBody::None => Res::Unit,
+            }
+        };
+        if self.f.fail.is_some() {
+            return Err(());
+        }
+        if let Some((tmp, st)) = init_tmp {
+            if self.f.cur.is_some() {
+                self.write_ok_value(sig.ret, tmp, st);
+            }
+        }
+        // An expression body writes its `void ! E` value straight into the place of the result.
+        // A generator's list is already in place.
+        self.body_placed = generated.is_some()
+            || (matches!(decl.body, FnBody::Expr(_)) && sig.ret_pass == RetPass::Sret);
+        self.finish_return(body_res, sig, decl.name.span);
+        self.body_placed = false;
+        if self.f.fail.is_some() {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Binds the parameters of `decl` to `values` (one for each of `sig.params`, the receiver first).
+    pub(crate) fn bind_params(
+        &mut self,
+        decl: &'a FnDecl,
+        info: &FnInfo,
+        sig: &Sig,
+        values: &[Option<Value>],
+    ) -> Vec<Option<DefId>> {
         // The parameters: the receiver, then the declared ones.
         let file = self.f.file;
         let mut decl_params: Vec<Option<DefId>> = Vec::new();
@@ -898,8 +995,7 @@ impl<'a> Lowerer<'a> {
             match pass {
                 Pass::Skip => {}
                 Pass::Val(_) => {
-                    let v = ir_params[next];
-                    next += 1;
+                    let Some(v) = values[i] else { continue };
                     let Some(def) = def else { continue };
                     if mode == Some(Mode::Sink) && self.needs_drop(ty) {
                         let slot = self.slot_for(ty);
@@ -918,8 +1014,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 Pass::Ptr => {
-                    let p = ir_params[next];
-                    next += 1;
+                    let Some(p) = values[i] else { continue };
                     let Some(def) = def else { continue };
                     let flag = if mode == Some(Mode::Sink) {
                         self.own(p, ty, true)
@@ -934,65 +1029,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        // A struct's `init` builds its value in place (or in a temporary, when it can fail).
-        let mut init_tmp: Option<(Value, Ty)> = None;
-        if decl.kind == FnKind::Init && !info.has_self {
-            if let Some(st) = info.self_ty {
-                let st = self.conc(st);
-                let sd = self.res.decls.get(&(file, decl.name.span.start)).copied();
-                let ptr = if st == sig.ret {
-                    self.f.sret.unwrap_or_else(|| self.slot_for(st))
-                } else {
-                    let t = self.slot_for(st);
-                    init_tmp = Some((t, st));
-                    t
-                };
-                self.fill_defaults(ptr, st);
-                if let Some(sd) = sd {
-                    self.bind_local(
-                        sd,
-                        Local::Slot {
-                            ptr,
-                            ty: st,
-                            flag: None,
-                        },
-                    );
-                }
-            }
-        }
-        // The body.
-        let ret = sig.ret;
-        let async_inner = self
-            .res
-            .decls
-            .get(&(file, decl.name.span.start))
-            .and_then(|d| self.typed.async_fns.get(d))
-            .copied();
-        let body_res = if let Some(inner) = async_inner {
-            self.async_fn_body(decl, sig, inner, &decl_params)
-        } else {
-            match &decl.body {
-                FnBody::Block(b) => self.block_value(b, sig.ret_pass, ret),
-                FnBody::Expr(e) => self.body_expr(e, sig.ret_pass, ret),
-                FnBody::None => Res::Unit,
-            }
-        };
-        if self.f.fail.is_some() {
-            return Err(());
-        }
-        if let Some((tmp, st)) = init_tmp {
-            if self.f.cur.is_some() {
-                self.write_ok_value(sig.ret, tmp, st);
-            }
-        }
-        // An expression body writes its `void ! E` value straight into the place of the result.
-        self.body_placed = matches!(decl.body, FnBody::Expr(_)) && sig.ret_pass == RetPass::Sret;
-        self.finish_return(body_res, sig, decl.name.span);
-        self.body_placed = false;
-        if self.f.fail.is_some() {
-            return Err(());
-        }
-        Ok(())
+        decl_params
     }
 
     /// The end of a function: the scope of the parameters ends, then the value is returned.

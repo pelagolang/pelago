@@ -184,6 +184,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Continue { label } => self.continue_expr(e, label.as_ref()),
             ExprKind::Return(v) => self.return_expr(e, v.as_deref()),
+            ExprKind::Yield(Some(v)) => self.yield_expr(e, v),
             // A tail call: here it is a call followed by `return`.
             ExprKind::Select(arms) => self.select_expr(e, arms),
             ExprKind::Become(call) => self.become_expr(e, call),
@@ -328,11 +329,41 @@ impl<'a> Lowerer<'a> {
             self.clone_into(p, dst, t);
             return Res::Unit;
         }
+        // A branch's result is dropped by whoever takes it, so unless the name is given away it is a copy.
+        let at = (self.f.file, e.span.start, e.span.end);
+        if self.branch_places.contains(&at)
+            && !self.typed.moved_names.borrow().contains(&at)
+            && self.needs_drop(t)
+            && !self.one_owner(t, 0)
+        {
+            self.clone_into(p, dst, t);
+            return Res::Unit;
+        }
         self.copy_mem(dst, p, t);
         if self.needs_drop(t) {
             self.mark_moved(e);
         }
         Res::Unit
+    }
+
+    /// Notes the places `e` hands out as the value of a branch.
+    pub(crate) fn mark_branch(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Paren(i) => self.mark_branch(i),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                if let Some(t) = &b.tail {
+                    self.mark_branch(t);
+                }
+            }
+            ExprKind::Name(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::TupleIndex { .. } => {
+                self.branch_places
+                    .insert((self.f.file, e.span.start, e.span.end));
+            }
+            _ => {}
+        }
     }
 
     /// The value of an owning place has moved: its flag is cleared.
@@ -430,7 +461,10 @@ impl<'a> Lowerer<'a> {
     /// Builds a new value of a memory type at `dst`.
     pub(crate) fn build_mem(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
         match &e.kind {
-            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.block(b, Some(dst), t),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                self.mark_branch(e);
+                self.block(b, Some(dst), t)
+            }
             ExprKind::If(i) => self.if_expr(e, i, false, Some(dst), t),
             ExprKind::MetaIf(i) => self.meta_if(i, Some(dst), t),
             ExprKind::Meta(inner) => self.meta_expr(e, inner, Some(dst)),
@@ -519,7 +553,9 @@ impl<'a> Lowerer<'a> {
     /// The code point of a character literal such as `'a'` or `'\n'`.
     fn char_value(&self, span: Span) -> u32 {
         let t = self.src_text(span);
-        let inner = t.trim_matches('\'');
+        // One quote from each end: the character itself may be a quote (`'\''`).
+        let inner = t.strip_prefix('\'').unwrap_or(t);
+        let inner = inner.strip_suffix('\'').unwrap_or(inner);
         let mut cs = inner.chars();
         match cs.next() {
             Some('\\') => match cs.next() {
@@ -1031,10 +1067,10 @@ impl<'a> Lowerer<'a> {
     /// Operators on memory types: joining text.
     fn binary_mem(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
         if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
-            if self.wide_of(t).is_some() && self.call_target(e.span).is_none() {
+            if self.wide_of(t).is_some() && self.operator_target(e.span).is_none() {
                 return self.wide_binary(e, *op, lhs, rhs, dst, t);
             }
-            if let (Some(k), true) = (self.soft_of(t), self.call_target(e.span).is_none()) {
+            if let (Some(k), true) = (self.soft_of(t), self.operator_target(e.span).is_none()) {
                 return self.soft_binary(e, *op, lhs, rhs, dst, k);
             }
         }
@@ -1187,10 +1223,10 @@ impl<'a> Lowerer<'a> {
         let Some(lt) = self.ty_of(lhs) else {
             return self.unsupported(e.span, "comparing values of unknown type");
         };
-        if self.wide_of(lt).is_some() && self.call_target(e.span).is_none() {
+        if self.wide_of(lt).is_some() && self.operator_target(e.span).is_none() {
             return self.wide_compare(e, op, lhs, rhs, lt);
         }
-        if let (Some(k), true) = (self.soft_of(lt), self.call_target(e.span).is_none()) {
+        if let (Some(k), true) = (self.soft_of(lt), self.operator_target(e.span).is_none()) {
             return self.soft_compare(e, op, lhs, rhs, k);
         }
         let is_obj =
@@ -1481,6 +1517,17 @@ impl<'a> Lowerer<'a> {
     /// The ownership flag of a variable, when `e` names one that has it.
     pub(crate) fn local_flag(&mut self, e: &Expr) -> Option<Value> {
         let e = strip_parens(e);
+        if let ExprKind::Field { base, name, .. } = &e.kind {
+            let base = strip_parens(base);
+            let (this, flags) = self.f.init_fields.as_ref()?;
+            let is_self = matches!(base.kind, ExprKind::SelfValue)
+                && self.res.use_at(self.f.file, base.span.start) == Some(*this);
+            return if is_self {
+                flags.get(self.src_text(name.span)).copied()
+            } else {
+                None
+            };
+        }
         let def = match &e.kind {
             ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start)?,
             ExprKind::SelfValue => self.res.use_at(self.f.file, e.span.start)?,
@@ -1864,6 +1911,9 @@ impl<'a> Lowerer<'a> {
         let join = self.new_block(&join_params);
         let mut reached = false;
         self.start(then_b);
+        if let Some(t) = &i.then.tail {
+            self.mark_branch(t);
+        }
         let r = self.block(
             &i.then,
             if matches!(repr, Repr::Mem(_)) {
@@ -1906,6 +1956,7 @@ impl<'a> Lowerer<'a> {
         want: Ty,
     ) -> Res {
         self.push_scope();
+        self.mark_branch(e);
         let r = match repr {
             Repr::Mem(_) => match dst {
                 Some(d) => self.into(e, d, want),
@@ -2010,6 +2061,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2044,6 +2096,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.block(body, None, void);
@@ -2104,6 +2157,7 @@ impl<'a> Lowerer<'a> {
             break_ty: params.first().copied(),
             break_dst,
             scope_depth: depth,
+            break_depth: None,
         });
         let r = self.block(b, break_dst, want);
         self.f.loops.pop();
@@ -2161,6 +2215,7 @@ impl<'a> Lowerer<'a> {
             break_ty,
             break_dst,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.block(body, None, void);
@@ -2278,6 +2333,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2458,6 +2514,7 @@ impl<'a> Lowerer<'a> {
         if let Some(c) = cond {
             self.branch(c, body_b, exit);
         }
+        self.f.item = Some(super::consume::LoopItem::Val(i));
         if let Some(d) = var {
             self.bind_local(d, Local::Val(i));
         }
@@ -2469,6 +2526,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         self.start(body_b);
         let void = self.types.void;
@@ -2531,7 +2589,9 @@ impl<'a> Lowerer<'a> {
         let exit = self.f.loops[i].exit;
         let want = self.f.loops[i].break_ty;
         let bdst = self.f.loops[i].break_dst;
-        let depth = self.f.loops[i].scope_depth;
+        let depth = self.f.loops[i]
+            .break_depth
+            .unwrap_or(self.f.loops[i].scope_depth);
         let args = match (value, want, bdst) {
             (Some(v), Some(_), _) => match self.consume_scalar(v) {
                 Some(x) => vec![x],
@@ -2602,6 +2662,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn return_expr(&mut self, e: &'a Expr, v: Option<&'a Expr>) -> Res {
+        if v.is_none() {
+            if let Some(r) = self.generator_return() {
+                return r;
+            }
+        }
         let ret = self.f.ret_ty;
         match (v, self.repr(ret)) {
             (Some(x), Repr::Scalar(_)) => {

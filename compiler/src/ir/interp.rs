@@ -178,6 +178,8 @@ impl OsState {
 /// environment and what standard input holds.
 #[derive(Clone, Default, Debug)]
 pub struct OsEnv {
+    /// Hash what a run's time could depend on (see `Outcome::path`), for constant-time tests.
+    pub record_path: bool,
     pub argv: Vec<String>,
     pub env: Vec<String>,
     pub stdin: Vec<u8>,
@@ -292,6 +294,8 @@ struct Machine<'m> {
     trace: Vec<String>,
     /// Where the stop that is unwinding happened (the innermost place that knew), once it has.
     stop_at: Span,
+    record_path: bool,
+    path: u64,
     /// The part of memory slots are taken from (`sp` moves inside it).
     stack_lo: usize,
     stack_hi: usize,
@@ -317,6 +321,10 @@ pub struct Outcome {
     pub leaked: usize,
     /// Instructions executed: the metric for the optimiser.
     pub steps: u64,
+    /// With `OsEnv::record_path`: a hash of every branch taken, every address read, written or copied and
+    /// every operand of a division, in order. Two runs that differ only in a secret must give the same
+    /// one. Otherwise 0.
+    pub path: u64,
     /// When the run stopped with an error: the functions that were running, innermost first (at most 12).
     pub trace: Vec<String>,
     /// When the run stopped with an error: the file and line of the instruction that stopped it, when the
@@ -402,6 +410,7 @@ fn run_inner(
                 status: 0,
                 leaked: 0,
                 steps: 0,
+                path: 0,
                 trace: Vec::new(),
                 stop_at: None,
             },
@@ -457,6 +466,8 @@ fn run_inner(
         host_lo: 0,
         trace: Vec::new(),
         stop_at: Span::default(),
+        record_path: os.record_path,
+        path: 0,
         stack_lo: stack_base,
         stack_hi: stack_base + STACK_SIZE,
         ctxs: vec![CtxInfo {
@@ -537,6 +548,7 @@ fn run_inner(
         output: String::from_utf8_lossy(&mc.out).into_owned(),
         leaked,
         steps: mc.steps,
+        path: mc.path,
         trace: std::mem::take(&mut mc.trace),
         stop_at: mc
             .stop_at
@@ -783,6 +795,14 @@ impl Machine<'_> {
         }
     }
 
+    fn seen(&mut self, what: u64) {
+        if self.record_path {
+            self.path = (self.path ^ what)
+                .wrapping_mul(0x0100_0000_01b3)
+                .rotate_left(17);
+        }
+    }
+
     fn call(&mut self, fi: usize, args: &[Val]) -> Result<Val, String> {
         let r = self.call_inner::<false>(fi, args);
         if let Err(msg) = &r {
@@ -866,6 +886,7 @@ impl Machine<'_> {
             match b.term.as_ref().ok_or("a block has no terminator")? {
                 Term::Jump(t) => block = enter(f, &mut vals, t),
                 Term::Branch(c, a, e) => {
+                    self.seen(u64::from(vals[c.0 as usize] == Val::Bool(true)));
                     let t = if vals[c.0 as usize] == Val::Bool(true) {
                         a
                     } else {
@@ -949,11 +970,21 @@ impl Machine<'_> {
             let (lo, hi, code, env) = (info.lo, info.hi, info.code, info.env);
             let mp = MachinePtr(self as *mut Machine<'_> as usize);
             let b = baton.clone();
-            baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
             let h = std::thread::Builder::new()
                 .stack_size(CTX_HOST_STACK)
                 .spawn(move || {
                     let mp = mp;
+                    // The spawner is still using the machine until it hands over the baton below.
+                    {
+                        let Ok(mut st) = b.baton.lock() else { return };
+                        while st.current != id {
+                            if st.done || st.fail.is_some() {
+                                return;
+                            }
+                            let Ok(next) = b.cv.wait(st) else { return };
+                            st = next;
+                        }
+                    }
                     // SAFETY: the machine outlives every context thread (`shutdown` joins them), and only
                     // the context holding the baton touches it; the spawner waits below.
                     let mc: &mut Machine<'_> = unsafe { &mut *(mp.0 as *mut Machine<'_>) };
@@ -978,9 +1009,8 @@ impl Machine<'_> {
                 })
                 .map_err(|_| "cannot start a context thread".to_string())?;
             self.threads.push(h);
-        } else {
-            baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
         }
+        baton.baton.lock().map_err(|_| "a context crashed")?.current = id;
         baton.cv.notify_all();
         let mut st = baton.baton.lock().map_err(|_| "a context crashed")?;
         loop {
@@ -1756,7 +1786,13 @@ impl Machine<'_> {
                 Const::Float(x) => Val::Float(round_to(*t, *x)),
                 Const::Bool(b) => Val::Bool(*b),
             },
-            Op::Bin(o, a, b) => bin(*o, get(a), get(b), ty(a))?,
+            Op::Bin(o, a, b) => {
+                if matches!(o, BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem) {
+                    self.seen(get(a).signed(64) as u64);
+                    self.seen(get(b).signed(64) as u64);
+                }
+                bin(*o, get(a), get(b), ty(a))?
+            }
             Op::Checked(o, signed, a, b) => checked(*o, *signed, get(a), get(b), bits_of(ty(a)))?,
             Op::CheckedIf(o, signed, test, a, b) => {
                 let stops = match test {
@@ -1896,6 +1932,9 @@ impl Machine<'_> {
             Op::MemCopy(d, s, n) => {
                 let (d, s) = (addr(&get(d))?, addr(&get(s))?);
                 let n = get(n).signed(64) as usize;
+                self.seen(d as u64);
+                self.seen(s as u64);
+                self.seen(n as u64);
                 // Copying nothing touches nothing: cloning an empty list copies from and to null.
                 if n > 0 {
                     self.check(d, n)?;
@@ -1956,6 +1995,7 @@ impl Machine<'_> {
             }
             Op::Load(t, p) => {
                 let a = addr(&get(p))?;
+                self.seen(a as u64);
                 self.read(*t, a)?
             }
             Op::Scan(kind, p) => {
@@ -1966,6 +2006,7 @@ impl Machine<'_> {
             }
             Op::Store(p, x) => {
                 let a = addr(&get(p))?;
+                self.seen(a as u64);
                 let t = ty(x);
                 self.write(a, t, get(x))?;
                 Val::Unit
