@@ -434,6 +434,14 @@ fn tasks_on_several_workers_give_the_same_output() {
     }
 }
 
+/// Where the target has threads, `workers(4)` really gets four of them.
+#[test]
+fn workers_start_real_threads() {
+    let src = "fn main() {\n    print(workers(4))\n}\n";
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!((out.as_str(), code), ("4\n", 0), "{err}");
+}
+
 /// Threads allocate and free at the same time on the heap written in the language: one lock around its routines (the
 /// compiler turns it on in front of every thread start), so nothing is lost or handed out twice.
 #[test]
@@ -832,4 +840,174 @@ fn an_outcome_is_reported_as_json() {
         assert!(out.contains("\"status\":\"exited\""), "{out}");
         assert!(out.contains("\"stdout\":\"hi"), "{out}");
     }
+}
+
+#[test]
+fn the_run_cache_runs_an_unchanged_program_again() {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-cache-test-{}", std::process::id()));
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--cache", "--timings"])
+            .args(extra)
+            .arg(&src)
+            .env("PELAGO_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    let entries = || std::fs::read_dir(&cache).unwrap().count();
+    let first = "fn main() {\n  print(\"one\")\n}\n";
+    let (out, err, code) = run(first, &[]);
+    assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");
+    assert!(!err.contains("cache hit"), "{err}");
+    let (out, err, code) = run(first, &[]);
+    assert_eq!((out.as_str(), code), ("one\n", Some(0)), "{err}");
+    assert!(err.contains("cache hit"), "{err}");
+    assert_eq!(entries(), 1);
+    // Another source, or a flag that changes the code, is another entry.
+    let (out, err, _) = run("fn main() {\n  print(\"two\")\n}\n", &[]);
+    assert_eq!(out, "two\n");
+    assert!(!err.contains("cache hit"), "{err}");
+    let (_, err, _) = run(first, &["--no-opt"]);
+    assert!(!err.contains("cache hit"), "{err}");
+    assert_eq!(entries(), 3);
+    // An outcome is reported for a cached program too.
+    let (out, err, _) = run(first, &["--outcome"]);
+    assert!(err.contains("cache hit"), "{err}");
+    assert!(out.starts_with('{') && out.contains("one"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
+    let dir = std::env::temp_dir().join(format!("pelago-sandbox-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = run("fn main() {\n  print(\"hello\")\n}\n", &[]);
+    assert!(out.contains("\"status\":\"exited\",\"code\":0"), "{out}");
+    assert!(out.contains("hello"), "{out}");
+    let spin = "fn main() {\n  print(\"start\")\n  var n = 0\n  while true {\n    n = (n + 1) % 1000\n  }\n}\n";
+    let out = run(spin, &["--fuel=100000"]);
+    assert!(
+        out.contains("out of fuel") && out.contains("start"),
+        "{out}"
+    );
+    let out = run(spin, &["--timeout-ms=2000"]);
+    assert!(out.contains("timed_out") && out.contains("start"), "{out}");
+    // Large blocks reach the cap in a few steps; a slow build must not hit the time limit first.
+    let big = "fn main() {\n  while true {\n    const p = rtAlloc(1000000)\n  }\n}\n";
+    let out = run(big, &["--memory-mb=32"]);
+    assert!(out.contains("out of memory"), "{out}");
+    let files = "import std.fs\n\nfn main() {\n  print(fs.exists(\"prog.pel\"))\n}\n";
+    let out = run(files, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    let out = run("fn main() {\n  print(missing)\n}\n", &[]);
+    assert!(out.contains("\"code\":1") && out.contains("error"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
+    let dir = std::env::temp_dir().join(format!("pelago-escape-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let target = dir.join("written");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // `meta` code runs while compiling: it may not touch files either.
+    let path = target.display().to_string().replace('\\', "/");
+    let meta = format!(
+        "import std.fs\n\nmeta fn steal() -> int {{\n  switch fs.writeText(\"{path}\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}\n}}\nconst X = meta steal()\nfn main() {{\n  print(X)\n}}\n"
+    );
+    let (out, _) = run(&meta, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    assert!(!target.exists());
+    // Standard error counts as output and does not pile up in the child.
+    let flood =
+        "fn main() {\n  const p = rtAlloc(100000)\n  while true { rtOsWrite(2, p, 100000) }\n}\n";
+    let (out, _) = run(flood, &["--max-output=1000"]);
+    assert!(out.contains("output_limit"), "{out}");
+    // A misspelled limit is refused, not ignored.
+    let (out, err) = run("fn main() {}\n", &["--fule=5"]);
+    assert!(
+        out.is_empty() && err.contains("is not a flag"),
+        "{out}{err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn compile_time_code_may_read_files_and_not_change_them() {
+    let dir = std::env::temp_dir().join(format!("pelago-meta-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.display().to_string().replace('\\', "/");
+    std::fs::write(dir.join("data.txt"), "hello").unwrap();
+    let src = dir.join("prog.pel");
+    let run = |body: &str| {
+        let text = format!(
+            "import std.fs\n\nmeta fn act() -> int {{\n  {body}\n}}\nconst X = meta act()\nfn main() {{\n  print(X)\n}}\n"
+        );
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--interp"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run(&format!(
+        "switch fs.readText(\"{at}/data.txt\") {{\n    case ok(s): s.len()\n    case err(_): -1\n  }}"
+    ));
+    assert_eq!(out, "5\n", "{err}");
+    for change in [
+        format!("switch fs.writeText(\"{at}/new.txt\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.removeFile(\"{at}/data.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.createDirs(\"{at}/sub\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.rename(\"{at}/data.txt\", \"{at}/moved.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+    ] {
+        let (_, err) = run(&change);
+        assert!(err.contains("may not change files"), "{change}: {err}");
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["data.txt", "prog.pel"]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

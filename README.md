@@ -25,7 +25,7 @@ Pelago (from *pelagos*, Greek for "the open sea"; source files end in `.pel`) is
 - **One `switch`** for pattern matching, including list patterns, with exhaustiveness checking.
 - **Its own backend.** `pelago build` writes the executable file itself (ELF, PE or Mach-O), without a C compiler, a linker or libc. On Linux a hello world is about 4 KB.
 
-The compiler in this repository is the stage 0 compiler. It is written in Rust with no dependencies. Pelago is not yet rewritten in Pelago, and the project is pre-release: there are no binary releases yet and the language can still change.
+The compiler in this repository is the stage 0 compiler. It is written in Rust with no dependencies. Pelago is not yet rewritten in Pelago, and the project is pre-release: there is no stable release yet (only nightly builds) and the language can still change.
 
 ```
 //~ Sum the squares of 1 to n.
@@ -81,9 +81,23 @@ More programs are in [`examples/programs/`](examples/programs) (they type check 
 
 ## Install
 
-There are no prebuilt downloads yet. Until the first release, build `pelago` from source with a [Rust toolchain](https://rustup.rs); the steps for Windows (PowerShell), Linux and macOS are on the [install page](https://pelagolang.github.io/en-US/docs/getting-started/install/), and release channels will be announced there too.
+There is no stable release yet; the first will be `0.1.0`. Until then the install scripts give you the nightly build of `main`.
 
-From a checkout, `cargo build --release` puts the tool at `target/release/pelago` (`pelago.exe` on Windows).
+Linux and macOS:
+
+```sh
+curl -fsSL https://pelagolang.github.io/install.sh | sh -s -- --channel nightly
+```
+
+Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://pelagolang.github.io/install.ps1))) -Channel nightly
+```
+
+`pelago self update` then keeps you on that channel. Packages (`.deb`, `.rpm`, `.pkg`, `.msi`), archives and how to verify a download are in the [releases documentation](https://pelagolang.github.io/en-US/docs/releases/installing/).
+
+To build from source, use a [Rust toolchain](https://rustup.rs): `cargo install --path compiler` in a checkout, or `cargo build --release` to leave the tool at `target/release/pelago` (`pelago.exe` on Windows). The [install page](https://pelagolang.github.io/en-US/docs/getting-started/install/) has the steps.
 
 ## Quick start
 
@@ -96,20 +110,25 @@ pelago test src                     # run the tests of a package: the `tests/` f
 pelago fmt --check .                # check formatting; drop --check to format in place
 ```
 
-`pelago run` and `pelago build` take a file or a directory, and both take `--no-opt`, `--leak-check` (report memory that was never freed) and `--timings` (milliseconds per phase). The [run and build guide](https://pelagolang.github.io/en-US/docs/getting-started/run-and-build/) has the details.
+`pelago run` and `pelago build` take a file or a directory, and both take `--no-opt`, `--leak-check` (report memory that was never freed) and `--timings` (milliseconds per phase). `pelago run --cache` keeps the executable and runs it again while nothing has changed. The [run and build guide](https://pelagolang.github.io/en-US/docs/getting-started/run-and-build/) has the details.
 
 | Command | What it does |
 |---|---|
 | `pelago run <path>` | build and run `main`; `--interp` uses the IR interpreter, with `--opt` and `--stats` |
 | `pelago build [-o out] <path>` | native executable; `--target=linux\|windows\|macos`, `--arch=x86_64\|aarch64` (macOS is AArch64 only), `--symbols` keeps symbols for gdb and objdump |
+| `pelago api <dir>` | a package's public declarations, one per line, for comparing two versions |
 | `pelago check <path>` | names and types, no code generation |
 | `pelago test [--filter text] [--list] [--json] <path>` | run the tests in the package's `tests/` folder (each `test "name" { }` block, or a file's `main` when it has none) on their own in the interpreter; blocks outside `tests/` are not run; exit code 1 if one stops |
 | `pelago ir <path>` | lower to the IR, verify it and print it |
 | `pelago fmt [--check] <path>...` | the formatter; `-` filters standard input; configured by `pelago.yaml` |
 | `pelago lsp` | the language server, over stdio |
+| `pelago dap` | the debug adapter (breakpoints, stepping, variables), which runs the program in the interpreter |
+| `pelago --version`, `pelago self update` | print the version; install the newest release of a channel |
 | `pelago highlight <file>` | colour a file in the terminal or as HTML |
 | `pelago std [--json]` | list the standard library modules by group |
 | `pelago lex`, `parse`, `keywords`, `tokens`, `grammar` | tools for working on the language itself |
+
+The compiler is also available on its own as [`pelagoc`](compiler/src/bin_pelagoc.rs), which checks, prints the IR or writes an executable; releases ship it beside `pelago`.
 
 ## Targets
 
@@ -129,7 +148,8 @@ Pelago ships with a standard library written in Pelago. The full list, grouped, 
 
 - **Core types.** Integers from `int8` to `int256` and unsigned twins, `byte`, `float16` to `float256`, `str` and `string` with UTF-8 text, lists, maps, sets, options, results, iterators, boxes and arenas.
 - **Braids.** Fixed-size sequences of alternating types, `(int, string; 3)`, with pair and strand views. See the [braids guide](https://pelagolang.github.io/en-US/docs/guide/braids/). This feature is experimental.
-- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own small stacks, and Linux x86-64 uses real operating system threads with futexes and atomics. AArch64 and the other systems are catching up.
+- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own stacks, one thread at a time by default. `workers(n)` runs them on `n` operating system threads (Linux, Windows, and macOS 13 or later).
+- **Foreign functions.** `ext "C" fn` calls a library written in C, inside `unsafe`, with no linker involved; `std.ffi` helps with the types. See [foreign functions](https://pelagolang.github.io/en-US/docs/reference/declarations/foreign-functions/).
 - **Text and data.** `std.json` (with `@derive(fromJson)` for your own types) and `std.regex` (an own engine, with Unicode classes).
 - **Files and system.** `std.io`, `std.fs`, `std.path`, `std.os`, `std.env`.
 - **Time.** `std.time`, `std.calendar`, `std.zone` with a bundled tz database, and `std.timefmt`.
@@ -151,7 +171,7 @@ A plain `//` or `/* */` is a lexer error with a hint.
 
 ## Editors and tools
 
-`pelago lsp` is a language server: errors as you type, hover, go to definition, find references, rename, completion, signature help, outline, code actions, semantic tokens and formatting.
+`pelago lsp` is a language server: errors as you type, hover, go to definition, find references, rename, completion, signature help, outline, inlay hints, call hierarchy, code lenses, code actions, semantic tokens and formatting.
 
 | Editor | Repository | |
 |---|---|---|

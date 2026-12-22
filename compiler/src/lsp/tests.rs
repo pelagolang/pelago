@@ -301,6 +301,48 @@ fn semantic_tokens_are_ordered_and_cover_names() {
 }
 
 #[test]
+fn semantic_tokens_say_which_kind_of_keyword() {
+    let mut s = started();
+    open(
+        &mut s,
+        URI,
+        "fn main() {\n    var n = 0\n    if true {\n        n = 1\n    }\n}\n",
+    );
+    let r = result(s.handle(&request(
+        2,
+        "textDocument/semanticTokens/full",
+        obj(vec![("textDocument", doc(URI))]),
+    )));
+    let data: Vec<i64> = r
+        .get("data")
+        .and_then(Json::arr)
+        .unwrap()
+        .iter()
+        .map(|n| n.int().unwrap())
+        .collect();
+    let (mut line, mut col) = (0i64, 0i64);
+    let mut keywords = Vec::new();
+    for t in data.chunks(5) {
+        line += t[0];
+        col = if t[0] == 0 { col + t[1] } else { t[1] };
+        if TOKEN_TYPES[t[3] as usize] == "keyword" {
+            let mods: Vec<&str> = TOKEN_MODIFIERS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| t[4] & (1 << i) != 0)
+                .map(|(_, m)| *m)
+                .collect();
+            keywords.push((line, col, mods));
+        }
+    }
+    // `fn` declares, `var` binds, `if` controls the flow, `true` is a constant.
+    assert!(keywords.contains(&(0, 0, vec![])), "{keywords:?}");
+    assert!(keywords.contains(&(1, 4, vec!["binding"])), "{keywords:?}");
+    assert!(keywords.contains(&(2, 4, vec!["control"])), "{keywords:?}");
+    assert!(keywords.contains(&(2, 7, vec!["constant"])), "{keywords:?}");
+}
+
+#[test]
 fn a_workspace_package_sees_other_files() {
     let dir = std::env::temp_dir().join(format!("pelago-lsp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1302,4 +1344,53 @@ fn completion_after_a_number_type_name_offers_its_constants() {
     for want in ["MIN", "MAX", "BITS"] {
         assert!(labels.contains(&want.to_string()), "{labels:?}");
     }
+}
+
+#[test]
+fn hover_and_completion_explain_what_they_name() {
+    let mut s = started();
+    let src = "//~ Adds two numbers.\nfn add(a: int, b: int) -> int { a + b }\nfn main() {\n    var xs: [int] = [1]\n    xs.push!(add(1, 2))\n}\n";
+    open(&mut s, URI, src);
+    let mut hover = |line: i64, col: i64| -> String {
+        let r = result(s.handle(&request(2, "textDocument/hover", at(URI, line, col))));
+        r.get("contents")
+            .and_then(|c| c.get("value"))
+            .and_then(Json::str)
+            .unwrap()
+            .to_string()
+    };
+    // A keyword, a built-in type, a method of the library and a documented function.
+    assert!(hover(3, 5).contains("can be changed"));
+    let int = hover(3, 13);
+    assert!(
+        int.contains("64-bit") && int.contains("checkedAdd"),
+        "{int}"
+    );
+    let push = hover(4, 8);
+    assert!(push.contains("Appends `item`"), "{push}");
+    let add = hover(4, 14);
+    assert!(add.contains("Adds two numbers."), "{add}");
+
+    let items = result(s.handle(&request(3, "textDocument/completion", at(URI, 4, 7))));
+    let push = items
+        .arr()
+        .unwrap()
+        .iter()
+        .find(|i| i.get("label").and_then(Json::str) == Some("push"))
+        .unwrap();
+    let detail = push.get("detail").and_then(Json::str).unwrap();
+    assert!(detail.starts_with("fn push("), "{detail}");
+    assert!(push.get("documentation").is_some());
+}
+
+#[test]
+fn comments_above_a_declaration_are_its_documentation() {
+    use super::docs::comment_above;
+    let src = "/// ---- Group ----\n//~ One.\n/// Two.\n@inline_always\nfn f() {}\n";
+    assert_eq!(comment_above(src, src.find("f()").unwrap()), "One.\nTwo.");
+    let block = "//~* A block\n    of docs. *~//\nfn g() {}\n";
+    assert_eq!(
+        comment_above(block, block.find("g()").unwrap()),
+        "A block\nof docs."
+    );
 }

@@ -70,6 +70,19 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
+        Some("api") => match args.next() {
+            Some(path) => match pelago::api::summary(std::path::Path::new(&path)) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("usage: pelago api <package directory>");
+                std::process::exit(2);
+            }
+        },
         Some("check") => match args.next() {
             Some(path) => pelago::cli::check_path(&path),
             None => {
@@ -106,6 +119,8 @@ fn real_main() {
                 None => {
                     eprintln!("usage: pelago {cmd} [--opt|--no-opt] [--stats] [--timings] <file or directory>");
                     eprintln!("       pelago run [--no-opt] <path>    build natively and run (the default where supported)");
+                    eprintln!("       pelago run --cache <path>       keep the executable and run it again while nothing changed");
+                    eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--symbols] [--target=linux|windows] [-o out] <path>");
                     std::process::exit(2);
