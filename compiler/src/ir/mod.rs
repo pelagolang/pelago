@@ -740,7 +740,7 @@ pub struct Module {
 }
 
 /// The words `rtDataWord` can name: the library keeps its own state there (the heap's chunk lists).
-pub const DATA_WORDS: usize = 64;
+pub const DATA_WORDS: usize = 128;
 
 impl Module {
     /// Adds a foreign function and gives its number (an equal declaration is shared).
