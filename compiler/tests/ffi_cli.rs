@@ -1071,7 +1071,13 @@ mod windows {
 
     #[test]
     fn a_c_program_calls_a_pelago_library() {
-        if Command::new("gcc").arg("--version").output().is_ok() {
+        // MinGW's `gcc` links against a DLL itself. It must build for this machine: the Windows ARM runner's
+        // `gcc` builds x86-64 programs, which cannot load an ARM64 library (the test below still calls one).
+        let native = Command::new("gcc")
+            .arg("-dumpmachine")
+            .output()
+            .is_ok_and(|o| o.stdout.starts_with(std::env::consts::ARCH.as_bytes()));
+        if native {
             run_exporting("gcc", &[], &[]);
         }
     }
