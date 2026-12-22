@@ -409,7 +409,7 @@ fn threads_give_the_same_output_natively() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/");
         let src = std::fs::read_to_string(format!("{dir}{name}.pel")).unwrap();
         let want = std::fs::read_to_string(format!("{dir}{name}.out")).unwrap();
-        for flags in [&[][..], &["--no-opt"]] {
+        for flags in [&[][..], &["--no-opt"], &["--heap=pelago"]] {
             let (out, err, code) = run(flags, &src);
             assert_eq!(out, want, "{name} {flags:?} {err}");
             assert_eq!(code, 0, "{name} {flags:?} {err}");
@@ -434,6 +434,14 @@ fn tasks_on_several_workers_give_the_same_output() {
     }
 }
 
+/// Where the target has threads, `workers(4)` really gets four of them.
+#[test]
+fn workers_start_real_threads() {
+    let src = "fn main() {\n    print(workers(4))\n}\n";
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!((out.as_str(), code), ("4\n", 0), "{err}");
+}
+
 /// Threads allocate and free at the same time on the heap written in the language: one lock around its routines (the
 /// compiler turns it on in front of every thread start), so nothing is lost or handed out twice.
 #[test]
@@ -452,6 +460,25 @@ fn the_language_heap_is_safe_with_threads() {
         assert_eq!(out, "0\n0\n", "{flags:?} {err}");
         assert_eq!(code, 0, "{flags:?}");
     }
+}
+
+/// The language heap serves blocks far above its largest lane, stops with a message when the system has no memory, and
+/// refuses a heap it does not know.
+#[test]
+fn the_language_heap_serves_huge_blocks() {
+    let src = "fn main() {\n    var xs: [int] = []\n    for i of 0..20_000_000 { xs.push!(i) }\n    var s = \"\"\n    for i of 0..100_000 { s.pushStr!(\"ab\") }\n    print(xs.len(), xs[19_999_999], s.len())\n}\n";
+    // `--native`: on macOS a plain `run` is the interpreter, which would not finish this loop.
+    for flags in [
+        &["--native", "--heap=pelago"][..],
+        &["--native", "--heap=pelago", "--no-opt"],
+    ] {
+        let (out, err, code) = run(flags, src);
+        assert_eq!(out, "20000000 19999999 200000\n", "{flags:?} {err}");
+        assert_eq!(code, 0, "{flags:?} {err}");
+    }
+    let (_, err, code) = run(&["--heap=nope"], src);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown value"), "{err}");
 }
 
 /// A program that builds and drops many small lists, trims, and says whether the resident size fell by most of what the
@@ -519,10 +546,10 @@ fn trimming_gives_resident_memory_back() {
         assert_eq!(code, 0, "{flags:?} {err}");
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(&lines[..2], ["4999950000", "true"], "{flags:?}");
-        let want = if linux_x86 && flags.is_empty() {
+        let want = if linux_x86 && !flags.contains(&"--interp") {
             "gave back"
         } else {
-            // The interpreter and the language heap have no such region: nothing is given back, nothing breaks.
+            // The interpreter keeps its memory: nothing is given back, nothing breaks.
             "kept"
         };
         assert_eq!(lines[2], want, "{flags:?}");
@@ -809,7 +836,8 @@ fn main() {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(windows, target_arch = "x86_64")
+    all(windows, target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 fn the_tiered_runtime_agrees_with_a_plain_run() {
     let (want, _, code) = run(&[], HOT);
@@ -879,4 +907,168 @@ fn the_run_cache_runs_an_unchanged_program_again() {
     assert!(err.contains("cache hit"), "{err}");
     assert!(out.starts_with('{') && out.contains("one"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
+    let dir = std::env::temp_dir().join(format!("pelago-sandbox-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = run("fn main() {\n  print(\"hello\")\n}\n", &[]);
+    assert!(out.contains("\"status\":\"exited\",\"code\":0"), "{out}");
+    assert!(out.contains("hello"), "{out}");
+    let spin = "fn main() {\n  print(\"start\")\n  var n = 0\n  while true {\n    n = (n + 1) % 1000\n  }\n}\n";
+    let out = run(spin, &["--fuel=100000"]);
+    assert!(
+        out.contains("out of fuel") && out.contains("start"),
+        "{out}"
+    );
+    let out = run(spin, &["--timeout-ms=2000"]);
+    assert!(out.contains("timed_out") && out.contains("start"), "{out}");
+    // Large blocks reach the cap in a few steps; a slow build must not hit the time limit first.
+    let big = "fn main() {\n  while true {\n    const p = rtAlloc(1000000)\n  }\n}\n";
+    let out = run(big, &["--memory-mb=32"]);
+    assert!(out.contains("out of memory"), "{out}");
+    let files = "import std.fs\n\nfn main() {\n  print(fs.exists(\"prog.pel\"))\n}\n";
+    let out = run(files, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    let out = run("fn main() {\n  print(missing)\n}\n", &[]);
+    assert!(out.contains("\"code\":1") && out.contains("error"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
+    let dir = std::env::temp_dir().join(format!("pelago-escape-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.pel");
+    let target = dir.join("written");
+    let run = |text: &str, extra: &[&str]| {
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--sandbox"])
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // `meta` code runs while compiling: it may not touch files either.
+    let path = target.display().to_string().replace('\\', "/");
+    let meta = format!(
+        "import std.fs\n\nmeta fn steal() -> int {{\n  switch fs.writeText(\"{path}\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}\n}}\nconst X = meta steal()\nfn main() {{\n  print(X)\n}}\n"
+    );
+    let (out, _) = run(&meta, &[]);
+    assert!(out.contains("the sandbox does not allow"), "{out}");
+    assert!(!target.exists());
+    // Standard error counts as output and does not pile up in the child.
+    let flood =
+        "fn main() {\n  const p = rtAlloc(100000)\n  while true { rtOsWrite(2, p, 100000) }\n}\n";
+    let (out, _) = run(flood, &["--max-output=1000"]);
+    assert!(out.contains("output_limit"), "{out}");
+    // A misspelled limit is refused, not ignored.
+    let (out, err) = run("fn main() {}\n", &["--fule=5"]);
+    assert!(
+        out.is_empty() && err.contains("unknown option"),
+        "{out}{err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn compile_time_code_may_read_files_and_not_change_them() {
+    let dir = std::env::temp_dir().join(format!("pelago-meta-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.display().to_string().replace('\\', "/");
+    std::fs::write(dir.join("data.txt"), "hello").unwrap();
+    let src = dir.join("prog.pel");
+    let run = |body: &str| {
+        let text = format!(
+            "import std.fs\n\nmeta fn act() -> int {{\n  {body}\n}}\nconst X = meta act()\nfn main() {{\n  print(X)\n}}\n"
+        );
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--interp"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run(&format!(
+        "switch fs.readText(\"{at}/data.txt\") {{\n    case ok(s): s.len()\n    case err(_): -1\n  }}"
+    ));
+    assert_eq!(out, "5\n", "{err}");
+    for change in [
+        format!("switch fs.writeText(\"{at}/new.txt\", \"x\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.removeFile(\"{at}/data.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.createDirs(\"{at}/sub\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+        format!("switch fs.rename(\"{at}/data.txt\", \"{at}/moved.txt\") {{\n    case ok(_): 1\n    case err(_): 2\n  }}"),
+    ] {
+        let (_, err) = run(&change);
+        assert!(err.contains("may not change files"), "{change}: {err}");
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["data.txt", "prog.pel"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The library's test programs print under the tiered runtime what they are expected to print. Apple
+/// Silicon only: the other hosts with the engine also check it program by program in the compiler's
+/// own tests, which run built programs through `fork` or on Linux.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn the_library_tests_agree_under_the_tiered_runtime() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut failed = Vec::new();
+    for dir in ["core/tests", "std/tests"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let file = entry.unwrap().path();
+            if file.extension().is_none_or(|e| e != "pel") {
+                continue;
+            }
+            let want = std::fs::read_to_string(file.with_extension("out")).unwrap_or_default();
+            let stops = file.with_extension("stops").exists();
+            for tier in ["--tier=1", "--tier=auto"] {
+                let o = Command::new(env!("CARGO_BIN_EXE_pelago"))
+                    .args(["run", tier])
+                    .arg(&file)
+                    .env("PELAGO_TIER2_AFTER", "2")
+                    .env("PELAGO_OSR_AFTER", "100")
+                    // Another test of this process sets it, and `env_set.pel` starts without it.
+                    .env_remove("PELAGO_ENV_TEST_A")
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&o.stdout);
+                if out != want || o.status.success() == stops {
+                    failed.push(format!(
+                        "{} {tier}: {:?}\n{out}{}",
+                        file.display(),
+                        o.status,
+                        String::from_utf8_lossy(&o.stderr)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

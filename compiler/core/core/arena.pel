@@ -10,24 +10,69 @@ pub struct aref<T> {
 pub var rtArenaEpoch: int = 0
 
 const rtArenaMax: int = 4294967296
+/// The bytes at the start of the block that are never handed out.
+const rtArenaStart: int = 16
 
-//~ A block of memory (its first 8 bytes are never handed out, so a handle is never zero) where allocating is a bump of `top` and `reset!` frees every value with one store.
-//~ Values must not need dropping (numbers, `bool`, `char`, structs and enums of those, other `aref`s).
+//~ A point in an arena, made by `arena.mark` and given back to `arena.release`.
+pub struct arenamark {
+    id: int
+}
+
+/// One mark still standing: its name and the `top` it remembers.
+struct arenapoint {
+    id: int
+    top: int
+}
+
+/// An earlier epoch of an arena that still has values: handles of `epoch` below `limit` are good, and
+/// `from` is where the epoch's first value was.
+struct arenaspan {
+    epoch: int
+    from: int
+    limit: int
+}
+
+/// What only an arena with marks has, in a block of its own.
+struct arenamarks {
+    /// Where the current epoch started.
+    from: int
+    /// The marks still standing, their `top`s rising.
+    points: [arenapoint]
+    /// Earlier epochs, oldest first.
+    spans: [arenaspan]
+}
+
+//~ A block of memory (its first 16 bytes are never handed out, so a handle is never zero) where allocating is a bump of `top` and `reset!` forgets every value at once.
+//~ `mark!` and `release!` free only what was made after a point, leaving the older values and their handles.
+//~ A value that needs dropping (a `string`, a list, a type with `deinit`) costs 16 bytes more: a record in the block, so that
+//~ `reset!` and the arena's own release can drop such values, the newest first. An arena of plain values pays nothing.
+//~ `linear` values are rejected (a reset would forget them), and `get` is rejected for a type holding a `deinit`, an
+//~ object, a function value or an `any` value, because the copy would release it a second time.
 pub struct arena {
     base: ptr
     top: int
     cap: int
     epoch: int
+    /// The block starts with two words: the newest drop record's offset, and the address of the `arenamarks` (0 for
+    /// none). A record is the two words before its value (the older record, the drop function). `cap` is a multiple
+    /// of 8, and its low bit says that there are records or marks, so a plain arena tests one bit and `new` compares
+    /// as before. `cap` is exactly 1 while values are being dropped.
 
     init() {
         rtArenaEpoch = rtArenaEpoch + 1
         self.base = rtNull()
-        self.top = 8
+        self.top = rtArenaStart
         self.cap = 0
         self.epoch = rtArenaEpoch & 2147483647
     }
 
     deinit {
+        if self.cap & 1 != 0 {
+            /// A new epoch first: a `deinit` cannot follow a handle to a value that may be gone.
+            rtArenaEpoch = rtArenaEpoch + 1
+            self.epoch = rtArenaEpoch & 2147483647
+            rtArenaEndSlow(inout self)
+        }
         if self.cap > 0 { rtFree(self.base) }
     }
 }
@@ -35,56 +80,227 @@ pub struct arena {
 impl arena {
     //~ Puts `value` in the arena and gives its handle. The block may move (handles are offsets, so they survive).
     fn new<T>(inout self, sink value: T) -> aref<T> {
-        if rtNeedsDrop<T>() { panic("an arena holds only types without drop glue") }
-        const at = self.top
+        var at = self.top
+        if rtNeedsDrop<T>() { at = at + 16 }
         const end = at + ((rtSizeOf<T>() + 7) / 8) * 8
         if end > self.cap { rtArenaGrowSlow(inout self, end) }
         self.top = end
+        if rtNeedsDrop<T>() {
+            rtWrite<int>(rtOffset(self.base, at - 16), rtRead<int>(self.base))
+            rtWrite<ptr>(rtOffset(self.base, at - 8), rtDropFn<T>())
+            rtWrite<int>(self.base, at - 16)
+            self.cap = self.cap | 1
+        }
         rtWrite<T>(rtOffset(self.base, at), sink value)
         aref<T> { bits: (self.epoch << 32) | at }
     }
 
     //~ The byte offset of `r`; a handle from before a reset, or from another arena, stops the program.
     fn offsetOf<T>(self, r: aref<T>) -> int {
-        if (r.bits >> 32) != self.epoch { panic("used a handle after the arena was reset") }
+        if (r.bits >> 32) != self.epoch { rtArenaOldSlow(self, r.bits) }
         r.bits & 4294967295
     }
 
-    //~ The value `r` names (a plain value, so this is a bit-for-bit copy).
+    //~ A copy of the value `r` names (deep for a `string`, a list and so on; bit for bit for a plain value).
     fn get<T>(self, r: aref<T>) -> T = rtClone<T>(rtOffset(self.base, self.offsetOf(r)))
 
-    //~ Overwrites the value `r` names.
+    //~ The same as `new`.
+    fn alloc<T>(inout self, sink value: T) -> aref<T> = self.new!(sink value)
+
+    //~ Overwrites the value `r` names, dropping the old one.
     fn set<T>(inout self, r: aref<T>, sink value: T) {
-        rtWrite<T>(rtOffset(self.base, self.offsetOf(r)), sink value)
+        const p = rtOffset(self.base, self.offsetOf(r))
+        if rtNeedsDrop<T>() {
+            /// The new value is in place before the old one's `deinit` runs.
+            const old = rtRead<T>(p)
+            rtWrite<T>(p, sink value)
+        } else {
+            rtWrite<T>(p, sink value)
+        }
     }
 
-    //~ Forgets every value at once; all handles made so far are stale.
+    //~ Forgets every value at once; all handles made so far are stale. Values that need dropping are dropped, the
+    //~ newest first. A `deinit` run here must not allocate in this arena or reset it.
     fn reset(inout self) {
         rtArenaEpoch = rtArenaEpoch + 1
         self.epoch = rtArenaEpoch & 2147483647
-        self.top = 8
+        if self.cap & 1 != 0 { rtArenaResetSlow(inout self) }
+        self.top = rtArenaStart
     }
 
-    //~ Bytes handed out since the last reset.
-    fn used(self) -> int = self.top - 8
+    //~ Remembers how full the arena is. Marking twice with nothing made in between gives the same mark.
+    fn mark(inout self) -> arenamark = rtArenaMarkSlow(inout self)
 
-    //~ A handle that names nothing (zero bits: the first 8 bytes of an arena are never handed out). Smaller than `aref<T>?`: 8 bytes, not 16.
+    //~ Frees everything made since `m`, dropping what needs it, newest first. Handles made since then are stale;
+    //~ older ones stay good, and `m` can be released to again. A mark made after `m` is gone.
+    fn release(inout self, m: arenamark) { rtArenaReleaseSlow(inout self, m) }
+
+    //~ Bytes handed out since the last reset, drop records included.
+    fn used(self) -> int = self.top - rtArenaStart
+
+    //~ A handle that names nothing (zero bits: the first 16 bytes of an arena are never handed out). Smaller than `aref<T>?`: 8 bytes, not 16.
     fn noRef<T>(self) -> aref<T> = aref<T> { bits: 0 }
 
     fn isNone<T>(self, r: aref<T>) -> bool = r.bits == 0
 }
 
+/// The `arenamarks` of an arena whose block exists, or a null address. Its block starts with the epoch and the
+/// limit of the oldest span (-1 and 0 for none): the values kept from before every release, read without a search.
+fn rtArenaMarksAt(a: arena) -> ptr = rtRead<ptr>(rtOffset(a.base, 8))
+
+fn rtArenaMarksIn(p: ptr) -> ptr = rtOffset(p, 16)
+
+fn rtArenaCacheOldest(p: ptr, epoch: int, limit: int) {
+    rtWrite<int>(p, epoch)
+    rtWrite<int>(rtOffset(p, 8), limit)
+}
+
+//~ A handle from another epoch: good if `release` left its value standing, otherwise the program stops.
+pub fn rtArenaOldSlow(a: arena, bits: int) {
+    const epoch = bits >> 32
+    const at = bits & 4294967295
+    if a.cap & 1 != 0 && rtRead<int>(rtOffset(a.base, 8)) != 0 {
+        const p = rtArenaMarksAt(a)
+        if epoch == rtRead<int>(p) && at < rtRead<int>(rtOffset(p, 8)) { return }
+        const s = rtRead<arenamarks>(rtArenaMarksIn(p))
+        var lo = 0
+        var hi = s.spans.len()
+        while lo < hi {
+            const mid = (lo + hi) / 2
+            if s.spans[mid].epoch < epoch {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        const good = lo < s.spans.len() && s.spans[lo].epoch == epoch && at < s.spans[lo].limit
+        rtWrite<arenamarks>(rtArenaMarksIn(p), sink s)
+        if good { return }
+    }
+    panic("used a handle after the arena was reset")
+}
+
+pub fn rtArenaMarkSlow(inout a: arena) -> arenamark {
+    if a.cap == 1 { panic("an arena cannot be marked while it is dropping its values") }
+    if a.cap == 0 { rtArenaGrowSlow(inout a, rtArenaStart) }
+    if rtRead<int>(rtOffset(a.base, 8)) == 0 {
+        const p = rtAlloc(16 + rtSizeOf<arenamarks>())
+        rtArenaCacheOldest(p, -1, 0)
+        rtWrite<arenamarks>(rtArenaMarksIn(p), arenamarks { from: rtArenaStart, points: [], spans: [] })
+        rtWrite<ptr>(rtOffset(a.base, 8), p)
+        a.cap = a.cap | 1
+    }
+    const p = rtArenaMarksIn(rtArenaMarksAt(a))
+    var s = rtRead<arenamarks>(p)
+    const n = s.points.len()
+    var id = 0
+    if n > 0 && s.points[n - 1].top == a.top {
+        id = s.points[n - 1].id
+    } else {
+        /// Drawn from the epoch counter, so a mark of one arena is not a mark of another.
+        rtArenaEpoch = rtArenaEpoch + 1
+        id = rtArenaEpoch
+        s.points.push!(arenapoint { id: id, top: a.top })
+    }
+    rtWrite<arenamarks>(p, sink s)
+    arenamark { id: id }
+}
+
+pub fn rtArenaReleaseSlow(inout a: arena, m: arenamark) {
+    if a.cap == 1 { panic("an arena cannot be released while it is dropping its values") }
+    if a.cap & 1 == 0 || rtRead<int>(rtOffset(a.base, 8)) == 0 { rtArenaNoMark() }
+    const marks = rtArenaMarksAt(a)
+    const p = rtArenaMarksIn(marks)
+    var s = rtRead<arenamarks>(p)
+    while s.points.len() > 0 && s.points[s.points.len() - 1].id != m.id { s.points.pop!() }
+    if s.points.len() == 0 { rtArenaNoMark() }
+    const top = s.points[s.points.len() - 1].top
+    if top == a.top {
+        rtWrite<arenamarks>(p, sink s)
+        return
+    }
+    if s.from < top {
+        s.spans.push!(arenaspan { epoch: a.epoch, from: s.from, limit: top })
+    } else {
+        while s.spans.len() > 0 && s.spans[s.spans.len() - 1].from >= top { s.spans.pop!() }
+        const n = s.spans.len()
+        if n > 0 && s.spans[n - 1].limit > top { s.spans[n - 1].limit = top }
+    }
+    s.from = top
+    if s.spans.len() > 0 {
+        rtArenaCacheOldest(marks, s.spans[0].epoch, s.spans[0].limit)
+    } else {
+        rtArenaCacheOldest(marks, -1, 0)
+    }
+    rtWrite<arenamarks>(p, sink s)
+    rtArenaEpoch = rtArenaEpoch + 1
+    a.epoch = rtArenaEpoch & 2147483647
+    rtArenaDropSlow(inout a, top)
+    a.top = top
+}
+
+fn rtArenaNoMark() -> never { panic("released to a mark that is no longer in the arena") }
+
+//~ The half of `reset` for an arena with records or marks: forgets the marks, then drops every value that needs it.
+pub fn rtArenaResetSlow(inout a: arena) {
+    if a.cap == 1 { panic("an arena cannot be reset while it is dropping its values") }
+    if rtRead<int>(rtOffset(a.base, 8)) != 0 {
+        const marks = rtArenaMarksAt(a)
+        rtArenaCacheOldest(marks, -1, 0)
+        const p = rtArenaMarksIn(marks)
+        var s = rtRead<arenamarks>(p)
+        s.from = rtArenaStart
+        s.points.clear!()
+        s.spans.clear!()
+        rtWrite<arenamarks>(p, sink s)
+    }
+    rtArenaDropSlow(inout a, rtArenaStart)
+}
+
+//~ The half of `deinit` for such an arena: drops the values, then the marks.
+pub fn rtArenaEndSlow(inout a: arena) {
+    rtArenaResetSlow(inout a)
+    if rtRead<int>(rtOffset(a.base, 8)) != 0 {
+        const p = rtArenaMarksAt(a)
+        rtDropAt<arenamarks>(rtArenaMarksIn(p))
+        rtFree(p)
+    }
+    a.cap = a.cap - (a.cap & 1)
+}
+
+//~ Runs the drop records at or above `floor`, newest first. Meanwhile `cap` is 1, so an allocation, a reset or a
+//~ release from a `deinit` stops the program without `new` paying for a test of its own.
+pub fn rtArenaDropSlow(inout a: arena, floor: int) {
+    const cap = a.cap
+    a.cap = 1
+    var at = rtRead<int>(a.base)
+    while at >= floor {
+        const older = rtRead<int>(rtOffset(a.base, at))
+        const drop = rtRead<ptr>(rtOffset(a.base, at + 8))
+        /// Off the list before it runs.
+        rtWrite<int>(a.base, older)
+        rtCallVoid1(drop, rtOffset(a.base, at + 16))
+        at = older
+    }
+    a.cap = cap
+}
+
 //~ Makes room for `needed` bytes. The rarely taken half of `arena.new` (`_slow`: the optimiser keeps it a call), so `new` stays small enough to be inlined.
 pub fn rtArenaGrowSlow(inout a: arena, needed: int) {
+    if a.cap == 1 { panic("an arena cannot be allocated in while it is dropping its values") }
     if needed > rtArenaMax { panic("arena full") }
-    var ncap = a.cap * 2
+    const flag = a.cap & 1
+    const cap = a.cap - flag
+    var ncap = cap * 2
     if ncap < 4096 { ncap = 4096 }
     if ncap < needed { ncap = needed }
     if ncap > rtArenaMax { ncap = rtArenaMax }
-    if a.cap > 0 {
+    if cap > 0 {
         a.base = rtRealloc(a.base, ncap)
     } else {
         a.base = rtAlloc(ncap)
+        rtWrite<int>(a.base, 0)
+        rtWrite<int>(rtOffset(a.base, 8), 0)
     }
-    a.cap = ncap
+    a.cap = ncap | flag
 }

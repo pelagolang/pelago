@@ -1,9 +1,9 @@
-//! Calls to foreign functions (`ext "C" fn`): the arguments are scalars, the call is one `Op::CallForeign`
-//! naming an entry of the module's foreign table. The system's loader finds the function when the program
-//! starts; nothing here knows how (that is the backend's part).
+//! Calls to foreign functions (`ext "C" fn`): the call is one `Op::CallForeign` naming an entry of the module's
+//! foreign table, with every piece of every argument as a scalar operand and the place (`abi`) it travels in.
+//! The system's loader finds the function when the program starts; nothing here knows how.
 
 use super::*;
-use crate::ir::ForeignFn;
+use crate::ir::{AbiLoc, ForeignFn};
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -56,7 +56,153 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub(crate) fn foreign_call(&mut self, e: &'a Expr, def: DefId, args: &'a [Arg]) -> Res {
+    /// How C sees a `@c struct`: its size and every scalar in it, arrays and inner structs spread out.
+    fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
+        let size = self.layout(t).size;
+        let mut leaves = Vec::new();
+        self.leaves(t, 0, &mut leaves);
+        abi::StructDesc { size, leaves }
+    }
+
+    fn leaves(&mut self, t: Ty, off: u32, out: &mut Vec<(u32, IrTy)>) {
+        if let Some(s) = self.scalar_of(t) {
+            out.push((off, s));
+        } else if let TyKind::Array(elem, len) = self.kind(t) {
+            let size = self.layout(elem).size;
+            for i in 0..self.array_len(len).max(0) as u32 {
+                self.leaves(elem, off + i * size, out);
+            }
+        } else {
+            for f in self.struct_fields(t) {
+                self.leaves(f.ty, off + f.off, out);
+            }
+        }
+    }
+
+    /// A struct crosses the boundary as whole 8-byte words, so it is copied into a slot that has them.
+    fn word_slot(&mut self, size: u32) -> Value {
+        self.slot_bytes(super::ty::align_up(size.max(1), 8), 8)
+    }
+
+    fn copy_value(&mut self, to: Value, from: Value, t: Ty) {
+        match self.scalar_of(t) {
+            Some(s) => {
+                let v = self.load_at(from, 0, s);
+                self.store_at(to, 0, v);
+            }
+            None => self.copy_mem(to, from, t),
+        }
+    }
+
+    fn part_of_struct(&mut self, copy: Value, part: abi::Part, span: Span) -> Option<Value> {
+        match part {
+            abi::Part::Value | abi::Part::Addr => Some(copy),
+            abi::Part::Load(off, t) => {
+                let v = self.load_at(copy, off, t);
+                self.widen(v, false, span)
+            }
+        }
+    }
+
+    /// The address C calls for the named function `arg`, a parameter of the function type `ft`: a function
+    /// that takes what C passes, calls the Pelago one and gives its result back the way C reads it.
+    fn callback(&mut self, arg: &'a Expr, ft: Ty) -> Option<Value> {
+        let named = match &arg.kind {
+            ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start),
+            _ => None,
+        };
+        let entry = named.and_then(|d| self.fns.get(&d).map(|f| (d, f.mods.is_async)));
+        let (Some((def, false)), Some(sig)) = (entry, self.fn_value_sig(ft)) else {
+            self.unsupported(
+                arg.span,
+                "a callback that is not the name of a top-level function",
+            );
+            return None;
+        };
+        let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
+            self.unsupported(arg.span, "a function without a signature");
+            return None;
+        };
+        if !info.generics.is_empty() || info.has_self {
+            self.unsupported(arg.span, "a generic function or a method as a callback");
+            return None;
+        }
+        let Some(target) = self.request_fn(def, &HashMap::new()) else {
+            self.unsupported(arg.span, "this function as a callback");
+            return None;
+        };
+        let own: Vec<IrTy> = sig.ir_params[1..].to_vec();
+        let ret_signed = self.is_signed(sig.ret);
+        let wire: Vec<IrTy> = own.iter().map(|t| Self::wire(*t)).collect();
+        let ret_wire = Self::wire(sig.ir_ret);
+        let name = self.unique_name(format!(
+            "{} as callback",
+            self.module.funcs[target.0 as usize].name
+        ));
+        let mut func = Func::new(&name, &wire, ret_wire);
+        func.c_callback = true;
+        let entry = func.entry();
+        let params = func.block_params(entry).to_vec();
+        let mut args = Vec::new();
+        for (v, t) in params.into_iter().zip(&own) {
+            // C passes a narrow value in the low bits and may leave the rest dirty.
+            let v = match *t {
+                IrTy::Bool => {
+                    let low = func.emit(
+                        entry,
+                        Op::Cast(CastKind::Trunc, v, IrTy::Int(8)),
+                        Some(IrTy::Int(8)),
+                    )?;
+                    let zero = func.emit(
+                        entry,
+                        Op::Const(IrTy::Int(8), Const::Int(0)),
+                        Some(IrTy::Int(8)),
+                    )?;
+                    func.emit(entry, Op::Cmp(CmpOp::Ne, low, zero), Some(IrTy::Bool))?
+                }
+                IrTy::Int(b) if b < 32 => func.emit(
+                    entry,
+                    Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
+                    Some(IrTy::Int(b)),
+                )?,
+                _ => v,
+            };
+            args.push(v);
+        }
+        let result = func.emit(
+            entry,
+            Op::Call(target, args),
+            (sig.ir_ret != IrTy::Void).then_some(sig.ir_ret),
+        );
+        let result = match (result, sig.ir_ret) {
+            (Some(v), IrTy::Bool) => {
+                let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;
+                let zero =
+                    func.emit(entry, Op::Const(IrTy::I32, Const::Int(0)), Some(IrTy::I32))?;
+                func.emit(entry, Op::Select(v, one, zero), Some(IrTy::I32))
+            }
+            (Some(v), IrTy::Int(b)) if b < 32 => {
+                let k = if ret_signed {
+                    CastKind::SExt
+                } else {
+                    CastKind::ZExt
+                };
+                func.emit(entry, Op::Cast(k, v, IrTy::I32), Some(IrTy::I32))
+            }
+            (r, _) => r,
+        };
+        func.terminate(entry, Term::Return(result));
+        let id = self.module.add(func);
+        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+    }
+
+    pub(crate) fn foreign_call(
+        &mut self,
+        e: &'a Expr,
+        def: DefId,
+        args: &'a [Arg],
+        dst: Option<Value>,
+    ) -> Res {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return self.unsupported(e.span, "a function without a signature");
         };
@@ -71,106 +217,189 @@ impl<'a> Lowerer<'a> {
         if args.iter().any(|a| a.label.is_some() || a.spread) {
             return self.unsupported(e.span, "a foreign call with labelled or spread arguments");
         }
-        let mut params = Vec::new();
-        for p in &info.params[..fixed] {
-            match self.scalar_of(p.ty) {
-                // An `inout` parameter is a C pointer to a copy of the value (see below).
-                Some(_) if p.mode == Some(Mode::Inout) => params.push(IrTy::Ptr),
-                Some(t) => params.push(Self::wire(t)),
-                None => {
-                    return self.unsupported(e.span, "a foreign parameter that is not a scalar")
-                }
-            }
-        }
-        let own_ret = match self.kind(info.ret) {
+        // The result: nothing, a scalar, or a `@c struct`.
+        let ret_ty = self.conc(info.ret);
+        let ret_struct = (self.is_mem(ret_ty)).then(|| self.struct_desc(ret_ty));
+        let own_ret = match self.kind(ret_ty) {
             TyKind::Void | TyKind::Never => IrTy::Void,
-            _ => match self.scalar_of(info.ret) {
+            _ if ret_struct.is_some() => IrTy::Void,
+            _ => match self.scalar_of(ret_ty) {
                 Some(t) => t,
-                None => return self.unsupported(e.span, "a foreign result that is not a scalar"),
+                None => return self.unsupported(e.span, "a foreign result that C cannot give"),
             },
         };
         // Numbers narrower than 32 bits cross the boundary as extended 32-bit values (see `wire`), so the
         // backends only meet 32- and 64-bit integers, floats and addresses; the declared width is restored
         // on the result below.
         let ret = Self::wire(own_ret);
+
+        // The arguments, in the order they are written: a value, or the address of a copy of a struct.
+        let mut kinds = Vec::new();
         let mut vals = Vec::new();
         // `inout` arguments: the value is copied to a fresh slot whose address C gets, and copied back after
         // the call. Exclusive access means nothing else can see the place meanwhile, so C may keep no
         // pointer into it that outlives the call; the copy also fixes the width C writes.
-        let mut copy_back: Vec<(Value, Value, IrTy)> = Vec::new();
+        let mut copy_back: Vec<(Value, Value, Ty)> = Vec::new();
+        let address = abi::ArgKind::Scalar {
+            ty: IrTy::Ptr,
+            bytes: 8,
+        };
         for (i, a) in args.iter().enumerate() {
             if i < fixed && info.params[i].mode == Some(Mode::Inout) {
-                let t = self.scalar_of(info.params[i].ty).unwrap_or(IrTy::Ptr);
+                let t = self.conc(info.params[i].ty);
                 let Some(place) = self.place(&a.value) else {
                     if !self.failed() {
                         self.unsupported(a.value.span, "an `inout` argument that is not a place");
                     }
                     return Res::Never;
                 };
-                let tmp = self.slot_for(info.params[i].ty);
-                let v = self.load_at(place, 0, t);
-                self.store_at(tmp, 0, v);
+                let tmp = self.slot_for(t);
+                self.copy_value(tmp, place, t);
                 copy_back.push((place, tmp, t));
+                kinds.push(address.clone());
                 vals.push(tmp);
                 continue;
             }
-            if i >= fixed {
-                // Past the declared parameters the argument's own type decides what C receives.
-                let ok = self
-                    .ty_of(&a.value)
-                    .and_then(|t| self.scalar_of(t))
-                    .is_some_and(|t| t != IrTy::Void && t != IrTy::V2I64);
-                if !ok {
-                    return self.unsupported(
-                        a.value.span,
-                        "a C variadic argument that is not a number or an address",
-                    );
+            if i < fixed && matches!(self.kind(info.params[i].ty), TyKind::Fn(..)) {
+                let t = self.conc(info.params[i].ty);
+                let Some(code) = self.callback(&a.value, t) else {
+                    return Res::Never;
+                };
+                kinds.push(address.clone());
+                vals.push(code);
+                continue;
+            }
+            let t = if i < fixed {
+                Some(self.conc(info.params[i].ty))
+            } else {
+                self.ty_of(&a.value)
+            };
+            let Some(t) = t else {
+                return self.unsupported(a.value.span, "an argument of unknown type");
+            };
+            if i < fixed && self.is_mem(t) {
+                let desc = self.struct_desc(t);
+                let copy = self.word_slot(desc.size);
+                if let Res::Never = self.into(&a.value, copy, t) {
+                    return Res::Never;
                 }
+                kinds.push(abi::ArgKind::Struct(desc));
+                vals.push(copy);
+                continue;
+            }
+            // Past the declared parameters the argument's own type decides what C receives.
+            if i >= fixed
+                && !self
+                    .scalar_of(t)
+                    .is_some_and(|t| t != IrTy::Void && t != IrTy::V2I64)
+            {
+                return self.unsupported(
+                    a.value.span,
+                    "a C variadic argument that is not a number or an address",
+                );
             }
             let Some(v) = self.scalar(&a.value) else {
                 return Res::Never;
             };
             let signed = self.ty_of(&a.value).is_some_and(|t| self.is_signed(t));
-            let promoted = if i < fixed {
-                self.widen(v, signed, e.span)
-            } else {
+            let bytes = self.vty(v).size().max(1);
+            let promoted = match self.vty(v) {
                 // A C variadic's extra arguments get the default promotions: `float` becomes `double`.
-                match self.vty(v) {
-                    IrTy::F32 => self.emit(
-                        Op::Cast(CastKind::FloatResize, v, IrTy::F64),
-                        Some(IrTy::F64),
-                        e.span,
-                    ),
-                    _ => self.widen(v, signed, e.span),
-                }
+                IrTy::F32 if i >= fixed => self.emit(
+                    Op::Cast(CastKind::FloatResize, v, IrTy::F64),
+                    Some(IrTy::F64),
+                    e.span,
+                ),
+                _ => self.widen(v, signed, e.span),
             };
             let Some(v) = promoted else {
                 return Res::Never;
             };
+            kinds.push(abi::ArgKind::Scalar {
+                ty: self.vty(v),
+                bytes,
+            });
             vals.push(v);
         }
+
+        let target = self.program.target.clone();
+        let cc = abi::Cc::of(&target.os, &target.arch);
+        let (placed, ret_place) = abi::plan(cc, &kinds, fixed, variadic, ret_struct.as_ref());
+
+        // Where a struct result goes, and the operand that says so.
+        let mut operands = Vec::new();
+        let mut locs = Vec::new();
+        let mut ret_regs = Vec::new();
+        let mut result_slot = None;
+        // The words the result registers are stored in before the value is copied out.
+        let mut words = None;
+        if let Some(desc) = &ret_struct {
+            let out = match dst {
+                Some(d) => d,
+                None => self.slot_for(ret_ty),
+            };
+            result_slot = Some(out);
+            match &ret_place {
+                abi::RetPlace::Indirect(loc) => {
+                    operands.push(out);
+                    locs.push(*loc);
+                }
+                abi::RetPlace::Regs(regs) => {
+                    let w = self.word_slot(desc.size);
+                    words = Some((w, desc.size));
+                    operands.push(w);
+                    locs.push(AbiLoc::Dest);
+                    ret_regs = regs.clone();
+                }
+                abi::RetPlace::Plain => {}
+            }
+        }
+        for p in placed {
+            let v = match (&kinds[p.arg], p.part) {
+                (abi::ArgKind::Scalar { .. }, _) => Some(vals[p.arg]),
+                (abi::ArgKind::Struct(_), part) => self.part_of_struct(vals[p.arg], part, e.span),
+            };
+            let Some(v) = v else {
+                return Res::Never;
+            };
+            operands.push(v);
+            locs.push(p.loc);
+        }
+
         let symbol = self
             .attr_text(def, "symbol")
             .unwrap_or_else(|| self.res.def(def).name.clone());
+        let params = operands.iter().map(|v| self.vty(*v)).collect();
         let id = self.module.add_foreign(ForeignFn {
             lib: self.attr_text(def, "link"),
             symbol,
             params,
+            locs,
             ret,
+            ret_regs,
             variadic,
         });
         let result = self.emit(
-            Op::CallForeign(id, vals),
+            Op::CallForeign(id, operands),
             (ret != IrTy::Void).then_some(ret),
             e.span,
         );
-        if matches!(self.kind(info.ret), TyKind::Never) {
+        if matches!(self.kind(ret_ty), TyKind::Never) {
             self.terminate(Term::Unreachable);
             return Res::Never;
         }
         for (place, tmp, t) in copy_back {
-            let v = self.load_at(tmp, 0, t);
-            self.store_at(place, 0, v);
+            self.copy_value(place, tmp, t);
+        }
+        if let Some(out) = result_slot {
+            if let Some((w, size)) = words {
+                self.copy_bytes(out, w, size);
+            }
+            return if dst.is_none() {
+                Res::Val(out)
+            } else {
+                Res::Unit
+            };
         }
         // A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
         let result = match (result, own_ret) {

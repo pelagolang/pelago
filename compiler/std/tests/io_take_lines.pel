@@ -1,0 +1,29 @@
+/// `take`, `lineWriter`, `lineEnding` and `fs.copyFile`.
+import std.fs
+import std.io
+
+fn main() -> void ! io_error {
+    var head = io.take(io.cursorText("hello world"), 5)
+    print(io.readText(head!)?)
+    var nothing = io.take(io.cursorText("abc"), 0)
+    const empty = io.readText(nothing!)?
+    print(empty.len())
+
+    var w = io.lineWriter(io.stdout())
+    io.writeText(w!, "one")?
+    io.writeText(w!, " two\nthree")?
+    print("between")
+    io.writeText(w!, "\n")?
+
+    print(io.lineEnding.len() >= 1)
+
+    const from = "pelago_copy_from.txt"
+    const to = "pelago_copy_to.txt"
+    fs.writeText(from, "copied text")?
+    print(fs.copyFile(from, to)?)
+    print(fs.readText(to)?)
+    print(fs.copyFile(from, from) is err(_))
+    print(fs.readText(from)?)
+    fs.removeFile(from)?
+    fs.removeFile(to)?
+}

@@ -23,13 +23,16 @@
 //! | 184 | that lock (0 free, 1 held) |
 //! | 192, 200 | Windows and macOS, only in a program that reads the state: the chunk table and how many entries it holds |
 //! | 232, 240 | the two words of the main thread's own (`OsKind::ThreadWord`) when the program starts no thread; Windows: of every thread that has no block of its own |
+//! | 248 | Windows: the console's output code page as it was at start, put back at exit (0: no console) |
+//! | 256 | Windows: the block typed console input is converted in (0 until the first read) |
+//! | 264, 268 | Windows: how many UTF-8 bytes that block holds and how many were handed out (4 bytes each) |
 //! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
 use super::x86::*;
-use super::{Os, Uses};
+use super::{CThreads, Os, Uses};
 
-pub const STATE_SIZE: usize = 248;
+pub const STATE_SIZE: usize = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -44,7 +47,7 @@ pub(super) const CHUNK_BYTES: i64 = 1 << 20;
 /// Linux, with threads: a thread's block (the word at `fs:0` points to it), kept at the top of its stack and for the
 /// main thread in `.data`: the block's own address, the thread's change of the live-block count, then per class
 /// 32 bytes (head of the cache's list, how many it holds, the block size) from offset 32.
-const TB_SIZE: usize = 32 + 64 * 32;
+pub(super) const TB_SIZE: usize = 32 + 64 * 32;
 /// A thread's cache keeps this many freed blocks per class; at the limit half of them go back to the shared lists.
 const CACHE_LIMIT: i32 = 64;
 const CACHE_FLUSH: i32 = 32;
@@ -60,7 +63,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 39] = [
+pub const IMPORTS: [&str; 42] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -99,6 +102,9 @@ pub const IMPORTS: [&str; 39] = [
     "CreateThread",
     "LoadLibraryA",
     "GetProcAddress",
+    "GetConsoleOutputCP",
+    "SetConsoleOutputCP",
+    "ReadConsoleW",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -127,7 +133,10 @@ pub(super) const IMP_IOCTL: usize = 34;
 pub(super) const IMP_CREATE_THREAD: usize = 35;
 pub(super) const IMP_LOAD_LIBRARY: usize = 36;
 pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 38;
+pub(super) const IMP_GET_OUTPUT_CP: usize = 38;
+pub(super) const IMP_SET_OUTPUT_CP: usize = 39;
+pub(super) const IMP_READ_CONSOLE: usize = 40;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 41;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -176,6 +185,129 @@ fn win_call7(a: &mut Asm, import: usize, setup: impl FnOnce(&mut Asm)) {
     a.mov_rr(RSP, RBP, 8);
     a.pop(RBP);
 }
+/// Reading what is typed at a console (descriptor 0): `rbx` the handle, `r12` the destination, `r13` how many bytes
+/// it takes, and the frame of the read routine (three pushes and 16 bytes), which this ends. `ReadConsoleW` gives
+/// UTF-16, converted to UTF-8 in a block of its own (bytes at 0, UTF-16 at 1024, counts at 2048); what does not
+/// fit the destination waits there for the next read. A line that starts with Ctrl+Z is the end of the input.
+fn emit_console_read(a: &mut Asm, entry: Label) {
+    let (have_block, deliver, whole, copy, copied) = (
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+        a.new_label(),
+    );
+    let (eof, fail, out) = (a.new_label(), a.new_label(), a.new_label());
+    a.bind(entry);
+    a.push(R14);
+    a.push(RSI);
+    a.test_rr(R13, R13, 8);
+    a.jcc(Cc::E, eof);
+    state(a, RAX, 256);
+    a.load(R14, mem(RAX, 0), 8);
+    a.test_rr(R14, R14, 8);
+    a.jcc(Cc::Ne, have_block);
+    a.alu_rr(Alu::Xor, RCX, RCX, 4);
+    a.mov_ri(RDX, 4096);
+    a.mov_ri(R8, 0x3000);
+    a.mov_ri(R9, 4);
+    win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::E, fail);
+    a.mov_rr(R14, RAX, 8);
+    state(a, RCX, 256);
+    a.store(mem(RCX, 0), R14, 8);
+    a.bind(have_block);
+    state(a, RSI, 264);
+    a.load(RAX, mem(RSI, 4), 4);
+    a.load(RCX, mem(RSI, 0), 4);
+    a.alu_rr(Alu::Cmp, RAX, RCX, 4);
+    a.jcc(Cc::B, deliver);
+    // ReadConsoleW(handle, wide, 128, &count, 0)
+    a.mov_rr(RCX, RBX, 8);
+    a.lea(RDX, mem(R14, 1024));
+    a.mov_ri(R8, 128);
+    a.lea(R9, mem(R14, 2048));
+    win_call(a, IMP_READ_CONSOLE, |a| {
+        a.store_imm(mem(RSP, 32), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.load(RAX, mem(R14, 2048), 4);
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, eof);
+    a.load_ext(RCX, mem(R14, 1024), 2, false, false);
+    a.alu_ri(Alu::Cmp, RCX, 26, 4);
+    a.jcc(Cc::E, eof);
+    // A high surrogate at the end: its other half is one more unit.
+    a.load_ext(RCX, mem_idx(R14, RAX, 2, 1022), 2, false, false);
+    a.alu_ri(Alu::And, RCX, 0xFC00, 4);
+    a.alu_ri(Alu::Cmp, RCX, 0xD800, 4);
+    a.jcc(Cc::Ne, whole);
+    a.mov_rr(RCX, RBX, 8);
+    a.lea(RDX, mem_idx(R14, RAX, 2, 1024));
+    a.mov_ri(R8, 1);
+    a.lea(R9, mem(R14, 2052));
+    win_call(a, IMP_READ_CONSOLE, |a| {
+        a.store_imm(mem(RSP, 32), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.load(RAX, mem(R14, 2048), 4);
+    a.load(RCX, mem(R14, 2052), 4);
+    a.alu_rr(Alu::Add, RAX, RCX, 4);
+    a.store(mem(R14, 2048), RAX, 4);
+    a.bind(whole);
+    // WideCharToMultiByte(CP_UTF8, 0, wide, units, bytes, 1024, 0, 0)
+    a.mov_ri(RCX, 65001);
+    a.alu_rr(Alu::Xor, RDX, RDX, 4);
+    a.lea(R8, mem(R14, 1024));
+    a.load(R9, mem(R14, 2048), 4);
+    win_call7(a, IMP_WIDE_CHAR, |a| {
+        a.store(mem(RSP, 32), R14, 8);
+        a.store_imm(mem(RSP, 40), 1024, 8);
+        a.store_imm(mem(RSP, 48), 0, 8);
+        a.store_imm(mem(RSP, 56), 0, 8);
+    });
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::E, fail);
+    a.store(mem(RSI, 0), RAX, 4);
+    a.store_imm(mem(RSI, 4), 0, 4);
+    a.bind(deliver);
+    // n = min(len - pos, count); copy from pos, then move pos on.
+    a.load(RCX, mem(RSI, 4), 4);
+    a.load(RAX, mem(RSI, 0), 4);
+    a.alu_rr(Alu::Sub, RAX, RCX, 8);
+    a.alu_rr(Alu::Cmp, RAX, R13, 8);
+    a.cmov(Cc::A, RAX, R13, 8);
+    a.lea(RDX, mem_idx(RCX, RAX, 1, 0));
+    a.store(mem(RSI, 4), RDX, 4);
+    a.alu_rr(Alu::Add, RCX, R14, 8);
+    a.alu_rr(Alu::Xor, RDX, RDX, 4);
+    a.bind(copy);
+    a.alu_rr(Alu::Cmp, RDX, RAX, 8);
+    a.jcc(Cc::Ae, copied);
+    a.load_ext(R8, mem_idx(RCX, RDX, 1, 0), 1, false, false);
+    a.store(mem_idx(R12, RDX, 1, 0), R8, 1);
+    a.alu_ri(Alu::Add, RDX, 1, 8);
+    a.jmp(copy);
+    a.bind(copied);
+    a.jmp(out);
+    a.bind(eof);
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.jmp(out);
+    a.bind(fail);
+    a.mov_ri(RAX, -3);
+    a.bind(out);
+    a.pop(RSI);
+    a.pop(R14);
+    a.alu_ri(Alu::Add, RSP, 16, 8);
+    a.pop(R13);
+    a.pop(R12);
+    a.pop(RBX);
+    a.ret();
+}
+
 /// The largest block served from the free lists: header plus payload.
 const SMALL_MAX: i32 = 64 * 1024;
 const LARGE_CLASS: i32 = 255;
@@ -418,6 +550,16 @@ fn emit_region_alloc(a: &mut Asm, large: Label, oom: Label, trim: bool) {
     a.ret();
 }
 
+/// `r10` = this thread's block. In a program that makes its own threads `fs:0` holds the block's address. In
+/// one whose threads are the C library's, `fs:0` holds the thread's own address, and the block is the
+/// program's thread-local storage, which ends there.
+fn load_thread_block(a: &mut Asm, c_threads: bool) {
+    a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+    if c_threads {
+        a.lea(R10, mem(R10, -(TB_SIZE as i32)));
+    }
+}
+
 /// The entry points of the runtime.
 #[derive(Clone)]
 pub struct Runtime {
@@ -455,7 +597,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 26],
+    pub os: [Label; 27],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -511,7 +653,7 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 26].map(|_| a.new_label()),
+        os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -657,6 +799,15 @@ pub fn emit_for(
         a.store_imm(mem(RSI, 0), 0, 8);
         a.bind(piped);
     }
+    if win && (uses.print || uses.os) {
+        // The program's text is UTF-8: a console shows it as such for the run. Without a console both calls
+        // fail and the saved page stays 0.
+        win_call(a, IMP_GET_OUTPUT_CP, |_| {});
+        state(a, RCX, 248);
+        a.store(mem(RCX, 0), RAX, 4);
+        a.mov_ri(RCX, 65001); // CP_UTF8
+        win_call(a, IMP_SET_OUTPUT_CP, |_| {});
+    }
     // Guard against running off the stack, and report stray addresses as stops.
     let noguard = a.new_label();
     if win {
@@ -761,6 +912,17 @@ pub fn emit_for(
         a.push(RDI);
         a.call(flush);
         a.pop(RDI);
+    }
+    if win && (uses.print || uses.os) {
+        let none = a.new_label();
+        state(a, RCX, 248);
+        a.load(RCX, mem(RCX, 0), 4);
+        a.test_rr(RCX, RCX, 4);
+        a.jcc(Cc::E, none);
+        a.push(RDI);
+        win_call(a, IMP_SET_OUTPUT_CP, |_| {});
+        a.pop(RDI);
+        a.bind(none);
     }
     if let Some(slot) = uses.c_exit {
         // The C library's `exit` flushes its streams; it needs an aligned stack (and on Windows the
@@ -1126,8 +1288,8 @@ pub fn emit_for(
         a.ret();
     }
     if mt {
-        // `mov r10, fs:[0]`: this thread's block.
-        let thread_block = |a: &mut Asm| a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]);
+        let c_threads = uses.c_threads.is_some();
+        let thread_block = |a: &mut Asm| load_thread_block(a, c_threads);
         let unlock = |a: &mut Asm| {
             state(a, R11, 176);
             a.store_imm(mem(R11, 8), 0, 8);
@@ -1457,6 +1619,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             mt.then_some((main_tb as usize, flush_all)),
+            uses.c_threads,
             uses.io,
         );
     }
@@ -2032,6 +2195,68 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
     a.ret();
 }
 
+/// `thread_start` where the C library makes the threads: `pthread_create` (then `pthread_detach`) on a
+/// routine that moves to the stack the caller gave, runs `code(arg)` there, moves back, and then clears the
+/// word at the top of that stack and wakes its waiters, as the kernel does for the runtime's own threads.
+/// The top of the stack holds, from `stack_top - 48`: the code, the argument, two unused words and, at
+/// `stack_top - 8`, the word.
+fn emit_c_thread_start(a: &mut Asm, c: CThreads, flush_all: Label, failed: Label) {
+    let (start, bad) = (a.new_label(), a.new_label());
+    state(a, R11, 176);
+    a.store_imm(mem(R11, 0), 1, 8); // from now on the heap and the output buffer are locked
+    a.alu_ri(Alu::And, RDX, -16, 8);
+    a.store(mem(RDX, -48), RDI, 8);
+    a.store(mem(RDX, -40), RSI, 8);
+    a.store_imm(mem(RDX, -8), 1, 8);
+    a.push(RBP);
+    a.mov_rr(RBP, RSP, 8);
+    a.alu_ri(Alu::And, RSP, -16, 8);
+    a.alu_ri(Alu::Sub, RSP, 16, 8); // the new thread's id
+    a.lea(RCX, mem(RDX, -48));
+    a.mov_rr(RDI, RSP, 8);
+    a.alu_rr(Alu::Xor, RSI, RSI, 4);
+    a.lea_label(RDX, start);
+    a.call_mem_sect(Sect::Idata, c.create);
+    a.test_rr(RAX, RAX, 4);
+    a.jcc(Cc::Ne, bad);
+    a.load(RDI, mem(RSP, 0), 8);
+    a.call_mem_sect(Sect::Idata, c.detach);
+    a.mov_rr(RSP, RBP, 8);
+    a.pop(RBP);
+    a.mov_ri(RAX, 1);
+    a.ret();
+    a.bind(bad);
+    a.mov_rr(RSP, RBP, 8);
+    a.pop(RBP);
+    a.jmp(failed);
+
+    // start(block = rdi), called by the C library.
+    a.bind(start);
+    for r in [RBP, RBX, R12, R13, R14, R15] {
+        a.push(r);
+    }
+    a.mov_rr(R12, RSP, 8);
+    a.mov_rr(RBX, RDI, 8);
+    a.mov_rr(RSP, RDI, 8); // 16-byte aligned: the block is 48 below the aligned top
+    a.load(RAX, mem(RBX, 0), 8);
+    a.load(RDI, mem(RBX, 8), 8);
+    a.call_reg(RAX);
+    a.call(flush_all);
+    a.mov_rr(RSP, R12, 8);
+    // Past this store the stack may be freed.
+    a.store_imm(mem(RBX, 40), 0, 8);
+    a.lea(RDI, mem(RBX, 40));
+    a.mov_ri(RSI, 1); // FUTEX_WAKE
+    a.mov_ri(RDX, i64::from(i32::MAX));
+    a.mov_ri(RAX, 202);
+    a.syscall();
+    for r in [R15, R14, R13, R12, RBX, RBP] {
+        a.pop(r);
+    }
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.ret();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
@@ -2041,6 +2266,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    uses_c: Option<CThreads>,
     io: bool,
 ) {
     let mt = threads.is_some();
@@ -2190,12 +2416,39 @@ fn emit_os(
         a.syscall();
         a.jmp(os_error);
     }
-    // discard(addr, size): `MADV_DONTNEED`, the pages read as zero afterwards. Windows has no such call here yet.
+    // advise_huge(addr, size)
+    a.bind(rt.os[26]);
+    page_aligned(a, RDI, bad);
+    page_size(a, RSI, bad);
+    if win {
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.ret();
+    } else {
+        a.mov_ri(RDX, 14); // MADV_HUGEPAGE
+        a.mov_ri(RAX, 28);
+        a.syscall();
+        a.jmp(os_error);
+    }
+    // discard(addr, size): the pages are dead and read as zero afterwards. Linux: `MADV_DONTNEED`. Windows:
+    // decommit and commit again.
     a.bind(rt.os[22]);
     page_aligned(a, RDI, bad);
     page_size(a, RSI, bad);
     if win {
-        a.mov_ri(RAX, -3);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x4000); // decommit
+        win_call(a, IMP_VIRTUAL_FREE, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.mov_rr(RCX, RDI, 8);
+        a.mov_rr(RDX, RSI, 8);
+        a.mov_ri(R8, 0x1000); // commit
+        a.mov_ri(R9, 4); // read and write
+        win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, other);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
         a.ret();
     } else {
         a.mov_ri(RDX, 4); // MADV_DONTNEED
@@ -2511,6 +2764,10 @@ fn emit_os(
         state(a, RAX, THREAD_WORD);
         a.bind(have);
         a.ret();
+    } else if mt && uses_c.is_some() {
+        load_thread_block(a, true);
+        a.lea(RAX, mem(R10, 16));
+        a.ret();
     } else if mt {
         let tls = a.new_label();
         state(a, R11, 176);
@@ -2519,7 +2776,7 @@ fn emit_os(
         a.lea_sect(RAX, Sect::Data, main_tb as u32 + 16);
         a.ret();
         a.bind(tls);
-        a.bytes(&[0x64, 0x4C, 0x8B, 0x14, 0x25, 0, 0, 0, 0]); // mov r10, fs:[0]
+        load_thread_block(a, false);
         a.lea(RAX, mem(R10, 16));
         a.ret();
     } else {
@@ -2537,7 +2794,9 @@ fn emit_os(
         if !mt {
             a.jmp(failed);
         }
-        if mt {
+        if let (true, Some(c)) = (mt, uses_c) {
+            emit_c_thread_start(a, c, flush_all, failed);
+        } else if mt {
             // The first thread: the main thread gets a block of its own too (its `fs` base, which is 0 until now).
             let started = a.new_label();
             state(a, R11, 176);
@@ -2724,6 +2983,7 @@ fn emit_os(
             a.pop(RSI);
             a.pop(RDI);
         }
+        let console = a.new_label();
         for (slot, import) in [(5, IMP_WRITE_FILE), (6, IMP_READ_FILE)] {
             if slot == 6 {
                 a.bind(rt.os[6]);
@@ -2735,6 +2995,20 @@ fn emit_os(
             a.mov_rr(R12, RSI, 8);
             a.mov_rr(R13, RDX, 8);
             std_handle(a);
+            if slot == 6 {
+                // Typed input is read as UTF-16 and converted: `ReadFile` gives a console's own code page.
+                let plain = a.new_label();
+                a.mov_rr(RBX, RAX, 8);
+                a.test_rr(RDI, RDI, 8);
+                a.jcc(Cc::Ne, plain);
+                a.mov_rr(RCX, RBX, 8);
+                a.lea(RDX, mem(RSP, 0));
+                win_call(a, IMP_GET_CONSOLE_MODE, |_| {});
+                a.test_rr(RAX, RAX, 4);
+                a.jcc(Cc::Ne, console);
+                a.bind(plain);
+                a.mov_rr(RAX, RBX, 8);
+            }
             a.mov_rr(RCX, RAX, 8);
             a.mov_rr(RDX, R12, 8);
             a.mov_rr(R8, R13, 4);
@@ -2769,6 +3043,7 @@ fn emit_os(
             a.pop(RBX);
             a.ret();
         }
+        emit_console_read(a, console);
         if io {
             // io(op = rdi, fd = rsi, arg = rdx): the calls of `OsKind::Io` through kernel32: 0 to 2 `SetFilePointerEx`
             // (the op is the move method), 3 `GetConsoleMode` (1 for a console), 4 `FlushFileBuffers`, 5

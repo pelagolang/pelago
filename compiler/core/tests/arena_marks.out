@@ -1,0 +1,18 @@
+drop h3 0
+temp 0 1 outer
+drop h2 0
+drop h3 1
+temp 1 1 outer
+drop h2 1
+drop h3 2
+temp 2 1 outer
+drop h2 2
+1 outer 88
+3 1
+drop h1
+used 0
+drop h5
+drop h4
+9
+end
+drop h6

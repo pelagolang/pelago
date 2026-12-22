@@ -22,14 +22,16 @@ pub ext fn rtOsRelease(p: ptr, size: int) -> int
 pub ext fn rtOsRemap(p: ptr, old: int, new: int) -> int
 //~ Asks the system not to use huge pages for a range (only a hint; does nothing where there are none).
 pub ext fn rtOsAdviseNohuge(p: ptr, size: int) -> int
+//~ Asks for huge pages for a range that is being filled (only a hint; does nothing where there are none).
+pub ext fn rtOsAdviseHuge(p: ptr, size: int) -> int
 //~ The contents of the whole pages of a range are dead: gives them back to the system and keeps the range mapped (they read as zero
-//~ afterwards). `0`, or `-3` where the target has no such call yet.
+//~ afterwards). `0`, or a negative error.
 pub ext fn rtOsDiscard(p: ptr, size: int) -> int
 //~ The address of the runtime's state words (see `trim.pel`), or `0` where the target keeps none the library may read.
 pub ext fn rtOsState() -> int
 //~ The address a number names, for the results of the calls above.
 pub ext fn rtIntAddr(n: int) -> ptr
-//~ The address of the k-th (0 to 63, a literal) word of a zeroed, writable block of static data the compiler keeps for the library's own state.
+//~ The address of the k-th (0 to 127, a literal; 64 and up belong to `heap.pel`) word of a zeroed, writable block of static data the compiler keeps for the library's own state.
 pub ext fn rtDataWord(k: int) -> ptr
 //~ A context: a stack at `base` of `size` bytes that starts by calling `code(env)` (a closure's two words), which must never return.
 //~ Nothing runs until something switches to the handle it returns.
@@ -50,6 +52,7 @@ pub ext fn rtLoadPtr(p: ptr) -> ptr
 pub ext fn rtStorePtr(p: ptr, v: ptr)
 pub ext fn rtLoadFloat(p: ptr) -> float
 pub ext fn rtStoreFloat(p: ptr, v: float)
+pub ext fn rtToF32(x: float) -> float32
 pub ext fn rtLoadChar(p: ptr) -> char
 pub ext fn rtStoreChar(p: ptr, v: char)
 pub ext fn rtLoadBool(p: ptr) -> bool
@@ -114,12 +117,19 @@ pub ext fn rtUDiv(a: int, b: int) -> int
 pub ext fn rtURem(a: int, b: int) -> int
 pub ext fn rtFma(a: float, b: float, c: float) -> float
 pub ext fn rtSqrt(a: float) -> float
+//~ The static table of powers of five behind the fast float parsing, and the `float` with these bits.
+pub ext fn rtPow5Table() -> ptr
+pub ext fn rtFloatFromBits(bits: int) -> float
+pub ext fn rtFloatToBits(x: float) -> int
 pub ext fn rtFloor(a: float) -> float
 pub ext fn rtCeil(a: float) -> float
 pub ext fn rtToChar(n: int) -> char
 pub ext fn rtShowTo<T>(src: ptr, out: ptr)
 pub ext fn rtShowItemTo<T>(src: ptr, out: ptr)
 pub ext fn rtSizeOf<T>() -> int
+
+/// The alignment of a `T` in bytes.
+pub ext fn rtAlignOf<T>() -> int
 //~ The byte offset of slot `i` (a number written in the source) in a tuple, braid or struct type `T`.
 pub ext fn rtSlotOff<T>(i: int) -> int
 pub ext fn rtIsInt<T>() -> bool

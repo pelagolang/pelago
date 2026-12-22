@@ -1,0 +1,7 @@
+/// `char` classification and case follow Unicode; `isDigit` stays `0` to `9`.
+fn main() {
+    print('é'.toUpper(), 'Σ'.toLower(), 'ǅ'.toUpper(), 'ǅ'.toLower(), 'ß'.toUpper(), 'ÿ'.toUpper(), 'ā'.toUpper(), 'Ā'.toLower(), 'q'.toUpper())
+    print('Я'.isUpper(), 'я'.isLower(), '中'.isAlpha(), '中'.isUpper(), '1'.isAlpha(), '٣'.isDigit(), '7'.isDigit())
+    print('\u{2003}'.isSpace(), '\u{3000}'.isSpace(), ' '.isSpace(), '\t'.isSpace(), '\u{200B}'.isSpace())
+    print("straße ΣΟΦΙΑ abc".toUpper(), "ÉCOLE Ab".toLower(), "".toUpper())
+}

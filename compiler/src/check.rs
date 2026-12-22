@@ -36,7 +36,8 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 9] = [
+const KNOWN_ATTRS: [&str; 10] = [
+    "c",
     "link",
     "symbol",
     "derive",
@@ -52,7 +53,7 @@ const KNOWN_ATTRS: [&str; 9] = [
 const DERIVABLE: [&str; 7] = ["clone", "eq", "hash", "order", "show", "fromJson", "toJson"];
 
 /// The candidate closest to `want`, when it is close enough to be a typo.
-fn closest<'a>(want: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn closest<'a>(want: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
     let limit = if want.chars().count() <= 4 { 1 } else { 2 };
     candidates
         .map(|c| (crate::resolve::edit_distance(want, c), c))

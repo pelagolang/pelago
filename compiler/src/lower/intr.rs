@@ -116,11 +116,34 @@ impl<'a> Lowerer<'a> {
                 Res::Unit
             }
             "rtOsReserve" | "rtOsCommit" | "rtOsRelease" | "rtOsRemap" | "rtOsAdviseNohuge"
-            | "rtOsDiscard" | "rtOsState" | "rtOsWrite" | "rtOsRead" | "rtOsExit" | "rtOsArgv"
-            | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep" | "rtAtomicCas"
-            | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait" | "rtFutexWake"
-            | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" => {
+            | "rtOsDiscard" | "rtOsAdviseHuge" | "rtOsState" | "rtOsWrite" | "rtOsRead"
+            | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep"
+            | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait"
+            | "rtFutexWake" | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" => {
                 self.intr_os(&name, args, sp)
+            }
+            "rtPow5Table" => {
+                let d = self.module.add_data(&crate::lower::pow5::table());
+                let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
+                    return Res::Never;
+                };
+                Res::Val(p)
+            }
+            "rtFloatFromBits" => {
+                let Some(bits) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let slot = self.slot_bytes(8, 8);
+                self.emit(Op::Store(slot, bits), None, sp);
+                self.wrap(Op::Load(IrTy::F64, slot), IrTy::F64, sp)
+            }
+            "rtFloatToBits" => {
+                let Some(x) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let slot = self.slot_bytes(8, 8);
+                self.emit(Op::Store(slot, x), None, sp);
+                self.wrap(Op::Load(IrTy::I64, slot), IrTy::I64, sp)
             }
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
@@ -134,7 +157,7 @@ impl<'a> Lowerer<'a> {
                 else {
                     return self.unsupported(
                         sp,
-                        "`rtDataWord` needs a number literal below 64 (`DATA_WORDS`)",
+                        "`rtDataWord` needs a number literal below 128 (`DATA_WORDS`)",
                     );
                 };
                 let d = self.module.word_block();
@@ -294,6 +317,12 @@ impl<'a> Lowerer<'a> {
                     Res::Never
                 }
             }
+            "rtToF32" => {
+                let Some(n) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                self.wrap(Op::Cast(CastKind::FloatResize, n, IrTy::F32), IrTy::F32, sp)
+            }
             "rtFma" => {
                 let (Some(a), Some(b), Some(c)) = (
                     self.arg_scalar(args, 0),
@@ -344,6 +373,13 @@ impl<'a> Lowerer<'a> {
                     return self.unsupported(sp, "`rtSizeOf` of an unknown type");
                 };
                 let n = self.layout(t).size;
+                Res::Val(self.i64c(n as i64))
+            }
+            "rtAlignOf" => {
+                let Some(t) = self.intr_type(def, map) else {
+                    return self.unsupported(sp, "`rtAlignOf` of an unknown type");
+                };
+                let n = self.layout(t).align;
                 Res::Val(self.i64c(n as i64))
             }
             "rtSlotOff" => {
@@ -710,6 +746,7 @@ impl<'a> Lowerer<'a> {
             "rtOsRemap" => crate::ir::OsKind::Remap,
             "rtOsDiscard" => crate::ir::OsKind::Discard,
             "rtOsState" => crate::ir::OsKind::State,
+            "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };

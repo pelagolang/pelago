@@ -3,6 +3,7 @@
 //! This crate is deliberately dependency-free: a language that cares about
 //! compile speed should start with a compiler that builds fast.
 
+pub mod api;
 pub mod ast;
 pub mod ast_print;
 pub mod check;

@@ -23,6 +23,7 @@ mod iface;
 mod inherit;
 mod once;
 mod pat;
+mod plain;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -172,6 +173,7 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     c.check_entry();
     c.check_declarations();
     c.check_all();
+    c.check_arena_types();
     c.finish()
 }
 
@@ -379,6 +381,8 @@ pub(crate) struct Checker<'p> {
     unsafe_fns: std::collections::HashSet<DefId>,
     /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
     foreign_fns: std::collections::HashSet<DefId>,
+    /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
+    c_structs: std::collections::HashSet<DefId>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
@@ -485,6 +489,7 @@ impl<'p> Checker<'p> {
             meta_fns: std::collections::HashSet::new(),
             unsafe_fns: std::collections::HashSet::new(),
             foreign_fns: std::collections::HashSet::new(),
+            c_structs: std::collections::HashSet::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
@@ -602,6 +607,7 @@ impl<'p> Checker<'p> {
             adts.insert(d, info);
         }
         self.check_finite_sizes(&adts);
+        self.check_c_structs(&adts);
         self.check_inheritance(&adts);
         let impls: Vec<ImplEntry> = (0..self.impls.len())
             .map(|i| {
@@ -963,6 +969,18 @@ impl<'p> Checker<'p> {
                     self.obj_items.insert(def, item);
                 }
                 self.register_derives(file, def, &item.attrs);
+                if let Some(a) = item
+                    .attrs
+                    .iter()
+                    .find(|a| self.text_in(file, &a.name) == "c")
+                {
+                    if matches!(item.kind, ItemKind::Struct(_)) {
+                        self.c_structs.insert(def);
+                    } else {
+                        self.file = file;
+                        self.err(a.name.span, "`@c` goes on a `struct`");
+                    }
+                }
                 if item.mods.is_linear {
                     self.linear.insert(def);
                 }
@@ -1224,9 +1242,54 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// A type C can take or give: sized integers, `float32`/`float64`, `bool`, `char`, `ptr`, and no value.
+    /// What a `@c struct` may hold: numbers, `bool`, `char`, `ptr`, other `@c struct`s and fixed arrays of
+    /// these. It has no type parameters and nothing to run when it goes away.
+    fn check_c_structs(&mut self, adts: &HashMap<DefId, AdtInfo>) {
+        let mut defs: Vec<DefId> = self.c_structs.iter().copied().collect();
+        defs.sort();
+        for d in defs {
+            let Some(Node::Adt { file, .. }) = self.nodes.get(&d).copied() else {
+                continue;
+            };
+            let Some(info) = adts.get(&d) else { continue };
+            self.file = file;
+            let span = self.def(d).span;
+            if !info.generics.is_empty() {
+                self.err(span, "a `@c struct` has no type parameters");
+            }
+            if self.res.member(d, "deinit").is_some() || self.linear.contains(&d) {
+                self.err(
+                    span,
+                    "a `@c struct` is plain data: no `deinit`, not `linear`",
+                );
+            }
+            if info.fields.is_empty() {
+                self.err(span, "a `@c struct` needs a field: C has no empty struct");
+            }
+            for &(f, t) in &info.fields {
+                if !self.c_field_ok(t) {
+                    let span = self.def(f).span;
+                    self.err(
+                        span,
+                        "C cannot lay this out: use a sized number, `bool`, `char`, `ptr`, a `@c struct` or a fixed array `[T; N]` of these",
+                    );
+                }
+            }
+        }
+    }
+
+    fn c_field_ok(&self, t: Ty) -> bool {
+        match self.tt.kind_of(t) {
+            TyKind::Array(e, _) => self.c_field_ok(*e),
+            _ => self.ffi_type_ok(t, false),
+        }
+    }
+
+    /// A type C can take or give: sized integers, `float32`/`float64`, `bool`, `char`, `ptr`, a `@c struct`,
+    /// and no value.
     fn ffi_type_ok(&self, t: Ty, result: bool) -> bool {
         match self.tt.kind_of(t) {
+            TyKind::Adt(d, _) => self.c_structs.contains(d),
             TyKind::Int(k) => k.bits() <= 64,
             TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
             TyKind::Bool | TyKind::Char | TyKind::Ptr => true,
@@ -1237,7 +1300,8 @@ impl<'p> Checker<'p> {
     }
 
     fn check_foreign_sig(&mut self, f: &'p FnDecl, params: &[ParamSig], ret: Ty) {
-        let what = "C cannot take or give this: use a sized number (`int32`, `float64`, ...), `bool`, `char` or `ptr`";
+        let what = "C cannot take or give this: use a sized number (`int32`, `float64`, ...), `bool`, `char`, `ptr` or a `@c struct`";
+        let variadic = f.params.iter().any(|p| p.variadic && p.ty.is_none());
         let mut named = params.iter();
         for p in &f.params {
             if p.is_self || p.variadic && p.ty.is_none() {
@@ -1253,14 +1317,67 @@ impl<'p> Checker<'p> {
                     "a foreign parameter is passed by value or, with `inout`, by address: `sink` does not apply",
                 ),
             }
-            if !self.ffi_type_ok(sp.ty, false) {
-                let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
+            let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
+            if let TyKind::Fn(ps, r, once) = self.tt.kind_of(sp.ty).clone() {
+                let scalar = |t: Ty| {
+                    self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
+                };
+                let params_ok = !once
+                    && ps.len() <= 4
+                    && ps
+                        .iter()
+                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && scalar(p.ty));
+                let ret_ok =
+                    scalar(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
+                if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
+                    self.err(
+                        at,
+                        "a callback takes at most four numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
+                    );
+                }
+            } else if !self.ffi_type_ok(sp.ty, false) {
                 self.err(at, what);
+            } else if variadic
+                && p.mode != Some(Mode::Inout)
+                && matches!(self.tt.kind_of(sp.ty), TyKind::Adt(..))
+            {
+                self.err(at, "a C variadic function takes no struct by value");
             }
         }
         if let Some(t) = &f.ret {
             if !self.ffi_type_ok(ret, true) {
                 self.err(t.span, what);
+            }
+        }
+    }
+
+    /// C gets the address of one function for a callback parameter, so the argument names a top-level
+    /// function: there is nowhere to put what a closure captured.
+    pub(crate) fn check_callback_args(&mut self, def: DefId, args: &[Arg]) {
+        if !self.foreign_fns.contains(&def) {
+            return;
+        }
+        let Some(sig) = self.fn_sig(def) else { return };
+        for (a, p) in args.iter().zip(sig.params.iter()) {
+            if !matches!(self.tt.kind_of(p.ty), TyKind::Fn(..)) {
+                continue;
+            }
+            let named = match &a.value.kind {
+                ExprKind::Name(id) => self.res.use_at(self.file, id.span.start),
+                _ => None,
+            };
+            let ok = named.is_some_and(|d| {
+                matches!(self.def(d).kind, DefKind::Fn)
+                    && !self.async_fns_decl.contains(&d)
+                    && self
+                        .fn_sig(d)
+                        .is_some_and(|s| s.generics.is_empty() && !s.has_self)
+            });
+            if !ok {
+                self.err(
+                    a.value.span,
+                    "a callback is the name of a top-level function (not a closure, a method, a generic or an `async fn`); to carry data, pass C's `ptr` argument for it",
+                );
             }
         }
     }
