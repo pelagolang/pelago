@@ -449,7 +449,18 @@ impl<T> list<T> {
             out.insert!(lo, sink x)
             i += 1
         }
-        self = out
+        /// The sorted copies move into this buffer and the originals into `out`, which drops them: the buffer itself stays,
+        /// so sorting a window or a fixed array changes what it borrows.
+        const size = rtSizeOf<T>()
+        var k = 0
+        while k < n {
+            rtSwapBytes(
+                rtOffset(rtHdrData(rtAddrOf(self)), k * size),
+                rtOffset(rtHdrData(rtAddrOf(out)), k * size),
+                size,
+            )
+            k += 1
+        }
     }
 
     //~ The list cut into pieces of `size` (the last may be shorter).

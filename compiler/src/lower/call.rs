@@ -533,6 +533,18 @@ impl<'a> Lowerer<'a> {
             if self.is_window(ty) {
                 return self.window_arg(arg, ty, mode);
             }
+            // A fixed array where a method of `list` changes its elements (`a.sort!()`): a header over the array
+            // itself, so the change reaches it rather than a temporary copy.
+            if mode == Some(Mode::Inout) {
+                let have = self.ty_of(arg).map(|h| self.peel_box(h));
+                let is_array = have.is_some_and(|h| {
+                    matches!(self.types.kind_of(self.types.shallow(h)), TyKind::Array(..))
+                });
+                if is_array && matches!(self.types.kind_of(self.types.shallow(ty)), TyKind::List(_))
+                {
+                    return self.window_arg(arg, ty, mode);
+                }
+            }
             // A window where a read-only list is wanted (a method of `list` called on a window): the same
             // header, passed by address. Nothing is copied and nothing is dropped.
             let window_has = self.ty_of(arg).is_some_and(|h| self.is_window(h));
