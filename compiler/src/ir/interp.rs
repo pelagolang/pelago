@@ -797,7 +797,9 @@ impl Machine<'_> {
 
     fn seen(&mut self, what: u64) {
         if self.record_path {
-            self.path = (self.path ^ what).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+            self.path = (self.path ^ what)
+                .wrapping_mul(0x0100_0000_01b3)
+                .rotate_left(17);
         }
     }
 
