@@ -327,9 +327,11 @@ impl str {
         ok(value)
     }
 
-    //~ A `float` from decimal text (`1.5`, `-2e-3`, `1e400`, `inf`, `-inf`, `nan`), rounded once to nearest
-    //~ (the same routine as the wide floats, so subnormals and huge exponents are right too).
+    //~ A `float` from decimal text (`1.5`, `-2e-3`, `1e400`, `inf`, `-inf`, `nan`), rounded once to nearest.
     fn parseFloat(self) -> float ! parse_error {
+        const bits = rtFloatFast(rtHdrData(rtAddrOf(self)), self.len())
+        if bits != -1 { return ok(rtFloatFromBits(bits)) }
+        /// Words, bad text and the rare hard case: the big-integer routine of the wide floats decides.
         const dst = rtAlloc(8)
         wZero(dst, 1)
         if !rtFloatParse(dst, rtHdrData(rtAddrOf(self)), self.len(), 1, 11, 52) {
@@ -340,6 +342,146 @@ impl str {
         rtFree(dst)
         ok(r)
     }
+}
+
+/// Leading zero bits of a word that is not zero.
+fn rtClz(x: int) -> int {
+    if x < 0 { return 0 }
+    var v = x
+    var n = 63
+    if v >> 32 != 0 {
+        n -= 32
+        v = v >> 32
+    }
+    if v >> 16 != 0 {
+        n -= 16
+        v = v >> 16
+    }
+    if v >> 8 != 0 {
+        n -= 8
+        v = v >> 8
+    }
+    if v >> 4 != 0 {
+        n -= 4
+        v = v >> 4
+    }
+    if v >> 2 != 0 {
+        n -= 2
+        v = v >> 2
+    }
+    if v >> 1 != 0 { n -= 1 }
+    n
+}
+
+//~ The bits of the `float` nearest to `w * 10^q`, sign bit clear, or -1 when 128 bits of the power of five
+//~ cannot decide it. `w` is read as unsigned. This is the Eisel-Lemire method.
+pub fn rtDecimalBits(w: int, q: int) -> int {
+    if w == 0 || q < -342 { return 0 }
+    if q > 308 { return 2047 << 52 }
+    const lz = rtClz(w)
+    const m = w << lz
+    const at = rtOffset(rtPow5Table(), (q + 342) * 16)
+    const five = rtLoadInt(at)
+    var lo = m *% five
+    var hi = rtUMulHi(m, five)
+    if hi & 511 == 511 {
+        const more = rtUMulHi(m, rtLoadInt(rtOffset(at, 8)))
+        lo = lo +% more
+        if rtULt(lo, more) { hi = hi +% 1 }
+    }
+    if lo == -1 && (q < -27 || q > 55) { return -1 }
+    const upper = rtUShr(hi, 63)
+    var mantissa = rtUShr(hi, upper + 9)
+    var power = ((q * 217706) >> 16) + 63 + upper - lz + 1023
+    if power <= 0 {
+        if 1 - power >= 64 { return 0 }
+        mantissa = mantissa >> (1 - power)
+        mantissa = (mantissa + (mantissa & 1)) >> 1
+        /// Rounding up may make the smallest normal number, whose exponent bit is the one just above.
+        return mantissa
+    }
+    /// Exactly half way between two floats: round to even, so do not round up.
+    if rtULt(lo, 2) && q >= -4 && q <= 23 && mantissa & 3 == 1 && mantissa << (upper + 9) == hi {
+        mantissa = mantissa & ~1
+    }
+    mantissa = (mantissa + (mantissa & 1)) >> 1
+    if mantissa >= 1 << 53 {
+        mantissa = 1 << 52
+        power += 1
+    }
+    if power >= 2047 { return 2047 << 52 }
+    (mantissa & ((1 << 52) - 1)) | (power << 52)
+}
+
+//~ The bits of the `float` that the `len` bytes at `p` spell as a plain decimal number (a sign, digits, a point,
+//~ an exponent), or -1 when it is anything else or too close to call. `-1` is never the bits of a parsed number.
+pub fn rtFloatFast(p: ptr, len: int) -> int {
+    var i = 0
+    var negative = false
+    if len > 0 {
+        const c = rtLoadByte(p)
+        if c == 45 {
+            negative = true
+            i = 1
+        } else if c == 43 {
+            i = 1
+        }
+    }
+    /// The first 19 significant digits fit an unsigned word; the rest only move the point.
+    var w = 0
+    var used = 0
+    var q = 0
+    var digits = 0
+    var point = false
+    var cut = false
+    while i < len {
+        const c = rtLoadByte(rtOffset(p, i))
+        if c >= 48 && c <= 57 {
+            const d = (c - 48) to int
+            digits += 1
+            if used < 19 {
+                w = w *% 10 +% d
+                if w != 0 { used += 1 }
+                if point { q -= 1 }
+            } else {
+                if d != 0 { cut = true }
+                if !point { q += 1 }
+            }
+        } else if c == 46 && !point {
+            point = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 { return -1 }
+    if i < len {
+        const c = rtLoadByte(rtOffset(p, i))
+        if c != 101 && c != 69 { return -1 }
+        i += 1
+        var down = false
+        if i < len {
+            const s = rtLoadByte(rtOffset(p, i))
+            if s == 43 || s == 45 {
+                down = s == 45
+                i += 1
+            }
+        }
+        if i == len { return -1 }
+        var e = 0
+        while i < len {
+            const c2 = rtLoadByte(rtOffset(p, i))
+            if c2 < 48 || c2 > 57 { return -1 }
+            if e < 100000000 { e = e * 10 + ((c2 - 48) to int) }
+            i += 1
+        }
+        q += down ? 0 - e : e
+    }
+    var bits = rtDecimalBits(w, q)
+    /// With digits cut off the value lies between `w` and `w + 1`: both must round alike.
+    if cut && bits != rtDecimalBits(w +% 1, q) { return -1 }
+    if bits != -1 && negative { bits = bits | (1 << 63) }
+    bits
 }
 
 pub fn rtIsSpace(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13

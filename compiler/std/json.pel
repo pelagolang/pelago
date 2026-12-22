@@ -26,7 +26,41 @@ fn fail(sink message: string) -> parse_error = parse_error { message: message }
 fn isSpace(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13
 
 fn skip(s: str, inout p: int) {
-    while p < s.len() && isSpace(s.byteAt(p) to int) { p += 1 }
+    const n = s.len()
+    /// Compact text has no space here, so that is the first thing asked.
+    if p >= n || s.byteAt(p) > 32 { return }
+    const data = rtHdrData(rtAddrOf(s))
+    var i = p
+    while i < n {
+        /// Indented text: eight spaces at a time.
+        while i + 8 <= n && rtLoadInt(rtOffset(data, i)) == 0x2020202020202020 { i += 8 }
+        if i >= n || !isSpace(rtLoadByte(rtOffset(data, i)) to int) { break }
+        i += 1
+    }
+    p = i
+}
+
+/// The first byte from `p` that a string cannot hold as it is: a quote, a backslash or a control character
+/// (`n` when there is none). Eight bytes are looked at together: a byte of the mask has its top bit set when
+/// that byte of the word is one of the three, and only then is the word searched byte by byte.
+fn plainEnd(data: ptr, p: int, n: int) -> int {
+    var i = p
+    const ones = 0x0101010101010101
+    const tops = ones << 7
+    while i + 8 <= n {
+        const w = rtLoadInt(rtOffset(data, i))
+        const quotes = w ^ (ones *% 34)
+        const slashes = w ^ (ones *% 92)
+        const found = ((quotes -% ones) & ~quotes) | ((slashes -% ones) & ~slashes) | ((w -% ones *% 32) & ~w)
+        if found & tops != 0 { break }
+        i += 8
+    }
+    while i < n {
+        const b = rtLoadByte(rtOffset(data, i))
+        if b == 34 || b == 92 || b < 32 { break }
+        i += 1
+    }
+    i
 }
 
 fn hexValue(b: int) -> int {
@@ -54,19 +88,20 @@ fn readHex4(s: str, inout p: int) -> int ! parse_error {
 fn readString(s: str, inout p: int) -> string ! parse_error {
     p += 1
     var out = ""
+    const data = rtHdrData(rtAddrOf(s))
+    const n = s.len()
     while true {
-        if p >= s.len() { return err(fail("the string is not closed")) }
+        /// Everything up to the next quote or escape is copied in one piece.
+        const end = plainEnd(data, p, n)
+        if end > p { rtStrPush(rtAddrOf(out), rtOffset(data, p), end - p) }
+        p = end
+        if p >= n { return err(fail("the string is not closed")) }
         const b = s.byteAt(p) to int
         if b == 34 {
             p += 1
             return ok(out)
         }
         if b < 32 { return err(fail("a control character in a string must be escaped")) }
-        if b != 92 {
-            out.pushByte!(s.byteAt(p))
-            p += 1
-            continue
-        }
         p += 1
         if p >= s.len() { return err(fail("the string is not closed")) }
         const e = s.byteAt(p) to int
@@ -107,42 +142,88 @@ fn readString(s: str, inout p: int) -> string ! parse_error {
     ok(out)
 }
 
+/// The digits at `p`, added to `w` while it has fewer than 19 significant ones; `used` counts those and
+/// `dropped` the digits that did not fit. Gives the number of digits read.
+fn readDigits(data: ptr, n: int, inout p: int, inout w: int, inout used: int, inout dropped: int) -> int {
+    var i = p
+    var sum = w
+    var count = used
+    while i < n {
+        const d = (rtLoadByte(rtOffset(data, i)) to int) - 48
+        if d < 0 || d > 9 { break }
+        if count < 19 {
+            sum = sum *% 10 +% d
+            if sum != 0 { count += 1 }
+        } else {
+            dropped += 1
+        }
+        i += 1
+    }
+    const read = i - p
+    p = i
+    w = sum
+    used = count
+    read
+}
+
+/// One pass over the number: the digits make `w` and `q` (the value is `w * 10^q`) as they are checked.
 fn readNumber(s: str, inout p: int) -> value ! parse_error {
     const start = p
+    const data = rtHdrData(rtAddrOf(s))
+    const n = s.len()
     var whole = true
-    if p < s.len() && s.byteAt(p) == 45 { p += 1 }
-    var digits = 0
-    while p < s.len() && s.byteAt(p) >= 48 && s.byteAt(p) <= 57 {
+    var negative = false
+    if p < n && s.byteAt(p) == 45 {
+        negative = true
         p += 1
-        digits += 1
     }
-    if digits == 0 { return err(fail("a number needs digits")) }
-    if p < s.len() && s.byteAt(p) == 46 {
+    var w = 0
+    var used = 0
+    var dropped = 0
+    const before = readDigits(data, n, inout p, inout w, inout used, inout dropped)
+    if before == 0 { return err(fail("a number needs digits")) }
+    /// Whole digits that did not fit move the point up.
+    var q = dropped
+    if p < n && s.byteAt(p) == 46 {
         p += 1
-        var frac = 0
-        while p < s.len() && s.byteAt(p) >= 48 && s.byteAt(p) <= 57 {
-            p += 1
-            frac += 1
-        }
+        const earlier = dropped
+        const frac = readDigits(data, n, inout p, inout w, inout used, inout dropped)
         if frac == 0 { return err(fail("a number needs digits after the point")) }
+        q -= frac - (dropped - earlier)
         whole = false
     }
-    if p < s.len() && (s.byteAt(p) == 101 || s.byteAt(p) == 69) {
+    if p < n && (s.byteAt(p) == 101 || s.byteAt(p) == 69) {
         p += 1
         whole = false
-        if p < s.len() && (s.byteAt(p) == 43 || s.byteAt(p) == 45) { p += 1 }
-        var exp = 0
-        while p < s.len() && s.byteAt(p) >= 48 && s.byteAt(p) <= 57 {
+        var down = false
+        if p < n && (s.byteAt(p) == 43 || s.byteAt(p) == 45) {
+            down = s.byteAt(p) == 45
             p += 1
-            exp += 1
         }
-        if exp == 0 { return err(fail("a number needs digits in the exponent")) }
+        var exp = 0
+        var seen = 0
+        while p < n && s.byteAt(p) >= 48 && s.byteAt(p) <= 57 {
+            if exp < 100000000 { exp = exp * 10 + ((s.byteAt(p) - 48) to int) }
+            p += 1
+            seen += 1
+        }
+        if seen == 0 { return err(fail("a number needs digits in the exponent")) }
+        q += down ? 0 - exp : exp
+    }
+    /// Up to 18 digits always fit an `int`.
+    if whole && before <= 18 { return ok(value.integer(value: negative ? 0 - w : w)) }
+    if !whole && dropped == 0 {
+        var bits = rtDecimalBits(w, q)
+        if bits != -1 {
+            if negative { bits = bits | (1 << 63) }
+            return ok(value.number(value: rtFloatFromBits(bits)))
+        }
     }
     const text = s[start..p]
     if whole {
         /// Too large for `int`: falls through to a float.
-        const n = text.parseInt()
-        if n.isOk() { return ok(value.integer(value: n.or(0))) }
+        const v = text.parseInt()
+        if v.isOk() { return ok(value.integer(value: v.or(0))) }
     }
     const f = text.parseFloat()?
     ok(value.number(value: f))

@@ -122,6 +122,21 @@ impl<'a> Lowerer<'a> {
             | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord" => {
                 self.intr_os(&name, args, sp)
             }
+            "rtPow5Table" => {
+                let d = self.module.add_data(&crate::lower::pow5::table());
+                let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
+                    return Res::Never;
+                };
+                Res::Val(p)
+            }
+            "rtFloatFromBits" => {
+                let Some(bits) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let slot = self.slot_bytes(8, 8);
+                self.emit(Op::Store(slot, bits), None, sp);
+                self.wrap(Op::Load(IrTy::F64, slot), IrTy::F64, sp)
+            }
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.
