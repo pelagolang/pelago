@@ -116,8 +116,20 @@ import std.ffi
 
 ext "C" fn strlen(s: ptr) -> ffi.csize
 ext "C" fn abs(x: ffi.cint) -> ffi.cint
+ext "C" fn memset(p: ptr, byte: ffi.cint, n: ffi.csize) -> ptr
+
+fn pointers() {
+    const b = ffi.buffer(8)
+    unsafe { memset(b.ptr(), 1, 4) }
+    print(b.len(), unsafe { ffi.read<uint64>(b.ptr(), 0) })
+    var xs: list<int32> = [7, 8, 9]
+    unsafe { memset(ffi.dataMut(xs!), 0, 8) }
+    print(xs[0], xs[2], unsafe { ffi.read<int32>(ffi.offset(ffi.data(xs), 8), 0) })
+    print(ffi.isNull(ffi.nullPtr()), ffi.isNull(b.ptr()))
+}
 
 fn main() {
+    pointers()
     if ffi.cstr("pelago") is some(s) {
         print(unsafe { strlen(s.ptr()) })
     }
@@ -127,7 +139,18 @@ fn main() {
 }
 "#;
 
-const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
+const STD_FFI_OUT: &str = "8 16843009\n0 9 9\ntrue false\n6\n5\ntrue\n0\n";
+
+/// A C global variable is refused with a message, not left to fail while building.
+#[test]
+fn a_c_global_variable_is_refused() {
+    let (out, err, code, _) = pelago(&["check"], "ext \"C\" var opterr: int32\nfn main() {}\n");
+    assert_ne!(code, 0);
+    assert!(
+        format!("{out}{err}").contains("C global variables are not supported yet"),
+        "{out}{err}"
+    );
+}
 
 /// `workers(4)` in a program that calls C: every worker must be a thread the C library knows, or `malloc`,
 /// `errno` and `printf` on it fail. The tasks allocate on both heaps while they run.
