@@ -1,0 +1,32 @@
+true 1
+true "a"
+true []
+true {}
+true [[],{},[{}]]
+true [1,2.5,-300,true,false,null]
+true {"a":{"b":[1,{"c":"d"}]},"e":0}
+true "long string with more than eight bytes and an \n escape"
+true {"kéy":"😀"}
+true {"a":1}
+true 18446744073709552000
+true a value is missing (line 1, column 1)
+true a value is missing (line 1, column 2)
+true unexpected character (line 1, column 4)
+true expected `,` or `]` (line 1, column 4)
+true a `:` is missing after the key (line 1, column 5)
+true unexpected character (line 1, column 6)
+true a key must be a string (line 1, column 2)
+true a key must be a string (line 1, column 8)
+true unexpected character (line 1, column 2)
+true a key must be a string (line 1, column 2)
+true unknown word (line 1, column 1)
+true text after the end of the document (line 1, column 3)
+true the string is not closed (line 1, column 5)
+true a control character in a string must be escaped (line 1, column 3)
+true 1
+true a number needs digits (line 1, column 2)
+true unknown escape in a string (line 1, column 4)
+3 some("Pelago") some(true) none
+some(1) some(2.5) none
+the document is nested too deeply (line 1, column 514)
+0

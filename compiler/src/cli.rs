@@ -86,7 +86,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--target=" => &["linux", "windows", "macos"],
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
             "--tier=" => &["1", "auto"],
-            "--heap=" => &["pelago"],
+            "--heap=" => &["pelago", "asm"],
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -176,9 +176,12 @@ pub fn ir_or_run(
     ) && crate::native::Arch::host().is_some();
     // An outcome is that of a built program, so `--outcome` asks for native code on every host.
     let outcome = flags.contains(&"--outcome");
+    // On macOS a plain `run` is interpreted; asking for a tier asks for the tiered runtime.
+    let tier_flag = flags.contains(&"--tier=1") || flags.contains(&"--tier=auto");
+    let mac_tier = cfg!(all(target_os = "macos", target_arch = "aarch64")) && tier_flag;
     let native = build
         || (!sandboxed && flags.contains(&"--native"))
-        || (run && !interp && (can_native || outcome));
+        || (run && !interp && (can_native || outcome || mac_tier));
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::package::Program::with_core();
     set_build_target(&mut program, flags);
@@ -397,14 +400,8 @@ pub fn ir_or_run(
 /// and Linux ones the assembly heap; so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
-        match name {
-            "pelago" => return true,
-            "asm" => return false,
-            other => {
-                eprintln!("unknown heap `{other}` (use --heap=pelago or --heap=asm)");
-                std::process::exit(2);
-            }
-        }
+        // `check_flags` has already refused any other name.
+        return name == "pelago";
     }
     native
         && target_os != "linux"
@@ -481,14 +478,23 @@ fn native_build(
     // `run` on Linux loads the program into this process: ask the kernel for a place first and build
     // the image for it, so nothing the compiler has mapped can be in the way.
     let tier_flag = flags.contains(&"--tier=1") || flags.contains(&"--tier=auto");
-    let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag))
+    // macOS has no in-process loader for a built image, only the tiered runtime (an outcome is a child
+    // process there).
+    let mac_engine = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && tier_flag
+        && !flags.contains(&"--outcome");
+    let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag) || mac_engine)
         && !build
         && out_name.is_none()
         && cached.is_none()
         && !flags.contains(&"--spawn")
         && !crate::native::uses_process(module)
         && !crate::native::uses_foreign(module);
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     if in_process {
         opts.base = crate::native::load::reserve().ok();
     }
@@ -499,7 +505,8 @@ fn native_build(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
-        all(windows, target_arch = "x86_64")
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
     ))]
     if in_process
         && tier_flag
@@ -539,9 +546,19 @@ fn native_build(
         let entry = jit.entry;
         jit.watch();
         // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
+        #[cfg(not(target_os = "macos"))]
         unsafe {
             let main: extern "C" fn() -> ! = std::mem::transmute(entry);
             main()
+        }
+        // On macOS the start code is called as `dyld` calls it: the argument count and the argument
+        // pointers (none, with no environment), and it writes the count in the word before them.
+        // SAFETY: as above; the block lives as long as the program, which never returns here.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let mut block = [0u64; 3];
+            let main: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
+            main(0, block.as_mut_ptr().add(1))
         }
     }
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]

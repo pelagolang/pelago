@@ -144,10 +144,33 @@ fn readString(s: str, inout p: int) -> string ! parse_error {
 
 /// The digits at `p`, added to `w` while it has fewer than 19 significant ones; `used` counts those and
 /// `dropped` the digits that did not fit. Gives the number of digits read.
-fn readDigits(data: ptr, n: int, inout p: int, inout w: int, inout used: int, inout dropped: int) -> int {
+fn readDigits(
+    data: ptr,
+    n: int,
+    inout p: int,
+    inout w: int,
+    inout used: int,
+    inout dropped: int,
+) -> int {
     var i = p
     var sum = w
     var count = used
+    /// Eight digits at a time once the number has started, while they all fit.
+    while count > 0 && count <= 11 && i + 8 <= n {
+        const x = rtLoadInt(rtOffset(data, i))
+        const high = ~0x0f0f0f0f0f0f0f0f
+        if (x & high) | rtUShr((x +% 0x0606060606060606) & high, 4) != 0x3333333333333333 { break }
+        var v = x -% 0x3030303030303030
+        v = v *% 10 +% rtUShr(v, 8)
+        const pair = 0x000000ff000000ff
+        const eight = rtUShr(
+            (v & pair) *% (100 + (1000000 << 32)) +% (rtUShr(v, 16) & pair) *% (1 + (10000 << 32)),
+            32,
+        )
+        sum = sum *% 100000000 +% eight
+        count += 8
+        i += 8
+    }
     while i < n {
         const d = (rtLoadByte(rtOffset(data, i)) to int) - 48
         if d < 0 || d > 9 { break }
@@ -166,14 +189,20 @@ fn readDigits(data: ptr, n: int, inout p: int, inout w: int, inout used: int, in
     read
 }
 
-/// One pass over the number: the digits make `w` and `q` (the value is `w * 10^q`) as they are checked.
-fn readNumber(s: str, inout p: int) -> value ! parse_error {
+/// One pass over the number: the digits make `w` and `q` (the value is `w * 10^q`) as they are checked. Leaves
+/// an int, or with `isFloat` the bits of a float, in `bits`. Gives 0, or which part is wrong.
+fn numberBits(
+    s: str,
+    data: ptr,
+    n: int,
+    inout p: int,
+    inout isFloat: bool,
+    inout bits: int,
+) -> int {
     const start = p
-    const data = rtHdrData(rtAddrOf(s))
-    const n = s.len()
     var whole = true
     var negative = false
-    if p < n && s.byteAt(p) == 45 {
+    if p < n && rtLoadByte(rtOffset(data, p)) == 45 {
         negative = true
         p += 1
     }
@@ -181,52 +210,71 @@ fn readNumber(s: str, inout p: int) -> value ! parse_error {
     var used = 0
     var dropped = 0
     const before = readDigits(data, n, inout p, inout w, inout used, inout dropped)
-    if before == 0 { return err(fail("a number needs digits")) }
+    if before == 0 { return 1 }
     /// Whole digits that did not fit move the point up.
     var q = dropped
-    if p < n && s.byteAt(p) == 46 {
+    if p < n && rtLoadByte(rtOffset(data, p)) == 46 {
         p += 1
         const earlier = dropped
         const frac = readDigits(data, n, inout p, inout w, inout used, inout dropped)
-        if frac == 0 { return err(fail("a number needs digits after the point")) }
+        if frac == 0 { return 2 }
         q -= frac - (dropped - earlier)
         whole = false
     }
-    if p < n && (s.byteAt(p) == 101 || s.byteAt(p) == 69) {
+    if p < n && (rtLoadByte(rtOffset(data, p)) == 101 || rtLoadByte(rtOffset(data, p)) == 69) {
         p += 1
         whole = false
         var down = false
-        if p < n && (s.byteAt(p) == 43 || s.byteAt(p) == 45) {
-            down = s.byteAt(p) == 45
+        if p < n && (rtLoadByte(rtOffset(data, p)) == 43 || rtLoadByte(rtOffset(data, p)) == 45) {
+            down = rtLoadByte(rtOffset(data, p)) == 45
             p += 1
         }
         var exp = 0
         var seen = 0
-        while p < n && s.byteAt(p) >= 48 && s.byteAt(p) <= 57 {
-            if exp < 100000000 { exp = exp * 10 + ((s.byteAt(p) - 48) to int) }
+        while p < n && rtLoadByte(rtOffset(data, p)) >= 48 && rtLoadByte(rtOffset(data, p)) <= 57 {
+            if exp < 100000000 { exp = exp * 10 + ((rtLoadByte(rtOffset(data, p)) - 48) to int) }
             p += 1
             seen += 1
         }
-        if seen == 0 { return err(fail("a number needs digits in the exponent")) }
+        if seen == 0 { return 3 }
         q += down ? 0 - exp : exp
     }
+    isFloat = !whole
     /// Up to 18 digits always fit an `int`.
-    if whole && before <= 18 { return ok(value.integer(value: negative ? 0 - w : w)) }
+    if whole && before <= 18 {
+        bits = negative ? 0 - w : w
+        return 0
+    }
     if !whole && dropped == 0 {
-        var bits = rtDecimalBits(w, q)
-        if bits != -1 {
-            if negative { bits = bits | (1 << 63) }
-            return ok(value.number(value: rtFloatFromBits(bits)))
+        const near = rtDecimalBits(w, q)
+        if near != -1 {
+            bits = negative ? near | (1 << 63) : near
+            return 0
         }
     }
     const text = s[start..p]
     if whole {
         /// Too large for `int`: falls through to a float.
         const v = text.parseInt()
-        if v.isOk() { return ok(value.integer(value: v.or(0))) }
+        if v.isOk() {
+            bits = v.or(0)
+            return 0
+        }
+        isFloat = true
     }
-    const f = text.parseFloat()?
-    ok(value.number(value: f))
+    bits = rtFloatToBits(text.parseFloat().or(0.0))
+    0
+}
+
+fn readNumber(s: str, inout p: int) -> value ! parse_error {
+    var isFloat = false
+    var bits = 0
+    const wrong = numberBits(s, rtHdrData(rtAddrOf(s)), s.len(), inout p, inout isFloat, inout bits)
+    if wrong == 1 { return err(fail("a number needs digits")) }
+    if wrong == 2 { return err(fail("a number needs digits after the point")) }
+    if wrong == 3 { return err(fail("a number needs digits in the exponent")) }
+    if isFloat { return ok(value.number(value: rtFloatFromBits(bits))) }
+    ok(value.integer(value: bits))
 }
 
 fn expectWord(s: str, inout p: int, word: str) -> bool {
@@ -730,7 +778,6 @@ pub fn document(text: str) -> value ! json_error {
     ok(r?)
 }
 
-
 /// The byte offset of the first byte that is not valid UTF-8 (no overlong forms, no surrogates, nothing past
 /// U+10FFFF), or -1 when the whole text is valid.
 fn badUtf8(s: str) -> int {
@@ -844,7 +891,6 @@ pub fn rejectUnknown(v: value, known: [string], inout at: [int]) -> bool ! json_
         case _: ok(true)
     }
 }
-
 
 /// The whole number in `s` (digits, an optional leading `-`) as an `int128`, or `none` when it is not one or does not fit.
 fn parseInt128(s: str) -> int128? {
@@ -1109,5 +1155,335 @@ impl value {
                 ok(r.unwrapOr(0))
             case _: err(self.mismatch("a whole number or text of digits", at))
         }
+    }
+}
+
+/// ---- The compact document ----
+/// `json.scan` reads a document without building a `value` for every part of it. It makes one list of
+/// words, two for each value in the order of the text, and leaves strings where they are:
+///
+/// - a text or key: `kind | length << 8`, then its offset in the text (in `spare` when it had escapes);
+/// - a number: `kind`, then the int or the bits of the float;
+/// - an array or object: `kind | size << 8`, then the number of the word after its last child.
+///
+/// An object's children alternate key and value.
+
+/// The kind in the low byte of a node's first word.
+const kNull = 0
+const kFalse = 1
+const kTrue = 2
+const kInt = 3
+const kFloat = 4
+const kText = 5
+const kSpare = 6
+const kArray = 7
+const kObject = 8
+
+//~ A scanned document. A value in it is named by its node number (an `int`); `root` is the whole document.
+pub struct doc {
+    text: string
+    spare: string
+    words: [int]
+}
+
+/// The number of bytes before the first marked byte of a mask that is not zero (only the top bit of a byte marks it).
+fn firstMarked(mask: int) -> int {
+    const low = mask & (0 -% mask)
+    rtUShr(rtUShr(low, 7) *% 0x0001020304050607, 56)
+}
+
+/// Like `plainEnd`, going straight to the byte that stopped the word.
+fn stringStop(data: ptr, p: int, n: int) -> int {
+    var i = p
+    const ones = 0x0101010101010101
+    const tops = ones << 7
+    while i + 8 <= n {
+        const w = rtLoadInt(rtOffset(data, i))
+        const quotes = w ^ (ones *% 34)
+        const slashes = w ^ (ones *% 92)
+        const found = (((quotes -% ones) & ~quotes) | ((slashes -% ones) & ~slashes) | ((w -% ones *% 32) & ~w)) & tops
+        if found != 0 { return i + firstMarked(found) }
+        i += 8
+    }
+    while i < n {
+        const b = rtLoadByte(rtOffset(data, i))
+        if b == 34 || b == 92 || b < 32 { break }
+        i += 1
+    }
+    i
+}
+
+/// The first byte from `p` that is not white space.
+fn nextToken(data: ptr, p: int, n: int) -> int {
+    var i = p
+    while i < n {
+        const b = rtLoadByte(rtOffset(data, i))
+        if b > 32 { return i }
+        if b != 32 && b != 10 && b != 13 && b != 9 { return i }
+        i += 1
+        /// Indentation: a word of spaces at a time, and straight to the first byte that is not one.
+        while i + 8 <= n {
+            const x = rtLoadInt(rtOffset(data, i)) ^ 0x2020202020202020
+            if x != 0 {
+                const low = x & (0 -% x)
+                var k = 0
+                if low & 0xffffffff == 0 { k = 4 }
+                if low & 0x0000ffff0000ffff == 0 { k += 2 }
+                if low & 0x00ff00ff00ff00ff == 0 { k += 1 }
+                i += k
+                break
+            }
+            i += 8
+        }
+    }
+    i
+}
+
+/// Reads the string whose opening quote is at `p` into the node at `at`; false when it is not a good string.
+fn scanString(
+    s: str,
+    data: ptr,
+    n: int,
+    inout p: int,
+    inout spare: string,
+    words: ptr,
+    at: int,
+) -> bool {
+    const start = p + 1
+    const end = stringStop(data, start, n)
+    if end >= n { return false }
+    if rtLoadByte(rtOffset(data, end)) == 34 {
+        rtStoreInt(rtOffset(words, at * 8), kText | ((end - start) << 8))
+        rtStoreInt(rtOffset(words, at * 8 + 8), start)
+        p = end + 1
+        return true
+    }
+    /// Escapes (or a bad byte): the general reader writes the text out.
+    const r = readString(s, inout p)
+    if r.isErr() { return false }
+    switch r {
+        case ok(t):
+            const from = spare.len()
+            spare.pushStr!(t)
+            rtStoreInt(rtOffset(words, at * 8), kSpare | (t.len() << 8))
+            rtStoreInt(rtOffset(words, at * 8 + 8), from)
+        case err(_):
+    }
+    true
+}
+
+/// Fills `words` from `s`; the number of words used, or -1 when the text is not a document.
+fn scanWords(s: str, inout spare: string, words: ptr, open: ptr) -> int {
+    const data = rtHdrData(rtAddrOf(s))
+    const n = s.len()
+    var p = nextToken(data, 0, n)
+    var at = 0
+    var depth = 0
+    /// The innermost open container: its node, its size so far, and whether it is an object.
+    var node = 0
+    var size = 0
+    var inObject = false
+    while true {
+        if p >= n { return -1 }
+        const c = rtLoadByte(rtOffset(data, p)) to int
+        var opened = false
+        if c == 34 {
+            if !scanString(s, data, n, inout p, inout spare, words, at) { return -1 }
+            at += 2
+        } else if c == 123 || c == 91 {
+            if depth >= 512 { return -1 }
+            rtStoreInt(rtOffset(open, depth * 16), node)
+            rtStoreInt(rtOffset(open, depth * 16 + 8), size)
+            depth += 1
+            node = at
+            size = 0
+            inObject = c == 123
+            rtStoreInt(rtOffset(words, at * 8), inObject ? kObject : kArray)
+            at += 2
+            p += 1
+            opened = true
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            var isFloat = false
+            var bits = 0
+            if numberBits(s, data, n, inout p, inout isFloat, inout bits) != 0 { return -1 }
+            rtStoreInt(rtOffset(words, at * 8), isFloat ? kFloat : kInt)
+            rtStoreInt(rtOffset(words, at * 8 + 8), bits)
+            at += 2
+        } else {
+            var kind = kNull
+            if c == 116 && expectWord(s, inout p, "true") {
+                kind = kTrue
+            } else if c == 102 && expectWord(s, inout p, "false") {
+                kind = kFalse
+            } else if !(c == 110 && expectWord(s, inout p, "null")) {
+                return -1
+            }
+            rtStoreInt(rtOffset(words, at * 8), kind)
+            rtStoreInt(rtOffset(words, at * 8 + 8), 0)
+            at += 2
+        }
+        /// After a value (or an opening bracket): close what ends here, then step to the next value.
+        while true {
+            p = nextToken(data, p, n)
+            if depth == 0 { return p == n ? at : -1 }
+            if p >= n { return -1 }
+            const d = rtLoadByte(rtOffset(data, p)) to int
+            const close = inObject ? 125 : 93
+            if d == close {
+                p += 1
+                if !opened { size += 1 }
+                rtStoreInt(rtOffset(words, node * 8), (inObject ? kObject : kArray) | (size << 8))
+                rtStoreInt(rtOffset(words, node * 8 + 8), at)
+                depth -= 1
+                node = rtLoadInt(rtOffset(open, depth * 16))
+                size = rtLoadInt(rtOffset(open, depth * 16 + 8))
+                if depth > 0 { inObject = (rtLoadInt(rtOffset(words, node * 8)) & 255) == kObject }
+                opened = false
+                continue
+            }
+            if !opened {
+                if d != 44 { return -1 }
+                size += 1
+                p = nextToken(data, p + 1, n)
+            }
+            if inObject {
+                if p >= n || rtLoadByte(rtOffset(data, p)) != 34 { return -1 }
+                if !scanString(s, data, n, inout p, inout spare, words, at) { return -1 }
+                at += 2
+                p = nextToken(data, p, n)
+                if p >= n || rtLoadByte(rtOffset(data, p)) != 58 { return -1 }
+                p = nextToken(data, p + 1, n)
+            }
+            break
+        }
+    }
+    -1
+}
+
+//~ Reads a document into the compact form. It accepts exactly what `parse` accepts and fails with the same error.
+pub fn scan(sink text: string) -> doc ! parse_error {
+    var spare = ""
+    var words: [int] = []
+    /// A finished value takes at least two bytes of text (itself and a separator or bracket) and two words; at most 512
+    /// more are brackets still open when the text is bad.
+    words.reserve!(text.len() + 1032)
+    var open: [int] = []
+    open.reserve!(1024)
+    const used = scanWords(text, inout spare, rtHdrData(rtAddrOf(words)), rtHdrData(rtAddrOf(open)))
+    if used < 0 {
+        const r = parse(text)
+        switch r {
+            case err(e): return err(parse_error { message: copy e.message })
+            case ok(_): return err(fail("the document could not be read"))
+        }
+    }
+    rtHdrSetLen(rtAddrOf(words), used)
+    ok(doc { text: text, spare: spare, words: words })
+}
+
+impl doc {
+    //~ The node of the whole document.
+    fn root(self) -> int = 0
+
+    fn kindOf(self, node: int) -> int = self.words[node] & 255
+
+    //~ The number of elements of an array or members of an object; 0 for other values.
+    fn size(self, node: int) -> int {
+        if self.kindOf(node) < kArray { return 0 }
+        rtUShr(self.words[node], 8)
+    }
+
+    //~ The first child of an array or object with `size` above 0: an element, or the first key.
+    fn first(self, node: int) -> int = node + 2
+
+    //~ The node after `node` and all its children: the next element, or after a value the next key.
+    fn after(self, node: int) -> int = self.kindOf(node) >= kArray ? self.words[node + 1] : node + 2
+
+    fn isNull(self, node: int) -> bool = self.kindOf(node) == kNull
+
+    fn asBool(self, node: int) -> bool? {
+        const k = self.kindOf(node)
+        if k == kTrue { return true }
+        if k == kFalse { return false }
+        none
+    }
+
+    fn asInt(self, node: int) -> int? {
+        if self.kindOf(node) != kInt { return none }
+        self.words[node + 1]
+    }
+
+    fn asNumber(self, node: int) -> float? {
+        const k = self.kindOf(node)
+        if k == kFloat { return rtFloatFromBits(self.words[node + 1]) }
+        if k == kInt { return self.words[node + 1] to float }
+        none
+    }
+
+    fn asText(self, node: int) -> string? {
+        const k = self.kindOf(node)
+        const from = self.words[node + 1]
+        const to = from + rtUShr(self.words[node], 8)
+        if k == kText { return "#(self.text[from..to])" }
+        if k == kSpare { return "#(self.spare[from..to])" }
+        none
+    }
+
+    /// Whether the text or key at `node` is `key`, without copying it.
+    fn isText(self, node: int, key: str) -> bool {
+        const from = self.words[node + 1]
+        const to = from + rtUShr(self.words[node], 8)
+        if self.kindOf(node) == kSpare { return self.spare[from..to] == key }
+        self.text[from..to] == key
+    }
+
+    //~ The element `index` of an array.
+    fn at(self, node: int, index: int) -> int? {
+        if self.kindOf(node) != kArray || index < 0 || index >= self.size(node) { return none }
+        var here = node + 2
+        for i in 0..index { here = self.after(here) }
+        here
+    }
+
+    //~ The value of the member `key` of an object (the first, when the key repeats).
+    fn get(self, node: int, key: str) -> int? {
+        if self.kindOf(node) != kObject { return none }
+        var here = node + 2
+        for i in 0..self.size(node) {
+            if self.isText(here, key) { return here + 2 }
+            here = self.after(here + 2)
+        }
+        none
+    }
+
+    //~ The part of the document under `node` as a `value`.
+    fn toValue(self, node: int) -> value {
+        const k = self.kindOf(node)
+        if k == kInt { return value.integer(self.words[node + 1]) }
+        if k == kFloat { return value.number(rtFloatFromBits(self.words[node + 1])) }
+        if k == kText || k == kSpare { return value.text(self.asText(node) ?? "") }
+        if k == kTrue { return value.flag(true) }
+        if k == kFalse { return value.flag(false) }
+        if k == kArray {
+            var values: [value] = []
+            var here = node + 2
+            for i in 0..self.size(node) {
+                values.push!(self.toValue(here))
+                here = self.after(here)
+            }
+            return value.items(values)
+        }
+        if k == kObject {
+            var keys: [string] = []
+            var values: [value] = []
+            var here = node + 2
+            for i in 0..self.size(node) {
+                keys.push!(self.asText(here) ?? "")
+                values.push!(self.toValue(here + 2))
+                here = self.after(here + 2)
+            }
+            return value.fields(keys: keys, values: values)
+        }
+        value.nothing
     }
 }

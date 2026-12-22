@@ -49,11 +49,18 @@ use super::{
 use crate::ir::Module;
 use std::collections::HashMap;
 
-const PAGE: u64 = 0x1000;
+// What memory is protected in: Apple Silicon has 16 KiB pages.
+const PAGE: u64 = if cfg!(target_os = "macos") {
+    0x4000
+} else {
+    0x1000
+};
 #[cfg(windows)]
 const HOST_OS: Os = Os::Windows;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 const HOST_OS: Os = Os::Linux;
+#[cfg(target_os = "macos")]
+const HOST_OS: Os = Os::MacOs;
 /// Bytes of the import address table (Windows): every system function the runtime calls has a word.
 #[cfg(windows)]
 const IDATA_BYTES: u64 = super::pe::iat_slot(super::rt::IMPORTS.len() - 1) as u64 + 16;

@@ -117,9 +117,12 @@ fn layout_at(
 pub struct Dynamic {
     pub libs: Vec<String>,
     pub syms: Vec<String>,
+    /// The bytes of zeroed thread-local storage the program has (0: none).
+    pub tls: usize,
 }
 
-/// The program headers of a dynamic program: interpreter, three loads, dynamic, stack.
+/// The program headers of a dynamic program: interpreter, three loads, dynamic, stack (and, with thread-local
+/// storage, one for it).
 const DYN_PHNUM: u64 = 6;
 /// Where its code starts in the file (after the headers and the interpreter's path).
 const DYN_TEXT_OFF: u64 = 0x200;
@@ -399,11 +402,10 @@ fn write_with(
     w.u32(0);
     w.u16(EHDR as u16);
     w.u16(PHDR as u16);
-    w.u16(if dynamic.is_some() {
-        DYN_PHNUM as u16
-    } else {
-        3
-    });
+    // A program with thread-local storage has one more program header.
+    let tls = dynamic.map_or(0, |d| d.tls as u64);
+    let phnum = dynamic.map_or(3, |_| DYN_PHNUM + u64::from(tls > 0));
+    w.u16(phnum as u16);
     w.u16(64); // section header size
     let shnum_at = w.0.len();
     w.u16(0);
@@ -421,7 +423,7 @@ fn write_with(
             w.u64(align);
         };
     let interp = interp_path(arch);
-    let interp_off = EHDR + DYN_PHNUM * PHDR;
+    let interp_off = EHDR + phnum * PHDR;
     // Where the writable segment sits in the file: after the data, a page boundary.
     let rw_off = align_up(data_off + data.bytes.len() as u64, align);
     if let Some((b, _)) = &built {
@@ -458,6 +460,18 @@ fn write_with(
             w.u64(len as u64);
             w.u64(if ty == 1 { align } else { 8 });
         }
+    }
+    if tls > 0 {
+        // PT_TLS: no initial bytes, `tls` zeroed bytes for each thread. The loader puts the block at a fixed
+        // place from the thread pointer.
+        w.u32(7);
+        w.u32(4);
+        w.u64(data_off);
+        w.u64(lay.data);
+        w.u64(lay.data);
+        w.u64(0);
+        w.u64(tls);
+        w.u64(16);
     }
     // PT_GNU_STACK with flags 6 (read, write; no execute)
     w.u32(0x6474_E551);
