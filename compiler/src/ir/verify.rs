@@ -249,7 +249,7 @@ fn inputs(op: &Op) -> Vec<Value> {
         | Op::Cast(_, a, _)
         | Op::Load(_, a)
         | Op::Alloc(a)
-        | Op::Free(a) => {
+        | Op::Free(a, _) => {
             vec![*a]
         }
         Op::Call(_, args) => args.clone(),
@@ -580,7 +580,7 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
                 e.push("`alloc` makes a ptr".to_string());
             }
         }
-        Op::Free(p) => {
+        Op::Free(p, _) => {
             if t(*p) != Some(IrTy::Ptr) {
                 e.push("`free` needs a ptr".to_string());
             }

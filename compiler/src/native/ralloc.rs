@@ -95,12 +95,13 @@ fn class_of_loc(t: &dyn Target, l: Loc) -> Class {
 }
 
 /// The scratch registers of a class that a sequence of moves may use: not one the moves read or write,
-/// and not one that holds something live across them.
+/// and not one that holds something live across them. The first serves a move from memory to memory,
+/// the last breaks a cycle; when only one is free they are the same.
 fn free_scratch(t: &dyn Target, c: Class, avoid: RegSet) -> [PReg; 2] {
     let mut it = t.scratch(c).iter().copied().filter(|r| !avoid.contains(*r));
-    match (it.next(), it.next()) {
-        (Some(a), Some(b)) => [a, b],
-        _ => panic!("fewer than two scratch registers of {c:?} are free for a parallel copy"),
+    match it.next() {
+        Some(a) => [a, it.next().unwrap_or(a)],
+        None => panic!("no scratch register of {c:?} is free for a parallel copy"),
     }
 }
 
@@ -167,7 +168,16 @@ fn emit_moves(t: &dyn Target, mut pend: Vec<(Loc, Loc)>, mut avoid: RegSet, out:
             }
             None => {
                 let d0 = pend[0].0;
-                let tmp = Loc::Reg(free_scratch(t, class_of_loc(t, d0), avoid)[1]);
+                let [first, last] = free_scratch(t, class_of_loc(t, d0), avoid);
+                // With one register for both uses, a move through memory would overwrite the value set aside.
+                assert!(
+                    first != last
+                        || pend
+                            .iter()
+                            .all(|(d, s)| matches!((d, s), (Loc::Reg(_), _) | (_, Loc::Reg(_)))),
+                    "a cycle and a memory move share one scratch register"
+                );
+                let tmp = Loc::Reg(last);
                 emit_one(t, tmp, d0, avoid, out);
                 for m in pend.iter_mut().filter(|m| m.1 == d0) {
                     m.1 = tmp;

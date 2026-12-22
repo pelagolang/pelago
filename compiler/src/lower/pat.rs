@@ -581,6 +581,11 @@ impl<'a> Lowerer<'a> {
         dst: Option<Value>,
         want: Ty,
     ) -> Res {
+        for arm in &s.arms {
+            if let Some(t) = &arm.body.tail {
+                self.mark_branch(t);
+            }
+        }
         let rt = self.ty_of(e).unwrap_or(self.types.void);
         let repr = self.repr(rt);
         self.push_scope();

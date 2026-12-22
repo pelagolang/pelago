@@ -291,8 +291,11 @@ impl<'p> Checker<'p> {
                 if let TyKind::Slice(el) = self.kind_of(t) {
                     return self.tt.list(el);
                 }
+                // A type parameter may always be copied: each instance knows its type and copies the right way.
+                let generic =
+                    matches!(self.kind_of(t), TyKind::Param(g) if !self.linear.contains(&g));
                 if let Some(i) = self.core_iface("clone") {
-                    if !self.provides(t, i) {
+                    if !generic && !self.provides(t, i) {
                         let s = self.show(t);
                         self.err(
                             e.span,
@@ -404,12 +407,7 @@ impl<'p> Checker<'p> {
                 self.tt.void
             }
             ExprKind::Return(v) => self.return_expr(e, v),
-            ExprKind::Yield(v) => {
-                if let Some(x) = v {
-                    self.check_expr(x, Exp::Any);
-                }
-                self.tt.void
-            }
+            ExprKind::Yield(v) => self.yield_expr(e, v),
             ExprKind::Break { label, value } => {
                 self.break_expr(e, label.as_ref(), value.as_deref())
             }

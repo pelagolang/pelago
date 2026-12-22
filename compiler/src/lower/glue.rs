@@ -255,7 +255,7 @@ impl<'a> Lowerer<'a> {
                 let c = self.cmp_i64_gt0(cap);
                 self.if_then(c, |s| {
                     let data = s.load_at(p, 0, IrTy::Ptr);
-                    s.emit(Op::Free(data), None, Span::new(0, 0));
+                    s.emit(Op::Free(data, 0), None, Span::new(0, 0));
                 });
             }
             TyKind::List(e) | TyKind::Iter(e) => {
@@ -268,13 +268,15 @@ impl<'a> Lowerer<'a> {
                         let esize = s.layout(e).size;
                         s.each_element(data, len, esize, |s, q, _| s.drop_at(q, e));
                     }
-                    s.emit(Op::Free(data), None, Span::new(0, 0));
+                    s.emit(Op::Free(data, 0), None, Span::new(0, 0));
                 });
             }
             TyKind::Box(inner) => {
                 let q = self.load_at(p, 0, IrTy::Ptr);
                 self.drop_at(q, inner);
-                self.emit(Op::Free(q), None, Span::new(0, 0));
+                // The size `rtBoxNew` and a compile-time box asked for.
+                let size = self.layout(inner).size.max(1);
+                self.emit(Op::Free(q, size), None, Span::new(0, 0));
             }
             TyKind::Error => {
                 let s = self.types.string;
@@ -595,7 +597,7 @@ impl<'a> Lowerer<'a> {
         }
         let body = self.addr(o, super::obj::OBJ_HEADER);
         self.drop_fields(body, ty);
-        self.emit(Op::Free(o), None, sp);
+        self.emit(Op::Free(o, 0), None, sp);
     }
 
     /// The copy function of one concrete object type: the type's own `clone`.
