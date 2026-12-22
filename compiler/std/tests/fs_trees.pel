@@ -1,0 +1,42 @@
+/// Whole trees: `fs.walk`, `fs.removeAll`, and temporary files and directories that delete themselves.
+import std.fs
+import std.path
+
+fn make(inout gone: [string]) -> void ! io_error {
+    var d = fs.tempDir("pelago-trees")?
+    const root = copy d.path
+    fs.createDirs(path.join(root, "b/inner"))?
+    fs.writeText(path.join(root, "b/inner/deep.txt"), "d")?
+    fs.writeText(path.join(root, "a.txt"), "a")?
+    fs.writeText(path.join(root, "c.txt"), "c")?
+    for e of fs.walk(root)? {
+        const what = e.kind is fs.file_kind.dir ? "dir" : "file"
+        print("#(e.name) #what")
+    }
+    fs.removeAll(path.join(root, "b"))?
+    const left = fs.walk(root)?
+    print(left.len(), fs.exists(path.join(root, "b")))
+    print(fs.removeAll(path.join(root, "nope")) is err(_))
+
+    /// A link is deleted, not followed. Where no link can be made, the same lines are printed.
+    const other = fs.tempDir("pelago-kept")?
+    fs.writeText(path.join(other.path, "x"), "x")?
+    const linked = fs.symlink(other.path, path.join(root, "link")) is ok(_)
+    if linked { fs.removeAll(path.join(root, "link"))? }
+    print(fs.exists(path.join(other.path, "x")), fs.exists(path.join(root, "link")))
+
+    const f = fs.tempFile("pelago-trees", ".txt")?
+    print(fs.exists(f.path), path.extension(f.path) ?? "")
+    var k = fs.tempFile("pelago-trees", "")?
+    const stays = k.keep!()
+    gone.push!(sink stays)
+    gone.push!(copy f.path)
+    gone.push!(sink root)
+}
+
+fn main() -> void ! io_error {
+    var gone: [string] = []
+    make(gone!)?
+    print(fs.exists(gone[0]), fs.exists(gone[1]), fs.exists(gone[2]))
+    fs.removeFile(gone[0])?
+}

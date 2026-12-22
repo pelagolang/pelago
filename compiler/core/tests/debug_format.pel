@@ -1,0 +1,36 @@
+/// `#(x:?)`: a value as the programmer sees it.
+
+@derive(debug, show)
+struct user { name: string, score: float, nick: string?, initial: char }
+@derive(debug, show)
+struct wrapped<T> { v: T }
+@derive(debug, show)
+enum msg { say(string), stop }
+struct secretive { n: int }
+impl debug for secretive {
+    fn debug(self) -> string = "secretive(..)"
+}
+@derive(debug, show)
+struct polite { n: int }
+impl show for polite {
+    fn show(self) -> string = "hello"
+}
+
+fn main() {
+    print("#("a\nb \"c\" \\ \t":?) #('x':?) #('\'':?) #("é\u{1b}":?)")
+    print("#(2.0:?) #(-0.5:?) #(1e21:?) #(7:?) #(true:?)")
+    const u = user { name: "a, b", score: 2.0, nick: none, initial: ' ' }
+    print("#(u:?)")
+    print(u)
+    const s: string? = "y"
+    print("#(s:?) #(s)")
+    print("#(["p", "q"]:?) #([1.0, 2.5]:?) #((1, "z"):?)")
+    print("#(wrapped<list<string>> { v: ["w"] }:?)")
+    const m: msg = .say("hi")
+    print("#(m:?) #(msg.stop:?)")
+    const ages: map<string, float> = map { "k": 1.0 }
+    print("#(ages:?)")
+    print("#([secretive { n: 1 }]:?) #(secretive { n: 1 })")
+    print("#(polite { n: 3 }:?) #(polite { n: 3 })")
+    print("[#("ab":>6?)] [#("ab":*<6?)]")
+}

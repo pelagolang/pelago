@@ -218,6 +218,16 @@ fn rounds(f: &mut Func, divs: bool) {
     }
 }
 
+/// What the baseline tier of the tiered runtime does to the IR before compiling it: locals become values
+/// (so they can live in registers) and what nothing reads goes. Both are a small part of a full
+/// optimisation and take well under a millisecond on the benchmark programs.
+pub fn baseline(m: &mut Module) {
+    for f in &mut m.funcs {
+        promote::run(f);
+        dce::run(f);
+    }
+}
+
 /// Per pass: its name, the time spent in it and how often it ran.
 pub type PassTimes = Vec<(&'static str, std::time::Duration, u32)>;
 

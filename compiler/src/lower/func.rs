@@ -57,6 +57,8 @@ pub(crate) enum ScopeItem<'a> {
 }
 
 pub(crate) struct FnState<'a> {
+    /// Printing in the `#(x:?)` form.
+    pub debug: bool,
     /// Names of the `scope s { ... }` blocks being lowered.
     /// A closure written right at a call that only reads its function parameter: it cannot outlive the call, so its environment may live on the stack.
     pub stack_env: Option<(u32, u32)>,
@@ -116,6 +118,7 @@ pub(crate) struct FnState<'a> {
 impl<'a> FnState<'a> {
     pub fn empty(void: Ty) -> FnState<'a> {
         FnState {
+            debug: false,
             sink: None,
             parked: Vec::new(),
             inlining: Vec::new(),

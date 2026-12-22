@@ -37,8 +37,9 @@ jobs:
 
   publish:
     needs: [plan, build]
-    # Not `success()`: a Mac job GitHub never ran is left cancelled even when its fallback built the target.
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.outputs.ok == 'true' }}
+    # Not `success()`: a Mac job GitHub never ran is left cancelled even when its fallback built the target. The
+    # "All six targets arrived" step below is what stops a partial release.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,6 +54,13 @@ jobs:
           pattern: archive-*
           path: dist
           merge-multiple: true
+      - name: All six targets arrived
+        # A build job uploads only after its install tests pass, so a missing archive means that target did not pass.
+        run: |
+          version="${{ needs.plan.outputs.version }}"
+          for f in x86_64-linux.tar.gz aarch64-linux.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz x86_64-windows.zip aarch64-windows.zip; do
+            [ -f "dist/pelago-$version-$f" ] || { echo "::error::missing pelago-$version-$f"; exit 1; }
+          done
       - name: Checksums
         run: python3 tools/release/release.py sums dist
       - name: Sign the checksums (Ed25519)

@@ -488,9 +488,22 @@ fn run_main(src: &str) -> Outcome {
     run_full(&l.module, "main", &[])
 }
 
+/// The one thing of the host's environment the test programs need: where temporary files go. Without it
+/// `env.tempDir()` falls back to `C:\\Windows\\Temp` on Windows, where a test may not list what it made.
+fn host_temp() -> crate::ir::OsEnv {
+    let env = std::env::vars()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("TEMP"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    crate::ir::OsEnv {
+        env,
+        ..Default::default()
+    }
+}
+
 fn output_of(src: &str) -> String {
     let l = lowered(src);
-    let o = run_full(&l.module, "main", &[]);
+    let o = crate::ir::run_os(&l.module, "main", &[], host_temp());
     assert_eq!(o.result.clone().map(|_| ()), Ok(()), "{src}");
     assert_eq!(o.leaked, 0, "leaked memory in {src}");
     // Differential test: the optimised program must do exactly the same.
@@ -502,7 +515,7 @@ fn output_of(src: &str) -> String {
         v.is_empty(),
         "the optimised IR does not verify: {v:?} in {src}"
     );
-    let p = run_full(&m, "main", &[]);
+    let p = crate::ir::run_os(&m, "main", &[], host_temp());
     assert_eq!(
         p.result, o.result,
         "result changed by the optimiser in {src}"
@@ -598,7 +611,11 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             gen::REG_LIMIT.with(|l| l.set(usize::MAX));
             let r = exec::run_image(os, &image).unwrap();
             let how = format!("{what}, {os:?}, {limit} registers");
-            assert_eq!(r.out, want, "native output ({how}) differs in {src}");
+            assert_eq!(
+                r.out, want,
+                "native output ({how}) differs, status {}, stderr {:?}, in {src}",
+                r.code, r.err
+            );
             assert_eq!(
                 (r.err.as_str(), r.code),
                 ("", 0),
@@ -4475,6 +4492,18 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+/// The tiered runtime optimises IR whose locals are already values. A counter that starts below zero
+/// then reaches the loop-test rewrite as a folded constant, which it once read as a huge number.
+#[test]
+fn optimising_promoted_ir_keeps_a_loop_that_starts_below_zero() {
+    let src = "fn kernel(xs: [int], a: int, n: int) -> int {\n var acc = 0\n var j = 0\n var i = a\n while i + 3 <= xs.len() {\n if i % 3 == 0 { acc += xs[j - 1] }\n }\n while i < n {\n j += 1\n acc += 0\n i += 1\n }\n print(acc, j)\n acc\n}\nfn main() {\n var xs: [int] = []\n print(kernel(xs, -1, 0))\n}\n";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::baseline(&mut m);
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert_eq!(run_full(&m, "main", &[]).output, "0 1\n0\n");
+}
+
 // ---- Constant time -----------------------------------------------------------------------------------------
 
 /// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
@@ -4611,4 +4640,10 @@ fn a_loop_over_two_arrays_that_stores_is_vectorised() {
         )
     });
     assert!(casts, "no overlap test, so the copy stayed scalar");
+}
+
+#[test]
+fn a_condvar_nobody_can_signal_is_a_deadlock() {
+    let src = "fn main() {\n    const cv = condvar()\n    cv.wait(cv.ticket())\n}\n";
+    assert_eq!(run_main(src).result.map(|_| ()), Err("panic".to_string()));
 }
