@@ -18,6 +18,7 @@ pub mod highlight;
 pub mod ir;
 pub mod keyword;
 pub mod lexer;
+pub mod link;
 pub mod lower;
 pub mod lsp;
 pub mod meta;

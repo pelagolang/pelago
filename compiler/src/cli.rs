@@ -583,6 +583,22 @@ fn native_build(
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
     }
+    // `@link` names that are object files or static libraries are found now and linked in.
+    let base = std::path::Path::new(path);
+    let base = if base.is_dir() {
+        base
+    } else {
+        base.parent().unwrap_or(base)
+    };
+    let mut with_static = module.clone();
+    let linking =
+        crate::link::locate(&mut with_static, os, &lib_path(flags), base).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+    let module = &with_static;
+    // The cache key does not cover the linked files, so such a build is not kept.
+    let cached = cached.filter(|_| !linking);
     let mut opts = crate::native::gen::Options {
         leak_check: flags.contains(&"--leak-check"),
         target: os,
