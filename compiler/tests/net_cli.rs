@@ -40,7 +40,7 @@ fn bulk() -> void ! io_error {
     const total = 8388608
     var server = tcp.listen(anyPort())?
     const at = server.local()?
-    const task = spawn([at] () ~> send(at, total).isOk())
+    const task = spawn([sink at] () ~> send(at, total).isOk())
     var peer = server.accept!()?
     var buf: [byte; 4096] = [0; 4096]
     var seen = 0
