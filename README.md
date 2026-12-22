@@ -147,7 +147,7 @@ Pelago ships with a standard library written in Pelago. The full list, grouped, 
 
 - **Core types.** Integers from `int8` to `int256` and unsigned twins, `byte`, `float16` to `float256`, `str` and `string` with UTF-8 text, lists, maps, sets, options, results, iterators, boxes and arenas.
 - **Braids.** Fixed-size sequences of alternating types, `(int, string; 3)`, with pair and strand views. See the [braids guide](https://pelagolang.github.io/en-US/docs/guide/braids/). This feature is experimental.
-- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own stacks, one thread at a time by default. `workers(n)` runs them on `n` operating system threads; macOS does not have threads yet.
+- **Concurrency.** `spawn` returns a task that you `join`; tasks run on their own stacks, one thread at a time by default. `workers(n)` runs them on `n` operating system threads (Linux, Windows, and macOS 13 or later).
 - **Foreign functions.** `ext "C" fn` calls a library written in C, inside `unsafe`, with no linker involved; `std.ffi` helps with the types. See [foreign functions](https://pelagolang.github.io/en-US/docs/reference/declarations/foreign-functions/).
 - **Text and data.** `std.json` (with `@derive(fromJson)` for your own types) and `std.regex` (an own engine, with Unicode classes).
 - **Files and system.** `std.io`, `std.fs`, `std.path`, `std.os`, `std.env`.

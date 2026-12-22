@@ -81,6 +81,8 @@ enum Sys {
     Clone,
     Futex,
     ThreadExit,
+    /// macOS: `__ulock_wake` (`Futex` is `__ulock_wait` there, `ThreadExit` `bsdthread_terminate`).
+    UlockWake,
     Getrandom,
     Faccessat,
     Unlinkat,
@@ -128,10 +130,11 @@ fn number(os: Os, call: Sys) -> i64 {
         Sys::ClockGettime => (113, 0),
         // `nanosleep`; macOS sleeps with `select` instead (below), Windows answers -3 for now.
         Sys::Nanosleep => (101, 0),
-        // Threads are Linux only here (`OsKind::ThreadStart`, `FutexWait` and `FutexWake` answer -3 elsewhere).
-        Sys::Clone => (220, 0),
-        Sys::Futex => (98, 0),
-        Sys::ThreadExit => (93, 0),
+        // Threads: `clone` and `futex` on Linux; on macOS only the last two numbers are used (Windows has its own).
+        Sys::Clone => (220, 360),
+        Sys::Futex => (98, 515),
+        Sys::ThreadExit => (93, 361),
+        Sys::UlockWake => (0, 516),
         // `getrandom` on Linux, `getentropy` on macOS (the buffer and at most 256 bytes).
         Sys::Getrandom => (278, 500),
         // The file-system calls: the `*at` forms on Linux, the plain forms on macOS (Windows has its own routines).
@@ -604,7 +607,7 @@ pub fn emit_for(
     // The locked entry points exist on Linux, for a program that starts threads.
     let threads = os == Os::Linux && uses.threads;
     // Windows has threads too, with the same lock around the shared routines but no per-thread caches.
-    let locks = os != Os::MacOs && uses.threads;
+    let locks = uses.threads;
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
     let rt = Runtime {
@@ -1383,6 +1386,7 @@ pub fn emit_for(
             uses.print,
             alloc_used && free_used,
             threads.then_some((main_tb as usize, flush_all)),
+            uses.threads,
             uses.io,
         );
         if locks && !threads {
@@ -2381,6 +2385,169 @@ fn emit_win_threads(a: &mut Asm, rt: &Runtime) {
 /// The OS memory calls, in a function of their own: `emit_for` is already a huge
 /// frame in debug builds.
 #[inline(never)]
+/// macOS threads, without `libSystem`. A thread is made by the Mach kernel itself: `thread_start` sends
+/// `thread_create_running` to its own task with the new thread's registers (`mach_msg2`, so macOS 13 or later;
+/// the older `mach_msg` kills the program). Nothing is registered and no `pthread` exists. The new thread
+/// points `tpidrro_el0` at its block (the two thread words are at +16; the block's first word is its own
+/// address, which is how the library tells it from the main thread). When the code returns, the word at
+/// `stack_top - 8` is cleared and woken, as on Linux, and the thread ends with `bsdthread_terminate`. The waits
+/// are `__ulock_wait` and `__ulock_wake` (`UL_COMPARE_AND_WAIT`, 32 bits, with `ULF_NO_ERRNO`; the wait's time
+/// is in microseconds, 0 for none).
+fn emit_mac_threads(a: &mut Asm, rt: &Runtime, os: Os) {
+    // Mach traps have negative numbers.
+    let trap = |a: &mut Asm, n: i64| {
+        a.mov_ri(X16, n);
+        a.svc_imm(0x80);
+    };
+    const MSG: i32 = 512; // the request and then the reply; above it the block, the task and the reply port
+    const SIZE: i64 = 312; // header, NDR record, flavour, count and 68 words of registers
+    let (thunk, failed, done) = (a.new_label(), a.new_label(), a.new_label());
+    // thread_start(code = x0, arg = x1, stack_top = x2)
+    a.bind(rt.os[19]);
+    state(a, X9, 176);
+    a.mov_ri(X10, 1);
+    a.str(X10, X9, 0, 8); // from now on the heap and the output buffer are locked
+    assert!(a.and_ri(X10, X2, !15u64));
+    a.sub_ri(X12, X10, 64); // the thread's block: itself, the address of its word, its two words, code, argument
+    a.str(X12, X12, 0, 8);
+    a.sub_ri(X11, X10, 8);
+    a.str(X11, X12, 8, 8);
+    a.stp(XZR, XZR, X12, 16);
+    a.stp(X0, X1, X12, 32);
+    a.mov_ri(X13, 1);
+    a.str(X13, X11, 0, 8); // the word: 1 while the thread lives
+    a.sub_ri(SP, SP, MSG as u32 + 32);
+    a.str(X12, SP, MSG, 8);
+    a.mov_from_sp(X9);
+    a.mov_ri(X10, i64::from(MSG) / 16);
+    let zero = a.new_label();
+    a.bind(zero);
+    a.stp(XZR, XZR, X9, 0);
+    a.add_ri(X9, X9, 16);
+    a.sub_ri(X10, X10, 1);
+    a.cbnz(X10, zero);
+    trap(a, -28); // mach_task_self
+    a.str(X0, SP, MSG + 8, 8);
+    trap(a, -26); // mach_reply_port
+    a.str(X0, SP, MSG + 16, 8);
+    let word = |a: &mut Asm, off: i32, v: i64| {
+        a.mov_ri(X9, v);
+        a.str(X9, SP, off, 4);
+    };
+    word(a, 0, 0x1513); // copy the task port, make a send-once right for the reply
+    word(a, 4, SIZE);
+    a.ldr(X9, SP, MSG + 8, 8);
+    a.str(X9, SP, 8, 4);
+    a.ldr(X9, SP, MSG + 16, 8);
+    a.str(X9, SP, 12, 4);
+    word(a, 20, 3412); // thread_create_running
+    word(a, 28, 1); // little-endian
+    word(a, 32, 6); // ARM_THREAD_STATE64
+    word(a, 36, 68);
+    // The registers, from offset 40: x0 = the block, sp = the block (the stack starts under it), pc = the thunk.
+    a.ldr(X9, SP, MSG, 8);
+    a.str(X9, SP, 40, 8);
+    a.str(X9, SP, 40 + 248, 8);
+    a.lea_label(X9, thunk);
+    a.str(X9, SP, 40 + 256, 8);
+    a.mov_from_sp(X0);
+    a.mov_ri(X1, 3 | (1 << 33)); // send, receive, a call to a kernel object
+    a.mov_ri(X2, 0x1513 | (SIZE << 32));
+    a.ldr(X3, SP, MSG + 8, 8);
+    a.ldr(X9, SP, MSG + 16, 8);
+    a.add_rr_sh(X3, X3, X9, Shift::Lsl, 32);
+    a.mov_ri(X4, 3412 << 32);
+    a.lsl_ri(X5, X9, 32);
+    a.mov_ri(X6, i64::from(MSG));
+    a.mov_ri(X7, 0);
+    trap(a, -47); // mach_msg2
+    a.cbnz(X0, failed);
+    a.ldr(X9, SP, 0, 4);
+    assert!(a.and_ri(X9, X9, 0x8000_0000));
+    a.cbz(X9, failed); // a reply with no port is an error
+    a.ldr(X0, SP, MSG + 8, 8);
+    a.ldr(X1, SP, 28, 4);
+    trap(a, -18); // mach_port_deallocate: the new thread's port
+    a.mov_ri(X9, 1);
+    a.str(X9, SP, MSG + 24, 8);
+    a.b(done);
+    a.bind(failed);
+    a.mov_ri(X9, -3);
+    a.str(X9, SP, MSG + 24, 8);
+    a.bind(done);
+    a.ldr(X0, SP, MSG + 8, 8);
+    a.ldr(X1, SP, MSG + 16, 8);
+    a.mov_ri(X2, 1); // the receive right
+    a.mov_ri(X3, -1);
+    trap(a, -19); // mach_port_mod_refs: the reply port goes
+    a.ldr(X0, SP, MSG + 24, 8);
+    a.add_ri(SP, SP, MSG as u32 + 32);
+    a.ret();
+
+    // The thread's first code: x0 = sp = its block.
+    a.bind(thunk);
+    a.sub_ri(SP, SP, 16);
+    a.str(X0, SP, 0, 8);
+    a.mov_ri(X3, 2); // set the thread's own pointer (`tpidrro_el0`) to x0
+    trap(a, 0x8000_0000);
+    a.ldr(X10, SP, 0, 8);
+    a.ldr(X9, X10, 32, 8);
+    a.ldr(X0, X10, 40, 8);
+    a.blr(X9);
+    a.ldr(X10, SP, 0, 8);
+    a.ldr(X9, X10, 8, 8);
+    // Past this store the stack may be freed: only registers from here on.
+    a.str(XZR, X9, 0, 8);
+    a.mov_ri(X0, 0x0100_0101); // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+    a.mov_rr(X1, X9);
+    a.mov_ri(X2, 0);
+    sys(a, os, Sys::UlockWake);
+    a.mov_ri(X0, 0);
+    a.mov_ri(X1, 0);
+    a.mov_ri(X2, 0);
+    a.mov_ri(X3, 0);
+    sys(a, os, Sys::ThreadExit);
+    a.brk();
+
+    // futex_wait(address = x0, expected = x1, nanoseconds = x2)
+    let (forever, go) = (a.new_label(), a.new_label());
+    a.bind(rt.os[20]);
+    a.mov_rr(X9, X0);
+    a.mov_rr(X10, X1);
+    a.mov_ri(X3, 0);
+    a.cmp_ri(X2, 0);
+    a.b_cond(Cond::Lt, forever);
+    a.mov_ri(X11, 1000);
+    a.add_ri(X2, X2, 999);
+    a.udiv(X3, X2, X11);
+    a.cmp_ri(X3, 0);
+    a.b_cond(Cond::Ne, go);
+    a.mov_ri(X3, 1);
+    a.bind(forever);
+    a.bind(go);
+    a.mov_ri(X0, 0x0100_0001); // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+    a.mov_rr(X1, X9);
+    a.mov_rr(X2, X10);
+    sys(a, os, Sys::Futex);
+    a.mov_ri(X0, 0);
+    a.ret();
+
+    // futex_wake(address = x0, count = x1)
+    let one = a.new_label();
+    a.bind(rt.os[21]);
+    a.mov_rr(X9, X0);
+    a.mov_ri(X0, 0x0100_0001);
+    a.cmp_ri(X1, 1);
+    a.b_cond(Cond::Eq, one);
+    a.mov_ri(X0, 0x0100_0101);
+    a.bind(one);
+    a.mov_rr(X1, X9);
+    a.mov_ri(X2, 0);
+    sys(a, os, Sys::UlockWake);
+    a.mov_ri(X0, 0);
+    a.ret();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_os(
     a: &mut Asm,
@@ -2390,6 +2557,7 @@ fn emit_os(
     print: bool,
     heap: bool,
     threads: Option<(usize, Label)>,
+    threads_wanted: bool,
     io: bool,
 ) {
     let win = os == Os::Windows;
@@ -3857,6 +4025,22 @@ fn emit_os(
         state(a, X0, THREAD_WORD);
         a.bind(have);
         a.ret();
+    } else if os == Os::MacOs && threads_wanted {
+        // A thread made by `thread_start` points `tpidrro_el0` at its block; the main thread's is not ours (its
+        // first word is not its own address), so it uses the static words. The low bits can hold the CPU number.
+        let (main, mine) = (a.new_label(), a.new_label());
+        a.word(0xD53B_D060 | 9); // mrs x9, tpidrro_el0
+        assert!(a.and_ri(X9, X9, !7u64));
+        a.cbz(X9, main);
+        a.ldr(X10, X9, 0, 8);
+        a.cmp_rr(X10, X9);
+        a.b_cond(Cond::Eq, mine);
+        a.bind(main);
+        state(a, X0, THREAD_WORD);
+        a.ret();
+        a.bind(mine);
+        a.add_ri(X0, X9, 16);
+        a.ret();
     } else if threads.is_some() {
         let main = a.new_label();
         state(a, X9, 176);
@@ -3962,8 +4146,9 @@ fn emit_os(
     } else {
         if win {
             emit_win_threads(a, rt);
+        } else if threads_wanted {
+            emit_mac_threads(a, rt, os);
         } else {
-            // Threads and futexes: not on macOS yet (-3).
             for i in [19, 20, 21] {
                 a.bind(rt.os[i]);
                 a.mov_ri(X0, -3);
