@@ -210,7 +210,7 @@ pub struct Runtime {
     pub ctx_switch: Label,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 26],
+    pub os: [Label; 27],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -629,7 +629,7 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 26].map(|_| a.new_label()),
+        os: [(); 27].map(|_| a.new_label()),
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -2978,12 +2978,47 @@ fn emit_os(
         sys(a, os, Sys::Madvise);
         a.b(os_error);
     }
-    // discard(addr, size): `MADV_DONTNEED` on Linux (the pages read as zero afterwards); not built on the others yet.
-    start(a, rt.os[22]);
+    // advise_huge(addr, size)
+    start(a, rt.os[26]);
     aligned(a, X0, bad);
     size_ok(a, X1, bad);
     if win || mac {
-        a.mov_ri(X0, -3);
+        a.mov_ri(X0, 0);
+        finish(a);
+    } else {
+        a.mov_ri(X2, 14); // MADV_HUGEPAGE
+        sys(a, os, Sys::Madvise);
+        a.b(os_error);
+    }
+    // discard(addr, size): the pages are dead and read as zero afterwards. Linux: `MADV_DONTNEED`. Windows:
+    // decommit and commit again. macOS: fresh pages mapped over the range.
+    start(a, rt.os[22]);
+    aligned(a, X0, bad);
+    size_ok(a, X1, bad);
+    if win {
+        a.mov_rr(X19, X0);
+        a.mov_rr(X20, X1);
+        a.mov_ri(X2, 0x4000); // decommit
+        win_call(a, IMP_VIRTUAL_FREE);
+        a.cbz(X0, other);
+        a.mov_rr(X0, X19);
+        a.mov_rr(X1, X20);
+        a.mov_ri(X2, 0x1000); // commit
+        a.mov_ri(X3, 4); // read and write
+        win_call(a, IMP_VIRTUAL_ALLOC);
+        a.cbz(X0, other);
+        a.mov_ri(X0, 0);
+        finish(a);
+    } else if mac {
+        a.mov_rr(X9, X0);
+        a.mov_ri(X2, 3);
+        a.mov_ri(X3, 0x1012); // private, anonymous, fixed
+        a.mov_ri(X4, -1);
+        a.mov_ri(X5, 0);
+        sys(a, os, Sys::Mmap);
+        a.cmp_rr(X0, X9);
+        a.b_cond(Cond::Ne, os_error);
+        a.mov_ri(X0, 0);
         finish(a);
     } else {
         a.mov_ri(X2, 4); // MADV_DONTNEED
