@@ -904,7 +904,7 @@ impl<'a> Lowerer<'a> {
                     init_tmp = Some((t, st));
                     t
                 };
-                self.fill_defaults(ptr, st);
+                self.begin_init(ptr, st, sd);
                 if let Some(sd) = sd {
                     self.bind_local(
                         sd,
