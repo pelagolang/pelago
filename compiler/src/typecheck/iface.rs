@@ -260,8 +260,8 @@ impl<'p> Checker<'p> {
         let elems: Vec<Ty> = match self.kind_of(t) {
             TyKind::Int(k) => {
                 return match name {
-                    "eq" | "order" | "hash" | "show" | "clone" | "add" | "sub" | "mul" | "div"
-                    | "rem" => true,
+                    "eq" | "order" | "hash" | "show" | "debug" | "clone" | "add" | "sub"
+                    | "mul" | "div" | "rem" => true,
                     "neg" => k.signed(),
                     _ => false,
                 }
@@ -271,6 +271,7 @@ impl<'p> Checker<'p> {
                     name,
                     "eq" | "order"
                         | "show"
+                        | "debug"
                         | "clone"
                         | "add"
                         | "sub"
@@ -281,9 +282,9 @@ impl<'p> Checker<'p> {
                 )
             }
             TyKind::Bool | TyKind::Char | TyKind::String | TyKind::Str => {
-                return matches!(name, "eq" | "order" | "hash" | "show" | "clone")
+                return matches!(name, "eq" | "order" | "hash" | "show" | "debug" | "clone")
             }
-            TyKind::Void => return matches!(name, "eq" | "show" | "clone"),
+            TyKind::Void => return matches!(name, "eq" | "show" | "debug" | "clone"),
             TyKind::Fn(..) | TyKind::Iter(_) => return false,
             TyKind::List(e)
             | TyKind::Array(e, _)
@@ -312,7 +313,7 @@ impl<'p> Checker<'p> {
             }
             _ => return false,
         };
-        if !matches!(name, "eq" | "order" | "hash" | "show" | "clone") {
+        if !matches!(name, "eq" | "order" | "hash" | "show" | "debug" | "clone") {
             return false;
         }
         elems
@@ -494,7 +495,8 @@ impl<'p> Checker<'p> {
         let n = self.def(iface).name.clone();
         match self.kind_of(t) {
             TyKind::Adt(..) => {
-                if self.is_core_def(iface) && matches!(n.as_str(), "eq" | "order" | "hash" | "show")
+                if self.is_core_def(iface)
+                    && matches!(n.as_str(), "eq" | "order" | "hash" | "show" | "debug")
                 {
                     format!("; write `@derive({n})` on `{tn}` or `impl {n} for {tn}`")
                 } else {

@@ -148,7 +148,7 @@ fn parse_fragment(
                 if spec.is_none() {
                     p.error(
                         whole,
-                        "not a format: write `[[fill]<^>][+][0][width][.precision][x|X|o|b]`",
+                        "not a format: write `[[fill]<^>][+][0][width][.precision][x|X|o|b][?]`",
                     );
                 }
             }

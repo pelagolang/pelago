@@ -4624,3 +4624,9 @@ fn a_loop_over_two_arrays_that_stores_is_vectorised() {
     });
     assert!(casts, "no overlap test, so the copy stayed scalar");
 }
+
+#[test]
+fn a_condvar_nobody_can_signal_is_a_deadlock() {
+    let src = "fn main() {\n    const cv = condvar()\n    cv.wait(cv.ticket())\n}\n";
+    assert_eq!(run_main(src).result.map(|_| ()), Err("panic".to_string()));
+}
