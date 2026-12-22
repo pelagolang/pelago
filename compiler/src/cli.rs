@@ -316,7 +316,10 @@ fn native_build(
     }
     // `--tier=1`: the baseline tier of the tiered runtime (no IR optimisation, every value in a frame slot),
     // compiled function by function into memory this process owns, then run from there.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if in_process
         && (flags.contains(&"--tier=1") || flags.contains(&"--tier=auto"))
         && opts.base.is_some()

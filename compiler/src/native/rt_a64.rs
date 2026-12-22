@@ -166,6 +166,7 @@ fn number(os: Os, call: Sys) -> i64 {
 }
 
 /// The entry points of the runtime.
+#[derive(Clone)]
 pub struct Runtime {
     /// `rtWrite(fd = x0, ptr = x1, len = x2)`: writes everything or gives up on an error.
     pub write_fd: Label,

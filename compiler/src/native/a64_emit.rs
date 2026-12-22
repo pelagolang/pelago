@@ -24,6 +24,12 @@ pub struct Env<'a> {
     /// The exits of this function that stop the program, by `SYM_*` number (emitted at its end when used).
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
+    /// The tiered runtime: where the function table is in `Sect::Data` (calls and function addresses go
+    /// through it), which entry each function of the module has (empty: its own number), and the entry
+    /// counter word (4 bytes in `Sect::Data`) the prologue adds one to.
+    pub slots: Option<u32>,
+    pub slot_map: &'a [u32],
+    pub counter: Option<u32>,
 }
 
 const STOP_MESSAGES: [&str; 4] = [
@@ -255,7 +261,20 @@ impl Em<'_, '_> {
         self.fr.saves = saves;
     }
 
+    /// The table entry of function `f` of the module.
+    fn slot_of(&self, f: u32) -> u32 {
+        self.env.slot_map.get(f as usize).copied().unwrap_or(f)
+    }
+
     fn prologue(&mut self) {
+        if let Some(off) = self.env.counter {
+            // x16 and x17 are never allocated, and the arguments are in x0 to x7: free to use here.
+            let a = &mut *self.env.a;
+            a.lea_sect(hw::X16, Sect::Data, off);
+            a.ldr(hw::X17, hw::X16, 0, 4);
+            a.add_ri(hw::X17, hw::X17, 1);
+            a.str(hw::X17, hw::X16, 0, 4);
+        }
         let size = self.fr.size;
         if size > 0 {
             // A big frame must not step over the guard: touch each page, top down, first.
@@ -767,8 +786,17 @@ impl Em<'_, '_> {
                 let Operand::Sym(n) = ops[0] else {
                     panic!("a call without a function")
                 };
-                let l = self.env.funcs[(n - SYM_FUNC) as usize];
-                self.a().bl(l);
+                match self.env.slots {
+                    Some(base) => {
+                        let off = base + 8 * self.slot_of(n - SYM_FUNC);
+                        self.a().load_sect(hw::X16, Sect::Data, off);
+                        self.a().blr(hw::X16);
+                    }
+                    None => {
+                        let l = self.env.funcs[(n - SYM_FUNC) as usize];
+                        self.a().bl(l);
+                    }
+                }
             }
             op::CALLR => self.a().blr(r(&ops[0])),
             op::CALLGOT => {
@@ -842,8 +870,17 @@ impl Em<'_, '_> {
                 let Operand::Sym(n) = ops[1] else {
                     panic!("funcaddr without a function")
                 };
-                let l = self.env.funcs[(n - SYM_FUNC) as usize];
-                self.a().lea_label(r(&ops[0]), l);
+                match self.env.slots {
+                    // The code the entry holds now; older code stays valid, so the pointer does too.
+                    Some(base) => {
+                        let off = base + 8 * self.slot_of(n - SYM_FUNC);
+                        self.a().load_sect(r(&ops[0]), Sect::Data, off);
+                    }
+                    None => {
+                        let l = self.env.funcs[(n - SYM_FUNC) as usize];
+                        self.a().lea_label(r(&ops[0]), l);
+                    }
+                }
             }
             op::CMPSTOP => {
                 self.cmp(&ops[1], &ops[2]);

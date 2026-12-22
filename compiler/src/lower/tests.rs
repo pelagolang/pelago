@@ -512,7 +512,10 @@ fn output_of(src: &str) -> String {
     assert_eq!(p.leaked, 0, "the optimiser caused a leak in {src}");
     native_must_agree(&l.module, "plain", src, &o.output);
     native_must_agree(&m, "optimised", src, &o.output);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     tier1_must_agree(&l.module, src, &o.output);
     o.output
 }
@@ -523,7 +526,10 @@ const REG_SETS: [usize; 4] = [usize::MAX, 1, 2, 4];
 
 /// The tiered runtime's baseline tier (functions compiled one by one into memory the process owns, every
 /// value in a frame slot) prints the same and ends the same way as the native build.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
     use crate::native::{
         jit::{Jit, JitOptions},
