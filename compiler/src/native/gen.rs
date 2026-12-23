@@ -89,6 +89,13 @@ pub(super) fn classify(tys: &[IrTy]) -> Vec<Loc> {
 
 /// Compiles the module to an executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
+    // A program has no exports: what they would give C is only a library's to give.
+    let program = (opts.lib.is_none() && !m.exports.is_empty()).then(|| {
+        let mut m = m.clone();
+        m.exports.clear();
+        m
+    });
+    let m = program.as_ref().unwrap_or(m);
     if !matches!(opts.target, super::Os::Linux | super::Os::Windows) && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }

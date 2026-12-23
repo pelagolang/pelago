@@ -102,3 +102,38 @@ API pair64 g_pair = {3, 4};
 API int32_t (*g_op)(int32_t) = triple;
 API void pair_bump(pair64 *p) { p->a += 1; p->b += 1; }
 API int64_t g_total(void) { return g_count + g_table[2] + 1000 * g_pair.b; }
+
+/* Callbacks on threads that C makes: a few long-lived ones beside the caller, and many short ones. */
+typedef void (*work_t)(int32_t);
+typedef struct { work_t work; int32_t arg, times; } job;
+#ifdef _WIN32
+#include <windows.h>
+static DWORD WINAPI run_job(void *p) { job *j = p; for (int i = 0; i < j->times; i++) j->work(j->arg); return 0; }
+typedef HANDLE thread_t;
+static void start(thread_t *t, job *j) { *t = CreateThread(0, 0, run_job, j, 0, 0); }
+static void finish(thread_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+#else
+#include <pthread.h>
+static void *run_job(void *p) { job *j = p; for (int i = 0; i < j->times; i++) j->work(j->arg); return 0; }
+typedef pthread_t thread_t;
+static void start(thread_t *t, job *j) { pthread_create(t, 0, run_job, j); }
+static void finish(thread_t t) { pthread_join(t, 0); }
+#endif
+
+static thread_t threads[4];
+static job jobs[4];
+API void threads_start(work_t work, int32_t times) {
+    for (int i = 0; i < 4; i++) {
+        jobs[i] = (job){work, i, times};
+        start(&threads[i], &jobs[i]);
+    }
+}
+API void threads_join(void) { for (int i = 0; i < 4; i++) finish(threads[i]); }
+API void threads_churn(work_t work, int32_t count) {
+    for (int i = 0; i < count; i++) {
+        thread_t t;
+        job j = {work, i, 1};
+        start(&t, &j);
+        finish(t);
+    }
+}
