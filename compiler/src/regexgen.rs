@@ -16,7 +16,7 @@
 //! The generated code stands alone: it needs no import.
 
 use crate::ast::*;
-use crate::regexdfa::{self, Automata, Code, Dfa};
+use crate::regexdfa::{self, Automata, Code, Dfa, Fixed};
 use crate::regexunicode::{self as uni, Set};
 use crate::span::Span;
 use std::fmt::Write;
@@ -151,9 +151,8 @@ impl<'a> Parser<'a> {
             Some(rest) => (rest.to_string(), !negated),
             None => (name, negated),
         };
-        let set = uni::property(&name).ok_or_else(|| {
-            format!("`{name}` is not a Unicode general category (scripts are not supported)")
-        })?;
+        let set = uni::property(&name)
+            .ok_or_else(|| format!("`{name}` is not a Unicode general category or script"))?;
         Ok(if negated { uni::complement(&set) } else { set })
     }
 
@@ -1386,6 +1385,17 @@ fn automata_source(a: &Automata) -> String {
         }
     };
     let captures = match &a.captures {
+        _ if a.fixed.is_some() => {
+            let mut set = String::new();
+            for (i, f) in a.fixed.iter().flatten().enumerate() {
+                let at = match f {
+                    Fixed::AfterStart(d) => format!("start + {d}"),
+                    Fixed::BeforeEnd(d) => format!("end - {d}"),
+                };
+                let _ = write!(set, "\n    s[{}] = {at}", i + 2);
+            }
+            CAPTURES_FIXED.replace("@SET@", &set)
+        }
         Some(c) => CAPTURES_ONE_PASS
             .replace(
                 "@NODES@",
@@ -1404,14 +1414,44 @@ fn automata_source(a: &Automata) -> String {
         ),
         None => (String::new(), String::new()),
     };
+    // A vector filter comes first, then a rare byte in the middle of the pattern.
+    let inner = a
+        .inner
+        .as_ref()
+        .filter(|_| !a.window.as_ref().is_some_and(|w| w.set.is_some()));
+    let end_at = |d: &Dfa| {
+        END_AT
+            .replace("@ANCHORED@", &dfa(d))
+            .replace("@ASTART@", &start(d))
+    };
     let (scans, search) = match &a.window {
+        _ if inner.is_some() => {
+            let i = inner.expect("checked");
+            (
+                String::new(),
+                SEARCH_INNER
+                    .replace("@ENDAT@", &end_at(&i.anchored))
+                    .replace("@BWD@", &dfa(&i.before))
+                    .replace("@BSTART@", &start(&i.before))
+                    .replace("@BYTE@", &i.byte.to_string()),
+            )
+        }
         Some(w) => (
             String::new(),
             SEARCH_WINDOW
-                .replace("@SHIFT@", &packed(w.shift.iter().copied()))
+                .replace(
+                    "@CANDIDATE@",
+                    &match &w.set {
+                        Some(f) => CANDIDATE_SET
+                            .replace("@TABLE@", &packed(f.table.iter().map(|&b| u32::from(b))))
+                            .replace("@OFFSET@", &f.offset.to_string()),
+                        None => {
+                            CANDIDATE_SHIFT.replace("@SHIFT@", &packed(w.shift.iter().copied()))
+                        }
+                    },
+                )
                 .replace("@LENGTH@", &w.length.to_string())
-                .replace("@ANCHORED@", &dfa(&w.anchored))
-                .replace("@ASTART@", &start(&w.anchored)),
+                .replace("@ENDAT@", &end_at(&w.anchored)),
         ),
         None => (
             SCANS
@@ -1789,40 +1829,8 @@ pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
 
 /// The search of a pattern with a window filter: the filter proposes a start, the anchored automaton confirms it.
 const SEARCH_WINDOW: &str = r##"
-/// The first place at or after `from` where a match may start (`-1` when there is none).
-fn @N@Candidate(text: str, from: int) -> int {
-    const shift: str = @SHIFT@
-    const n = text.len()
-    var last = from + @LENGTH@ - 1
-    while last < n {
-        const hash = ((text.byteAt(last - 3) to int) % 8) * 512 + ((text.byteAt(last - 2) to int) % 8) * 64 +
-            ((text.byteAt(last - 1) to int) % 8) * 8 + (text.byteAt(last) to int) % 8
-        const move = shift.byteAt(hash) to int
-        if move == 0 { return last - @LENGTH@ + 1 }
-        last += move
-    }
-    -1
-}
-
-/// Where the match that starts at `start` ends (`-1` when none does).
-fn @N@EndAt(text: str, start: int) -> int {
-    const classOf: str = @CLASSOF@
-    const table: str = @ANCHORED@
-    const n = text.len()
-    const behind = start > 0 ? text.byteAt(start - 1) to int : -1
-    var state: int = @ASTART@
-    var last = -1
-    var pos = start
-    while state != 0 {
-        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
-        const at = (state + class) * 2
-        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
-        if entry % 2 == 1 { last = pos }
-        state = entry / 2
-        pos += 1
-    }
-    last
-}
+@CANDIDATE@
+@ENDAT@
 
 pub fn @N@Find(text: str) -> @N@? {
     var from = 0
@@ -1862,6 +1870,116 @@ pub fn @N@IsMatch(text: str) -> bool {
         from = start + 1
     }
     false
+}
+"##;
+
+const END_AT: &str = r##"
+/// Where the match that starts at `start` ends (`-1` when none does).
+fn @N@EndAt(text: str, start: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @ANCHORED@
+    const n = text.len()
+    const behind = start > 0 ? text.byteAt(start - 1) to int : -1
+    var state: int = @ASTART@
+    var last = -1
+    var pos = start
+    while state != 0 {
+        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { last = pos }
+        state = entry / 2
+        pos += 1
+    }
+    last
+}
+"##;
+
+/// The search of a pattern with a byte that every match holds once: jump to it, find where the match would
+/// start, and confirm from there.
+const SEARCH_INNER: &str = r##"
+/// The leftmost start, at or after `from`, of the part of the pattern before the byte at `end` (`-1` when none).
+fn @N@Before(text: str, end: int, from: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @BWD@
+    var state: int = @BSTART@
+    var first = -1
+    var pos = end
+    while state != 0 && pos >= from {
+        const class = pos > 0 ? classOf.byteAt(text.byteAt(pos - 1) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { first = pos }
+        state = entry / 2
+        pos -= 1
+    }
+    first
+}
+
+@ENDAT@
+
+/// The first match at or after `from`, as its start and end (`-1` twice when there is none).
+fn @N@Next(text: str, from: int) -> [int; 2] {
+    var at = from
+    while true {
+        const byte = rtFindByteIn(text, at, @BYTE@)
+        if byte < 0 { break }
+        const start = @N@Before(text, byte, from)
+        if start >= 0 {
+            const end = @N@EndAt(text, start)
+            if end >= 0 { return [start, end] }
+        }
+        at = byte + 1
+    }
+    [-1, -1]
+}
+
+pub fn @N@Find(text: str) -> @N@? {
+    const m = @N@Next(text, 0)
+    if m[0] < 0 { return none }
+    @N@Of(text, @N@Groups(text, m[0], m[1]))
+}
+
+pub fn @N@FindAll(text: str) -> [@N@] {
+    var out: [@N@] = []
+    var from = 0
+    while true {
+        const m = @N@Next(text, from)
+        if m[0] < 0 { break }
+        out.push!(@N@Of(text, @N@Groups(text, m[0], m[1])))
+        from = m[1]
+    }
+    out
+}
+
+pub fn @N@IsMatch(text: str) -> bool {
+    @N@Next(text, 0)[0] >= 0
+}
+"##;
+
+const CANDIDATE_SHIFT: &str = r##"
+/// The first place at or after `from` where a match may start (`-1` when there is none).
+fn @N@Candidate(text: str, from: int) -> int {
+    const shift: str = @SHIFT@
+    const n = text.len()
+    var last = from + @LENGTH@ - 1
+    while last < n {
+        const hash = ((text.byteAt(last - 3) to int) % 8) * 512 + ((text.byteAt(last - 2) to int) % 8) * 64 +
+            ((text.byteAt(last - 1) to int) % 8) * 8 + (text.byteAt(last) to int) % 8
+        const move = shift.byteAt(hash) to int
+        if move == 0 { return last - @LENGTH@ + 1 }
+        last += move
+    }
+    -1
+}
+"##;
+
+const CANDIDATE_SET: &str = r##"
+/// The first place at or after `from` where a match may start (`-1` when there is none).
+fn @N@Candidate(text: str, from: int) -> int {
+    const table: str = @TABLE@
+    const at = rtFindSet(text, from + @OFFSET@, table)
+    at < 0 ? -1 : at - @OFFSET@
 }
 "##;
 
@@ -1914,6 +2032,15 @@ const SKIP: &str = r##"
         }"##;
 
 /// Groups of a one-pass pattern: each byte decides the only way forward.
+const CAPTURES_FIXED: &str = r##"
+fn @N@Groups(text: str, start: int, end: int) -> [int; @S@] {
+    var s: [int; @S@] = [-1; @S@]
+    s[0] = start
+    s[1] = end@SET@
+    s
+}
+"##;
+
 const CAPTURES_ONE_PASS: &str = r##"
 fn @N@Set(inout s: [int; @S@], mask: int, pos: int) {
     var rest = mask

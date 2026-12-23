@@ -4758,3 +4758,103 @@ fn a_multiple_test_agrees_with_the_remainder() {
     let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
     agree(src);
 }
+
+#[test]
+fn a_vectorised_checked_loop_traps_exactly_at_the_edges() {
+    // One element sits `room` below the top (or above the bottom) of the range, in every lane of a
+    // pass, in the scalar tail, and with the addend written down or only known at run time.
+    let max = "9223372036854775807";
+    let min = "(-9223372036854775807 - 1)";
+    let shapes = [
+        ("+", "2", max, -1),
+        ("-", "2", min, 1),
+        ("+", "(-2)", min, 1),
+        ("-", "(-2)", max, -1),
+        ("+", "r", max, -1),
+        ("-", "r", min, 1),
+    ];
+    for (op, addend, edge, away) in shapes {
+        for pos in [0, 1, 3, 6, 7, 8, 1002] {
+            for room in [1i64, 2] {
+                for to in ["ys", "xs"] {
+                    let src = format!(
+                        "fn main() {{\n var xs: list<int> = []\n var ys: list<int> = []\n for i in 0..1003 {{ xs.push!(i); ys.push!(0) }}\n var r = 0\n for i in 0..2 {{ r += 1 }}\n xs[{pos}] = {edge} + ({})\n for i in 0..1003 {{ {to}[i] = xs[i] {op} {addend} }}\n var t = 0\n for i in 0..1003 {{ t +%= {to}[i] *% (i + 1) }}\n print(t, r) }}\n",
+                        away * room,
+                    );
+                    agree(&src);
+                }
+            }
+        }
+    }
+    // A negative run-time addend leaves the loop to the scalar code.
+    agree("fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i) }\n var r = 0\n for i in 0..2 { r -= 1 }\n for i in 0..1003 { xs[i] = xs[i] + r }\n print(xs[0], xs[1002]) }\n");
+    let l = lowered("fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i) }\n for i in 0..xs.len() { xs[i] = xs[i] + 1 }\n print(xs[1002]) }\n");
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
+
+#[test]
+fn constant_tables_are_read_from_static_data_and_copies_stay_apart() {
+    let mut list = String::new();
+    for i in 0..300 {
+        list.push_str(&format!("{}, ", i * 37 % 251));
+    }
+    let src = format!(
+        r#"const SMALL: [int; 16] = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+const LIST: [int] = [{list}]
+const WIDE: [int; 300] = [{list}]
+const BYTES: [byte; 33] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+const HALVES: [float; 5] = [0.5, -1.5, 2.25, 0.0, 1000000.5]
+const FLAGS: [bool; 40] = [true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true]
+fn total(xs: [int]) -> int {{
+    var t = 0
+    for x in xs {{ t += x }}
+    t
+}}
+fn pick(i: int) -> int = SMALL[i % 16]
+fn main() {{
+    var t = 0
+    for i in 0..1000 {{ t += pick(i) + LIST[i % 300] + WIDE[(i * 7) % 300] }}
+    var low: byte = 0
+    for i in 0..1000 {{ low +%= BYTES[i % 33] }}
+    print(t, low)
+    var h = 0.0
+    for i in 0..5 {{ h += HALVES[i] }}
+    var on = 0
+    for i in 0..40 {{ if FLAGS[i] {{ on += 1 }} }}
+    print(h, on)
+    for r in 0..3 {{
+        var a = SMALL
+        a[r] = 1000
+        var b = copy LIST
+        b[r] = 2000
+        b.push!(r)
+        var c = WIDE
+        c[299] = r
+        print(a[0], a[1], a[2], SMALL[r], b[r], b.len(), LIST[r], c[299], WIDE[299])
+    }}
+    print(total(copy LIST), LIST.len())
+}}
+"#
+    );
+    agree(&src);
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    // A table built in place is one store per element in one block.
+    let most = main
+        .blocks
+        .iter()
+        .map(|b| {
+            let store = |i: &&usize| matches!(main.insts[**i].op, crate::ir::Op::Store(..));
+            b.insts.iter().filter(store).count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(most < 16, "{most} stores: a table is still built in place");
+}

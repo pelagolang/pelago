@@ -155,6 +155,13 @@ impl<'a> Lowerer<'a> {
                 };
                 self.wrap(Op::Scan(kind, p), IrTy::I64, sp)
             }
+            "rtScanSet" => {
+                let (Some(p), Some(table)) = (self.arg_scalar(args, 0), self.arg_scalar(args, 1))
+                else {
+                    return Res::Never;
+                };
+                self.wrap(Op::ScanSet(p, table), IrTy::I64, sp)
+            }
             "rtDataWord" => {
                 // The address of the k-th word of the block the compiler keeps for the library's own
                 // state; `k` is a literal, so a bad one is a compile error, not a stop.

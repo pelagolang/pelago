@@ -926,18 +926,10 @@ impl<'a> Lowerer<'a> {
                 return;
             }
             (PatternKind::Binding { name, mode: None }, _) => {
-                let own_slot = self.slot_for(t);
-                self.copy_mem(own_slot, ptr, t);
-                let flag = self.own(own_slot, t, true);
+                // The hidden value is only reached through its parts, so the name is the part itself.
+                let flag = self.own(ptr, t, true);
                 if let Some(def) = self.binding_def(name) {
-                    self.bind_local(
-                        def,
-                        Local::Slot {
-                            ptr: own_slot,
-                            ty: t,
-                            flag,
-                        },
-                    );
+                    self.bind_local(def, Local::Slot { ptr, ty: t, flag });
                 }
                 return;
             }
@@ -974,14 +966,12 @@ impl<'a> Lowerer<'a> {
                                 pattern: Some(s), ..
                             }) => self.take_apart(s, part, f.ty, fail),
                             Some(x) if x.mode.is_none() => {
-                                let own_slot = self.slot_for(f.ty);
-                                self.copy_mem(own_slot, part, f.ty);
-                                let flag = self.own(own_slot, f.ty, true);
+                                let flag = self.own(part, f.ty, true);
                                 if let Some(def) = self.binding_def(&x.name) {
                                     self.bind_local(
                                         def,
                                         Local::Slot {
-                                            ptr: own_slot,
+                                            ptr: part,
                                             ty: f.ty,
                                             flag,
                                         },

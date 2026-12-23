@@ -197,6 +197,8 @@ pub struct Window {
     pub shift: Vec<u32>,
     /// The forward automaton that only finds a match starting where it is run.
     pub anchored: Dfa,
+    /// A vector filter to use in place of `shift`, when the pattern has a selective one.
+    pub set: Option<SetFilter>,
 }
 
 fn take_step(code: &Code, set: &[usize]) -> Vec<usize> {
@@ -241,6 +243,182 @@ fn grams(
     Some(())
 }
 
+/// Which four places in a row a search may look at first: `offset` bytes into every match, `table` says which
+/// bytes can stand at each of the four, as `rtFindSet` reads it.
+pub struct SetFilter {
+    pub offset: usize,
+    pub table: [u8; 128],
+}
+
+/// A set of bytes as four words.
+type Bytes = [u64; 4];
+
+const SET_GROUPS: usize = 7;
+const MAX_TUPLES: usize = 64;
+const MAX_SET_STEPS: usize = 2000;
+/// The share of places the filter may let through, on text of the assumed byte frequencies.
+const MAX_SET_RATE: f64 = 0.02;
+
+/// Every string of four bytes that the next four steps from `set` can read, as runs of byte sets.
+fn tuples(
+    code: &Code,
+    set: &[usize],
+    prefix: &mut Vec<Bytes>,
+    steps: &mut usize,
+    out: &mut Vec<[Bytes; GRAM]>,
+) -> Option<()> {
+    *steps += 1;
+    if *steps > MAX_SET_STEPS || out.len() > MAX_TUPLES {
+        return None;
+    }
+    // Bytes that lead to the same instructions are walked together.
+    let mut nexts: Vec<(Vec<usize>, Bytes)> = Vec::new();
+    for b in 0..=255u8 {
+        let taken: Vec<usize> = set
+            .iter()
+            .filter(|&&pc| code.op[pc] != MATCH && code.accepts(pc, b))
+            .map(|&pc| pc + 1)
+            .collect();
+        if taken.is_empty() {
+            continue;
+        }
+        let next = closure(code, &taken, |_| true);
+        let at = nexts
+            .iter()
+            .position(|(n, _)| *n == next)
+            .unwrap_or_else(|| {
+                nexts.push((next, [0; 4]));
+                nexts.len() - 1
+            });
+        nexts[at].1[usize::from(b / 64)] |= 1 << (b % 64);
+    }
+    for (next, bytes) in nexts {
+        prefix.push(bytes);
+        if prefix.len() == GRAM {
+            out.push([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        } else {
+            tuples(code, &next, prefix, steps, out)?;
+        }
+        prefix.pop();
+    }
+    Some(())
+}
+
+/// The nibble sets a group allows at one position, as bits of the low and the high half.
+#[derive(Clone, Copy, Default)]
+struct Halves {
+    low: u16,
+    high: u16,
+}
+
+impl Halves {
+    fn of(set: &Bytes) -> Halves {
+        let mut h = Halves::default();
+        for b in 0..=255u8 {
+            if set[usize::from(b / 64)] >> (b % 64) & 1 == 1 {
+                h.low |= 1 << (b % 16);
+                h.high |= 1 << (b / 16);
+            }
+        }
+        h
+    }
+
+    /// How much of ordinary text passes: lower-case letters and spaces are common, bytes above ASCII are not.
+    fn share(self) -> f64 {
+        let weight = |b: u8| match b {
+            b'a'..=b'z' | b' ' => 40.0,
+            b'0'..=b'9' => 20.0,
+            33..=126 | b'\n' => 8.0,
+            _ => 1.0,
+        };
+        let (mut passed, mut total) = (0.0, 0.0);
+        for b in 0..=255u8 {
+            total += weight(b);
+            if self.low >> (b % 16) & 1 == 1 && self.high >> (b / 16) & 1 == 1 {
+                passed += weight(b);
+            }
+        }
+        passed / total
+    }
+}
+
+fn rate(group: &[Halves; GRAM]) -> f64 {
+    group.iter().map(|h| h.share()).product()
+}
+
+fn joined(a: &[Halves; GRAM], b: &[Halves; GRAM]) -> [Halves; GRAM] {
+    std::array::from_fn(|k| Halves {
+        low: a[k].low | b[k].low,
+        high: a[k].high | b[k].high,
+    })
+}
+
+/// The offset whose four bytes tell matches apart best, if any does well enough.
+fn set_filter(code: &Code, sets: &[Vec<usize>], length: usize) -> Option<SetFilter> {
+    let mut best: Option<(f64, usize, Vec<[Halves; GRAM]>)> = None;
+    for (offset, set) in sets.iter().enumerate().take(length - GRAM + 1) {
+        let (mut found, mut steps) = (Vec::new(), 0);
+        if tuples(code, set, &mut Vec::new(), &mut steps, &mut found).is_none() {
+            continue;
+        }
+        let mut groups: Vec<[Halves; GRAM]> = found
+            .iter()
+            .map(|t| std::array::from_fn(|k| Halves::of(&t[k])))
+            .collect();
+        // Join the two groups that lose the least until they fit.
+        while groups.len() > SET_GROUPS {
+            let mut pick = (f64::MAX, 0, 1);
+            for i in 0..groups.len() {
+                for j in i + 1..groups.len() {
+                    let cost =
+                        rate(&joined(&groups[i], &groups[j])) - rate(&groups[i]) - rate(&groups[j]);
+                    if cost < pick.0 {
+                        pick = (cost, i, j);
+                    }
+                }
+            }
+            groups[pick.1] = joined(&groups[pick.1], &groups[pick.2]);
+            groups.remove(pick.2);
+        }
+        let total: f64 = groups.iter().map(rate).sum();
+        if best.as_ref().is_none_or(|(r, ..)| total < *r) {
+            best = Some((total, offset, groups));
+        }
+    }
+    let (total, offset, groups) = best?;
+    if total > MAX_SET_RATE {
+        return None;
+    }
+    let mut table = [0u8; 128];
+    for (g, group) in groups.iter().enumerate() {
+        for (k, h) in group.iter().enumerate() {
+            for n in 0..16 {
+                table[32 * k + n] |= ((h.low >> n & 1) as u8) << g;
+                table[32 * k + 16 + n] |= ((h.high >> n & 1) as u8) << g;
+            }
+        }
+    }
+    Some(SetFilter { offset, table })
+}
+
+/// For each hash of four bytes, how far a search may move on (`None` when the pattern lets too many through).
+fn shifts(forward: &Code, sets: &[Vec<usize>], length: usize) -> Option<Vec<u32>> {
+    let most = length - GRAM + 1;
+    let mut shift = vec![most as u32; 1 << (3 * GRAM)];
+    let mut steps = 0;
+    for (offset, set) in sets.iter().enumerate().take(most) {
+        let mut found = Vec::new();
+        grams(forward, set, GRAM, 0, &mut steps, &mut found)?;
+        for hash in found {
+            shift[hash] = shift[hash].min((most - 1 - offset) as u32);
+        }
+    }
+    if shift.iter().filter(|&&s| s < most as u32).count() > MAX_GRAM_ENTRIES {
+        return None;
+    }
+    Some(shift)
+}
+
 fn window(forward: &Code, classes: &Classes, asserts: bool) -> Option<Window> {
     // The sets of instructions after 0, 1, 2, ... bytes, until no match can go on.
     let mut sets = vec![closure(forward, &[0], |_| true)];
@@ -256,24 +434,17 @@ fn window(forward: &Code, classes: &Classes, asserts: bool) -> Option<Window> {
     if length <= GRAM {
         return None;
     }
-    let most = length - GRAM + 1;
-    let mut shift = vec![most as u32; 1 << (3 * GRAM)];
-    let mut steps = 0;
-    for (offset, set) in sets.iter().enumerate().take(most) {
-        let mut found = Vec::new();
-        grams(forward, set, GRAM, 0, &mut steps, &mut found)?;
-        for hash in found {
-            shift[hash] = shift[hash].min((most - 1 - offset) as u32);
-        }
-    }
-    if shift.iter().filter(|&&s| s < most as u32).count() > MAX_GRAM_ENTRIES {
-        return None;
-    }
+    let set = set_filter(forward, &sets, length);
+    let shift = match set {
+        Some(_) => Vec::new(),
+        None => shifts(forward, &sets, length)?,
+    };
     let anchored = determinise(forward, 0, true, true, classes, asserts)?;
     Some(Window {
         length,
         shift,
         anchored,
+        set,
     })
 }
 
@@ -492,6 +663,145 @@ fn one_pass(code: &Code, classes: &Classes, slots: usize) -> Option<OnePass> {
     Some(OnePass { table, end })
 }
 
+/// A capture position that needs no scan: so many bytes after the start of the match, or before its end.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fixed {
+    AfterStart(u32),
+    BeforeEnd(u32),
+}
+
+/// A punctuation byte that every match holds exactly once, so that a search can jump from one to the next and
+/// match outwards from it.
+pub struct Inner {
+    pub byte: u8,
+    /// Scans backward from the byte to the leftmost place a match can start.
+    pub before: Dfa,
+    pub anchored: Dfa,
+}
+
+/// The only instruction that reads `b`, when it reads nothing else, every match passes it and none passes it twice.
+fn only_reader(code: &Code, b: u8) -> Option<usize> {
+    let mut readers = (0..code.op.len()).filter(|&pc| code.consumes(pc) && code.accepts(pc, b));
+    let pc = readers.next()?;
+    if readers.next().is_some() || code.op[pc] != CHAR || skips(code, pc) {
+        return None;
+    }
+    let mut seen = vec![false; code.op.len()];
+    let mut work = follows(code, pc).0;
+    while let Some(at) = work.pop() {
+        if at == pc {
+            return None;
+        }
+        if !std::mem::replace(&mut seen[at], true) {
+            work.extend(follows(code, at).0);
+        }
+    }
+    Some(pc)
+}
+
+/// No match can start before an earlier occurrence of the byte than its own, as nothing else in the pattern
+/// reads it: so trying the occurrences in order finds the leftmost match, and no scan passes the next one.
+fn inner(forward: &Code, backward: &Code, classes: &Classes) -> Option<Inner> {
+    if forward.op.contains(&ASSERT) {
+        return None;
+    }
+    let byte = (0..forward.op.len())
+        .filter(|&pc| forward.op[pc] == CHAR)
+        .filter_map(|pc| u8::try_from(forward.x[pc]).ok())
+        .find(|&b| b.is_ascii_punctuation() && only_reader(forward, b).is_some())?;
+    let turned = only_reader(backward, byte)?;
+    Some(Inner {
+        byte,
+        before: determinise(backward, turned + 1, false, false, classes, false)?,
+        anchored: determinise(forward, 0, true, true, classes, false)?,
+    })
+}
+
+/// The instructions that can follow `pc`, and how many bytes `pc` takes to get there.
+fn follows(code: &Code, pc: usize) -> (Vec<usize>, u32) {
+    match code.op[pc] {
+        MATCH => (Vec::new(), 0),
+        JMP => (vec![code.x[pc] as usize], 0),
+        SPLIT => (vec![code.x[pc] as usize, code.y[pc] as usize], 0),
+        SAVE | ASSERT => (vec![pc + 1], 0),
+        _ => (vec![pc + 1], 1),
+    }
+}
+
+/// For every instruction the number of bytes on the way from the first to it, when every way agrees.
+fn distances(code: &Code, edges: &[(usize, usize, u32)], from: usize) -> Vec<Option<Option<u32>>> {
+    // `None`: not reached; `Some(None)`: ways of different lengths.
+    let mut at: Vec<Option<Option<u32>>> = vec![None; code.op.len()];
+    at[from] = Some(Some(0));
+    let mut work = vec![from];
+    while let Some(pc) = work.pop() {
+        let here = at[pc].expect("only reached instructions are queued");
+        for &(a, b, n) in edges {
+            if a != pc {
+                continue;
+            }
+            let new = here.map(|d| d + n);
+            let joined = match at[b] {
+                None => new,
+                Some(old) if old == new => continue,
+                Some(_) => None,
+            };
+            if at[b] != Some(joined) {
+                at[b] = Some(joined);
+                work.push(b);
+            }
+        }
+    }
+    at
+}
+
+/// Can a match be reached without passing `without`?
+fn skips(code: &Code, without: usize) -> bool {
+    let mut seen = vec![false; code.op.len()];
+    let mut work = vec![0];
+    while let Some(pc) = work.pop() {
+        if pc == without || std::mem::replace(&mut seen[pc], true) {
+            continue;
+        }
+        if code.op[pc] == MATCH {
+            return true;
+        }
+        work.extend(follows(code, pc).0);
+    }
+    false
+}
+
+/// Where every capture slot from 2 on lies, when the pattern fixes all of them.
+fn fixed_slots(code: &Code, slots: usize) -> Option<Vec<Fixed>> {
+    let mut forward = Vec::new();
+    for pc in 0..code.op.len() {
+        let (next, n) = follows(code, pc);
+        forward.extend(next.into_iter().map(|to| (pc, to, n)));
+    }
+    let backward: Vec<_> = forward.iter().map(|&(a, b, n)| (b, a, n)).collect();
+    let after = distances(code, &forward, 0);
+    let end = code.op.iter().position(|&o| o == MATCH)?;
+    if code.op.iter().filter(|&&o| o == MATCH).count() != 1 {
+        return None;
+    }
+    let before = distances(code, &backward, end);
+    (2..slots)
+        .map(|slot| {
+            let mut saves =
+                (0..code.op.len()).filter(|&pc| code.op[pc] == SAVE && code.x[pc] as usize == slot);
+            let (pc, more) = (saves.next()?, saves.next());
+            if more.is_some() || skips(code, pc) {
+                return None;
+            }
+            match (after[pc], before[pc]) {
+                (Some(Some(d)), _) => Some(Fixed::AfterStart(d)),
+                (_, Some(Some(d))) => Some(Fixed::BeforeEnd(d)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// The automata of one pattern.
 pub struct Automata {
     pub class_of: [u8; 256],
@@ -500,7 +810,10 @@ pub struct Automata {
     pub forward: Dfa,
     pub backward: Dfa,
     pub captures: Option<OnePass>,
+    /// Set when no scan is needed for the captures.
+    pub fixed: Option<Vec<Fixed>>,
     pub window: Option<Window>,
+    pub inner: Option<Inner>,
 }
 
 /// Builds the automata of `forward` (starting at instruction 0) and `backward`, its reversed program.
@@ -528,6 +841,8 @@ pub fn build(forward: &Code, backward: &Code, slots: usize) -> Option<Automata> 
         forward: fwd,
         backward: bwd,
         captures,
+        fixed: fixed_slots(forward, slots),
         window,
+        inner: inner(forward, backward, &classes),
     })
 }

@@ -126,6 +126,10 @@ pub ext fn rtPow5Table() -> ptr
 //~ The number of the first of the 16 bytes at `p` that ends plain string text (a quote, a backslash, a control
 //~ character) or that is not white space; 16 when none is. One vector instruction sequence on every target.
 pub ext fn rtScanText(p: ptr) -> int
+//~ The number of the first of the 16 places from `p` whose next four bytes match one of the groups of `table`
+//~ (for each of the four positions, 16 bytes by the low half of a byte and 16 by the high half, one bit for
+//~ each group), or 16. Reads 19 bytes.
+pub ext fn rtScanSet(p: ptr, table: ptr) -> int
 pub ext fn rtScanSpace(p: ptr) -> int
 pub ext fn rtFloatFromBits(bits: int) -> float
 pub ext fn rtFloatToBits(x: float) -> int
