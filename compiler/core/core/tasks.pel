@@ -1564,7 +1564,8 @@ pub struct lock<T> {
 
     deinit {
         if rtAtomicAdd(rtOffset(self.p, 8), -1) == 1 {
-            rtDropAt<T>(rtOffset(self.p, 16))
+            /// A poisoned value is left alone: its bytes may point into a heap that is gone.
+            if rtLoadInt(self.p) != 2 { rtDropAt<T>(rtOffset(self.p, 16)) }
             rtFree(self.p)
         }
     }
@@ -1575,13 +1576,21 @@ impl<T> lock<T> {
     //~ itself waits inside `f` (on a channel, say).
     fn with<R>(self, f: fn(inout T) -> R) -> R {
         rtLock()
-        while rtLoadInt(self.p) != 0 {
+        while rtLoadInt(self.p) == 1 {
             rtWait(rtAddrInt(self.p), "a lock")
+        }
+        if rtLoadInt(self.p) == 2 {
+            rtUnlock()
+            panic("the lock is poisoned: a task stopped while holding it")
         }
         rtStoreInt(self.p, 1)
         var v = rtRead<T>(rtOffset(self.p, 16))
         rtUnlock()
+        /// In a domain the closure allocates outside it, since what it stores outlives the domain.
+        const d = rtDomSlot()
+        if d != 0 { rtDomHold(d, rtAddrInt(self.p)) }
         const r = f(inout v)
+        if d != 0 { rtDomUnhold(d) }
         rtLock()
         rtWrite<T>(rtOffset(self.p, 16), sink v)
         rtStoreInt(self.p, 0)
@@ -2112,4 +2121,140 @@ pub fn rtGlobalClaim(state: ptr) -> bool {
 //~ The value claimed with `rtGlobalClaim` is in place.
 pub fn rtGlobalReady(state: ptr) {
     rtAtomicCas(state, 1, 2)
+}
+
+/// ---- Fault domains (prototype: Linux x86-64) ---------------------------------------------------------
+///
+/// The region is 64 slots of 16 MiB, its base a multiple of the slot size. A slot: a header page, 1 MiB of
+/// stack, then the heap. Header: 0 bump, 8 end, 16 parent stack, 24 faulted, 32 allocate outside, 40 files
+/// held, 48 lock held, 64 to 448 free lists, 512 the files, 896 the closure, 912 a scratch word.
+
+const RT_DOM_SLOT: int = 16777216
+const RT_DOM_SLOTS: int = 64
+
+/// The slot whose stack the caller runs on, or 0. (Data words 56: the region, 57: slots in use.)
+pub fn rtDomSlot() -> int {
+    const base = rtLoadInt(rtDataWord(56))
+    if base == 0 { return 0 }
+    var here = 0
+    const at = rtAddrInt(rtAddrOf(here))
+    if at < base || at >= base + RT_DOM_SLOT * RT_DOM_SLOTS { return 0 }
+    at - (at - base) % RT_DOM_SLOT
+}
+
+fn rtDomWord(d: int, off: int) -> ptr = rtIntAddr(d + off)
+
+pub fn rtDomHold(d: int, lock: int) {
+    rtStoreInt(rtDomWord(d, 48), lock)
+    rtStoreInt(rtDomWord(d, 32), 1)
+}
+
+pub fn rtDomUnhold(d: int) {
+    rtStoreInt(rtDomWord(d, 32), 0)
+    rtStoreInt(rtDomWord(d, 48), 0)
+}
+
+pub fn rtDomOpened(fd: int) {
+    const d = rtDomSlot()
+    if d == 0 || fd < 0 { return }
+    const n = rtLoadInt(rtDomWord(d, 40))
+    if n >= 48 { panic("too many open files in one domain") }
+    rtStoreInt(rtDomWord(d, 512 + n * 8), fd)
+    rtStoreInt(rtDomWord(d, 40), n + 1)
+}
+
+pub fn rtDomClosed(fd: int) {
+    const d = rtDomSlot()
+    if d == 0 { return }
+    const n = rtLoadInt(rtDomWord(d, 40))
+    for i in 0..n {
+        if rtLoadInt(rtDomWord(d, 512 + i * 8)) == fd {
+            rtStoreInt(rtDomWord(d, 512 + i * 8), rtLoadInt(rtDomWord(d, 512 + (n - 1) * 8)))
+            rtStoreInt(rtDomWord(d, 40), n - 1)
+            return
+        }
+    }
+}
+
+/// Data words: 56 the region, 57 the first free slot's address (each free slot keeps the next at 920), 58 the
+/// number of slots ever made.
+fn rtDomTake() -> int {
+    rtLock()
+    var d = rtLoadInt(rtDataWord(57))
+    if d != 0 {
+        rtStoreInt(rtDataWord(57), rtLoadInt(rtDomWord(d, 920)))
+        rtUnlock()
+        return d
+    }
+    var base = rtLoadInt(rtDataWord(56))
+    if base == 0 {
+        const r = rtOsReserve(RT_DOM_SLOT * (RT_DOM_SLOTS + 1))
+        if r <= 0 { panic("out of memory for domains") }
+        base = r + RT_DOM_SLOT - r % RT_DOM_SLOT
+        const s = rtOsState() & -16
+        rtStoreInt(rtIntAddr(s + 272), base)
+        rtStoreInt(rtIntAddr(s + 280), RT_DOM_SLOT * RT_DOM_SLOTS)
+        rtStoreInt(rtDataWord(56), base)
+    }
+    const k = rtLoadInt(rtDataWord(58))
+    if k >= RT_DOM_SLOTS { panic("no free domain") }
+    d = base + k * RT_DOM_SLOT
+    if rtOsCommit(rtIntAddr(d), RT_DOM_SLOT) != 0 { panic("out of memory for a domain") }
+    rtStoreInt(rtDataWord(58), k + 1)
+    rtUnlock()
+    d
+}
+
+fn rtDomGive(d: int) {
+    /// A new slot is zero, and only a free writes the lists.
+    if rtLoadInt(rtDomWord(d, 56)) != 0 {
+        for i in 0..48 { rtStoreInt(rtDomWord(d, 64 + i * 8), 0) }
+        rtStoreInt(rtDomWord(d, 56), 0)
+    }
+    rtLock()
+    rtStoreInt(rtDomWord(d, 920), rtLoadInt(rtDataWord(57)))
+    rtStoreInt(rtDataWord(57), d)
+    rtUnlock()
+}
+
+fn rtDomainEntry() {
+    const d = rtDomSlot()
+    const run = rtRead<once fn()>(rtDomWord(d, 896))
+    run!!()
+    rtCtxSwitch(rtDomWord(d, 912), rtLoadPtr(rtDomWord(d, 16)))
+}
+
+//~ Runs `f` in a domain of its own. `none` when it stopped: its stack and heap are thrown away without running
+//~ any more of its code, its open files are closed and a lock it held is poisoned. The result is copied out.
+pub fn isolate<T>(sink f: once fn() -> T) -> T? {
+    const d = rtDomTake()
+    rtStoreInt(rtDomWord(d, 0), d + 4096 + 1048576)
+    rtStoreInt(rtDomWord(d, 8), d + RT_DOM_SLOT)
+    rtStoreInt(rtDomWord(d, 24), 0)
+    rtStoreInt(rtDomWord(d, 32), 0)
+    rtStoreInt(rtDomWord(d, 40), 0)
+    rtStoreInt(rtDomWord(d, 48), 0)
+    if rtSizeOf<T>() > 2048 { panic("the result of a domain is too large for the prototype") }
+    const out = rtDomWord(d, 2048)
+    const run = [sink f] () ~> rtWrite<T>(out, f!!())
+    rtWrite<once fn()>(rtDomWord(d, 896), sink run)
+    const start = rtCtxInit(rtDomWord(d, 4096), 1048576, rtFnAddr(rtDomainEntry), rtNull())
+    rtCtxSwitch(rtDomWord(d, 16), start)
+    if rtLoadInt(rtDomWord(d, 24)) != 0 {
+        for i in 0..rtLoadInt(rtDomWord(d, 40)) { rtOsClose(rtLoadInt(rtDomWord(d, 512 + i * 8))) }
+        const held = rtLoadInt(rtDomWord(d, 48))
+        if held != 0 {
+            rtLock()
+            rtStoreInt(rtIntAddr(held), 2)
+            rtNotify(held)
+            rtNotify(held + 8)
+            rtUnlock()
+        }
+        rtDomGive(d)
+        return none
+    }
+    /// The copy is made here, outside the domain, while the slot still holds what it reads.
+    const r = rtClone<T>(out)
+    rtDomGive(d)
+    r
 }

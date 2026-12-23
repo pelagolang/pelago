@@ -1,0 +1,47 @@
+import std.time
+
+fn handle(seed: int, headers: int) -> int {
+    var names: [string] = []
+    var sum2 = 0
+    var values: map<int, int> = {:}
+    for i in 0..headers {
+        const name = "x-header-#i"
+        const k = i
+        const v = seed
+        const old = values.insert!(sink k, sink v)
+        names.push!(sink name)
+    }
+    var reply: string = "HTTP/1.1 200 OK\r\n"
+    for n of names {
+        reply.pushStr!(n)
+        reply.pushStr!(": ")
+        reply.pushStr!("v")
+        reply.pushStr!("\r\n")
+    }
+    var i = 0
+    while i < headers {
+        sum2 += values[i]
+        i += 1
+    }
+    reply.len() + sum2
+}
+
+fn job(headers: int, per: int, total: atomic) {
+    for i in 0..per { total.add(isolate([sink headers, sink i] () ~> handle(i % 10, headers)) ?? 0) }
+}
+
+fn main() -> void ! error {
+    workers(4)
+    for headers of [0, 8, 40, 400] {
+        const per = 1000000 / (headers + 4)
+        const total = atomic(0)
+        const t = time.now()?
+        scope s {
+            for k in 0..8 { const h = headers + 0
+                const p = per + 0
+                s.spawn(() ~> job(h, p, total)) }
+        }
+        const u = time.now()?
+        print("headers=#headers ns_per_request=#(u.since(t).asNanos() / (per * 8)) check=#(total.load())")
+    }
+}
