@@ -47,8 +47,8 @@ fn pieces(data: [byte], chunk: int) -> [byte] ! io_error {
         io.writeAll(w!, data[at..end])?
         at = end
     }
-    w.finish!()?
-    ok(w.inner.bytes())
+    const out = w.finish!!()?
+    ok(out.bytes())
 }
 
 fn flushed() -> void ! error {
@@ -70,13 +70,12 @@ fn flushed() -> void ! error {
     w.flush!()?
     print("a second flush adds nothing: ", w.inner.bytes().len() == sofar.len())
     io.writeAll(w!, "second part".bytes().toList()[..])?
-    w.finish!()?
-    const all = flate.decompress(w.inner.bytes(), 100)?
+    const done = w.finish!!()?
+    const all = flate.decompress(done.bytes(), 100)?
     print(all.len())
-    switch io.writeAll(w!, "more".bytes().toList()[..]) {
-        case ok(_): print("accepted")
-        case err(e): print(e)
-    }
+    var r = gzip.reader(io.cursorOf(gzip.compress("back".bytes().toList()[..], level.fast)))
+    const got = io.readToEnd(r!)?
+    print(got.len(), " ", r.finish!!().position())
 }
 
 fn main() -> void ! error {
@@ -97,10 +96,10 @@ fn main() -> void ! error {
     var w = gzip.writerWith(io.cursorNew(), level.fast,
         gzip.header { modified: 67305985, name: "a.txt".bytes().toList(), comment: none, extra: [1, 2], os: 3 })
     io.writeAll(w!, data[..])?
-    w.finish!()?
+    const out = w.finish!!()?
     var d = gzip.decoder()
     var room: [byte] = [0; 65536].toList()
-    const packed = w.inner.bytes()
+    const packed = out.bytes()
     const p = d.advance!(packed[..], room[..]!)?
     print(p.produced == data.len(), " ", p.status == status.done)
     if d.header() is some(h) { print(h.modified, " ", h.name, " ", h.extra, " ", h.os) }

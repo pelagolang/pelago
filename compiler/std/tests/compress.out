@@ -15,7 +15,7 @@ true
 after a flush:  12   true   true
 a second flush adds nothing:  true
 23
-writing to a finished stream
+4   24
 true   true
 67305985   some([97, 46, 116, 120, 116])   [1, 2]   3
 true
