@@ -174,6 +174,22 @@ fn rtParkChan(ch: ptr, what: string) {
     }
 }
 
+//~ `rtParkChan` for a receiver, which a sender can hand a value: true when one did. Word 72 of the channel is 1
+//~ while the receiver is parked and 2 once the box at 80 holds a value; it changes only under the scheduler's lock.
+fn rtParkReceiver(ch: ptr) -> bool {
+    rtLock()
+    rtStoreInt(rtOffset(ch, 72), 1)
+    rtStoreInt(rtOffset(rtW(), 40), rtAddrInt(ch))
+    const ok = rtPark(rtBucket(rtAddrInt(ch)), 0)
+    const handed = rtLoadInt(rtOffset(ch, 72)) == 2
+    rtStoreInt(rtOffset(ch, 72), 0)
+    rtUnlock()
+    if !ok {
+        panic("deadlock: waiting for a value that nobody can provide")
+    }
+    handed
+}
+
 //~ Wakes `n` of the workers that have nothing to do.
 fn rtWakeIdle(n: int) {
     if rtIdle > 0 {
@@ -1295,6 +1311,24 @@ fn rtChanGrow(ch: ptr) {
 //~ With several workers the channel operations go through its own lock. With one they stay as short as they can,
 //~ in the methods themselves.
 pub fn rtSendSharedSlow<T>(ch: ptr, sink value: T) -> void ! closed {
+    /// A receiver is parked and nothing is queued: the value goes to it under the scheduler's lock alone, not through
+    /// the ring. The queue must be empty, or this value could pass one that this sender queued before.
+    if rtLoadInt(rtOffset(ch, 72)) != 1 || rtLoadInt(rtOffset(ch, 24)) != 0 { return rtQueueShared<T>(ch, sink value) }
+    rtLock()
+    if rtLoadInt(rtOffset(ch, 72)) != 1 || rtLoadInt(rtOffset(ch, 24)) != 0 {
+        rtUnlock()
+        return rtQueueShared<T>(ch, sink value)
+    }
+    rtWrite<T>(rtOffset(ch, 80), sink value)
+    rtStoreInt(rtOffset(ch, 72), 2)
+    if rtLoadInt(rtOffset(rtCast<int, ptr>(rtSched), 48)) != 0 { rtEventsBump() }
+    rtDrain(rtBucket(rtAddrInt(ch)))
+    rtDrain(RT_ANY)
+    rtUnlock()
+}
+
+//~ Queues the value in the channel's ring.
+fn rtQueueShared<T>(ch: ptr, sink value: T) -> void ! closed {
     rtChanLock(ch)
     var sent = false
     while !sent && rtLoadInt(rtOffset(ch, 40)) != 0 {
@@ -1307,15 +1341,9 @@ pub fn rtSendSharedSlow<T>(ch: ptr, sink value: T) -> void ! closed {
     }
     if sent {
         const len = rtLoadInt(rtOffset(ch, 24))
-        if len == 0 && rtLoadInt(rtOffset(ch, 72)) == 1 {
-            /// A receiver is parked and nothing is queued: the value goes to it, not through the ring.
-            rtWrite<T>(rtOffset(ch, 80), sink value)
-            rtAtomicSwap(rtOffset(ch, 72), 2)
-        } else {
-            if len == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
-            rtWrite<T>(rtChanSlot(ch, len), sink value)
-            rtStoreInt(rtOffset(ch, 24), len + 1)
-        }
+        if len == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
+        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtStoreInt(rtOffset(ch, 24), len + 1)
     }
     rtChanUnlock(ch)
     if sent { rtNotifyChan(ch) }
@@ -1340,33 +1368,16 @@ pub fn rtRecvSharedSlow<T>(ch: ptr) -> T? {
             rtChanUnlock(ch)
             return none
         }
-        /// Word 72: 0, then 1 while a parked receiver can be handed a value, then 2 once the box at 80 holds one.
-        /// Only one task at a time can be that receiver; others wait the usual way.
-        if rtLoadInt(rtOffset(ch, 72)) != 0 {
-            rtWaitChan(ch, "a value")
-        } else {
-            rtStoreInt(rtOffset(ch, 72), 1)
-            rtParkChan(ch, "a value")
-            /// Handed a value: taken without the channel's lock.
-            if rtAtomicAdd(rtOffset(ch, 72), 0) == 2 { return rtTakeHanded<T>(ch) }
-            rtChanLock(ch)
-            if rtLoadInt(rtOffset(ch, 72)) == 2 {
-                rtChanUnlock(ch)
-                return rtTakeHanded<T>(ch)
-            }
-            rtStoreInt(rtOffset(ch, 72), 0)
+        if rtParkReceiver(ch) {
+            /// Handed a value. Senders leave the box alone until this receiver parks again.
+            const v = rtRead<T>(rtOffset(ch, 80))
+            return v
         }
+        rtChanLock(ch)
     }
     const v = rtTakeQuiet<T>(ch)
     rtChanUnlock(ch)
     rtNotifyChan(ch)
-    return v
-}
-
-//~ The value handed to this receiver; senders leave the box alone until word 72 is 0 again.
-fn rtTakeHanded<T>(ch: ptr) -> T? {
-    const v = rtRead<T>(rtOffset(ch, 80))
-    rtAtomicSwap(rtOffset(ch, 72), 0)
     return v
 }
 
