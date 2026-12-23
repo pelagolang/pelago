@@ -133,6 +133,41 @@ pub enum Input {
     },
 }
 
+/// The objects of one C input (an object file, or every member of an archive) as members for a static library,
+/// each with the global names it defines.
+pub fn members(path: &str, os: Os, arch: Arch) -> Result<Vec<crate::native::obj::Member>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+    let file = Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let parts: Vec<(String, &[u8])> = match ar::is_archive(&data) {
+        true => ar::members(&data).map_err(|e| format!("`{path}`: {e}"))?,
+        false => vec![(file, &data[..])],
+    };
+    let mut out = Vec::new();
+    for (name, bytes) in parts {
+        let defines = match read(&name, bytes, os, arch).map_err(|e| format!("`{path}`: {e}"))? {
+            Input::Object(o) => o
+                .symbols
+                .into_iter()
+                .filter(|s| s.bind != Bind::Local && s.def != Def::Undefined)
+                .map(|s| match os {
+                    // The reader drops the underscore that Mach-O puts before a C name.
+                    Os::MacOs => format!("_{}", s.name),
+                    _ => s.name,
+                })
+                .collect(),
+            Input::Import { symbol, .. } => vec![format!("__imp_{symbol}"), symbol],
+        };
+        out.push(crate::native::obj::Member {
+            name,
+            bytes: bytes.to_vec(),
+            defines,
+        });
+    }
+    Ok(out)
+}
+
 // ---- Reading bytes ------------------------------------------------------------------------------------
 
 /// Bounds-checked little-endian reads: a damaged file is an error, never a panic.

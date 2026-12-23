@@ -711,6 +711,7 @@ fn vectors_agree_with_integers_natively() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = gen::compile(&m, "main", &opts);
         gen::REG_LIMIT.with(|l| l.set(usize::MAX));
