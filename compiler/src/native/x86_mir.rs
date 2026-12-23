@@ -132,6 +132,8 @@ pub mod op {
     /// `d = address of static data number Imm`.
     pub const DATAADDR: u16 = B + 37;
     /// `d = address of the function Sym`.
+    /// The address of a foreign variable: `def, number`.
+    pub const FOREIGNADDR: u16 = B + 69;
     pub const FUNCADDR: u16 = B + 38;
     /// `cmp a, b; jcc cc, stop`: `[Imm cc, a Use, b Use|Imm, Sym]`.
     pub const CMPSTOP: u16 = B + 39;
@@ -195,7 +197,7 @@ pub mod op {
     pub const FLDT: u16 = B + 67;
     /// Pop it into memory, `[Mem]`.
     pub const FSTPT: u16 = B + 68;
-    pub const COUNT: u16 = B + 69;
+    pub const COUNT: u16 = B + 70;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

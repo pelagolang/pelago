@@ -371,11 +371,8 @@ impl<'a> Checker<'a> {
             "a function or a variable",
             self,
         );
-        if m.ext_abi.is_some() && is_decl {
-            self.error(
-                span,
-                "C global variables are not supported yet: only `ext \"C\" fn`",
-            );
+        if let (ItemKind::Decl(d), true) = (kind, m.is_ext && m.ext_abi.is_some()) {
+            self.check_foreign_var(i, d, owner);
         }
         bad(m.is_meta, "meta", is_fn, "a function", self);
         bad(m.is_unsafe, "unsafe", is_fn, "a function", self);
@@ -384,14 +381,57 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The rules for `ext "C" fn name(...) -> T`: a function the system's loader provides.
-    fn check_foreign_fn(&mut self, i: &Item, f: &FnDecl, owner: Option<Owner>) {
+    /// The rules for `ext "C" var name: T`: a variable a C library keeps.
+    fn check_foreign_var(&mut self, i: &Item, d: &Decl, owner: Option<Owner>) {
+        self.check_abi(i);
+        if owner.is_some() {
+            self.error(
+                i.span,
+                "a C variable is declared at module level, not in a type",
+            );
+        }
+        if d.kind != DeclKind::Var {
+            self.error(
+                i.span,
+                "declare a C variable with `var`, even one that C calls `const`",
+            );
+        }
+        let named = matches!(d.pattern.kind, PatternKind::Binding { mode: None, .. });
+        if !named || d.ty.is_none() || d.init.is_some() {
+            self.error(
+                i.span,
+                "a C variable is one name with its type and no value: `ext \"C\" var name: T`",
+            );
+        }
+        let (mut link, mut symbol) = (0, 0);
+        for a in &i.attrs {
+            match self.name(&a.name) {
+                "link" => link += 1,
+                "symbol" => symbol += 1,
+                "indirect" => self.error(a.span, "`@indirect` belongs on an `ext \"C\" fn`"),
+                _ => continue,
+            }
+            if !matches!(a.args.as_slice(), [e] if matches!(e.kind, ExprKind::Str(_))) {
+                self.error(a.span, "`@link` and `@symbol` take one string");
+            }
+        }
+        if link > 1 || symbol > 1 {
+            self.error(i.span, "give `@link` and `@symbol` once each");
+        }
+    }
+
+    fn check_abi(&mut self, i: &Item) {
         if let Some(sp) = i.mods.ext_abi {
             let abi = self.src[sp.start as usize..sp.end as usize].trim_matches('"');
             if abi != "C" {
                 self.error(sp, "the only foreign calling convention is `\"C\"`");
             }
         }
+    }
+
+    /// The rules for `ext "C" fn name(...) -> T`: a function the system's loader provides.
+    fn check_foreign_fn(&mut self, i: &Item, f: &FnDecl, owner: Option<Owner>) {
+        self.check_abi(i);
         if owner.is_some() {
             self.error(
                 f.name.span,

@@ -227,7 +227,9 @@ fn dominators(f: &Func) -> HashMap<usize, usize> {
 
 fn inputs(op: &Op) -> Vec<Value> {
     match op {
-        Op::Const(..) | Op::Slot(..) | Op::DataAddr(_) | Op::FuncAddr(_) => Vec::new(),
+        Op::Const(..) | Op::Slot(..) | Op::DataAddr(_) | Op::FuncAddr(_) | Op::ForeignAddr(_) => {
+            Vec::new()
+        }
         Op::Bin(_, a, b)
         | Op::Checked(_, _, a, b)
         | Op::Cmp(_, a, b)
@@ -523,6 +525,14 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
             let want = if *ret == IrTy::Void { None } else { Some(*ret) };
             if result_ty != want {
                 e.push("the result type differs from the signature's".to_string());
+            }
+        }
+        Op::ForeignAddr(id) => {
+            if result_ty != Some(IrTy::Ptr) {
+                e.push("the address of a foreign variable is a ptr".to_string());
+            }
+            if m.is_some_and(|m| !m.foreign.get(*id as usize).is_some_and(|g| g.data)) {
+                e.push("a foreign variable that is not declared".to_string());
             }
         }
         Op::CallForeign(id, args) => {

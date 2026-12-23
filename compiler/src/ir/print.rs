@@ -142,6 +142,10 @@ fn inst_text(f: &Func, i: &Inst, m: Option<&Module>) -> String {
                 vs(args)
             )
         }
+        Op::ForeignAddr(id) => match m.and_then(|m| m.foreign.get(*id as usize)) {
+            Some(g) => format!("foreignaddr {}", g.symbol),
+            None => format!("foreignaddr #{id}"),
+        },
         Op::CallForeign(id, args) => match m.and_then(|m| m.foreign.get(*id as usize)) {
             Some(g) => format!(
                 "callforeign {}{}({})",

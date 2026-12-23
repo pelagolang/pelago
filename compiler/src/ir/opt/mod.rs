@@ -322,7 +322,11 @@ impl Op {
     /// Calls `f` on every value the operation reads.
     pub fn for_each_value(&self, mut f: impl FnMut(Value)) {
         match self {
-            Op::Const(..) | Op::Slot(..) | Op::DataAddr(_) | Op::FuncAddr(_) => {}
+            Op::Const(..)
+            | Op::Slot(..)
+            | Op::DataAddr(_)
+            | Op::ForeignAddr(_)
+            | Op::FuncAddr(_) => {}
             Op::Bin(_, a, b)
             | Op::Checked(_, _, a, b)
             | Op::Cmp(_, a, b)
@@ -377,7 +381,11 @@ impl Op {
     /// Replaces every value the operation reads.
     pub fn map_values(&mut self, mut f: impl FnMut(Value) -> Value) {
         match self {
-            Op::Const(..) | Op::Slot(..) | Op::DataAddr(_) | Op::FuncAddr(_) => {}
+            Op::Const(..)
+            | Op::Slot(..)
+            | Op::DataAddr(_)
+            | Op::ForeignAddr(_)
+            | Op::FuncAddr(_) => {}
             Op::Bin(_, a, b)
             | Op::Checked(_, _, a, b)
             | Op::Cmp(_, a, b)
@@ -448,6 +456,7 @@ impl Op {
             | Op::Slot(..)
             | Op::PtrAdd(..)
             | Op::DataAddr(_)
+            | Op::ForeignAddr(_)
             | Op::FuncAddr(_)
             | Op::Load(..) => true,
             // Division can stop on zero; the rest of `Bin` cannot.

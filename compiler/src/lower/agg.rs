@@ -204,7 +204,8 @@ impl<'a> Lowerer<'a> {
         }
         // A `@union` is given one field: the bytes past it are zeroed, and the other fields are not written.
         let union = self.typed.c_layouts.get(&d).is_some_and(|l| l.union);
-        if union {
+        // Bits are written one field at a time, so the padding between them starts as zero.
+        if union || fs.iter().any(|f| f.bits.is_some()) {
             self.zero(dst, t);
         }
         self.building(|s, held| {
@@ -217,7 +218,11 @@ impl<'a> Lowerer<'a> {
                 {
                     continue;
                 }
-                let p = s.at(dst, f.off);
+                // A bit field is made in a temporary and then put in its bits.
+                let p = match f.bits {
+                    Some(_) => s.slot_for(f.ty),
+                    None => s.at(dst, f.off),
+                };
                 let init = inits.iter().find_map(|i| match i {
                     StructInit::Field(fi) if s.src_text(fi.name.span) == name => Some(fi),
                     _ => None,
@@ -239,7 +244,7 @@ impl<'a> Lowerer<'a> {
                     },
                     None => match spread {
                         Some(base) => {
-                            let src = s.at(base, f.off);
+                            let src = s.field_at(base, f);
                             s.clone_into(src, p, f.ty);
                         }
                         None => {
@@ -256,12 +261,24 @@ impl<'a> Lowerer<'a> {
                         }
                     },
                 }
+                s.put_bits(dst, f, p);
                 if !union {
                     s.hold(held, p, f.ty);
                 }
             }
             Res::Unit
         })
+    }
+
+    /// Moves the value made at `p` into the bits of a bit field of the struct at `dst`.
+    fn put_bits(&mut self, dst: Value, f: &super::ty::Field, p: Value) {
+        let Some(bits) = f.bits else {
+            return;
+        };
+        if let super::ty::Repr::Scalar(s) = self.repr(f.ty) {
+            let v = self.load_at(p, 0, s);
+            self.write_bits(dst, bits, v, f.ty);
+        }
     }
 
     /// Zeroes the storage of a value of type `t` at `dst`.
@@ -351,11 +368,15 @@ impl<'a> Lowerer<'a> {
             .unwrap_or_default();
         for (fd, f) in decls.iter().zip(fs.iter()) {
             if let Some(&(file, dflt)) = self.field_defaults.get(fd) {
-                let p = self.at(dst, f.off);
+                let p = match f.bits {
+                    Some(_) => self.slot_for(f.ty),
+                    None => self.at(dst, f.off),
+                };
                 let saved = self.f.file;
                 self.f.file = file;
                 self.into(dflt, p, f.ty);
                 self.f.file = saved;
+                self.put_bits(dst, f, p);
             }
         }
     }
@@ -622,10 +643,8 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn global_value(&mut self, e: &'a Expr, def: DefId) -> Res {
         match self.res.def(def).kind {
             DefKind::Variant => self.rvalue_expr(e),
-            DefKind::Var | DefKind::Const
-                if self.globals.contains_key(&def) && self.stored_once(def) =>
-            {
-                let Some(p) = self.global_place(def) else {
+            DefKind::Var | DefKind::Const if self.is_global_var(def) && self.stored_once(def) => {
+                let Some(p) = self.global_place(def, e.span) else {
                     return Res::Never;
                 };
                 let Some(t) = self.ty_of(e) else {
@@ -675,6 +694,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A module-level `var`, Pelago's own or C's.
+    pub(crate) fn is_global_var(&self, def: DefId) -> bool {
+        self.globals.contains_key(&def) || self.foreign_vars.contains_key(&def)
+    }
+
     /// Whether a module-level name is one stored value: every `var`, and a `const` that holds a lock,
     /// an atomic or the like, which every use must share (other constants are evaluated where used).
     pub(crate) fn stored_once(&mut self, def: DefId) -> bool {
@@ -695,7 +719,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The address of a module-level `var`, initialized the first time it is reached.
-    pub(crate) fn global_place(&mut self, def: DefId) -> Option<Value> {
+    pub(crate) fn global_place(&mut self, def: DefId, at: Span) -> Option<Value> {
+        if self.foreign_vars.contains_key(&def) {
+            return self.foreign_var_place(def, at);
+        }
         let g = self.globals.get(&def)?;
         let (file, init) = (g.file, g.init);
         let saved = self.f.file;

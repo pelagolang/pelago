@@ -958,7 +958,11 @@ fn native_build(
     timer.lap("write executable");
     if let Some(name) = &opts.lib {
         let stem = name.split('.').next().unwrap_or(name);
-        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        // `libfoo.so` is the library `foo`. A Windows name has no such prefix, and `lib.dll` is not nameless.
+        let stem = stem
+            .strip_prefix("lib")
+            .filter(|rest| !rest.is_empty() && os != crate::native::Os::Windows)
+            .unwrap_or(stem);
         let header = target.with_file_name(format!("{stem}.h"));
         if let Err(e) = std::fs::write(&header, c_header(&module.exports, &module.c_types, stem)) {
             eprintln!("cannot write `{}`: {e}", header.display());
@@ -966,6 +970,24 @@ fn native_build(
         }
         println!("wrote {} ({} bytes)", target.display(), image.len());
         println!("wrote {}", header.display());
+        // Microsoft's linker takes a DLL through its import library. A static library is its own `.lib`.
+        if os == crate::native::Os::Windows && !opts.static_lib {
+            let file = target.with_file_name(format!("{stem}.lib"));
+            let symbols: Vec<&str> = module.exports.iter().map(|e| e.symbol.as_str()).collect();
+            let machine = match arch {
+                crate::native::Arch::X86_64 => crate::native::implib::MACHINE_X86_64,
+                crate::native::Arch::Aarch64 => crate::native::implib::MACHINE_ARM64,
+            };
+            let dll = target
+                .file_name()
+                .map_or(name.clone(), |n| n.to_string_lossy().into_owned());
+            let bytes = crate::native::implib::import_library(&dll, &symbols, machine);
+            if let Err(e) = std::fs::write(&file, bytes) {
+                eprintln!("cannot write `{}`: {e}", file.display());
+                std::process::exit(2);
+            }
+            println!("wrote {}", file.display());
+        }
         return;
     }
     if build {

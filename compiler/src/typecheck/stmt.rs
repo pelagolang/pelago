@@ -57,6 +57,9 @@ impl<'p> Checker<'p> {
                 StmtKind::Decl(d) => self.local_decl(d),
                 StmtKind::Item(i) => {
                     if let ItemKind::Decl(d) = &i.kind {
+                        if i.mods.is_ext && i.mods.ext_abi.is_some() {
+                            self.err(i.span, "a C variable is declared at module level");
+                        }
                         self.local_decl(d);
                     }
                 }

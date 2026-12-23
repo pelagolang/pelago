@@ -94,6 +94,8 @@ pub(crate) struct FnState<'a> {
     /// In a struct's `init`: `self`, and for each field that owns something the flag that says whether
     /// it holds a value yet, so that the first assignment drops nothing.
     pub init_fields: Option<(DefId, HashMap<String, Value>)>,
+    /// The last bit field whose place was taken: the temporary, the struct and the bits.
+    pub last_bit: Option<(Value, Value, super::bits::Bits)>,
     pub tail_head: Option<BlockId>,
     pub func: Func,
     pub file: ModuleId,
@@ -152,6 +154,7 @@ impl<'a> FnState<'a> {
             joins: HashMap::new(),
             cur_def: None,
             init_fields: None,
+            last_bit: None,
             tail_head: None,
             func: Func::new("", &[], IrTy::Void),
             file: ModuleId(0),

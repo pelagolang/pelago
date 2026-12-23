@@ -575,7 +575,8 @@ pub struct Linked {
     pub bss: u64,
     /// The largest alignment a part of each area asks for (at least 16).
     pub align: [u64; 4],
-    /// For each foreign function of the module that is linked in: its offset in the code blob.
+    /// For each foreign function of the module that is linked in: its offset in the code blob. For a variable,
+    /// the offset of a word there that holds the distance from itself to the variable.
     pub entry: Vec<Option<u64>>,
     fixes: Vec<Fix>,
 }
@@ -698,7 +699,7 @@ pub fn link(m: &Module, os: Os, arch: Arch) -> Result<(Module, Linked), String> 
         .iter()
         .flat_map(|f| &f.insts)
         .filter_map(|i| match &i.op {
-            Op::CallForeign(k, ..) => Some(*k as usize),
+            Op::CallForeign(k, ..) | Op::ForeignAddr(k) => Some(*k as usize),
             _ => None,
         })
         .collect();
@@ -750,6 +751,7 @@ pub fn link(m: &Module, os: Os, arch: Arch) -> Result<(Module, Linked), String> 
                 ret: crate::ir::IrTy::Void,
                 ret_regs: Vec::new(),
                 variadic: false,
+                data: false,
             });
             return Ok(Place::Import(m.foreign.len() - 1));
         }
@@ -771,7 +773,13 @@ pub fn link(m: &Module, os: Os, arch: Arch) -> Result<(Module, Linked), String> 
     let mut entries: Vec<(usize, Place)> = Vec::new();
     for (k, name) in &roots {
         let p = resolve(&mut m, &l, name, false, "the program")?;
-        if !matches!(p, Place::Section(..) | Place::Routine(_)) {
+        let found = match p {
+            Place::Section(..) => true,
+            Place::Routine(_) => !m.foreign[*k].data,
+            Place::Common(_) => m.foreign[*k].data,
+            _ => false,
+        };
+        if !found {
             return Err(format!(
                 "`{name}` is not defined by {}",
                 m.foreign[*k]
@@ -955,6 +963,30 @@ pub fn link(m: &Module, os: Os, arch: Arch) -> Result<(Module, Linked), String> 
 
     let mut entry = vec![None; m.foreign.len()];
     for (k, p) in entries {
+        if m.foreign[k].data {
+            // A word of code that says how far away the variable is, which holds wherever the program is put.
+            let to = match &p {
+                Place::Section(o, s, value) => {
+                    at.get(&(*o, *s)).map(|&(a, b)| Target::At(a, b + value))
+                }
+                Place::Common(n) => Some(Target::At(Area::Bss, common_at[n])),
+                _ => None,
+            };
+            let Some(to) = to else {
+                return Err(format!("`{}` is not a variable", m.foreign[k].symbol));
+            };
+            let word = lay.add(Area::Text, &[0; 8], 8, 8);
+            fixes.push(Fix {
+                area: Area::Text,
+                at: word,
+                how: How::Rel64,
+                to,
+                addend: 0,
+                what: m.foreign[k].symbol.clone(),
+            });
+            entry[k] = Some(word);
+            continue;
+        }
         entry[k] = Some(match p {
             Place::Section(o, s, value) => match at[&(o, s)] {
                 (Area::Text, base) => base + value,

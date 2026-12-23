@@ -133,7 +133,12 @@ fn remade(f: &Func, v: Value) -> Option<Op> {
     f.insts
         .iter()
         .find(|i| i.result == Some(v))
-        .filter(|i| matches!(i.op, Op::Const(..) | Op::DataAddr(_) | Op::FuncAddr(_)))
+        .filter(|i| {
+            matches!(
+                i.op,
+                Op::Const(..) | Op::DataAddr(_) | Op::FuncAddr(_) | Op::ForeignAddr(_)
+            )
+        })
         .map(|i| i.op.clone())
 }
 
