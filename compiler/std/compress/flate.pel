@@ -661,6 +661,43 @@ fn distCode(dist: int) -> int {
     2 * n + (v >> n)
 }
 
+/// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
+/// none is longer than `over`.
+fn longest(
+    buf: [byte..],
+    prev: [int..],
+    have: int,
+    at: int,
+    from: int,
+    over: int,
+    tries: int,
+    enough: int,
+) -> int {
+    const most = min(258, have - at)
+    var best = max(over, 2)
+    var found = 0
+    var cand = from
+    var left = tries
+    while cand >= 0 && left > 0 && best < most {
+        const d = at - cand
+        if d > 32768 { break }
+        if buf[cand + best] == buf[at + best] {
+            var n = 0
+            while n < most && buf[cand + n] == buf[at + n] { n += 1 }
+            if n > best && !(n == 3 && d > tooFar) {
+                best = n
+                found = (n << 16) | d
+                if n >= enough { break }
+            }
+        }
+        const next = prev[cand & 32767] - 1
+        if next >= cand { break }
+        cand = next
+        left -= 1
+    }
+    found
+}
+
 /// The code lengths of a Huffman code for `freq`, none longer than `limit`. At least two symbols get a code, so the
 /// code is complete.
 fn codeLengths(freq: [int], limit: int) -> [int] {
@@ -935,39 +972,12 @@ impl encoder {
         old
     }
 
-    /// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
-    /// none is longer than `over`.
-    fn longest(self, at: int, from: int, over: int, tries: int, enough: int) -> int {
-        const most = min(258, self.have - at)
-        var best = max(over, 2)
-        var found = 0
-        var cand = from
-        var left = tries
-        while cand >= 0 && left > 0 && best < most {
-            const d = at - cand
-            if d > 32768 { break }
-            if self.buf[cand + best] == self.buf[at + best] {
-                var n = 0
-                while n < most && self.buf[cand + n] == self.buf[at + n] { n += 1 }
-                if n > best && !(n == 3 && d > tooFar) {
-                    best = n
-                    found = (n << 16) | d
-                    if n >= enough { break }
-                }
-            }
-            const next = self.prev[cand & 32767] - 1
-            if next >= cand { break }
-            cand = next
-            left -= 1
-        }
-        found
-    }
-
     /// Turns input into tokens while there is enough ahead (all of it when `all`) and room in the block.
     fn work(inout self, all: bool) {
         const lazy = self.level == level.balanced || self.level == level.best
         const tries = self.level == level.fast ? 4 : self.level == level.balanced ? 128 : 4096
         const enough = self.level == level.fast ? 8 : self.level == level.balanced ? 128 : 258
+        const lazyUpTo = self.level == level.balanced ? 16 : enough
         while self.tokens.len() < maxTokens {
             const ahead = self.have - self.at
             if ahead == 0 || (ahead < minAhead && !all) { break }
@@ -978,10 +988,20 @@ impl encoder {
             }
             const from = self.insert!(self.at)
             var found = 0
-            if from >= 0 && self.lastLen < enough {
+            /// Past `lazyUpTo` a match in hand is taken without looking for a better one.
+            if from >= 0 && self.lastLen < lazyUpTo {
                 /// A good match in hand is worth less searching to beat.
                 const depth = self.lastLen >= 8 ? tries >> 2 : tries
-                found = self.longest(self.at, from, self.lastLen, depth, enough)
+                found = longest(
+                    self.buf[..],
+                    self.prev[..],
+                    self.have,
+                    self.at,
+                    from,
+                    self.lastLen,
+                    depth,
+                    enough,
+                )
             }
             const len = found >> 16
             if !lazy {
