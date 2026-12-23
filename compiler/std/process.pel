@@ -1,0 +1,1107 @@
+/// Running other programs. There is no shell: the arguments reach the program exactly as written.
+///
+/// ```
+/// import std.process
+///
+/// fn main() -> void ! io_error {
+///     const out = process.command("git").arg("log").arg("-1").output()?
+///     print(out.text()?)
+/// }
+/// ```
+///
+/// `run` waits for a program that shares this one's input and output, `output` waits and keeps what it wrote,
+/// and `start` gives a `child` to talk to while it runs.
+
+import std.env
+import std.fs
+import std.io
+
+//~ Where a standard stream of the started program leads: to the same place as this program's (`inherit`, the
+//~ default), to a pipe this program reads or writes (`piped`), or nowhere (`discard`). `merge` (for `stderr`)
+//~ sends errors where the output goes.
+pub enum stream {
+    inherit
+    piped
+    discard
+    merge
+}
+
+//~ A program to start and how: `process.command("git")`. The program is a path, or a name looked for in the
+//~ folders of `PATH`. Each method gives a new `command`, so they chain.
+pub struct command {
+    program: string
+    args: [string]
+    names: [string]
+    values: [string]
+    gone: [bool]
+    bare: bool
+    folder: string
+    input: stream
+    outputs: stream
+    errors: stream
+    text: string
+
+    init(program: str) {
+        self.program = "#program"
+        self.args = []
+        self.names = []
+        self.values = []
+        self.gone = []
+        self.bare = false
+        self.folder = ""
+        self.input = stream.inherit
+        self.outputs = stream.inherit
+        self.errors = stream.inherit
+        self.text = ""
+    }
+}
+
+impl command {
+    //~ Adds one argument.
+    pub fn arg(self, a: str) -> command {
+        var c = copy self
+        c.args.push!("#a")
+        c
+    }
+    //~ Adds several arguments.
+    pub fn args(self, list: [string]) -> command {
+        var c = copy self
+        for a in list { c.args.push!("#a") }
+        c
+    }
+    //~ Sets a variable of the program's environment, which otherwise is this program's.
+    pub fn env(self, name: str, value: str) -> command {
+        var c = copy self
+        c.names.push!("#name")
+        c.values.push!("#value")
+        c.gone.push!(false)
+        c
+    }
+    //~ Leaves a variable out of the program's environment.
+    pub fn removeEnv(self, name: str) -> command {
+        var c = copy self
+        c.names.push!("#name")
+        c.values.push!("")
+        c.gone.push!(true)
+        c
+    }
+    //~ Starts from an empty environment instead of this program's.
+    pub fn clearEnv(self) -> command {
+        var c = copy self
+        c.bare = true
+        c.names = []
+        c.values = []
+        c.gone = []
+        c
+    }
+    //~ The folder the program starts in.
+    pub fn dir(self, path: str) -> command {
+        var c = copy self
+        c.folder = "#path"
+        c
+    }
+    //~ Where the program reads from.
+    pub fn stdin(self, to: stream) -> command {
+        var c = copy self
+        c.input = to
+        c
+    }
+    //~ Where the program's output goes.
+    pub fn stdout(self, to: stream) -> command {
+        var c = copy self
+        c.outputs = to
+        c
+    }
+    //~ Text the program reads as its input, which then ends. For `output`, which cannot feed a pipe itself.
+    pub fn input(self, text: str) -> command {
+        var c = copy self
+        c.text = "#text"
+        c.input = stream.piped
+        c
+    }
+    //~ Where the program's errors go.
+    pub fn stderr(self, to: stream) -> command {
+        var c = copy self
+        c.errors = to
+        c
+    }
+}
+
+//~ How a program ended: the number it exited with, or (not on Windows) the signal that stopped it.
+pub struct exit_status {
+    pub code: int?
+    pub signal: int?
+}
+
+impl exit_status {
+    //~ Whether it exited with 0.
+    pub fn success(self) -> bool = (self.code ?? -1) == 0
+}
+
+//~ What a finished program wrote and how it ended.
+pub struct output {
+    pub stdout: [byte]
+    pub stderr: [byte]
+    pub status: exit_status
+}
+
+impl output {
+    //~ The output as text; an `invalidUtf8` error when it is not UTF-8 (`stdout` has the bytes).
+    pub fn text(self) -> string ! io_error = io.cursorOf(self.stdout).text()
+    //~ The errors as text.
+    pub fn errorText(self) -> string ! io_error = io.cursorOf(self.stderr).text()
+}
+
+//~ A running program. Its pipes are closed and it is waited for when the value goes, so none is left behind;
+//~ it is not stopped by that (`kill!` does).
+pub struct child {
+    handle: int
+    name: string
+    into: io.file
+    out: io.file
+    errors: io.file
+    result: int
+    done: bool
+
+    deinit {
+        self.into = io.fromDescriptor(-1, "")
+        self.out = io.fromDescriptor(-1, "")
+        self.errors = io.fromDescriptor(-1, "")
+        if !self.done { waitFor(self.handle) }
+    }
+}
+
+impl child {
+    //~ Writes to the program's input (`stdin(stream.piped)`).
+    pub fn write(inout self, text: str) -> void ! io_error = self.into.writeText!(text)
+    //~ Ends the program's input, so that it sees the end.
+    pub fn closeInput(inout self) {
+        self.into = io.fromDescriptor(-1, "")
+    }
+    //~ The next line the program wrote (`stdout(stream.piped)`), `none` when its output has ended.
+    pub fn readLine(inout self) -> string? ! io_error = self.out.readLine!()
+    //~ Everything left of its output.
+    pub fn readAll(inout self) -> string ! io_error = self.out.readAll!()
+    //~ Everything left of its errors (`stderr(stream.piped)`).
+    pub fn readErrors(inout self) -> string ! io_error = self.errors.readAll!()
+    //~ Waits until it ends. Its input is ended first, so a program that reads to the end does not wait forever.
+    pub fn wait(inout self) -> exit_status ! io_error {
+        self.closeInput!()
+        if !self.done {
+            const r = waitFor(self.handle)
+            if r < 0 { return err(io.failure(r, "waiting for", self.name)) }
+            self.result = r
+            self.done = true
+        }
+        ok(statusOf(self.result))
+    }
+    //~ Stops it at once.
+    pub fn kill(inout self) -> void ! io_error {
+        if !self.done {
+            const r = stopNow(self.handle)
+            if r < 0 { return err(io.failure(r, "stopping", self.name)) }
+        }
+    }
+}
+
+const signalBit: int = 1 << 40
+
+fn statusOf(r: int) -> exit_status {
+    if r >= signalBit { return exit_status { code: none, signal: r - signalBit } }
+    exit_status { code: r, signal: none }
+}
+
+impl command {
+    //~ Starts the program and gives the running `child`.
+    pub fn start(self) -> child ! io_error = launch(self, false)
+
+    //~ Runs the program to its end.
+    pub fn run(self) -> exit_status ! io_error {
+        var c = launch(self, false)?
+        c.wait!()
+    }
+
+    //~ Runs the program to its end and keeps what it wrote, output and errors apart (or together, with
+    //~ `stderr(stream.merge)`). Its input is the text given with `input`, or nothing.
+    pub fn output(self) -> output ! io_error {
+        var c = launch(self, true)?
+        const status = c.wait!()?
+        /// The program wrote through the same open file: its place is at the end.
+        c.out.seek!(io.seek_from.start(0))?
+        const out = c.out.readBytes!()?
+        /// Merged errors went into the output, so there is no second file to read.
+        var errors: [byte] = []
+        if self.errors != stream.merge {
+            c.errors.seek!(io.seek_from.start(0))?
+            errors = c.errors.readBytes!()?
+        }
+        ok(output { stdout: out, stderr: errors, status: status })
+    }
+}
+
+/// What a stream is led to by the operating system layer.
+const toSame: int = 0
+const toPipe: int = 1
+const toNothing: int = 2
+const toOutput: int = 3
+/// A temporary file of its own, for `output` and `input`: no pipe to fill up, so nothing can wait on the other.
+const toFile: int = 4
+
+fn modeOf(s: stream) -> int {
+    switch s {
+        case stream.inherit: toSame
+        case stream.piped: toPipe
+        case stream.discard: toNothing
+        case stream.merge: toOutput
+    }
+}
+
+/// The variables the program gets, as `name=value`.
+fn environment(c: command) -> [string] {
+    var names: [string] = []
+    var values: [string] = []
+    if !c.bare {
+        for (n, v) in env.vars() {
+            if !c.names.contains(n) {
+                names.push!("#n")
+                values.push!("#v")
+            }
+        }
+    }
+    for i in 0..c.names.len() {
+        var last = true
+        for j in i + 1..c.names.len() {
+            if c.names[j] == c.names[i] { last = false }
+        }
+        if last && !c.gone[i] {
+            names.push!("#(c.names[i])")
+            values.push!("#(c.values[i])")
+        }
+    }
+    var out: [string] = []
+    for i in 0..names.len() { out.push!("#(names[i])=#(values[i])") }
+    out
+}
+
+fn launch(c: command, capture: bool) -> child ! io_error {
+    var input = modeOf(c.input)
+    var out = modeOf(c.outputs)
+    var errors = modeOf(c.errors)
+    if capture {
+        out = toFile
+        if errors != toOutput { errors = toFile }
+        input = if c.input == stream.piped { toFile } else { toNothing }
+    }
+    var argv: [string] = ["#(c.program)"]
+    for a in c.args { argv.push!("#a") }
+    var fds = [0, -1, -1, -1]
+    const code = if interpreted() {
+        startInterpreted(argv, environment(c), c.folder, c.text, [input, out, errors], inout fds)
+    } else {
+        startNative(argv, environment(c), c.folder, c.text, [input, out, errors], inout fds)
+    }
+    if code < 0 { return err(io.failure(code, "starting", c.program)) }
+    ok(child {
+        handle: fds[0],
+        name: "#(c.program)",
+        into: io.fromDescriptor(fds[1], "the input of #(c.program)"),
+        out: io.fromDescriptor(fds[2], "the output of #(c.program)"),
+        errors: io.fromDescriptor(fds[3], "the errors of #(c.program)"),
+        result: 0,
+        done: false,
+    })
+}
+
+/// The interpreter makes no system calls of its own: it does these for the program.
+fn interpreted() -> bool = rtOsFs(20, rtIntAddr(0), 0) == 1
+
+/// Text with a zero after it, in a block of its own.
+fn block(text: str) -> ptr {
+    const n = text.len()
+    const p = rtAlloc(n + 1)
+    if n > 0 { rtCopy(p, rtHdrData(rtAddrOf(text)), n) }
+    rtStoreByte(rtOffset(p, n), 0)
+    p
+}
+
+fn put(inout out: [byte], text: str) {
+    for i in 0..text.len() { out.push!(text.byteAt(i)) }
+    out.push!(0)
+}
+
+fn startInterpreted(
+    argv: [string],
+    vars: [string],
+    folder: str,
+    text: str,
+    modes: [int],
+    inout fds: [int],
+) -> int {
+    var spec: [byte] = []
+    put(inout spec, folder)
+    for m in modes { put(inout spec, "#m") }
+    put(inout spec, "#(argv.len())")
+    for a in argv { put(inout spec, a) }
+    put(inout spec, "#(vars.len())")
+    for v in vars { put(inout spec, v) }
+    for i in 0..text.len() { spec.push!(text.byteAt(i)) }
+    fds[0] = spec.len()
+    rtOsFs(21, rtHdrData(rtAddrOf(spec)), rtAddrInt(rtHdrData(rtAddrOf(fds))))
+}
+
+fn waitFor(handle: int) -> int {
+    if interpreted() { return rtOsFs(22, rtIntAddr(0), handle) }
+    waitNative(handle)
+}
+
+fn stopNow(handle: int) -> int {
+    if interpreted() { return rtOsFs(23, rtIntAddr(0), handle) }
+    killNative(handle)
+}
+
+/// Linux and macOS: the kernel is called directly (no C library). The numbers of the calls differ by target.
+meta if target.os == linux && target.arch == x86_64 {
+    const callMask = 14
+    const callRead = 0
+    const callWrite = 1
+    const callClose = 3
+    const callDup = 292
+    const callFork = 57
+    const callExec = 59
+    const callExit = 231
+    const callWait = 61
+    const callKill = 62
+    const callChdir = 80
+    const callOpen = 2
+    const callAccess = 21
+    const callSeek = 8
+    const openAt = false
+}
+
+meta if target.os == linux && target.arch == aarch64 {
+    const callMask = 135
+    const callRead = 63
+    const callWrite = 64
+    const callClose = 57
+    const callDup = 24
+    const callFork = 220
+    const callExec = 221
+    const callExit = 94
+    const callWait = 260
+    const callKill = 129
+    const callChdir = 49
+    const callOpen = 56
+    const callAccess = 48
+    const callSeek = 62
+    const openAt = true
+}
+
+meta if target.os == macos {
+    const callRead = 3
+    const callWrite = 4
+    const callClose = 6
+    const callDup = 90
+    const callFork = 2
+    const callExec = 59
+    const callExit = 1
+    const callWait = 7
+    const callKill = 37
+    const callChdir = 12
+    const callOpen = 5
+    const callAccess = 33
+    const callSeek = 199
+    const openAt = false
+}
+
+meta if target.os != windows {
+    /// Seven words for `rtSyscall`.
+    fn call(number: int, a: int, b: int, c: int, d: int) -> ptr {
+        const q = rtAlloc(56)
+        rtStoreInt(q, number)
+        rtStoreInt(rtOffset(q, 8), a)
+        rtStoreInt(rtOffset(q, 16), b)
+        rtStoreInt(rtOffset(q, 24), c)
+        rtStoreInt(rtOffset(q, 32), d)
+        rtStoreInt(rtOffset(q, 40), 0)
+        rtStoreInt(rtOffset(q, 48), 0)
+        q
+    }
+
+    fn system(number: int, a: int, b: int, c: int, d: int) -> int {
+        const q = call(number, a, b, c, d)
+        const r = rtSyscall(q)
+        rtFree(q)
+        r
+    }
+
+    /// `open` (mode 0 reads and writes, 1 creates a file for both, failing when it is there).
+    fn openPath(path: str, flags: int) -> int {
+        const p = block(path)
+        const r = if openAt {
+            system(callOpen, -100, rtAddrInt(p), flags, 384)
+        } else {
+            system(callOpen, rtAddrInt(p), flags, 384, 0)
+        }
+        rtFree(p)
+        r
+    }
+
+    fn canRun(path: str) -> bool {
+        const p = block(path)
+        const r = if openAt {
+            system(callAccess, -100, rtAddrInt(p), 1, 0)
+        } else {
+            system(callAccess, rtAddrInt(p), 1, 0, 0)
+        }
+        rtFree(p)
+        r == 0
+    }
+
+    /// The file to run: `name` itself when it has a `/`, else the first one of that name in `PATH`.
+    fn find(name: str) -> string? {
+        for i in 0..name.len() {
+            if name.byteAt(i) == 47 { return "#name" }
+        }
+        const paths = env.get("PATH") ?? "/usr/bin:/bin"
+        for folder in paths.split(":") {
+            const at = if folder.len() == 0 { "./#name" } else { "#folder/#name" }
+            if canRun(at) { return at }
+        }
+        none
+    }
+
+    /// A file with no name for a captured stream or a given input: made, then removed while open.
+    fn scratch(text: str) -> int {
+        var tag = [0, 0]
+        rtOsRandom(rtHdrData(rtAddrOf(tag)), 16)
+        const where = "#(env.tempDir())/pelago-#(tag[0])-#(tag[1])"
+        const fd = openPath(where, newFile())
+        if fd < 0 { return fd }
+        fs.removeFile(where) is ok(_)
+        if text.len() > 0 {
+            var done = 0
+            while done < text.len() {
+                const n = system(
+                    callWrite,
+                    fd,
+                    rtAddrInt(rtOffset(rtHdrData(rtAddrOf(text)), done)),
+                    text.len() - done,
+                    0,
+                )
+                if n <= 0 { break }
+                done += n
+            }
+            system(callSeek, fd, 0, 0, 0)
+        }
+        fd
+    }
+
+    /// Two connected descriptors, both closed when a program is started: `[read end, write end]`.
+    fn pair(inout ends: [int]) -> int {
+        const raw = rtAlloc(8)
+        const r = makePair(raw)
+        if r >= 0 {
+            ends[0] = half(raw, 0)
+            ends[1] = half(raw, 4)
+        }
+        rtFree(raw)
+        r
+    }
+
+    fn half(raw: ptr, at: int) -> int {
+        var v = 0
+        for i in 0..4 { v = v | ((rtLoadByte(rtOffset(raw, at + i)) to int) << (8 * i)) }
+        v
+    }
+
+    fn close(fd: int) {
+        if fd > 2 { system(callClose, fd, 0, 0, 0) }
+    }
+
+    /// Where the started program's three streams come from, and this program's ends of the pipes.
+    struct wiring {
+        theirs: [int]
+        ours: [int]
+        opened: [int]
+    }
+
+    fn wire(modes: [int], text: str, inout w: wiring) -> int {
+        for i in 0..3 {
+            const mode = modes[i]
+            if mode == toPipe {
+                var ends = [0, 0]
+                const r = pair(inout ends)
+                if r < 0 { return r }
+                const reads = i == 0
+                w.theirs[i] = if reads { ends[0] } else { ends[1] }
+                w.ours[i] = if reads { ends[1] } else { ends[0] }
+                w.opened.push!(w.theirs[i])
+            } else if mode == toNothing {
+                const fd = openPath("/dev/null", 2)
+                if fd < 0 { return fd }
+                w.theirs[i] = fd
+                w.opened.push!(fd)
+            } else if mode == toFile {
+                const fd = scratch(if i == 0 { text } else { "" })
+                if fd < 0 { return fd }
+                w.theirs[i] = fd
+                if i > 0 { w.ours[i] = fd } else { w.opened.push!(fd) }
+            }
+        }
+        0
+    }
+
+    fn startNative(
+        argv: [string],
+        vars: [string],
+        folder: str,
+        text: str,
+        modes: [int],
+        inout fds: [int],
+    ) -> int {
+        const program = find(argv[0])
+        if program is none { return -4 }
+        const file = block(program ?? "")
+        const na = argv.len()
+        const ne = vars.len()
+        const args = rtAlloc(8 * (na + 1))
+        const envs = rtAlloc(8 * (ne + 1))
+        for i in 0..na { rtStoreInt(rtOffset(args, 8 * i), rtAddrInt(block(argv[i]))) }
+        rtStoreInt(rtOffset(args, 8 * na), 0)
+        for i in 0..ne { rtStoreInt(rtOffset(envs, 8 * i), rtAddrInt(block(vars[i]))) }
+        rtStoreInt(rtOffset(envs, 8 * ne), 0)
+        const start = if folder.len() > 0 { block(folder) } else { rtIntAddr(0) }
+        var w = wiring { theirs: [-1, -1, -1], ours: [-1, -1, -1], opened: [] }
+        var report = [0, 0]
+        var code = wire(modes, text, inout w)
+        if code >= 0 { code = pair(inout report) }
+        if code >= 0 {
+            /// What the program printed so far comes out before what the new one writes.
+            rtOsWrite(2, rtIntAddr(0), 0)
+            code = spawn(file, args, envs, start, w, modes, report[0], report[1])
+        }
+        for fd in w.opened { close(fd) }
+        close(report[0])
+        close(report[1])
+        if code >= 0 {
+            fds[0] = code
+            fds[1] = w.ours[0]
+            fds[2] = w.ours[1]
+            fds[3] = w.ours[2]
+        } else {
+            for fd in w.ours { close(fd) }
+        }
+        for i in 0..na { rtFree(rtLoadPtr(rtOffset(args, 8 * i))) }
+        for i in 0..ne { rtFree(rtLoadPtr(rtOffset(envs, 8 * i))) }
+        rtFree(args)
+        rtFree(envs)
+        rtFree(file)
+        if folder.len() > 0 { rtFree(start) }
+        if code < 0 { code } else { 0 }
+    }
+
+    /// Forks and runs the file in the child, giving the child's id or the error that kept it from starting.
+    /// Between the fork and the `exec` the child only makes system calls with blocks made beforehand: another
+    /// thread may have held the allocator's lock at the moment of the fork.
+    fn spawn(
+        file: ptr,
+        args: ptr,
+        envs: ptr,
+        folder: ptr,
+        w: wiring,
+        modes: [int],
+        reads: int,
+        writes: int,
+    ) -> int {
+        var moves: [ptr] = []
+        for i in 0..3 {
+            var from = w.theirs[i]
+            if modes[i] == toOutput { from = 1 }
+            if from >= 0 { moves.push!(call(callDup, from, i, 0, 0)) }
+        }
+        /// The program starts with no signal blocked or ignored, whatever `std.signal` did here.
+        var scraps: [ptr] = []
+        resetSignals(inout moves, inout scraps)
+        const enter = call(callChdir, rtAddrInt(folder), 0, 0, 0)
+        const exec = call(callExec, rtAddrInt(file), rtAddrInt(args), rtAddrInt(envs), 0)
+        const why = rtAlloc(8)
+        rtStoreInt(why, 0)
+        const tell = call(callWrite, writes, rtAddrInt(why), 8, 0)
+        const leave = call(callExit, 127, 0, 0, 0)
+        const parent = currentId()
+        const fork = forkCall()
+        const who = currentIdCall()
+        const pid = rtSyscall(fork)
+        if inChild(pid, parent, who) {
+            var r = 0
+            for m in moves {
+                r = rtSyscall(m)
+                if r < 0 { break }
+            }
+            if r >= 0 && rtAddrInt(folder) != 0 { r = rtSyscall(enter) }
+            if r >= 0 { r = rtSyscall(exec) }
+            rtStoreInt(why, r)
+            rtSyscall(tell)
+            rtSyscall(leave)
+        }
+        for m in moves { rtFree(m) }
+        for m in scraps { rtFree(m) }
+        rtFree(enter)
+        rtFree(exec)
+        rtFree(tell)
+        rtFree(leave)
+        rtFree(fork)
+        rtFree(who)
+        if pid < 0 {
+            rtFree(why)
+            return pid
+        }
+        system(callClose, writes, 0, 0, 0)
+        const n = system(callRead, reads, rtAddrInt(why), 8, 0)
+        var code = pid
+        if n == 8 {
+            code = errorCode(rtLoadInt(why))
+            waitNative(pid)
+        }
+        rtFree(why)
+        code
+    }
+
+    fn errorCode(r: int) -> int {
+        if r == -2 { return -4 }
+        if r == -13 || r == -1 { return -5 }
+        r
+    }
+
+    fn waitNative(pid: int) -> int {
+        const status = rtAlloc(8)
+        rtStoreInt(status, 0)
+        var r = system(callWait, pid, rtAddrInt(status), 0, 0)
+        while r == -4 { r = system(callWait, pid, rtAddrInt(status), 0, 0) }
+        const s = half(status, 0)
+        rtFree(status)
+        if r < 0 { return r }
+        if s & 127 != 0 { return signalBit + (s & 127) }
+        (s >> 8) & 255
+    }
+
+    fn killNative(pid: int) -> int = system(callKill, pid, 9, 0, 0)
+}
+
+meta if target.os == linux {
+    /// `rt_sigprocmask(SIG_SETMASK, empty)`.
+    fn resetSignals(inout moves: [ptr], inout scraps: [ptr]) {
+        const empty = rtAlloc(8)
+        rtStoreInt(empty, 0)
+        moves.push!(call(callMask, 2, rtAddrInt(empty), 0, 8))
+        scraps.push!(empty)
+    }
+    fn newFile() -> int = 194
+    fn makePair(raw: ptr) -> int = system(
+        if openAt { 59 } else { 293 },
+        rtAddrInt(raw),
+        524288,
+        0,
+        0,
+    )
+    fn forkCall() -> ptr = call(callFork, 17, 0, 0, 0)
+    fn currentId() -> int = 0
+    fn currentIdCall() -> ptr = call(callFork, 0, 0, 0, 0)
+    fn inChild(pid: int, parent: int, who: ptr) -> bool = pid == 0
+}
+
+meta if target.os == macos {
+    /// `sigaction(n, SIG_DFL)` for the signals `notify` ignores (2 int, 15 term, 1 hup, 30 and 31 user).
+    fn resetSignals(inout moves: [ptr], inout scraps: [ptr]) {
+        const action = rtAlloc(24)
+        for i in 0..3 { rtStoreInt(rtOffset(action, 8 * i), 0) }
+        for n in [2, 15, 1, 30, 31] { moves.push!(call(46, n, rtAddrInt(action), 0, 0)) }
+        scraps.push!(action)
+    }
+    fn newFile() -> int = 2562
+    /// The kernel gives `pipe`'s descriptors in registers, which `rtSyscall` cannot reach; a socket pair does
+    /// the same through memory. Both are closed on `exec` (`fcntl`, `F_SETFD`).
+    fn makePair(raw: ptr) -> int {
+        const r = system(135, 1, 1, 0, rtAddrInt(raw))
+        if r >= 0 {
+            system(92, half(raw, 0), 2, 1, 0)
+            system(92, half(raw, 4), 2, 1, 0)
+        }
+        r
+    }
+    fn forkCall() -> ptr = call(callFork, 0, 0, 0, 0)
+    fn currentId() -> int = system(20, 0, 0, 0, 0)
+    fn currentIdCall() -> ptr = call(20, 0, 0, 0, 0)
+    /// Both processes get a number from a raw `fork`; only the child has another id.
+    fn inChild(pid: int, parent: int, who: ptr) -> bool = pid >= 0 && rtSyscall(who) != parent
+}
+
+/// Windows: the calls of `kernel32`. 32-bit parameters are declared `int`: each travels in a 64-bit register or
+/// stack slot, of which the function reads the low half.
+meta if target.os == windows {
+    @link("kernel32")
+    ext "C" fn CreatePipe(reads: ptr, writes: ptr, security: ptr, size: int) -> int32
+    @link("kernel32")
+    ext "C" fn SetHandleInformation(handle: int, mask: int, flags: int) -> int32
+    @link("kernel32")
+    ext "C" fn CreateFileW(
+        name: ptr,
+        access: int,
+        share: int,
+        security: ptr,
+        disposition: int,
+        flags: int,
+        template: int,
+    ) -> int
+    @link("kernel32")
+    ext "C" fn CreateProcessW(
+        application: ptr,
+        line: ptr,
+        processSecurity: ptr,
+        threadSecurity: ptr,
+        inherit: int,
+        flags: int,
+        environment: ptr,
+        folder: ptr,
+        startup: ptr,
+        started: ptr,
+    ) -> int32
+    @link("kernel32")
+    ext "C" fn WaitForSingleObject(handle: int, milliseconds: int) -> int32
+    @link("kernel32")
+    ext "C" fn GetExitCodeProcess(handle: int, code: ptr) -> int32
+    @link("kernel32")
+    ext "C" fn TerminateProcess(handle: int, code: int) -> int32
+    @link("kernel32")
+    ext "C" fn CloseHandle(handle: int) -> int32
+    @link("kernel32")
+    ext "C" fn GetStdHandle(which: int) -> int
+    @link("kernel32")
+    ext "C" fn GetLastError() -> int32
+
+    /// UTF-8 text as UTF-16 units, without a zero.
+    fn units(text: str, inout out: [int]) {
+        var i = 0
+        while i < text.len() {
+            const b = text.byteAt(i) to int
+            var c = b
+            var more = 0
+            if b >= 240 {
+                c = b & 7
+                more = 3
+            } else if b >= 224 {
+                c = b & 15
+                more = 2
+            } else if b >= 192 {
+                c = b & 31
+                more = 1
+            }
+            for k in 1..more + 1 { c = (c << 6) | ((text.byteAt(i + k) to int) & 63) }
+            i += more + 1
+            if c >= 65536 {
+                out.push!(55296 + ((c - 65536) >> 10))
+                out.push!(56320 + ((c - 65536) & 1023))
+            } else {
+                out.push!(c)
+            }
+        }
+    }
+
+    /// The units with a zero after them, in a block of its own.
+    fn wideBlock(list: [int]) -> ptr {
+        const n = list.len()
+        const p = rtAlloc(2 * n + 2)
+        for i in 0..n {
+            rtStoreByte(rtOffset(p, 2 * i), (list[i] & 255).wrapToByte())
+            rtStoreByte(rtOffset(p, 2 * i + 1), (list[i] >> 8).wrapToByte())
+        }
+        rtStoreByte(rtOffset(p, 2 * n), 0)
+        rtStoreByte(rtOffset(p, 2 * n + 1), 0)
+        p
+    }
+
+    fn wide(text: str) -> ptr {
+        var list: [int] = []
+        units(text, inout list)
+        wideBlock(list)
+    }
+
+    /// A block of `n` zero bytes (`n` a multiple of 8).
+    fn zeros(n: int) -> ptr {
+        const p = rtAlloc(n)
+        for i in 0..n / 8 { rtStoreInt(rtOffset(p, 8 * i), 0) }
+        p
+    }
+
+    /// `SECURITY_ATTRIBUTES` for a handle the started program gets.
+    fn shared() -> ptr {
+        const s = zeros(24)
+        rtStoreInt(s, 24)
+        rtStoreInt(rtOffset(s, 16), 1)
+        s
+    }
+
+    fn closeHandle(h: int) {
+        if h > 0 { unsafe { CloseHandle(h) } }
+    }
+
+    fn lastError() -> int {
+        const e = unsafe { GetLastError() } to int
+        if e == 2 || e == 3 { return -4 }
+        if e == 5 { return -5 }
+        -3
+    }
+
+    fn openShared(name: str, disposition: int, flags: int) -> int {
+        const w = wide(name)
+        const s = shared()
+        const h = unsafe { CreateFileW(w, 3221225472, 7, s, disposition, flags, 0) }
+        rtFree(w)
+        rtFree(s)
+        if h == -1 { return lastError() }
+        h
+    }
+
+    /// A file that is gone when its last handle closes: captured output, or the input given as text.
+    fn scratch(text: str) -> int {
+        var tag = [0, 0]
+        const q = rtAlloc(16)
+        rtOsRandom(q, 16)
+        tag[0] = rtLoadInt(q) & 9223372036854775807
+        tag[1] = rtLoadInt(rtOffset(q, 8)) & 9223372036854775807
+        rtFree(q)
+        /// A new file, deleted on close.
+        const h = openShared("#(env.tempDir())\\pelago-#(tag[0])-#(tag[1])", 1, 67109120)
+        if h < 0 { return h }
+        if text.len() > 0 {
+            rtOsWrite(h, rtHdrData(rtAddrOf(text)), text.len())
+            rtOsIo(0, h, 0)
+        }
+        h
+    }
+
+    fn hasSeparator(name: str) -> bool {
+        for i in 0..name.len() {
+            const b = name.byteAt(i)
+            if b == 47 || b == 92 || b == 58 { return true }
+        }
+        false
+    }
+
+    /// The file to run: a path as it is, else the first `name`, `name.exe`, ... in the folders of `Path`.
+    fn find(name: str) -> string? {
+        var dotted = false
+        for i in 0..name.len() {
+            if name.byteAt(i) == 46 { dotted = true }
+        }
+        var folders: [string] = []
+        if hasSeparator(name) {
+            folders.push!("")
+        } else {
+            for f in (env.get("PATH") ?? "").split(";") {
+                if f.len() > 0 { folders.push!("#f\\") }
+            }
+        }
+        for f in folders {
+            if (dotted || hasSeparator(name)) && fs.exists("#f#name") { return "#f#name" }
+            for ext in [".exe", ".com", ".bat", ".cmd"] {
+                if fs.exists("#f#name#ext") { return "#f#name#ext" }
+            }
+        }
+        none
+    }
+
+    /// Adds `arg` to a command line the way `CommandLineToArgvW` takes it apart again.
+    fn quote(arg: str, inout line: [int]) {
+        var plain = arg.len() > 0
+        for i in 0..arg.len() {
+            const b = arg.byteAt(i)
+            if b == 32 || b == 9 || b == 34 || b == 10 { plain = false }
+        }
+        if plain {
+            units(arg, inout line)
+            return
+        }
+        var chars: [int] = []
+        units(arg, inout chars)
+        line.push!(34)
+        var slashes = 0
+        for c in chars {
+            if c == 92 {
+                slashes += 1
+            } else {
+                if c == 34 {
+                    for _ in 0..slashes + 1 { line.push!(92) }
+                }
+                slashes = 0
+            }
+            line.push!(c)
+        }
+        for _ in 0..slashes { line.push!(92) }
+        line.push!(34)
+    }
+
+    /// A batch file is run by `cmd.exe`, which reads its arguments by rules no quoting is safe for.
+    fn unsafeForBatch(program: str, argv: [string]) -> bool {
+        const lower = program.toLower()
+        if !(lower.endsWith(".bat") || lower.endsWith(".cmd")) { return false }
+        for i in 1..argv.len() {
+            for k in 0..argv[i].len() {
+                const b = argv[i].byteAt(k)
+                if b == 34 ||
+                    b == 37 ||
+                    b == 94 ||
+                    b == 38 ||
+                    b == 124 ||
+                    b == 60 ||
+                    b == 62 ||
+                    b == 10 ||
+                    b == 13 { return true }
+            }
+        }
+        false
+    }
+
+    /// The handles of the started program's three streams and of this program's ends of the pipes.
+    struct wiring {
+        theirs: [int]
+        ours: [int]
+        opened: [int]
+    }
+
+    fn wire(modes: [int], text: str, inout w: wiring) -> int {
+        for i in 0..3 {
+            const mode = modes[i]
+            if mode == toPipe {
+                const r = rtAlloc(8)
+                const t = rtAlloc(8)
+                const s = shared()
+                const made = unsafe { CreatePipe(r, t, s, 0) }
+                const reading = rtLoadInt(r)
+                const writing = rtLoadInt(t)
+                rtFree(r)
+                rtFree(t)
+                rtFree(s)
+                if made == 0 { return lastError() }
+                const theirs = if i == 0 { reading } else { writing }
+                const ours = if i == 0 { writing } else { reading }
+                unsafe { SetHandleInformation(ours, 1, 0) }
+                w.theirs[i] = theirs
+                w.ours[i] = ours
+                w.opened.push!(theirs)
+            } else if mode == toNothing {
+                const h = openShared("NUL", 3, 0)
+                if h < 0 { return h }
+                w.theirs[i] = h
+                w.opened.push!(h)
+            } else if mode == toFile {
+                const h = scratch(if i == 0 { text } else { "" })
+                if h < 0 { return h }
+                w.theirs[i] = h
+                if i > 0 { w.ours[i] = h } else { w.opened.push!(h) }
+            } else if mode == toOutput {
+                w.theirs[i] = w.theirs[1]
+            } else {
+                const h = unsafe { GetStdHandle(-10 - i) }
+                unsafe { SetHandleInformation(h, 1, 1) }
+                w.theirs[i] = h
+            }
+        }
+        0
+    }
+
+    fn startNative(
+        argv: [string],
+        vars: [string],
+        folder: str,
+        text: str,
+        modes: [int],
+        inout fds: [int],
+    ) -> int {
+        const found = find(argv[0])
+        if found is none { return -4 }
+        const program = found ?? ""
+        if unsafeForBatch(program, argv) { return -22 }
+        var line: [int] = []
+        for i in 0..argv.len() {
+            if i > 0 { line.push!(32) }
+            quote(argv[i], inout line)
+        }
+        var block16: [int] = []
+        for v in vars {
+            units(v, inout block16)
+            block16.push!(0)
+        }
+        if vars.len() == 0 { block16.push!(0) }
+        var w = wiring { theirs: [-1, -1, -1], ours: [-1, -1, -1], opened: [] }
+        var code = wire(modes, text, inout w)
+        if code >= 0 {
+            const app = wide(program)
+            const command = wideBlock(line)
+            const environment = wideBlock(block16)
+            const start = if folder.len() > 0 { wide(folder) } else { rtIntAddr(0) }
+            /// `STARTUPINFOW` (104 bytes) with the three handles, and `PROCESS_INFORMATION` (24).
+            const startup = zeros(104)
+            rtStoreInt(startup, 104)
+            rtStoreByte(rtOffset(startup, 61), 1)
+            for i in 0..3 { rtStoreInt(rtOffset(startup, 80 + 8 * i), w.theirs[i]) }
+            const started = zeros(24)
+            /// What the program printed so far comes out before what the new one writes.
+            rtOsWrite(2, rtIntAddr(0), 0)
+            const ok = unsafe {
+                CreateProcessW(
+                    app,
+                    command,
+                    rtIntAddr(0),
+                    rtIntAddr(0),
+                    1,
+                    1024,
+                    environment,
+                    start,
+                    startup,
+                    started,
+                )
+            }
+            if ok == 0 {
+                code = lastError()
+            } else {
+                closeHandle(rtLoadInt(rtOffset(started, 8)))
+                code = rtLoadInt(started)
+            }
+            rtFree(app)
+            rtFree(command)
+            rtFree(environment)
+            if folder.len() > 0 { rtFree(start) }
+            rtFree(startup)
+            rtFree(started)
+        }
+        for h in w.opened { closeHandle(h) }
+        if code < 0 {
+            for h in w.ours { closeHandle(h) }
+            return code
+        }
+        fds[0] = code
+        fds[1] = w.ours[0]
+        fds[2] = w.ours[1]
+        fds[3] = w.ours[2]
+        0
+    }
+
+    fn waitNative(handle: int) -> int {
+        const out = zeros(8)
+        unsafe { WaitForSingleObject(handle, -1) }
+        const got = unsafe { GetExitCodeProcess(handle, out) }
+        const code = rtLoadInt(out)
+        rtFree(out)
+        closeHandle(handle)
+        if got == 0 { return -3 }
+        code
+    }
+
+    fn killNative(handle: int) -> int {
+        if unsafe { TerminateProcess(handle, 1) } != 0 { return 0 }
+        /// It has ended already.
+        const e = lastError()
+        if e == -5 { 0 } else { e }
+    }
+}
