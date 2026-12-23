@@ -91,7 +91,14 @@ impl Parser<'_> {
 
     fn parse_attr(&mut self) -> Attr {
         let at = self.bump().span; // `@`
-        let name = self.ident("an attribute name");
+                                   // `export` is a keyword, and also the name of the attribute that gives a function to other languages.
+        let name = if self.kind() == TokenKind::Keyword(Keyword::Export) {
+            crate::ast::Ident {
+                span: self.bump().span,
+            }
+        } else {
+            self.ident("an attribute name")
+        };
         let mut args = Vec::new();
         let mut end = name.span;
         if self.at(Punct::LParen) && self.adjacent() {

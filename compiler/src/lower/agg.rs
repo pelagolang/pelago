@@ -626,7 +626,10 @@ impl<'a> Lowerer<'a> {
                 self.f.file = saved;
                 r
             }
-            DefKind::Fn => self.fn_as_value(e, def),
+            DefKind::Fn => match self.ty_of(e) {
+                Some(t) if matches!(self.kind(t), TyKind::CFn(..)) => self.c_fn_address(e, def),
+                _ => self.fn_as_value(e, def),
+            },
             // A `meta N: int` parameter: the number this instance was made for.
             DefKind::GenericParam => {
                 let t = self.f.subst.get(&def).copied();

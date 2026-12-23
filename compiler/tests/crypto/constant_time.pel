@@ -1,0 +1,82 @@
+/// Run by ct_native.py: the same work with one of two secrets, chosen by the second argument (`a` or `b`).
+/// The instruction and memory trace of the two runs must be the same.
+import std.hash
+import std.p256
+import std.rsa
+
+fn h(s: str) -> [byte] {
+    if hash.fromHex("#s") is some(b) { return b }
+    panic("bad hex")
+}
+
+fn pick(a: [byte], b: [byte], bit: int) -> [byte] {
+    const mask = 0 - bit
+    var out: [byte] = []
+    for i of 0..a.len() {
+        const x = a[i] to int
+        out.push!((x ^ (mask & (x ^ (b[i] to int)))).wrapToByte())
+    }
+    out
+}
+
+fn main(args: [string]) {
+    const mode = copy args[1]
+    const bit = (args[2].bytes().toList()[0] to int) - 97
+    var fill: [byte] = []
+    var other: [byte] = []
+    for i of 0..32 {
+        fill.push!(33)
+        other.push!(126)
+    }
+    const secret = pick(fill, other, bit)
+    var digest: [byte] = []
+    for i of 0..32 { digest.push!(i.wrapToByte()) }
+    if mode == "public" { assert(!(p256.publicKey(secret) is none)) }
+    if mode == "sign" { assert(!(p256.sign(secret, digest) is none)) }
+    if mode == "shared" {
+        const peer = h("04" + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" + "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+        assert(!(p256.shared(secret, peer) is none))
+    }
+    if mode == "rsa" {
+        const key = rsa.privateKey {
+            n: pick(
+                h("97ee3f0e07163857af2cf621f9d528feeccef192ded9aa3ee13dd44cfe8d15c6a2cb733bf42dc6f8d9b15b8641ecbde72731997fed32d6bfac8f2ad295580445f420f67a41b5b9aae13a95dbd2eaf3ed8b09df4b2ad8e253e3cfa5a74e6afdb49d2c4dc5d2f1627fb93205c67410e7c8b7f8b74555b54bce048e4269211ebc08b94f8917f6eb205d0197c4542402a15496a7513884e6b0301e4f62b9b10201215688f539d1b2e4626301d96d2c2ac9739244fd4d6f0fc17ae5f4f6e9ef930a80e994239753f0a7b768f537813c15ebf5ea3ad7e38cc672e64584e102b201ecaccff2a1dcc461a5b87b4577eb2937d4fb07b1af9fd54933b698699455f5a8f397"),
+                h("b63b387ecfa355c0dae27afc7edd701d321fe9d12436b338ae43c8abba77b5e0616c0e1cee11d5ad6e973ba23b1bb893bc364a99c54d3992c36bc42297af82663b855843121fec681a68f6c32d1b37dd307a529900539edd2605f7c821682f8fa40c75b7c52da3fc2132575e2401bec50d258e8ba7656c4148a26f653952051e0648e1ad5be38b9e92474d7bb998b9a4169dafb27ad2111b48043b69a7d87b632a6b4487fd83ebbdeefc29490064fe5ea4cc8530e455dffc0bdf0c8cad62cee77987b4b84a6acd297944caca9ec63cfe11adc711f6d57646e36cc5da51f0dcb5e6a9d2f777cfe6e116fd33f354d78883ad87103de448e6e246922374a27e7625"),
+                bit,
+            ),
+            e: pick(h("010001"), h("010001"), bit),
+            p: pick(
+                h("cd15e05c86ad7b96839e44e03503d42c10cd9c2086b73ab7bbcdd39b52bae0671f35a5ee7a434f3971d5445d1129e3aba5ac3ffab640c14be0aa0c3beac7c18eb6533319fed7c2897e2cde220135c9b2cc658b078e30d1f24f0c566e36ed8c2dc3b220055150942b7823e94bc13fc15d31a9f1accdccc3c739a6661f0d366955"),
+                h("ee03de3b36d3ffbc75b41b7c5d72f92f1d95ca9ad223c835ffb4d7391f622c2a55b46a8836ba72a74e9c121bdc97987c61edd03abf62436e6b36b07fb0a569bedbdd30164f5fa893d24a529dafafa0f96e9a8d8e28d05e4a94e3348d3c5b12737c8f88626ead9deafc594216bbf9b81ebea716747cc57581303ca2f9c24ab213"),
+                bit,
+            ),
+            q: pick(
+                h("bda6233c37fe7d9342278a1acd02197eeeafaa9e1880e835551cb31b4529e6eac2a532c23b2d0e43d82721390ad71d3bb0527645fcf55c0a2b6f46d4b6bf6f243c8f648cc34d86864a9e92abce2f66b9fa1d9549025bd6272ab228a7bfaa8f0f98d83f847d688a79a7a52ac06982880fd43e26ce3b6fd436392af2f4cafff93b"),
+                h("c400475cee6206dd67c11acf6ec533c4c84f8345bc6343a2401883e170489120715e23cba4a5fec85451ccb765905ab7b373d6512732d47f69ef1289c80223d327e152659b3bb0153829dbafd584135b0d97610e4c0fa8d7a4fcb16721b26b37e1d99e3a65772c3f240542016e4cfd752029b7aae6b1904c7dd5dd31dfd9fde7"),
+                bit,
+            ),
+            dp: pick(
+                h("9384c9e7244503a207b8bfa85ada0f33473eeeb002d727d863b1b12587c3be88cecd43372020ec8ad093ec61d967bd49899936483bf2a657d319de44f7238ada01d224eeecfdfc03f48b8799042fd18ed831ae68d7e1cc12b4c396241f448dd19973b64ebce7ee3cba657279b85f08d2e5576decb3f8375745e3a88f6b6c9925"),
+                h("0f6d80c225d3a807f7392d6eea3fc197243bc95e2fb0d2116df9b2d9a9071c05c278674f5cfcc8e1bf5eae6dcfe6a3a3ac5555e1f8f5cd9922a9f0d6d60462ce54420a13e821333421b55f958905c15169b1eaeb040a3d926804322bd575b1c47a967328ae33e2c0908ad895d0a9671dd70dcd8ecf679d2e3a8a33a62cc9dab1"),
+                bit,
+            ),
+            dq: pick(
+                h("a70bb5b18f28ac778f27c0afc6aff8c12380bbea316f2a19fff41d97019edcf51fa9df41d259e75cbf0208737426f26ae6ee5b9b5e2ac87d74b0b95517fb1aec722363cfd11f7244cb694d8be33b4162c2fa57ca4d379334409958d21933247bfa874fbb65b33575dec2cf1b58544f8091d484ddd6e0b3ad67417b6b3f7ba48d"),
+                h("35173e3d55f50797017bb51f6b09cfb405ee43c8a7f6db631fa9844f9472939d0e1849e9e7776f442452e3f8e971e8a0c9e31eb26cc3bffba35e36cf4b7608ee31673f427681fc7842f653a3955a6943c8b2b07f86ead6f9529f800e477a64c08654c41f5d4ca29797d234c6de71cc55e598673fcbad5d40daf50b2d6f4d4511"),
+                bit,
+            ),
+            qinv: pick(
+                h("76faeabacf0b14793ced78897800fa87672edb42ebf75ce4e3f1f09d85f2571fef9e81e9f6a6568c8c6f92f3e9678f04b5262ee38709e9b4a37120609a6c71b8c07afbd17ec95e55e746dd24b3428bd7f3f003d0001f4247359b61fcf6d7b489d22837737f16e995c2698d5492fa45465b2bc932f97a1e4fd45de8959c258f8e"),
+                h("4cf6e68eae6d707428e09f9302458a77a70daf3808cc2284b2ce2828e71e4bae3adb7522f83b6bf330ff52c932d114700391e9d86e8e10a7d837dae65c8f7f82353996f611319c6969f97f82545f95b33161aeac891999a3b66e006306aca4aad09486e34ab022f44c6680894616fc45a580d0baf1b60407b726179d5fabd9f9"),
+                bit,
+            ),
+        }
+        assert(!(rsa.signPss(key, digest, secret) is none))
+    }
+    /// A table lookup on the secret, to show that the check can see one.
+    if mode == "leak" {
+        var table: [int] = []
+        for i of 0..256 { table.push!(0) }
+        assert(table[secret[0] to int] == 0)
+    }
+}

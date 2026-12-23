@@ -13,11 +13,31 @@ use crate::ir::*;
 /// Functions with this ending run rarely: never inlined, and calls to them weigh little in register allocation.
 /// The house style writes it `Slow` (`rtGrowSlow`); `_slow` is accepted for the other naming style.
 pub fn is_cold(name: &str) -> bool {
+    let name = name.split('<').next().unwrap_or(name);
     name.ends_with("Slow") || name.ends_with("_slow")
 }
 
 /// A callee at most this big (instructions plus two per block) is always copied.
 const SMALL: usize = 60;
+
+/// A callee this big is still copied at a call a profile shows to be hot.
+const HOT: usize = 400;
+
+/// Callees by caller, as a profile gives them.
+pub type HotCalls = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+thread_local! {
+    static PROFILE: std::cell::RefCell<HotCalls> = Default::default();
+}
+
+/// The hot calls of this build, as the callees of each caller (see `crate::profile`).
+pub fn set_profile(hot: HotCalls) {
+    PROFILE.with(|p| *p.borrow_mut() = hot);
+}
+
+fn is_hot(caller: &str, callee: &str) -> bool {
+    PROFILE.with(|p| p.borrow().get(caller).is_some_and(|c| c.contains(callee)))
+}
 
 /// A self-recursive function is copied into itself only up to this cost, and at this many calls.
 const RECURSIVE_LIMIT: usize = 120;
@@ -136,7 +156,7 @@ fn find_site(
                 continue;
             }
             let c = cost(&m.funcs[g]);
-            if c <= SMALL || sites[g] == 1 {
+            if c <= SMALL || sites[g] == 1 || (c <= HOT && is_hot(&f.name, &m.funcs[g].name)) {
                 return Some((bi, pos, g));
             }
             seen_bad.insert(g);
@@ -385,5 +405,15 @@ pub fn prune(m: &mut Module, roots: &[&str]) {
             }
         }
         m.funcs.push(f);
+    }
+}
+
+#[cfg(test)]
+mod cold_names {
+    #[test]
+    fn a_generic_instance_keeps_its_cold_ending() {
+        assert!(super::is_cold("rtSendSharedSlow<int>"));
+        assert!(super::is_cold("grow_slow"));
+        assert!(!super::is_cold("send<SlowThing>"));
     }
 }

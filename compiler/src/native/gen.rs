@@ -6,7 +6,7 @@ use super::elf::{self, Blob, Symbol};
 use super::rt::{self, Runtime};
 use super::x86::*;
 use super::{pe, Os};
-use crate::ir::{Func, IrTy, Module};
+use crate::ir::{AbiLoc, Func, IrTy, Module};
 
 const INT_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub(super) const MAX_FLOAT_REGS: usize = 8;
@@ -50,6 +50,8 @@ pub struct Options {
     pub lib_path: Vec<String>,
     /// The program is kept and may have its own libraries beside it.
     pub beside: bool,
+    /// Build a shared library of the `@export` functions under this file name, not a program.
+    pub lib: Option<String>,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -101,15 +103,21 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -117,7 +125,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &used_files(m),
     );
     g.rt = Some(rt);
@@ -156,7 +164,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         let public = g.funcs[i];
         if f.c_callback && g.win {
             g.funcs[i] = g.a.new_label();
-            g.callback_entry(public, g.funcs[i], &f.params);
+            g.callback_entry(public, g.funcs[i], f);
         }
         g.function(i, mfuncs[i].take().expect("every function is prepared"));
         g.funcs[i] = public;
@@ -166,8 +174,32 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             size: (g.a.here() - start) as u64,
         });
     }
+    let mut exported = Vec::new();
+    if library {
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            exported.push((e.symbol.clone(), syms[body].offset));
+        }
+    }
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
+    if let Some(name) = &opts.lib {
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
+    }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;
         for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
@@ -285,7 +317,7 @@ impl<'m> Gen<'m> {
     /// The entry C calls on Windows x64 for a callback (at most four parameters): it keeps `rsi`, `rdi` and
     /// `xmm6` to `xmm15`, which C expects back and our code may change, and puts the arguments, which C
     /// passes by position, where our convention has them.
-    fn callback_entry(&mut self, public: Label, body: Label, params: &[IrTy]) {
+    fn callback_entry(&mut self, public: Label, body: Label, f: &Func) {
         const WIN_INT: [Reg; 4] = [RCX, RDX, R8, R9];
         const OWN_INT: [Reg; 4] = [RDI, RSI, RDX, RCX];
         let a = &mut self.a;
@@ -298,8 +330,30 @@ impl<'m> Gen<'m> {
         for k in 0..10u8 {
             a.movups_store(mem(RSP, 16 * i32::from(k)), Xmm(6 + k));
         }
+        // A function with a C convention of its own reads the registers where C left them; its stack
+        // arguments, past the 32 bytes above the return address, move down to where it looks for them.
+        let stack = f.c_abi.as_ref().map_or(0, |c| {
+            c.params
+                .iter()
+                .filter(|l| matches!(l, AbiLoc::Stack { .. }))
+                .count()
+        });
+        // Their places are numbered by position, so the first one is the fifth.
+        let moved = if stack == 0 {
+            0
+        } else {
+            (8 * (4 + stack as i32) + 15) & !15
+        };
+        if moved > 0 {
+            a.alu_ri(Alu::Sub, RSP, moved, 8);
+            for k in 0..stack as i32 {
+                a.load(RAX, mem(RBP, 48 + 8 * k), 8);
+                a.store(mem(RSP, 8 * (4 + k)), RAX, 8);
+            }
+        }
         // Each destination is written after every later position has its source still in place.
         let (mut ints, mut floats) = (0, 0u8);
+        let params: &[IrTy] = if f.c_abi.is_some() { &[] } else { &f.params };
         for (pos, t) in params.iter().enumerate() {
             if t.is_float() {
                 if usize::from(floats) != pos {
@@ -312,6 +366,9 @@ impl<'m> Gen<'m> {
             }
         }
         a.call(body);
+        if moved > 0 {
+            a.alu_ri(Alu::Add, RSP, moved, 8);
+        }
         for k in 0..10u8 {
             a.movups_load(Xmm(6 + k), mem(RSP, 16 * i32::from(k)));
         }

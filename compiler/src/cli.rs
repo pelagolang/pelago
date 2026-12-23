@@ -26,8 +26,10 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--lib",
             "--lib-path=",
             "--cache",
+            "--profile-use=",
         ],
     ),
     (
@@ -47,6 +49,8 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--native",
             "--spawn",
             "--cache",
+            "--profile-out=",
+            "--profile-use=",
             "--sandbox",
             "--sandbox-child",
             "--fuel=",
@@ -91,7 +95,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
             // Checked where it is used: it has to be a directory.
-            "--lib-path=" => continue,
+            "--lib-path=" | "--profile-out=" | "--profile-use=" => continue,
             _ => {
                 if value.parse::<u64>().is_err() {
                     return Err(format!("`{name}` takes a whole number, not `{value}`"));
@@ -252,7 +256,12 @@ pub fn ir_or_run(
     }
     // `run` is native where the backend can run the result here; `--interp` (and `--stats`, whose
     // step count only the interpreter has) ask for the interpreter.
-    let interp = sandboxed || flags.contains(&"--interp") || flags.contains(&"--stats");
+    let profile_out = flags.iter().find_map(|f| f.strip_prefix("--profile-out="));
+    // A profile is measured in the interpreter.
+    let interp = sandboxed
+        || profile_out.is_some()
+        || flags.contains(&"--interp")
+        || flags.contains(&"--stats");
     let can_native = matches!(
         crate::native::Os::host(),
         Some(crate::native::Os::Linux | crate::native::Os::Windows)
@@ -339,6 +348,18 @@ pub fn ir_or_run(
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
+    if let Some(file) = flags.iter().find_map(|f| f.strip_prefix("--profile-use=")) {
+        let hot = std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| crate::profile::hot(&text));
+        match hot {
+            Ok(hot) => crate::ir::opt::set_profile(hot),
+            Err(e) => {
+                eprintln!("`--profile-use={file}`: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if optimise {
         if timer.on {
             crate::ir::opt::time_passes();
@@ -386,7 +407,10 @@ pub fn ir_or_run(
                 report(f.leaf, "is `@leaf` but makes a call or keeps a stack slot");
             }
         }
-        crate::ir::opt::prune(&mut module, &["main"]);
+        let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
+        let mut roots: Vec<&str> = exported.iter().map(String::as_str).collect();
+        roots.push("main");
+        crate::ir::opt::prune(&mut module, &roots);
         // `@checkfree` is judged on the optimised code.
         for f in &module.funcs {
             let Some((file, span)) = f.checkfree else {
@@ -455,6 +479,7 @@ pub fn ir_or_run(
             stdin: Vec::new(),
             live_stdin: !sandboxed,
             read_only_files: false,
+            count_calls: profile_out.is_some(),
             sandbox: sandboxed.then(|| crate::ir::Sandbox {
                 fuel: flag_number(flags, "--fuel="),
                 memory: sandbox_memory,
@@ -469,6 +494,12 @@ pub fn ir_or_run(
             }
         }
         let out = crate::ir::run_os(&module, "main", &[], env);
+        if let Some(file) = profile_out {
+            if let Err(e) = std::fs::write(file, crate::profile::write(out.calls.clone())) {
+                eprintln!("cannot write the profile {file}: {e}");
+                std::process::exit(2);
+            }
+        }
         // A sandboxed run has written its output already.
         if !sandboxed {
             print!("{}", out.output);
@@ -496,6 +527,51 @@ pub fn ir_or_run(
     if failed {
         std::process::exit(1);
     }
+}
+
+/// The file name a library is built under: that of `-o`, else `lib<source>.so`, `<source>.dll` or `lib<source>.dylib`.
+fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String {
+    let name = |p: &str| {
+        std::path::Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    out.and_then(name).unwrap_or_else(|| {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map_or("a".to_string(), |s| s.to_string_lossy().into_owned());
+        match os {
+            crate::native::Os::Windows => format!("{stem}.dll"),
+            crate::native::Os::MacOs => format!("lib{stem}.dylib"),
+            _ => format!("lib{stem}.so"),
+        }
+    })
+}
+
+/// The C header of a library's exported functions.
+fn c_header(exports: &[crate::ir::Export], types: &[String], name: &str) -> String {
+    let guard: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let decls: Vec<&str> = exports.iter().map(|e| e.declaration.as_str()).collect();
+    format!(
+        "/* Generated by `pelago build --lib`. */\n#ifndef PELAGO_{guard}_H\n#define PELAGO_{guard}_H\n\n\
+         #include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n\
+         {}\n\n#ifdef __cplusplus\n}}\n#endif\n\n#endif\n",
+        types
+            .iter()
+            .map(String::as_str)
+            .chain(decls)
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 /// Applies the system's filter to a sandboxed child, and says when there is none to apply.
@@ -643,6 +719,9 @@ fn native_build(
         // A program run from a temporary file has nothing of its own beside it (and the temporary
         // directory is shared).
         beside: build,
+        lib: flags
+            .contains(&"--lib")
+            .then(|| library_name(out_name.as_deref(), path, os)),
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
@@ -833,6 +912,9 @@ fn native_build(
     use std::os::unix::fs::PermissionsExt;
     let target = match (&out_name, build) {
         (Some(o), _) => std::path::PathBuf::from(o),
+        (None, true) if opts.lib.is_some() => {
+            std::path::PathBuf::from(library_name(None, path, os))
+        }
         (None, true) => {
             let stem = std::path::Path::new(path)
                 .file_stem()
@@ -862,6 +944,18 @@ fn native_build(
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
     }
     timer.lap("write executable");
+    if let Some(name) = &opts.lib {
+        let stem = name.split('.').next().unwrap_or(name);
+        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        let header = target.with_file_name(format!("{stem}.h"));
+        if let Err(e) = std::fs::write(&header, c_header(&module.exports, &module.c_types, stem)) {
+            eprintln!("cannot write `{}`: {e}", header.display());
+            std::process::exit(2);
+        }
+        println!("wrote {} ({} bytes)", target.display(), image.len());
+        println!("wrote {}", header.display());
+        return;
+    }
     if build {
         println!("wrote {} ({} bytes)", target.display(), image.len());
         return;

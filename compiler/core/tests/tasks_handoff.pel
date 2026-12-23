@@ -1,0 +1,36 @@
+//~ A value sent to a receiver that already waits goes straight to it: values that own memory arrive once, in order,
+//~ and the channel still closes.
+fn main() {
+    const w = workers(4)
+    const (tx, rx) = chan<string>()
+    const (bx, by) = chan<int>()
+    const t = spawn([sink rx, sink bx] () ~> {
+        var seen = 0
+        var ordered = true
+        while true {
+            switch sink rx.recv() {
+                case some(s): {
+                    ordered = ordered && s == "item #seen"
+                    seen += 1
+                    /// Every other one waits for an answer, so the sender finds the receiver parked.
+                    if seen % 2 == 0 { bx.send(seen) }
+                }
+                case none: break
+            }
+        }
+        if ordered { seen } else { -1 }
+    })
+    const back = feed(sink tx, sink by)
+    print(t.join!!())
+    print(back)
+}
+
+//~ Sends everything; the channel closes when `tx` goes away at the end.
+fn feed(sink tx: sender<string>, sink by: receiver<int>) -> int {
+    var back = 0
+    for i in 0..2000 {
+        tx.send("item #i")
+        if i % 2 == 1 { back += by.recv() ?? 0 }
+    }
+    back
+}

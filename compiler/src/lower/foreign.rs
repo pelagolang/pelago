@@ -2,8 +2,27 @@
 //! foreign table, with every piece of every argument as a scalar operand and the place (`abi`) it travels in.
 //! The system's loader finds the function when the program starts; nothing here knows how.
 
+use super::export::{Kind, Param};
 use super::*;
-use crate::ir::{AbiLoc, ForeignFn};
+use crate::ir::{AbiLoc, CAbi, ForeignFn, FuncId};
+
+/// A call into C before its arguments are placed.
+struct CCall {
+    lib: Option<String>,
+    symbol: String,
+    /// The address to call, when the function is not named by a library.
+    target: Option<Value>,
+    /// How many of the arguments the declaration names (the rest are variadic).
+    named: usize,
+    variadic: bool,
+    /// What each argument is, and its value (a struct's is the address of a copy).
+    kinds: Vec<abi::ArgKind>,
+    vals: Vec<Value>,
+    /// The `inout` places, with the slot C writes and their type.
+    copy_back: Vec<(Value, Value, Ty)>,
+    ret_ty: Ty,
+    own_ret: IrTy,
+}
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -13,7 +32,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The first text argument of the attribute `name` on the function, without its quotes.
-    fn attr_text(&self, def: DefId, name: &str) -> Option<String> {
+    pub(super) fn attr_text(&self, def: DefId, name: &str) -> Option<String> {
         let entry = self.fns.get(&def)?;
         let src = &self.program.module(entry.file).src;
         let a = entry.attrs.iter().find(|a| {
@@ -28,7 +47,7 @@ impl<'a> Lowerer<'a> {
     /// The type a value has in the registers of a call: narrow integers and `bool` travel as 32-bit values,
     /// extended by the caller (Apple's convention requires it, clang-built callees assume it, and on the other
     /// systems it is harmless). This is not C's default argument promotion, which only variadic arguments get.
-    fn wire(t: IrTy) -> IrTy {
+    pub(super) fn wire(t: IrTy) -> IrTy {
         match t {
             IrTy::Bool => IrTy::I32,
             IrTy::Int(b) if b < 32 => IrTy::I32,
@@ -57,7 +76,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// How C sees a `@c struct`: its size and every scalar in it, arrays and inner structs spread out.
-    fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
+    pub(super) fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
         let size = self.layout(t).size;
         let mut leaves = Vec::new();
         self.leaves(t, 0, &mut leaves);
@@ -80,7 +99,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A struct crosses the boundary as whole 8-byte words, so it is copied into a slot that has them.
-    fn word_slot(&mut self, size: u32) -> Value {
+    pub(super) fn word_slot(&mut self, size: u32) -> Value {
         self.slot_bytes(super::ty::align_up(size.max(1), 8), 8)
     }
 
@@ -104,47 +123,119 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The address C calls for the named function `arg`, a parameter of the function type `ft`: a function
-    /// that takes what C passes, calls the Pelago one and gives its result back the way C reads it.
-    fn callback(&mut self, arg: &'a Expr, ft: Ty) -> Option<Value> {
+    /// The address C calls for the named function `arg`, passed where a parameter has a function type.
+    fn callback(&mut self, arg: &'a Expr) -> Option<Value> {
         let named = match &arg.kind {
             ExprKind::Name(id) => self.res.use_at(self.f.file, id.span.start),
             _ => None,
         };
         let entry = named.and_then(|d| self.fns.get(&d).map(|f| (d, f.mods.is_async)));
-        let (Some((def, false)), Some(sig)) = (entry, self.fn_value_sig(ft)) else {
+        let Some((def, false)) = entry else {
             self.unsupported(
                 arg.span,
                 "a callback that is not the name of a top-level function",
             );
             return None;
         };
+        self.c_adapter(arg.span, def)
+    }
+
+    /// The name of a top-level function used as a C function pointer.
+    pub(crate) fn c_fn_address(&mut self, e: &'a Expr, def: DefId) -> Res {
+        match self.c_adapter(e.span, def) {
+            Some(v) => Res::Val(v),
+            None => Res::Never,
+        }
+    }
+
+    /// The address of a function that takes what C passes, calls the Pelago function `def` and gives its
+    /// result back the way C reads it.
+    fn c_adapter(&mut self, at: Span, def: DefId) -> Option<Value> {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
-            self.unsupported(arg.span, "a function without a signature");
+            self.unsupported(at, "a function without a signature");
             return None;
         };
         if !info.generics.is_empty() || info.has_self {
-            self.unsupported(arg.span, "a generic function or a method as a callback");
+            self.unsupported(at, "a generic function or a method as a callback");
             return None;
         }
         let Some(target) = self.request_fn(def, &HashMap::new()) else {
-            self.unsupported(arg.span, "this function as a callback");
+            self.unsupported(at, "this function as a callback");
             return None;
         };
-        let own: Vec<IrTy> = sig.ir_params[1..].to_vec();
+        let name = format!("{} as callback", self.module.funcs[target.0 as usize].name);
+        if let Some(i) = self.module.funcs.iter().position(|f| f.name == name) {
+            return self.emit(Op::FuncAddr(FuncId(i as u32)), Some(IrTy::Ptr), at);
+        }
+        // A `@c struct` in the signature, or a library (C may then come back on any thread, after the export
+        // that handed out the address has returned, and must take the lock): wrap it as an export is wrapped.
+        let lock = self.fns.keys().any(|d| self.has_attr(*d, "export"));
+        let ret = self.conc(info.ret);
+        if lock
+            || self.is_mem(ret)
+            || info.params.iter().any(|p| {
+                let t = self.conc(p.ty);
+                self.is_mem(t)
+            })
+        {
+            let mut params = Vec::new();
+            for p in &info.params {
+                let ty = self.conc(p.ty);
+                let kind = if self.is_mem(ty) {
+                    Kind::Struct(ty)
+                } else {
+                    Kind::Scalar(self.scalar_of(ty)?)
+                };
+                params.push(Param { kind, ty });
+            }
+            let ret_kind = match self.kind(ret) {
+                TyKind::Void | TyKind::Never => None,
+                _ if self.is_mem(ret) => Some(Kind::Struct(ret)),
+                _ => Some(Kind::Scalar(self.scalar_of(ret)?)),
+            };
+            let id = self.export_wrapper(&name, target, def, &params, ret_kind, ret, lock);
+            return self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), at);
+        }
+        let sig = self.sig_of(&info, &HashMap::new());
+        let own: Vec<IrTy> = sig.ir_params.clone();
         let ret_signed = self.is_signed(sig.ret);
+        let id = self.c_wrapper(target, &own, sig.ir_ret, ret_signed, &name)?;
+        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), at)
+    }
+
+    /// A function that C can call (`c_callback`) and that calls `target`: narrow values are cleaned up on
+    /// the way in and extended on the way out.
+    fn c_wrapper(
+        &mut self,
+        target: FuncId,
+        own: &[IrTy],
+        ir_ret: IrTy,
+        ret_signed: bool,
+        name: &str,
+    ) -> Option<FuncId> {
         let wire: Vec<IrTy> = own.iter().map(|t| Self::wire(*t)).collect();
-        let ret_wire = Self::wire(sig.ir_ret);
-        let name = self.unique_name(format!(
-            "{} as callback",
-            self.module.funcs[target.0 as usize].name
-        ));
-        let mut func = Func::new(&name, &wire, ret_wire);
+        let ret_wire = Self::wire(ir_ret);
+        let mut func = Func::new(name, &wire, ret_wire);
         func.c_callback = true;
+        // Where C puts each argument, in registers and on the stack.
+        let kinds: Vec<abi::ArgKind> = wire
+            .iter()
+            .map(|t| abi::ArgKind::Scalar {
+                ty: *t,
+                bytes: t.size().max(1),
+            })
+            .collect();
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let (placed, _) = abi::plan(cc, &kinds, kinds.len(), false, None);
+        func.c_abi = Some(Box::new(CAbi {
+            params: placed.iter().map(|p| p.loc).collect(),
+            result: Vec::new(),
+        }));
         let entry = func.entry();
         let params = func.block_params(entry).to_vec();
         let mut args = Vec::new();
-        for (v, t) in params.into_iter().zip(&own) {
+        for (v, t) in params.into_iter().zip(own) {
             // C passes a narrow value in the low bits and may leave the rest dirty.
             let v = match *t {
                 IrTy::Bool => {
@@ -172,9 +263,9 @@ impl<'a> Lowerer<'a> {
         let result = func.emit(
             entry,
             Op::Call(target, args),
-            (sig.ir_ret != IrTy::Void).then_some(sig.ir_ret),
+            (ir_ret != IrTy::Void).then_some(ir_ret),
         );
-        let result = match (result, sig.ir_ret) {
+        let result = match (result, ir_ret) {
             (Some(v), IrTy::Bool) => {
                 let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;
                 let zero =
@@ -192,8 +283,110 @@ impl<'a> Lowerer<'a> {
             (r, _) => r,
         };
         func.terminate(entry, Term::Return(result));
-        let id = self.module.add(func);
-        self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), arg.span)
+        Some(self.module.add(func))
+    }
+
+    /// `f(a, b)` where `f` is a C function pointer.
+    pub(crate) fn c_pointer_call(
+        &mut self,
+        e: &'a Expr,
+        callee: &'a Expr,
+        ty: Ty,
+        args: &'a [Arg],
+        dst: Option<Value>,
+    ) -> Res {
+        let ty = self.conc(ty);
+        let TyKind::CFn(ps, ret_ty) = self.kind(ty) else {
+            return self.unsupported(e.span, "calling something that is not a function pointer");
+        };
+        let Some(target) = self.scalar(callee) else {
+            return Res::Never;
+        };
+        let mut kinds = Vec::new();
+        let mut vals = Vec::new();
+        for (a, p) in args.iter().zip(&ps) {
+            if self.is_mem(*p) {
+                let desc = self.struct_desc(*p);
+                let copy = self.word_slot(desc.size);
+                if let Res::Never = self.into(&a.value, copy, *p) {
+                    return Res::Never;
+                }
+                kinds.push(abi::ArgKind::Struct(desc));
+                vals.push(copy);
+                continue;
+            }
+            let Some(v) = self.scalar(&a.value) else {
+                return Res::Never;
+            };
+            let signed = self.is_signed(*p);
+            let bytes = self.vty(v).size().max(1);
+            let Some(v) = self.widen(v, signed, e.span) else {
+                return Res::Never;
+            };
+            kinds.push(abi::ArgKind::Scalar {
+                ty: self.vty(v),
+                bytes,
+            });
+            vals.push(v);
+        }
+        let own_ret = match self.kind(ret_ty) {
+            TyKind::Void => IrTy::Void,
+            _ if self.is_mem(ret_ty) => IrTy::Void,
+            _ => match self.scalar_of(ret_ty) {
+                Some(t) => t,
+                None => return self.unsupported(e.span, "a result that C cannot give"),
+            },
+        };
+        let named = kinds.len();
+        self.c_call(
+            e,
+            CCall {
+                lib: None,
+                symbol: "function pointer".to_string(),
+                target: Some(target),
+                named,
+                variadic: false,
+                kinds,
+                vals,
+                copy_back: Vec::new(),
+                ret_ty,
+                own_ret,
+            },
+            dst,
+        )
+    }
+
+    /// A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
+    fn narrowed(&mut self, result: Option<Value>, own: IrTy, span: Span) -> Option<Value> {
+        match (result, own) {
+            (Some(v), IrTy::Bool) => {
+                let low = self.emit(Op::Cast(CastKind::Trunc, v, IrTy::I8), Some(IrTy::I8), span);
+                let zero = self.emit(Op::Const(IrTy::I8, Const::Int(0)), Some(IrTy::I8), span);
+                match (low, zero) {
+                    (Some(l), Some(z)) => {
+                        self.emit(Op::Cmp(CmpOp::Ne, l, z), Some(IrTy::Bool), span)
+                    }
+                    _ => None,
+                }
+            }
+            (Some(v), IrTy::Int(b)) if b < 32 => self.emit(
+                Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
+                Some(IrTy::Int(b)),
+                span,
+            ),
+            (r, _) => r,
+        }
+    }
+
+    /// Whether the declaration carries the attribute `name` (`@indirect` takes no argument).
+    pub(super) fn has_attr(&self, def: DefId, name: &str) -> bool {
+        self.fns.get(&def).is_some_and(|entry| {
+            let src = &self.program.module(entry.file).src;
+            entry
+                .attrs
+                .iter()
+                .any(|a| &src[a.name.span.start as usize..a.name.span.end as usize] == name)
+        })
     }
 
     pub(crate) fn foreign_call(
@@ -231,7 +424,6 @@ impl<'a> Lowerer<'a> {
         // Numbers narrower than 32 bits cross the boundary as extended 32-bit values (see `wire`), so the
         // backends only meet 32- and 64-bit integers, floats and addresses; the declared width is restored
         // on the result below.
-        let ret = Self::wire(own_ret);
 
         // The arguments, in the order they are written: a value, or the address of a copy of a struct.
         let mut kinds = Vec::new();
@@ -240,11 +432,21 @@ impl<'a> Lowerer<'a> {
         // the call. Exclusive access means nothing else can see the place meanwhile, so C may keep no
         // pointer into it that outlives the call; the copy also fixes the width C writes.
         let mut copy_back: Vec<(Value, Value, Ty)> = Vec::new();
+        // `@indirect`: the first argument is the address to call; C does not see it.
+        let indirect = self.has_attr(def, "indirect");
+        let mut target = None;
         let address = abi::ArgKind::Scalar {
             ty: IrTy::Ptr,
             bytes: 8,
         };
         for (i, a) in args.iter().enumerate() {
+            if indirect && i == 0 {
+                let Some(v) = self.scalar(&a.value) else {
+                    return Res::Never;
+                };
+                target = Some(v);
+                continue;
+            }
             if i < fixed && info.params[i].mode == Some(Mode::Inout) {
                 let t = self.conc(info.params[i].ty);
                 let Some(place) = self.place(&a.value) else {
@@ -261,8 +463,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if i < fixed && matches!(self.kind(info.params[i].ty), TyKind::Fn(..)) {
-                let t = self.conc(info.params[i].ty);
-                let Some(code) = self.callback(&a.value, t) else {
+                let Some(code) = self.callback(&a.value) else {
                     return Res::Never;
                 };
                 kinds.push(address.clone());
@@ -322,13 +523,54 @@ impl<'a> Lowerer<'a> {
             vals.push(v);
         }
 
-        let target = self.program.target.clone();
-        let cc = abi::Cc::of(&target.os, &target.arch);
-        let (placed, ret_place) = abi::plan(cc, &kinds, fixed, variadic, ret_struct.as_ref());
+        let symbol = self
+            .attr_text(def, "symbol")
+            .unwrap_or_else(|| self.res.def(def).name.clone());
+        self.c_call(
+            e,
+            CCall {
+                lib: self.attr_text(def, "link"),
+                symbol,
+                target,
+                named: fixed - usize::from(indirect),
+                variadic,
+                kinds,
+                vals,
+                copy_back,
+                ret_ty,
+                own_ret,
+            },
+            dst,
+        )
+    }
+
+    /// Places a C call's arguments and result where the target's convention has them, and emits it.
+    fn c_call(&mut self, e: &'a Expr, call: CCall, dst: Option<Value>) -> Res {
+        let CCall {
+            lib,
+            symbol,
+            target,
+            named,
+            variadic,
+            kinds,
+            vals,
+            copy_back,
+            ret_ty,
+            own_ret,
+        } = call;
+        let ret_struct = (self.is_mem(ret_ty)).then(|| self.struct_desc(ret_ty));
+        let ret = Self::wire(own_ret);
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let (placed, ret_place) = abi::plan(cc, &kinds, named, variadic, ret_struct.as_ref());
 
         // Where a struct result goes, and the operand that says so.
         let mut operands = Vec::new();
         let mut locs = Vec::new();
+        if let Some(t) = target {
+            operands.push(t);
+            locs.push(AbiLoc::Target);
+        }
         let mut ret_regs = Vec::new();
         let mut result_slot = None;
         // The words the result registers are stored in before the value is copied out.
@@ -366,12 +608,9 @@ impl<'a> Lowerer<'a> {
             locs.push(p.loc);
         }
 
-        let symbol = self
-            .attr_text(def, "symbol")
-            .unwrap_or_else(|| self.res.def(def).name.clone());
         let params = operands.iter().map(|v| self.vty(*v)).collect();
         let id = self.module.add_foreign(ForeignFn {
-            lib: self.attr_text(def, "link"),
+            lib,
             symbol,
             params,
             locs,
@@ -401,29 +640,7 @@ impl<'a> Lowerer<'a> {
                 Res::Unit
             };
         }
-        // A result narrower than 32 bits comes back in the low bits of a register: cut it to its own width.
-        let result = match (result, own_ret) {
-            (Some(v), IrTy::Bool) => {
-                let low = self.emit(
-                    Op::Cast(CastKind::Trunc, v, IrTy::I8),
-                    Some(IrTy::I8),
-                    e.span,
-                );
-                let zero = self.emit(Op::Const(IrTy::I8, Const::Int(0)), Some(IrTy::I8), e.span);
-                match (low, zero) {
-                    (Some(l), Some(z)) => {
-                        self.emit(Op::Cmp(CmpOp::Ne, l, z), Some(IrTy::Bool), e.span)
-                    }
-                    _ => None,
-                }
-            }
-            (Some(v), IrTy::Int(b)) if b < 32 => self.emit(
-                Op::Cast(CastKind::Trunc, v, IrTy::Int(b)),
-                Some(IrTy::Int(b)),
-                e.span,
-            ),
-            (r, _) => r,
-        };
+        let result = self.narrowed(result, own_ret, e.span);
         match result {
             Some(v) => Res::Val(v),
             None if ret == IrTy::Void => Res::Unit,

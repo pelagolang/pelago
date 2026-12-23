@@ -448,7 +448,11 @@ impl<'a> Lowerer<'a> {
             _ => self.expr(&c.body),
         };
         if !self.failed() {
+            // A body that is itself a `void ! E` value (`(x!) ~> save(inout x)`) is already in place,
+            // error or not.
+            self.body_placed = sig.ret_pass == RetPass::Sret && self.is_result(&c.body);
             self.finish_return(r, &sig, c.body.span);
+            self.body_placed = false;
         }
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
         match st.fail {
@@ -549,6 +553,11 @@ impl<'a> Lowerer<'a> {
         args: &'a [Arg],
         dst: Option<Value>,
     ) -> Res {
+        if let Some(t) = self.ty_of(callee) {
+            if matches!(self.kind(t), TyKind::CFn(..)) {
+                return self.c_pointer_call(e, callee, t, args, dst);
+            }
+        }
         let srcs: Vec<ArgSource<'a>> = args.iter().map(|a| ArgSource::Expr(&a.value)).collect();
         self.call_value_with(e, callee, srcs, dst)
     }
