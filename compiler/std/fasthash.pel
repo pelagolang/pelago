@@ -206,11 +206,18 @@ fn xxh64Start(s: uint64) -> [uint64] = [s +% p64a +% p64b, s +% p64b, s, s -% p6
 
 fn xxh64Round(acc: uint64, x: uint64) -> uint64 = rotl64(acc +% x *% p64b, 31) *% p64a
 
-fn xxh64Stripe(inout v: [uint64], b: [byte], at: int) {
-    for k of 0..4 { v[k] = xxh64Round(v[k], word64(b, at + 8 * k)) }
+/// Takes in the 32 bytes of `b` from `at`.
+fn xxh64Stripe(inout v: [uint64], b: [byte..], at: int) {
+    /// One check for the whole stripe, so that the four words can be loaded whole (every target is little-endian).
+    const _last = b[at + 31]
+    const p = rtOffset(rtHdrData(rtAddrOf(b)), at)
+    v[0] = xxh64Round(v[0], rtCast<int, uint64>(rtLoadInt(p)))
+    v[1] = xxh64Round(v[1], rtCast<int, uint64>(rtLoadInt(rtOffset(p, 8))))
+    v[2] = xxh64Round(v[2], rtCast<int, uint64>(rtLoadInt(rtOffset(p, 16))))
+    v[3] = xxh64Round(v[3], rtCast<int, uint64>(rtLoadInt(rtOffset(p, 24))))
 }
 
-fn xxh64Absorb(inout h: xxh64, data: [byte]) {
+fn xxh64Absorb(inout h: xxh64, data: [byte..]) {
     h.total += data.len()
     var i = 0
     if h.buf.len() > 0 {
@@ -219,7 +226,7 @@ fn xxh64Absorb(inout h: xxh64, data: [byte]) {
             i += 1
         }
         if h.buf.len() < 32 { return }
-        xxh64Stripe(h.v!, h.buf, 0)
+        xxh64Stripe(h.v!, h.buf[..], 0)
         h.buf = []
     }
     while i + 32 <= data.len() {
@@ -233,7 +240,7 @@ fn xxh64Absorb(inout h: xxh64, data: [byte]) {
 }
 
 impl hasher for xxh64 {
-    fn update(inout self, data: [byte]) { xxh64Absorb(self!, data) }
+    fn update(inout self, data: [byte]) { xxh64Absorb(self!, data[..]) }
     fn finish(self) -> [byte] = bigEndian(self.value(), 8)
     fn reset(inout self) {
         self.v = xxh64Start(self.seed)
@@ -246,6 +253,11 @@ impl hasher for xxh64 {
 }
 
 impl xxh64 {
+    //~ `update` for a window of bytes, with no list made of them.
+    pub fn feed(inout self, data: [byte..]) {
+        xxh64Absorb(self!, data)
+    }
+
     //~ The hash as a number.
     fn value(self) -> uint64 {
         var h: uint64 = 0
