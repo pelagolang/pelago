@@ -24,9 +24,22 @@ impl Cc {
     }
 }
 
+/// What C takes a value in memory to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    Struct,
+    /// `__int128` and `unsigned __int128`.
+    Int128,
+    /// The x87 80-bit `long double` of System V x86-64, in 16 bytes.
+    LongDouble,
+    /// A 16-byte vector (`__m128`, `float32x4_t`) or `__float128`, which travels the same way.
+    Vector,
+}
+
 /// A struct as C lays it out: its size and the scalars in it, at their offsets.
 #[derive(Clone, Debug)]
 pub(crate) struct StructDesc {
+    pub class: Class,
     pub size: u32,
     pub leaves: Vec<(u32, IrTy)>,
 }
@@ -46,6 +59,9 @@ impl StructDesc {
 
     /// System V: an eightbyte is passed in a vector register only when everything in it is a float.
     fn sse(&self, k: u32) -> bool {
+        if self.class == Class::Int128 {
+            return false;
+        }
         self.leaves
             .iter()
             .filter(|(o, _)| o / 8 == k)
@@ -109,6 +125,14 @@ impl State {
     }
 }
 
+impl State {
+    /// A 16-byte value on the stack, at a multiple of 16, as two words.
+    fn stack_pair(&mut self) -> [(u32, AbiLoc); 2] {
+        let low = self.stack_slot(8, 16);
+        [(0, low), (8, self.stack_slot(8, 8))]
+    }
+}
+
 /// Places the arguments of a call. The first `fixed` arguments are declared; the rest are variadic. `ret` is
 /// the result when it is a struct.
 pub(crate) fn plan(
@@ -150,6 +174,13 @@ pub(crate) fn plan(
 }
 
 fn return_place(cc: Cc, r: &StructDesc, st: &mut State) -> RetPlace {
+    // Both come back in the first vector register, on Windows x64 too.
+    if r.class == Class::Vector || (r.class == Class::Int128 && cc == Cc::Win64) {
+        return RetPlace::Regs(vec![(AbiLoc::Float(0), 0, IrTy::V2I64)]);
+    }
+    if r.class == Class::LongDouble {
+        return RetPlace::Regs(vec![(AbiLoc::X87, 0, IrTy::V2I64)]);
+    }
     match cc {
         Cc::SysV => {
             if r.size > 16 {
@@ -212,6 +243,28 @@ fn sysv(st: &mut State, out: &mut Vec<Placed>, arg: usize, a: &ArgKind) {
                 st.stack_slot(8, 8)
             };
             push(Part::Value, loc);
+        }
+        ArgKind::Struct(s) if s.class == Class::Vector => {
+            if st.float < 8 {
+                st.float += 1;
+                push(Part::Load(0, IrTy::V2I64), AbiLoc::Float(st.float - 1));
+            } else {
+                for (off, loc) in st.stack_pair() {
+                    push(Part::Load(off, IrTy::I64), loc);
+                }
+            }
+        }
+        ArgKind::Struct(s) if s.class == Class::LongDouble => {
+            // Always on the stack.
+            for (off, loc) in st.stack_pair() {
+                push(Part::Load(off, IrTy::I64), loc);
+            }
+        }
+        ArgKind::Struct(s) if s.class == Class::Int128 && st.int + 2 > 6 => {
+            // The whole value goes on the stack; a later argument may still take the free register.
+            for (off, loc) in st.stack_pair() {
+                push(Part::Load(off, IrTy::I64), loc);
+            }
         }
         ArgKind::Struct(s) => {
             let n = s.eightbytes();
@@ -293,6 +346,33 @@ fn aapcs(
             };
             push(Part::Value, loc);
         }
+        ArgKind::Struct(s) if s.class == Class::Vector => {
+            if st.float < 8 {
+                st.float += 1;
+                push(Part::Load(0, IrTy::V2I64), AbiLoc::Float(st.float - 1));
+            } else {
+                for (off, loc) in st.stack_pair() {
+                    push(Part::Load(off, IrTy::I64), loc);
+                }
+            }
+        }
+        ArgKind::Struct(s) if s.class == Class::Int128 => {
+            // An even-numbered pair of registers; Apple takes any two in a row.
+            if !apple {
+                st.int = st.int.next_multiple_of(2);
+            }
+            if st.int + 2 <= 8 {
+                for k in 0..2 {
+                    st.int += 1;
+                    push(Part::Load(8 * k, IrTy::I64), AbiLoc::Int(st.int - 1));
+                }
+            } else {
+                st.int = 8;
+                for (off, loc) in st.stack_pair() {
+                    push(Part::Load(off, IrTy::I64), loc);
+                }
+            }
+        }
         ArgKind::Struct(s) => {
             if let Some((t, n)) = s.hfa() {
                 let n8 = n as u8;
@@ -358,6 +438,7 @@ mod tests {
 
     fn st(size: u32, leaves: &[(u32, IrTy)]) -> StructDesc {
         StructDesc {
+            class: Class::Struct,
             size,
             leaves: leaves.to_vec(),
         }
@@ -467,5 +548,67 @@ mod tests {
             &locs(LINUX_ARM, &args)[8..],
             [at(0, 8), at(8, 8), at(16, 8), at(24, 8)]
         );
+    }
+
+    fn struct_of(class: Class) -> StructDesc {
+        StructDesc {
+            class,
+            size: 16,
+            leaves: Vec::new(),
+        }
+    }
+
+    fn wide(class: Class) -> ArgKind {
+        ArgKind::Struct(struct_of(class))
+    }
+
+    #[test]
+    fn a_128_bit_integer_takes_a_register_pair_or_an_aligned_stack_slot() {
+        let x = wide(Class::Int128);
+        assert_eq!(
+            locs(LINUX_ARM, &[i(8), x.clone()]),
+            [Int(0), Int(2), Int(3)]
+        );
+        assert_eq!(locs(APPLE, &[i(8), x.clone()]), [Int(0), Int(1), Int(2)]);
+        let mut args = vec![i(8); 5];
+        args.extend([x.clone(), i(8)]);
+        assert_eq!(&locs(Cc::SysV, &args)[5..], [at(0, 8), at(8, 8), Int(5)]);
+        let mut args = vec![i(8); 7];
+        args.extend([x.clone(), i(8)]);
+        assert_eq!(
+            &locs(LINUX_ARM, &args)[7..],
+            [at(0, 8), at(8, 8), at(16, 8)]
+        );
+        assert_eq!(locs(Cc::Win64, &[x]), [Int(0)]);
+        // It has no fields to look at: both halves are integers.
+        let (placed, ret) = plan(Cc::SysV, &[], 0, false, Some(&struct_of(Class::Int128)));
+        assert!(placed.is_empty());
+        assert_eq!(
+            ret,
+            RetPlace::Regs(vec![(Int(0), 0, IrTy::I64), (Int(1), 8, IrTy::I64)])
+        );
+    }
+
+    #[test]
+    fn a_vector_takes_one_vector_register() {
+        let v = wide(Class::Vector);
+        for cc in [Cc::SysV, LINUX_ARM, APPLE] {
+            assert_eq!(locs(cc, &[v.clone(), v.clone()]), [Float(0), Float(1)]);
+        }
+        let mut args = vec![v.clone(); 9];
+        args.insert(8, i(8));
+        assert_eq!(&locs(Cc::SysV, &args)[8..], [Int(0), at(0, 8), at(8, 8)]);
+        assert_eq!(locs(Cc::Win64, &[v]), [Int(0)]);
+    }
+
+    #[test]
+    fn an_x87_long_double_is_passed_on_the_stack_and_returned_in_st0() {
+        let x = wide(Class::LongDouble);
+        assert_eq!(
+            locs(Cc::SysV, &[i(8), x, i(8)]),
+            [Int(0), at(0, 8), at(8, 8), Int(1)]
+        );
+        let (_, ret) = plan(Cc::SysV, &[], 0, false, Some(&struct_of(Class::LongDouble)));
+        assert_eq!(ret, RetPlace::Regs(vec![(AbiLoc::X87, 0, IrTy::V2I64)]));
     }
 }
