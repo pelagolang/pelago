@@ -1,0 +1,35 @@
+/// Isolation on several threads, one ingredient at a time: c_files.
+import std.fs
+import std.io
+
+fn text(i: int) -> string = "item #i of the request, long enough to be on the heap"
+
+fn stop(i: int) -> int {
+    const v = [i]
+    v[5]
+}
+
+fn openThenFail(i: int) -> int {
+    const f = fs.create("probe.txt")
+    const v = [i]
+    v[5]
+}
+
+fn main() {
+    workers(4)
+    const total = atomic(0)
+    scope s {
+        for t of 0..8 {
+            s.spawn(() ~> {
+                for i in 0..20000 {
+                    switch isolate([sink i] () ~> if i % 7 == 0 { openThenFail(5) } else { text(i).len() }) {
+                        case some(n): total.add(n)
+                        case none: total.add(1)
+                    }
+                    if i % 5000 == 0 { print("#t at #i") }
+                }
+            })
+        }
+    }
+    print("total #(total.load())")
+}
