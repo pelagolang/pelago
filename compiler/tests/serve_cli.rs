@@ -84,7 +84,8 @@ fn requests_are_answered_in_order() {
 
 #[test]
 fn a_program_gets_its_input_and_its_time_limit() {
-    let echo = "import std.io\n\nfn main() -> void ! io_error {\n    print(\"got #(io.readAll()?)\")\n}\n";
+    let echo =
+        "import std.io\n\nfn main() -> void ! io_error {\n    print(\"got #(io.readAll()?)\")\n}\n";
     let spin =
         "fn main() {\n    var n = 0\n    while true {\n        n = (n + 1) % 1000\n    }\n}\n";
     let dir = project("input", &[("echo.pel", echo), ("spin.pel", spin)]);
