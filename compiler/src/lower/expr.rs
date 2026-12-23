@@ -131,7 +131,15 @@ impl<'a> Lowerer<'a> {
         // What stops inside this expression says where it is; the outer expression's place comes back after.
         let saved = self.f.loc;
         self.f.loc = self.loc_of(e.span);
-        let r = self.expr_kind(e);
+        let key = (self.f.file, e.span.start, e.span.end);
+        let r = if self.typed.passed_errors.contains(&key) && self.f.passing != Some(key) {
+            let outer = self.f.passing.replace(key);
+            let r = self.try_expr(e, e, None);
+            self.f.passing = outer;
+            r
+        } else {
+            self.expr_kind(e)
+        };
         self.f.loc = saved;
         r
     }

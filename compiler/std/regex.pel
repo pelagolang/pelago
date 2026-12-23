@@ -14,7 +14,7 @@
 /// `(?=...)` and `(?!...)`, flags `i` (ignore case, ASCII), `s` (`.` also matches a newline) and `m` (`^` and `$` match at
 /// lines) as `(?i)`, `(?-i)`, `(?im:...)`, and `\A`, `\z` for the whole text. Backreferences (`\1`, `\k<name>`, `(?P=name)`) need `compileWithBackrefs` and `search` with a step budget; lookbehind is not supported.
 ///
-/// Unicode mode: a pattern that starts with `(?u)` (or `(?iu)`, ...) works on code points, not bytes: `.`, classes and literals take whole characters, `\d \w \s \b` are Python's Unicode versions, `\p{L}`, `\P{Lu}` name general categories (not scripts), and `(?i)` uses Python's case equivalences. Not in the reference: lookahead and backreferences in Unicode mode. `@regex("(?u)...")` has the same syntax (and also lookahead).
+/// Unicode mode: a pattern that starts with `(?u)` (or `(?iu)`, ...) works on code points, not bytes: `.`, classes and literals take whole characters, `\d \w \s \b` are Python's Unicode versions, `\p{L}`, `\P{Lu}` name general categories and `\p{Greek}` (or `\p{sc=Grek}`) a script, and `(?i)` uses Python's case equivalences. Not in the reference: lookahead and backreferences in Unicode mode. `@regex("(?u)...")` has the same syntax (and also lookahead).
 
 import std.regexunicode
 
@@ -170,7 +170,7 @@ fn parseProperty(inout p: parser, s: str, negated: bool) -> [int] ! parse_error 
         case some(set):
             if not { return ok(regexunicode.complement(set)) }
             return ok(copy set)
-        case none: return err(fail("`#(name)` is not a Unicode general category (scripts are not supported)"))
+        case none: return err(fail("`#(name)` is not a Unicode general category or script"))
     }
 }
 
