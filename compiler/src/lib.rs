@@ -36,6 +36,7 @@ mod regexunicode_tables;
 pub mod resolve;
 pub mod runcache;
 pub mod selfupdate;
+pub mod serve;
 pub mod softfloat;
 pub mod span;
 pub mod testing;
