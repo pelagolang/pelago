@@ -750,8 +750,18 @@ impl Analysis {
                     .and_then(|p| self.typed.adts.get(&p))
                     .and_then(|a| a.fields.iter().find(|(f, _)| *f == def))
                     .map(|(_, t)| t);
+                // A bit field says how many bits it has.
+                let width = d
+                    .parent
+                    .and_then(|p| {
+                        let fields = &self.typed.adts.get(&p)?.fields;
+                        let at = fields.iter().position(|(f, _)| *f == def)?;
+                        let members = self.typed.c_bits.get(&p)?;
+                        members.iter().find(|m| m.field == Some(at))?.width
+                    })
+                    .map_or(String::new(), |w| format!(" : {w}"));
                 match self.typed.local_tys.get(&def).or(field_ty) {
-                    Some(t) => format!("{tag}{}: {}", d.name, ty(*t)),
+                    Some(t) => format!("{tag}{}: {}{width}", d.name, ty(*t)),
                     None => format!("{tag}{}", d.name),
                 }
             }

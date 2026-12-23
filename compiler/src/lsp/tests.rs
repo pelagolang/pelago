@@ -1394,3 +1394,17 @@ fn comments_above_a_declaration_are_its_documentation() {
         "A block\nof docs."
     );
 }
+
+#[test]
+fn hover_shows_the_width_of_a_bit_field() {
+    let mut s = started();
+    let src = "@c struct p {\n    x: uint32 : 4\n    _: uint32 : 2\n}\nfn main() {\n    const q = p { x: 1 }\n    const y = q.x\n}\n";
+    open(&mut s, URI, src);
+    let r = result(s.handle(&request(2, "textDocument/hover", at(URI, 6, 17))));
+    let v = r
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(Json::str)
+        .unwrap();
+    assert!(v.contains("(field) x: uint32 : 4"), "{v}");
+}
