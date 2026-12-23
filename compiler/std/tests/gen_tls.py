@@ -249,7 +249,7 @@ fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: faul
     give(c!, back, slow)?
     var answer: [byte; 16] = [0; 16]
     const m = c.read!(answer[..]!)
-    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())', version #(c.protocolVersion()) #(s.protocolVersion())")
+    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())', version #(c.protocolVersion()) #(s.protocolVersion()), group #(c.keyGroup()) #(s.keyGroup())")
     ok(0)
 }}
 

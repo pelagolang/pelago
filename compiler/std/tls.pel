@@ -1,4 +1,5 @@
-/// TLS 1.3 (RFC 9846) and TLS 1.2 (RFC 5246, ECDHE with an AEAD only), client and server, with no C library underneath.
+/// TLS 1.3 (RFC 9846) and TLS 1.2 (RFC 5246, ECDHE with an AEAD only), client and server, with no C library
+/// underneath. TLS 1.3 uses the post-quantum hybrid X25519MLKEM768 when both sides have it.
 ///
 /// ```
 /// import std.io
@@ -27,6 +28,7 @@ import std.ed25519
 import std.hash
 import std.io
 import std.mac
+import std.mlkem
 import std.net.ip
 import std.net.tcp
 import std.p256
@@ -588,6 +590,8 @@ pub struct server_config {
 
 const groupX25519 = 0x001d
 const groupP256 = 0x0017
+//~ X25519MLKEM768 (RFC 10024): safe while either X25519 or ML-KEM holds.
+const groupHybrid = 0x11ec
 
 enum stage {
     //~ A client waiting for the server's hello; a server waiting for the client's.
@@ -655,6 +659,8 @@ pub struct engine {
     peerShare: [byte]
     //~ A client that offers nothing above TLS 1.2.
     capped: bool
+    //~ A client's ML-KEM secret key, until the server answers.
+    kemSecret: [byte]
     failed: bool
     failure: tls_error
     quiet: int
@@ -787,6 +793,9 @@ pub struct engine {
     //~ The cipher suite in use: 0x1301, 0x1302 or 0x1303.
     fn cipherSuite(self) -> int = self.suite
 
+    //~ The key exchange group in use: 0x11ec (X25519MLKEM768), 0x001d (X25519) or 0x0017 (P-256).
+    fn keyGroup(self) -> int = self.group
+
     //~ The protocol version in use: 0x0303 for TLS 1.2 or 0x0304 for TLS 1.3.
     fn protocolVersion(self) -> int = self.old ? 0x0303 : 0x0304
 }
@@ -830,6 +839,7 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         serverRandom: [],
         peerShare: [],
         capped: false,
+        kemSecret: [],
         failed: false,
         failure: decodeError(),
         quiet: 0,
@@ -915,7 +925,11 @@ fn sendClientHelloSlow(inout e: engine, cookie: [byte]) {
         extension(ext!, 0, list)
     }
     var groups: [byte] = []
-    vector(groups!, 2, [0, 29, 0, 23])
+    if e.capped {
+        vector(groups!, 2, [0, 29, 0, 23])
+    } else {
+        vector(groups!, 2, [17, 236, 0, 29, 0, 23])
+    }
     extension(ext!, 10, groups)
     var schemes: [byte] = []
     var offered: [byte] = []
@@ -951,11 +965,20 @@ fn sendClientHelloSlow(inout e: engine, cookie: [byte]) {
         extension(ext!, 16, list)
     }
     if cookie.len() > 0 { extension(ext!, 44, cookie) }
-    var share: [byte] = []
-    put(share!, e.group, 2)
-    vector(share!, 2, publicShare(e!))
+    var list: [byte] = []
+    const mine = publicShare(e!)
+    /// The first hello offers the hybrid and X25519 alone, with one X25519 key for both.
+    if e.group == groupX25519 && !e.capped && !e.retried {
+        if mlkem.keyPair(e.random.bytes!(64)) is some(pair) {
+            e.kemSecret = copy pair.1
+            put(list!, groupHybrid, 2)
+            vector(list!, 2, joined(pair.0, mine))
+        }
+    }
+    put(list!, e.group, 2)
+    vector(list!, 2, mine)
     var shares: [byte] = []
-    vector(shares!, 2, share)
+    vector(shares!, 2, list)
     extension(ext!, 51, shares)
     vector(body!, 2, ext)
     sendHandshakeSlow(e!, 1, body)
@@ -1210,6 +1233,43 @@ fn sharedSecret(group: int, mine: [byte], theirs: [byte]) -> [byte] ! tls_error 
     err(illegal("the key share is not valid"))
 }
 
+/// The client's end of the hybrid: the server sent an ML-KEM ciphertext and an X25519 key, and the secret is the
+/// two shared secrets in that order.
+fn openHybrid(kemSecret: [byte], mine: [byte], theirs: [byte]) -> [byte] ! tls_error {
+    if theirs.len() == mlkem.ciphertextSize + 32 {
+        if mlkem.decapsulate(kemSecret, cut(theirs, 0, mlkem.ciphertextSize)) is some(first) {
+            const second = sharedSecret(
+                groupX25519,
+                mine,
+                cut(theirs, mlkem.ciphertextSize, theirs.len()),
+            )?
+            return ok(joined(first, second))
+        }
+    }
+    err(illegal("the key share is not valid"))
+}
+
+/// The server's end: what to send, and the secret.
+fn sealHybrid(inout e: engine, theirs: [byte]) -> ([byte], [byte]) ! tls_error {
+    if theirs.len() == mlkem.publicKeySize + 32 {
+        if mlkem.encapsulate(
+            cut(theirs, 0, mlkem.publicKeySize),
+            e.random.bytes!(32),
+        ) is some(made) {
+            e.group = groupX25519
+            const public = publicShare(e!)
+            const second = sharedSecret(
+                groupX25519,
+                e.share,
+                cut(theirs, mlkem.publicKeySize, theirs.len()),
+            )?
+            e.group = groupHybrid
+            return ok((joined(made.0, public), joined(made.1, second)))
+        }
+    }
+    err(illegal("the key share is not valid"))
+}
+
 /// The extensions of a message as (type, body) in order, refusing a type that appears twice.
 struct extensions {
     kinds: [int]
@@ -1307,9 +1367,16 @@ fn acceptServerHelloSlow(
     const group = s.number!(2)?
     const theirs = s.vec!(2)?
     s.done()?
-    if group != e.group { return err(illegal("the server answered with another group")) }
-    const shared = sharedSecret(group, e.share, theirs)?
+    var shared: [byte] = []
+    if group == groupHybrid && e.kemSecret.len() > 0 && !e.retried {
+        shared = openHybrid(e.kemSecret, e.share, theirs)?
+    } else {
+        if group != e.group { return err(illegal("the server answered with another group")) }
+        shared = sharedSecret(group, e.share, theirs)?
+    }
+    secret.wipe(e.kemSecret!)
     secret.wipe(e.share!)
+    e.group = group
     append(e.transcript!, message)
     startHandshakeKeysSlow(e!, shared)
     e.readKeys = keysFromSlow(e.suite, e.serverSecret)
@@ -1505,7 +1572,9 @@ fn onClientHelloSlow(inout e: engine, message: [byte], inout r: reader) -> void 
             groups,
             offered,
         ) { return err(illegal("a key share is for a group that was not offered")) }
-        if group == 0 && (offered == groupX25519 || offered == groupP256) {
+        const usable = offered == groupHybrid || offered == groupX25519 || offered == groupP256
+        /// The hybrid wins wherever it stands in the list.
+        if usable && (group == 0 || offered == groupHybrid) {
             group = offered
             theirs = copy key
         }
@@ -1547,8 +1616,16 @@ fn answerClientHelloSlow(
         group != e.group { return err(illegal("the client sent another group than the one asked for")) }
     e.group = group
 
-    const mine = publicShare(e!)
-    const shared = sharedSecret(group, e.share, theirs)?
+    var mine: [byte] = []
+    var shared: [byte] = []
+    if group == groupHybrid {
+        const answer = sealHybrid(e!, theirs)?
+        mine = copy answer.0
+        shared = copy answer.1
+    } else {
+        mine = publicShare(e!)
+        shared = sharedSecret(group, e.share, theirs)?
+    }
     secret.wipe(e.share!)
     append(e.transcript!, message)
 
