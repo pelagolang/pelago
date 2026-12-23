@@ -91,6 +91,8 @@ pub struct Uses {
     pub c_exit: Option<u32>,
     /// Threads are made by the C library.
     pub c_threads: Option<CThreads>,
+    /// C may call the program on threads of its own (see [`has_callbacks`]).
+    pub callbacks: bool,
     /// A shared library: the start code is an initialiser that returns, and exported functions are
     /// entered under a lock.
     pub library: bool,
@@ -283,7 +285,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
-    if os != Os::Windows && starts_threads(m) {
+    if os != Os::Windows && threaded(m) {
         let lib = library_file(Some("pthread"), os);
         let mac: &[&str] = if os == Os::MacOs {
             &MAC_THREAD_IMPORTS
@@ -314,6 +316,23 @@ pub fn macos_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
     } else {
         Vec::new()
     }
+}
+
+/// Whether C can call a function of a program on a thread the program did not make: a program (not a
+/// library) that gives C a function. The runtime then works as it does with several threads from the start.
+pub fn has_callbacks(m: &crate::ir::Module) -> bool {
+    use crate::ir::{Op, OsKind};
+    m.exports.is_empty()
+        && uses_foreign(m)
+        && m.funcs
+            .iter()
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(&i.op, Op::Os(OsKind::CallbackLeave, ..)))
+}
+
+/// Whether more than one thread may run the program's code.
+fn threaded(m: &crate::ir::Module) -> bool {
+    starts_threads(m) || has_callbacks(m)
 }
 
 /// Whether the module starts operating system threads.
@@ -348,7 +367,7 @@ pub struct CThreads {
 
 /// The [`CThreads`] of a program, when it needs them.
 fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
-    if os == Os::Windows || !uses_foreign(m) || !starts_threads(m) {
+    if os == Os::Windows || !uses_foreign(m) || !threaded(m) {
         return None;
     }
     let slots = foreign_slots(m, os);
@@ -440,6 +459,7 @@ impl Uses {
         state: true,
         c_exit: None,
         c_threads: None,
+        callbacks: false,
         library: false,
     };
 
@@ -450,6 +470,8 @@ impl Uses {
             u.c_exit = foreign_slots(m, os).last().copied();
             u.c_threads = c_threads(m, os);
         }
+        u.callbacks = has_callbacks(m);
+        u.threads |= u.callbacks;
         u
     }
 

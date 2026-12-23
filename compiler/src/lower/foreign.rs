@@ -118,6 +118,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The copy of an argument that is passed from memory. Windows x64 hands C its address for a value of 16
+    /// bytes, and C reads a vector or an `__int128` there with instructions that need it aligned.
+    fn arg_slot(&mut self, desc: &abi::StructDesc) -> Value {
+        match desc.class {
+            abi::Class::Struct => self.word_slot(desc.size),
+            _ => self.slot_bytes(desc.size, 16),
+        }
+    }
+
     /// A struct crosses the boundary as whole 8-byte words, so it is copied into a slot that has them.
     pub(super) fn word_slot(&mut self, size: u32) -> Value {
         self.slot_bytes(super::ty::align_up(size.max(1), 8), 8)
@@ -285,6 +294,12 @@ impl<'a> Lowerer<'a> {
             Op::Call(target, args),
             (ir_ret != IrTy::Void).then_some(ir_ret),
         );
+        let zero = func.emit(entry, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))?;
+        func.emit(
+            entry,
+            Op::Os(crate::ir::OsKind::CallbackLeave, zero, zero, zero),
+            Some(IrTy::I64),
+        );
         let result = match (result, ir_ret) {
             (Some(v), IrTy::Bool) => {
                 let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;
@@ -327,7 +342,7 @@ impl<'a> Lowerer<'a> {
         for (a, p) in args.iter().zip(&ps) {
             if self.is_mem(*p) {
                 let desc = self.struct_desc(*p);
-                let copy = self.word_slot(desc.size);
+                let copy = self.arg_slot(&desc);
                 if let Res::Never = self.into(&a.value, copy, *p) {
                     return Res::Never;
                 }
@@ -500,7 +515,7 @@ impl<'a> Lowerer<'a> {
             };
             if i < fixed && self.is_mem(t) {
                 let desc = self.struct_desc(t);
-                let copy = self.word_slot(desc.size);
+                let copy = self.arg_slot(&desc);
                 if let Res::Never = self.into(&a.value, copy, t) {
                     return Res::Never;
                 }

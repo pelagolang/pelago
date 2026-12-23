@@ -551,6 +551,10 @@ impl Lowerer<'_> {
         if lock {
             self.library_lock(OsKind::LibraryLeave);
         }
+        // (A callback, not an export: see `has_callbacks`.)
+        if name.ends_with(" as callback") {
+            self.library_lock(OsKind::CallbackLeave);
+        }
         self.terminate(Term::Return(result));
         let mut func = std::mem::replace(&mut self.f, outer).func;
         func.c_abi = Some(Box::new(abi));

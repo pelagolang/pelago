@@ -14,6 +14,13 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
+    // A program has no exports: what they would give C is only a library's to give.
+    let program = (opts.lib.is_none() && !m.exports.is_empty()).then(|| {
+        let mut m = m.clone();
+        m.exports.clear();
+        m
+    });
+    let m = program.as_ref().unwrap_or(m);
     // A static library does not link its C inputs: it carries them along.
     let plain = opts.static_lib.then(|| super::without_static(m)).flatten();
     let inputs = plain.as_ref().map_or(&[][..], |p| &p.1[..]);

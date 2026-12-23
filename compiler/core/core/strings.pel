@@ -587,6 +587,14 @@ impl string {
         rtStrPush(rtAddrOf(self), rtHdrData(rtAddrOf(text)), rtHdrLen(rtAddrOf(text)))
     }
 
+    //~ Appends the bytes `from..to` of `text`, which may cut a character (a slice of `text` may not): for code
+    //~ that works on bytes. Stops the program when the range is out of `text`.
+    fn pushBytes(inout self, text: str, from: int, to: int) {
+        const h = rtAddrOf(text)
+        if from < 0 || from > to || to > rtHdrLen(h) { panic("pushBytes: range out of bounds") }
+        rtStrPush(rtAddrOf(self), rtOffset(rtHdrData(h), from), to - from)
+    }
+
     //~ Appends a character, encoded as UTF-8.
     fn pushChar(inout self, c: char) {
         rtPushChar(rtAddrOf(self), c)

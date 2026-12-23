@@ -55,7 +55,7 @@ impl<'a> Lowerer<'a> {
         crate::typeconst::lookup(&self.res.def(def).name, self.src_text(name.span))
     }
 
-    fn type_const_value(&mut self, e: &Expr) -> Res {
+    fn type_const_value(&mut self, e: &'a Expr) -> Res {
         use crate::typeconst::TypeConst;
         let Some(c) = self.type_const(e) else {
             return self.unsupported(e.span, "this constant");
@@ -63,6 +63,9 @@ impl<'a> Lowerer<'a> {
         let Some(t) = self.ty_of(e) else {
             return self.unsupported(e.span, "a constant of unknown type");
         };
+        if self.wide_of(t).is_some() {
+            return self.rvalue_expr(e);
+        }
         let Some(ty) = self.scalar_of(t) else {
             return self.unsupported(e.span, "a constant of this type");
         };
@@ -70,6 +73,7 @@ impl<'a> Lowerer<'a> {
             TypeConst::Int(v) => self.konst(ty, Const::Int(v), e.span),
             TypeConst::Bits(v) => self.konst(ty, Const::Int(v as i128), e.span),
             TypeConst::Float(v) => self.konst(ty, Const::Float(v), e.span),
+            TypeConst::Wide { .. } => return self.rvalue_expr(e),
         })
     }
 
@@ -317,6 +321,13 @@ impl<'a> Lowerer<'a> {
     /// `into` when the destination holds exactly the expression's type.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn into_exact(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
+        // The returned local already lies in the result.
+        if let (Some(def), ExprKind::Name(id)) = (self.f.ret_local, &strip_parens(e).kind) {
+            if self.f.sret == Some(dst) && self.res.use_at(self.f.file, id.span.start) == Some(def)
+            {
+                return Res::Unit;
+            }
+        }
         match self.repr(t) {
             Repr::Zst => self.expr(e),
             Repr::Scalar(_) => {
@@ -527,6 +538,7 @@ impl<'a> Lowerer<'a> {
             } if self.res.use_at(self.f.file, name.span.start).is_none() => {
                 self.opt_field(e, base, name, dst, t)
             }
+            ExprKind::Field { .. } if self.type_const(e).is_some() => self.wide_const(e, dst, t),
             ExprKind::Name(_) | ExprKind::DotName(_) | ExprKind::Field { .. } => {
                 self.variant_value(e, dst, t)
             }
@@ -665,7 +677,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(p) = self.local_place(def) {
                     return Some(p);
                 }
-                if self.res.def(def).kind == DefKind::Var && self.globals.contains_key(&def) {
+                if self.globals.contains_key(&def) && self.stored_once(def) {
                     return self.global_place(def);
                 }
                 None
@@ -1889,7 +1901,10 @@ impl<'a> Lowerer<'a> {
                 }
             }
             _ => {
-                let slot = self.slot_for(vt);
+                let slot = match self.f.sret {
+                    Some(sret) if self.f.ret_local == Some(def) => sret,
+                    _ => self.slot_for(vt),
+                };
                 self.push_scope();
                 let r = self.into(init, slot, vt);
                 self.pop_scope();

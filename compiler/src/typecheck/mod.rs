@@ -227,6 +227,44 @@ impl Typed {
         }
     }
 
+    /// Whether a value of this type has in it one of the library's handles to shared state (a lock, an
+    /// atomic and the like). A module-level `const` of such a type is one stored value.
+    pub fn holds_sync(&self, res: &Resolved, program: &Program, t: Ty) -> bool {
+        self.holds_sync_within(res, program, t, 0)
+    }
+
+    fn holds_sync_within(&self, res: &Resolved, program: &Program, t: Ty, depth: u32) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        let inner = |t: Ty| self.holds_sync_within(res, program, t, depth + 1);
+        match self.types.kind_of(t) {
+            TyKind::Array(e, _) | TyKind::Option(e) => inner(*e),
+            TyKind::Tuple(ts) => ts.iter().any(|x| inner(*x)),
+            TyKind::Adt(d, args) => {
+                let def = res.def(*d);
+                let handle = matches!(
+                    def.name.as_str(),
+                    "lock"
+                        | "rwLock"
+                        | "atomic"
+                        | "semaphore"
+                        | "barrier"
+                        | "once"
+                        | "condvar"
+                        | "shared"
+                ) && def.file.is_some_and(|f| program.module(f).name == "tasks");
+                handle
+                    || args.iter().any(|x| inner(*x))
+                    || self.adts.get(d).is_some_and(|a| {
+                        a.fields.iter().any(|f| inner(f.1))
+                            || a.variants.iter().any(|v| v.1.iter().any(|f| inner(f.1)))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// A type written the way it is in source.
     pub fn show(&self, t: Ty) -> String {
         self.types.display(t, &|d| {

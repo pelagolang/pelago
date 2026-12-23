@@ -29,6 +29,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
         "core.transcendental",
         include_str!("../core/core/transcendental.pel"),
     ),
+    ("core.widemath", include_str!("../core/core/widemath.pel")),
     ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
@@ -50,6 +51,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("compress.gzip", include_str!("../std/compress/gzip.pel")),
     ("compress.zlib", include_str!("../std/compress/zlib.pel")),
     ("compress.flate", include_str!("../std/compress/flate.pel")),
+    ("compress.zstd", include_str!("../std/compress/zstd.pel")),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
@@ -187,12 +189,13 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip and zlib compression",
+        "DEFLATE, gzip, zlib and Zstandard compression",
         &[
             "compress",
             "compress.flate",
             "compress.gzip",
             "compress.zlib",
+            "compress.zstd",
         ],
     ),
     (

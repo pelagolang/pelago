@@ -1,0 +1,89 @@
+/// A local that every `return` names is built in the caller's result. Nothing about the values changes.
+
+struct three {
+    a: int
+    b: int
+    c: int
+}
+
+fn counted(n: int) -> [int; 8] {
+    var out: [int; 8] = [n; 8]
+    if n > 2 {
+        out[0] = 100
+        return out
+    }
+    out[1] = n * 2
+    return out
+}
+
+/// Returned as the tail, and reads its argument after the result has been written.
+fn rotate(t: three) -> three {
+    var out = three { a: 0, b: 0, c: 0 }
+    out.a = t.b
+    out.b = t.c
+    out.c = t.a
+    out
+}
+
+fn bump(xs: [int; 4]) -> [int; 4] {
+    var out: [int; 4] = [0; 4]
+    for i in 0..4 { out[i] = xs[(i + 1) % 4] + 1 }
+    return out
+}
+
+/// Two different names, and an early return of another value: these keep their own slots.
+fn pick(n: int) -> [int; 4] {
+    var a: [int; 4] = [1; 4]
+    const b: [int; 4] = [2; 4]
+    a[0] = n
+    if n > 0 { return b }
+    return a
+}
+
+/// `defer` changes the local after the value is taken.
+fn late() -> [int; 4] {
+    var out: [int; 4] = [3; 4]
+    defer out[0] = 9
+    return out
+}
+
+/// An owned field keeps the ordinary path.
+struct named {
+    tag: string
+    n: [int; 4]
+}
+
+fn owned(n: int) -> named {
+    var out = named { tag: "n#n", n: [n; 4] }
+    out.n[0] += 1
+    return out
+}
+
+/// An error path: the result is not the local's type.
+fn checked(n: int) -> [int; 4] ! string {
+    var out: [int; 4] = [n; 4]
+    if n < 0 { return err("negative #n") }
+    out[0] += 1
+    return ok(out)
+}
+
+fn main() {
+    print(counted(1), counted(5))
+
+    /// The result goes over a variable the call also reads.
+    var t = three { a: 1, b: 2, c: 3 }
+    t = rotate(t)
+    print(t.a, t.b, t.c)
+    var xs: [int; 4] = [1, 2, 3, 4]
+    xs = bump(xs)
+    print(xs)
+    var pairs: [[int; 4]; 2] = [[1, 2, 3, 4]; 2]
+    pairs[1] = bump(pairs[1])
+    print(pairs)
+
+    print(pick(0), pick(7))
+    print(late())
+    const o = owned(4)
+    print(o.tag, o.n)
+    print(checked(1), checked(-1))
+}
