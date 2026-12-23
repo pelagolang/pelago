@@ -9,7 +9,8 @@
 ///     var socket = dns.connect("example.com", 443)?
 ///     var c = tls.client(socket!!, "example.com")?            /// checks the certificate and the name
 ///     io.writeAll(c!, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n".bytes().toList())?
-///     print(io.readToEnd(c!)?.len())
+///     const answer = io.readToEnd(c!)?
+///     print(answer.len())
 /// }
 /// ```
 ///
