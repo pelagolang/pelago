@@ -1,0 +1,40 @@
+/// Transcendental maths and fused multiply-add on `float16`, `float128` and `float256`.
+fn main() {
+    const x: float128 = 2.0
+    print(x.exp(), x.ln(), x.log2(), x.log10())
+    print(x.sin(), x.cos(), x.tan())
+    print(x.pow(0.5), x.log(8.0), x.atan2(-2.0))
+    const half: float128 = 0.5
+    print(half.asin(), half.acos(), half.atan())
+
+    const y: float256 = 100.25
+    print(y.exp())
+    print(y.ln())
+    print(y.sin())
+    print(y.pow(2.5))
+
+    const s: float16 = 2.0
+    print(s.exp(), s.ln(), s.sin(), s.pow(0.5), s.mulAdd(3.0, 0.5))
+
+    /// The special cases.
+    const zero: float128 = 0.0
+    const neg: float128 = -8.0
+    print(zero.ln(), neg.ln(), neg.pow(3.0), neg.pow(0.5), neg.pow(-2.0))
+    print((zero * -1.0).sin(), zero.exp(), zero.pow(-1.0), x.pow(zero))
+    const inf = 1.0 / zero
+    print(inf.exp(), (inf * -1.0).exp(), inf.ln(), inf.atan(), inf.sin())
+    const big: float128 = 20000.0
+    print(big.exp(), (big * -1.0).exp())
+    const far: float256 = 100000000000000000000000000000000000000.0
+    print(far.sin())
+
+    /// `mulAdd` rounds once: the product `1 + 2^-59 + 2^-120` loses its tail when rounded by itself.
+    var tiny: float128 = 1.0
+    var i = 0
+    while i < 60 {
+        tiny = tiny * 0.5
+        i += 1
+    }
+    const a = 1.0 + tiny
+    print(a.mulAdd(a, -1.0), a * a - 1.0)
+}

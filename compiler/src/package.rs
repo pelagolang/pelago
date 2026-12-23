@@ -29,6 +29,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
         "core.transcendental",
         include_str!("../core/core/transcendental.pel"),
     ),
+    ("core.widemath", include_str!("../core/core/widemath.pel")),
     ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
