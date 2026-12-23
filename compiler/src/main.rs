@@ -22,7 +22,24 @@ fn main() {
 }
 
 fn real_main() {
-    let mut args = std::env::args().skip(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        match args.get(1).map(String::as_str) {
+            None => std::process::exit(pelago::serve::serve()),
+            // Started by the server: what follows is the command line of its job.
+            Some("--worker") => match pelago::serve::worker_job() {
+                Some(job) => args = job,
+                None => return,
+            },
+            Some(_) => {
+                eprintln!(
+                    "usage: pelago serve  (requests on standard input, one JSON object per line)"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("--version" | "-V" | "version") => {
             if args.next().as_deref() == Some("--verbose") {
@@ -224,6 +241,7 @@ fn usage() {
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
     eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
+    eprintln!("  serve      run requests from standard input without the start-up cost of each");
     eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");
