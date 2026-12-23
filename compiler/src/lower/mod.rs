@@ -301,6 +301,15 @@ fn lower_inner(
         }
         lw.run_jobs();
     }
+    // Only `isolate` takes a domain slot.
+    if lw.module.funcs.iter().any(|f| f.name == "rtDomTake") {
+        for name in crate::ir::opt::DOM_FNS {
+            if let Some(def) = lw.core_fn(name) {
+                lw.request_fn(def, &HashMap::new());
+            }
+        }
+        lw.run_jobs();
+    }
     lw.add_entry();
     Lowered {
         module: lw.module,

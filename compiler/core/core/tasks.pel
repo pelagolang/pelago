@@ -2271,6 +2271,87 @@ fn rtDomGive(d: int) {
     rtAtomicCas(rtDomFlag(base, (d - base) / RT_DOM_SLOT), 2, 1)
 }
 
+/// The domain heap. Code built for a program with `isolate` calls these three in place of the heap (see
+/// `opt::expand_dom`); outside a domain, or while one asks for outer memory, they pass to the ordinary heap.
+/// A block has 16 bytes in front of it: its capacity and its class. Classes are 16 to 512 bytes in steps of 16,
+/// then each the double of the one before; the free list of a class is at 64 + 8 * class in the slot's header.
+
+/// Whether the address lies in the domain region.
+fn rtDomOwns(p: int) -> bool {
+    const base = rtLoadInt(rtDataWord(56))
+    base != 0 && p >= base && p < base + RT_DOM_SLOT * RT_DOM_SLOTS
+}
+
+fn rtDomZero(p: int, size: int) {
+    var at = 0
+    while at < size {
+        rtStoreInt(rtIntAddr(p +% at), 0)
+        rtStoreInt(rtIntAddr(p +% at +% 8), 0)
+        at = at +% 16
+    }
+}
+
+fn rtDomBlock(d: int, n: int) -> int {
+    var cap = (n + 15) & -16
+    if cap < 16 { cap = 16 }
+    var class = (cap >> 4) - 1
+    if cap > 512 {
+        cap = 1024
+        class = 32
+        while cap < n {
+            cap = cap << 1
+            class = class + 1
+        }
+    }
+    const list = rtDomWord(d, 64 + class * 8)
+    var p = rtLoadInt(list)
+    if p != 0 {
+        rtStoreInt(list, rtLoadInt(rtIntAddr(p)))
+    } else {
+        const at = rtLoadInt(rtDomWord(d, 0))
+        if at + 16 + cap > rtLoadInt(rtDomWord(d, 8)) { panic("out of memory in a domain") }
+        rtStoreInt(rtDomWord(d, 0), at + 16 + cap)
+        rtStoreInt(rtIntAddr(at), cap)
+        rtStoreInt(rtIntAddr(at + 8), class)
+        p = at + 16
+    }
+    rtDomZero(p, cap)
+    p
+}
+
+pub fn rtDomAlloc(n: int) -> int {
+    const d = rtDomSlot()
+    if d == 0 || rtLoadInt(rtDomWord(d, 32)) != 0 { return rtAddrInt(rtAlloc(n)) }
+    rtDomBlock(d, n)
+}
+
+pub fn rtDomFree(p: int) {
+    if !rtDomOwns(p) {
+        rtFree(rtIntAddr(p))
+        return
+    }
+    const d = p - p % RT_DOM_SLOT
+    const list = rtDomWord(d, 64 + rtLoadInt(rtIntAddr(p - 8)) * 8)
+    rtStoreInt(rtIntAddr(p), rtLoadInt(list))
+    rtStoreInt(list, p)
+    /// The lists need clearing before the slot's next use.
+    rtStoreInt(rtDomWord(d, 56), 1)
+}
+
+pub fn rtDomRealloc(p: int, n: int) -> int {
+    if p == 0 { return rtDomAlloc(n) }
+    if !rtDomOwns(p) { return rtAddrInt(rtRealloc(rtIntAddr(p), n)) }
+    const cap = rtLoadInt(rtIntAddr(p - 16))
+    if n <= cap {
+        for i in n..cap { rtStoreByte(rtIntAddr(p + i), 0) }
+        return p
+    }
+    const q = rtDomAlloc(n)
+    rtCopy(rtIntAddr(q), rtIntAddr(p), cap)
+    rtDomFree(p)
+    q
+}
+
 fn rtDomainEntry() {
     const d = rtDomSlot()
     const run = rtRead<once fn()>(rtDomWord(d, 896))

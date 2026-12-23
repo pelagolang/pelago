@@ -8,6 +8,9 @@ use crate::ir::*;
 /// The names of the three library functions, in the order allocate, free, reallocate.
 pub const HEAP_FNS: [&str; 3] = ["heap_alloc", "heap_free", "heap_realloc"];
 
+/// The domain heap's functions, in the same order.
+pub const DOM_FNS: [&str; 3] = ["rtDomAlloc", "rtDomFree", "rtDomRealloc"];
+
 /// The largest block a lane holds (`HEAP_SMALL_MAX` in `heap.pel`).
 const LANE_MAX: u32 = 65536;
 
@@ -71,6 +74,29 @@ pub fn expand_heap(m: &mut Module) -> bool {
         let entry = f.entry().0 as usize;
         f.blocks[entry].insts.insert(0, call);
         changed = true;
+    }
+    changed
+}
+
+/// A program with `isolate` (it has the domain heap's functions) calls them wherever it would allocate, free or
+/// reallocate; they pick the domain's heap or the ordinary one. Run before `expand_heap`.
+pub fn expand_dom(m: &mut Module) -> bool {
+    let find = |n: &str| {
+        m.funcs
+            .iter()
+            .position(|f| f.name == n)
+            .map(|i| FuncId(i as u32))
+    };
+    let (Some(alloc), Some(free), Some(realloc)) =
+        (find(DOM_FNS[0]), find(DOM_FNS[1]), find(DOM_FNS[2]))
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for f in &mut m.funcs {
+        if !f.name.starts_with("rtDom") && !f.name.starts_with("heap_") {
+            changed |= expand_func(f, alloc, None, free, None, realloc, None);
+        }
     }
     changed
 }
