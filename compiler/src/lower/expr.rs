@@ -317,6 +317,13 @@ impl<'a> Lowerer<'a> {
     /// `into` when the destination holds exactly the expression's type.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn into_exact(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
+        // The returned local already lies in the result.
+        if let (Some(def), ExprKind::Name(id)) = (self.f.ret_local, &strip_parens(e).kind) {
+            if self.f.sret == Some(dst) && self.res.use_at(self.f.file, id.span.start) == Some(def)
+            {
+                return Res::Unit;
+            }
+        }
         match self.repr(t) {
             Repr::Zst => self.expr(e),
             Repr::Scalar(_) => {
@@ -1889,7 +1896,10 @@ impl<'a> Lowerer<'a> {
                 }
             }
             _ => {
-                let slot = self.slot_for(vt);
+                let slot = match self.f.sret {
+                    Some(sret) if self.f.ret_local == Some(def) => sret,
+                    _ => self.slot_for(vt),
+                };
                 self.push_scope();
                 let r = self.into(init, slot, vt);
                 self.pop_scope();
