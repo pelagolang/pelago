@@ -351,6 +351,73 @@ fn main() {
 
 const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n2 12 300\n2.5 4612811918334230528\n";
 
+/// Bit fields, against the C compiler's own layout of the same declarations.
+const BITS: &str = r##"
+import std.ffi
+
+@c struct version_length {
+    version: uint32 : 4 = 4
+    length: uint32 : 12
+    id: uint32 : 16
+}
+
+@c struct mixed_bits {
+    a: uint8 : 4
+    b: uint32 : 4
+    c: int32 : 12
+    _: uint32 : 3
+    d: bool : 1
+    e: uint64 : 40
+    f: uint16
+    g: int : 7
+    _: uint32 : 0
+    h: uint32 : 9
+}
+
+@c @packed struct tight_bits {
+    a: uint8 : 3
+    b: uint32 : 30
+    c: uint64 : 64
+    d: int8 : 5
+}
+
+@link("LIB")
+ext "C" fn bits_size(which: int32) -> int32
+
+@link("LIB")
+ext "C" fn version_step(p!: version_length)
+
+@link("LIB")
+ext "C" fn mixed_step(p!: mixed_bits)
+
+@link("LIB")
+ext "C" fn tight_step(p!: tight_bits)
+
+fn main() {
+    print(ffi.sizeOf<version_length>() == (unsafe { bits_size(0) } to int))
+    print(ffi.sizeOf<mixed_bits>() == (unsafe { bits_size(1) } to int))
+    print(ffi.sizeOf<tight_bits>() == (unsafe { bits_size(2) } to int))
+    var v = version_length { length: 1500, id: 77 }
+    unsafe { version_step(v!) }
+    print(v.version, v.length, v.id)
+    var m = mixed_bits { a: 9, b: 5, c: -1000, d: true, e: 0x12_3456_789a, f: 7, g: -3, h: 300 }
+    unsafe { mixed_step(m!) }
+    print(m.a, m.b, m.c, m.d, m.e, m.f, m.g, m.h)
+    m.a += 2
+    m.g = 63
+    print(m.a, m.b, m.g, m.h)
+    var t = tight_bits { a: 5, b: 0x2aaa_aaaa, c: 0xfedc_ba98_7654_3210, d: -15 }
+    unsafe { tight_step(t!) }
+    print(t.a, t.b, t.c, t.d)
+    const other = version_length { ...v, id: 3 }
+    switch other {
+        case version_length { id, length, .. }: print(id, length)
+    }
+}
+"##;
+
+const BITS_OUT: &str = "true\ntrue\ntrue\n5 1600 76\n10 7 -2000 false 78187493531 8 -4 301\n12 7 63 301\n2 715827883 18364758544493064721 15\n3 1600\n";
+
 /// Pelago functions handed to C: the C library's `qsort` and the test library's callers.
 const CALLBACKS: &str = r##"
 import std.ffi
@@ -566,6 +633,7 @@ fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
 fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str]) {
     run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
     run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
+    run_against(dir, link, flags, runner, BITS, BITS_OUT);
 }
 
 fn run_against(
@@ -1451,4 +1519,59 @@ fn an_indirect_declaration_needs_an_address_first() {
     );
     assert!(err.contains("`@indirect`"), "{err}");
     assert_ne!(code, 0);
+}
+
+#[test]
+fn bit_fields_are_checked() {
+    for (body, want) in [
+        (
+            "struct s { a: uint32 : 4 }",
+            "bit fields go in a `@c struct`",
+        ),
+        (
+            "@c struct s { a: uint8 : 9 }",
+            "the width of a `uint8` bit field is a number from 1 to 8",
+        ),
+        (
+            "@c struct s { a: float32 : 4 }",
+            "a bit field is a sized integer or a `bool`",
+        ),
+        (
+            "@c struct s { a: uint32 : 0 }",
+            "only an unnamed bit field, `_`, can have width 0",
+        ),
+        (
+            "@c struct s {\n    a: uint32 : 4\n}\nfn f(x!: uint32) {}\nfn g() {\n    var v = s { a: 1 }\n    f(v.a!)\n}",
+            "a bit field has no address",
+        ),
+        (
+            "@c struct s {\n    a: uint32 : 4\n}\next \"C\" fn take(x: s)",
+            "does not cross by value",
+        ),
+    ] {
+        let (out, err, code, _) = pelago(&["check"], &format!("{body}\nfn main() {{}}\n"));
+        assert!(code != 0 && format!("{out}{err}").contains(want), "{body}: {out}{err}");
+    }
+}
+
+/// A library that cannot export what it was asked to must not be written without the symbol.
+#[test]
+fn an_export_that_cannot_be_built_is_an_error() {
+    for (body, want) in [
+        (
+            "@c struct s {\n    a: uint32 : 4\n}\n@export\nfn f(x: s) -> int = x.a to int",
+            "is not exported by value",
+        ),
+        (
+            "@export\nfn f(x!: int32) {}",
+            "an exported `inout` parameter that is not a slice is not supported",
+        ),
+    ] {
+        let (out, err, code, dir) = pelago(&["build", "--lib", "-o", "liblost.so"], body);
+        assert!(
+            code != 0 && format!("{out}{err}").contains(want),
+            "{body}: {out}{err}"
+        );
+        assert!(!dir.join("liblost.so").exists() && !std::path::Path::new("liblost.so").exists());
+    }
 }

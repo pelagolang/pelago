@@ -174,7 +174,7 @@ impl<'a> Lowerer<'a> {
                     return false;
                 }
                 for (sub, f) in ps.iter().zip(fs.iter()) {
-                    let q = self.addr(ptr, f.off);
+                    let q = self.field_at(ptr, f);
                     if !self.pat_test(sub, q, f.ty, fail) {
                         return false;
                     }
@@ -337,7 +337,7 @@ impl<'a> Lowerer<'a> {
                 self.unsupported(p.span, "a case pattern with too many values");
                 return false;
             };
-            let q = self.addr(ptr, f.off);
+            let q = self.field_at(ptr, f);
             if !self.pat_test(&a.pattern, q, f.ty, fail) {
                 return false;
             }
@@ -373,7 +373,7 @@ impl<'a> Lowerer<'a> {
                 return false;
             };
             let f = fs[i];
-            let q = self.addr(ptr, f.off);
+            let q = self.field_at(ptr, &f);
             match &fp.pattern {
                 Some(sub) => {
                     if !self.pat_test(sub, q, f.ty, fail) {
@@ -766,7 +766,7 @@ impl<'a> Lowerer<'a> {
             PatternKind::Tuple(ps) => {
                 let fs = self.struct_fields(t);
                 for (s, f) in ps.iter().zip(fs.iter()).rev() {
-                    let part = self.addr(ptr, f.off);
+                    let part = self.field_at(ptr, f);
                     self.own_parts(s, part, f.ty);
                 }
             }
@@ -782,7 +782,7 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or_default();
                 let fs = self.struct_fields(t);
                 for (fd, f) in names.iter().zip(fs.iter()).rev() {
-                    let part = self.addr(ptr, f.off);
+                    let part = self.field_at(ptr, f);
                     let name = &self.res.def(*fd).name;
                     let found = fields
                         .iter()
@@ -839,7 +839,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 for (f, sub) in fields.iter().zip(by).rev() {
-                    let part = self.addr(ptr, f.off);
+                    let part = self.field_at(ptr, f);
                     match sub {
                         Some(s) => self.own_parts(s, part, f.ty),
                         None => {
@@ -937,7 +937,7 @@ impl<'a> Lowerer<'a> {
                 let fs = self.struct_fields(t);
                 if ps.len() == fs.len() {
                     for (s, f) in ps.iter().zip(fs.iter()) {
-                        let part = self.addr(ptr, f.off);
+                        let part = self.field_at(ptr, f);
                         self.take_apart(s, part, f.ty, fail);
                     }
                     return;
@@ -956,7 +956,7 @@ impl<'a> Lowerer<'a> {
                 let fs = self.struct_fields(t);
                 if names.len() == fs.len() {
                     for (fd, f) in names.iter().zip(fs.iter()) {
-                        let part = self.addr(ptr, f.off);
+                        let part = self.field_at(ptr, f);
                         let name = &self.res.def(*fd).name;
                         let found = fields
                             .iter()

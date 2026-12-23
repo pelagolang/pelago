@@ -266,6 +266,20 @@ impl<'p> Checker<'p> {
                 continue;
             };
             seen.push(fd);
+            let changes = f.mode == Some(Mode::Inout)
+                || matches!(
+                    f.pattern.as_ref().map(|p| &p.kind),
+                    Some(PatternKind::Binding {
+                        mode: Some(Mode::Inout),
+                        ..
+                    })
+                );
+            if changes && self.is_bit_member(def, name) {
+                self.err(
+                    f.name.span,
+                    "a bit field has no address, so it cannot be bound `inout`",
+                );
+            }
             if f.pattern.is_some() {
                 self.note_member(f.name.span, fd);
             }

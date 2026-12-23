@@ -486,7 +486,10 @@ impl Parser<'_> {
             }));
             return;
         }
-        if t.kind != TokenKind::Ident {
+        // `_: uint32 : 3` is padding between bit fields: a field with no name.
+        let unnamed = t.kind == TokenKind::Underscore
+            && self.peek_sig(1).kind == TokenKind::Punct(Punct::Colon);
+        if t.kind != TokenKind::Ident && !unnamed {
             self.error_expected("a field or a method");
             return;
         }
@@ -494,9 +497,21 @@ impl Parser<'_> {
             variants.push(self.parse_variant(docs, attrs));
             return;
         }
-        let name = self.ident("a field name");
+        let name = if unnamed {
+            crate::ast::Ident {
+                span: self.bump().span,
+            }
+        } else {
+            self.ident("a field name")
+        };
         self.expect(Punct::Colon);
         let ty = self.parse_type();
+        let bits = if self.eat(Punct::Colon) {
+            // Not a whole expression: a `=` after the width is the field's default.
+            Some(self.parse_unary())
+        } else {
+            None
+        };
         let default = if self.eat(Punct::Eq) {
             self.skip_newlines();
             Some(self.parse_expr())
@@ -510,6 +525,7 @@ impl Parser<'_> {
             vis: mods.vis,
             name,
             ty,
+            bits,
             default,
             span: Span::new(start.start, end),
         }));

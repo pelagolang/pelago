@@ -30,6 +30,8 @@ pub(crate) enum Repr {
 pub(crate) struct Field {
     pub off: u32,
     pub ty: Ty,
+    /// Of a bit field, the bits it takes; `off` is then the byte that holds the first of them.
+    pub bits: Option<super::bits::Bits>,
 }
 
 #[derive(Debug)]
@@ -186,6 +188,9 @@ impl<'a> Lowerer<'a> {
     fn struct_layout(&mut self, t: Ty) -> Layout {
         let fields = self.struct_fields(t);
         let odd = self.c_layout(t);
+        if odd.bits {
+            return self.bit_struct(t).1;
+        }
         if odd == Default::default() {
             return self.fields_layout(&fields);
         }
@@ -232,7 +237,11 @@ impl<'a> Lowerer<'a> {
         for &ty in tys {
             let l = self.layout(ty);
             off = align_up(off, l.align);
-            out.push(Field { off, ty });
+            out.push(Field {
+                off,
+                ty,
+                bits: None,
+            });
             off += l.size;
         }
         out
@@ -305,13 +314,25 @@ impl<'a> Lowerer<'a> {
             _ => Vec::new(),
         };
         let layout = self.c_layout(t);
-        let fields = if layout.union {
-            tys.iter().map(|&ty| Field { off: 0, ty }).collect()
+        let fields = if layout.bits {
+            self.bit_struct(t).0
+        } else if layout.union {
+            tys.iter()
+                .map(|&ty| Field {
+                    off: 0,
+                    ty,
+                    bits: None,
+                })
+                .collect()
         } else if layout.packed {
             let mut off = 0;
             tys.iter()
                 .map(|&ty| {
-                    let f = Field { off, ty };
+                    let f = Field {
+                        off,
+                        ty,
+                        bits: None,
+                    };
                     off += self.layout(ty).size;
                     f
                 })

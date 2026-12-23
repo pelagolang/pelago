@@ -201,7 +201,8 @@ impl<'a> Lowerer<'a> {
         }
         // A `@union` is given one field: the bytes past it are zeroed, and the other fields are not written.
         let union = self.typed.c_layouts.get(&d).is_some_and(|l| l.union);
-        if union {
+        // Bits are written one field at a time, so the padding between them starts as zero.
+        if union || fs.iter().any(|f| f.bits.is_some()) {
             self.zero(dst, t);
         }
         for (fd, f) in decls.iter().zip(fs.iter()) {
@@ -213,7 +214,11 @@ impl<'a> Lowerer<'a> {
             {
                 continue;
             }
-            let p = self.at(dst, f.off);
+            // A bit field is made in a temporary and then put in its bits.
+            let p = match f.bits {
+                Some(_) => self.slot_for(f.ty),
+                None => self.at(dst, f.off),
+            };
             let init = inits.iter().find_map(|i| match i {
                 StructInit::Field(fi) if self.src_text(fi.name.span) == name => Some(fi),
                 _ => None,
@@ -235,7 +240,7 @@ impl<'a> Lowerer<'a> {
                 },
                 None => match spread {
                     Some(base) => {
-                        let src = self.at(base, f.off);
+                        let src = self.field_at(base, f);
                         self.clone_into(src, p, f.ty);
                     }
                     None => {
@@ -252,8 +257,20 @@ impl<'a> Lowerer<'a> {
                     }
                 },
             }
+            self.put_bits(dst, f, p);
         }
         Res::Unit
+    }
+
+    /// Moves the value made at `p` into the bits of a bit field of the struct at `dst`.
+    fn put_bits(&mut self, dst: Value, f: &super::ty::Field, p: Value) {
+        let Some(bits) = f.bits else {
+            return;
+        };
+        if let super::ty::Repr::Scalar(s) = self.repr(f.ty) {
+            let v = self.load_at(p, 0, s);
+            self.write_bits(dst, bits, v, f.ty);
+        }
     }
 
     /// Zeroes the storage of a value of type `t` at `dst`.
@@ -343,11 +360,15 @@ impl<'a> Lowerer<'a> {
             .unwrap_or_default();
         for (fd, f) in decls.iter().zip(fs.iter()) {
             if let Some(&(file, dflt)) = self.field_defaults.get(fd) {
-                let p = self.at(dst, f.off);
+                let p = match f.bits {
+                    Some(_) => self.slot_for(f.ty),
+                    None => self.at(dst, f.off),
+                };
                 let saved = self.f.file;
                 self.f.file = file;
                 self.into(dflt, p, f.ty);
                 self.f.file = saved;
+                self.put_bits(dst, f, p);
             }
         }
     }
