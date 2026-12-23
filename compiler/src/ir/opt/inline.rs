@@ -13,6 +13,7 @@ use crate::ir::*;
 /// Functions with this ending run rarely: never inlined, and calls to them weigh little in register allocation.
 /// The house style writes it `Slow` (`rtGrowSlow`); `_slow` is accepted for the other naming style.
 pub fn is_cold(name: &str) -> bool {
+    let name = name.split('<').next().unwrap_or(name);
     name.ends_with("Slow") || name.ends_with("_slow")
 }
 
@@ -385,5 +386,15 @@ pub fn prune(m: &mut Module, roots: &[&str]) {
             }
         }
         m.funcs.push(f);
+    }
+}
+
+#[cfg(test)]
+mod cold_names {
+    #[test]
+    fn a_generic_instance_keeps_its_cold_ending() {
+        assert!(super::is_cold("rtSendSharedSlow<int>"));
+        assert!(super::is_cold("grow_slow"));
+        assert!(!super::is_cold("send<SlowThing>"));
     }
 }
