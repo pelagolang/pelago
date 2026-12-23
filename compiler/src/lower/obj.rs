@@ -206,7 +206,11 @@ impl<'a> Lowerer<'a> {
             return Res::Never;
         };
         let body = self.addr(p, OBJ_HEADER);
-        if let Res::Never = self.fill_struct(e, inits, body, t) {
+        let filled = self.building(|s, held| {
+            s.hold_item(held, p, None);
+            s.fill_struct(e, inits, body, t)
+        });
+        if let Res::Never = filled {
             return Res::Never;
         }
         self.fresh_scalar(p, t);
@@ -236,7 +240,12 @@ impl<'a> Lowerer<'a> {
             Some(mut v) => srcs.append(&mut v),
             None => return Res::Never,
         }
-        match self.call_with(e, init, &map, srcs, None) {
+        // An argument may leave with `?` before `init` has the object.
+        let made = self.building(|s, held| {
+            s.hold_item(held, p, None);
+            s.call_with(e, init, &map, srcs, None)
+        });
+        match made {
             Res::Never => Res::Never,
             _ => {
                 self.fresh_scalar(p, t);
