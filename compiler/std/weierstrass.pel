@@ -1,0 +1,274 @@
+/// The NIST curves `y^2 = x^3 - 3x + b` and ECDSA over them, under `std.p256` and `std.p384`. Programs want
+/// those two.
+///
+/// Points are projective and added with the complete formulas of Renes, Costello and Batina (2015), which have
+/// no special cases: doubling and the point at infinity take the same steps as any other sum. Nothing branches
+/// or indexes on a scalar or a secret key.
+
+import std.hash
+import std.mac
+import std.montgomery
+import std.secret
+import std.sha2
+
+//~ A curve: its two moduli and constants.
+pub struct curve {
+    p: montgomery.modulus
+    n: montgomery.modulus
+    b: [uint64]
+    gx: [uint64]
+    gy: [uint64]
+    pm2: [byte]
+    nm2: [byte]
+    len: int
+}
+
+struct point {
+    x: [uint64]
+    y: [uint64]
+    z: [uint64]
+}
+
+fn hex(text: string) -> [byte] {
+    if hash.fromHex(text) is some(b) { return b }
+    panic("weierstrass: a constant is not hex")
+}
+
+fn minusTwo(bytes: [byte]) -> [byte] {
+    var out: [byte] = copy bytes
+    const last = out.len() - 1
+    out[last] = out[last] - 2
+    out
+}
+
+//~ The curve with these constants, each as hex: the field prime, the group order, `b` and the base point.
+pub fn new(p: string, n: string, b: string, gx: string, gy: string) -> curve {
+    const pb = hex(p)
+    const nb = hex(n)
+    const fp = montgomery.new(pb)
+    const k = montgomery.size(fp)
+    const cb = montgomery.enter(fp, montgomery.fromBytes(hex(b), k))
+    const cx = montgomery.enter(fp, montgomery.fromBytes(hex(gx), k))
+    const cy = montgomery.enter(fp, montgomery.fromBytes(hex(gy), k))
+    const pm2 = minusTwo(pb)
+    const nm2 = minusTwo(nb)
+    const fnn = montgomery.new(nb)
+    curve { p: fp, n: fnn, b: cb, gx: cx, gy: cy, pm2: pm2, nm2: nm2, len: pb.len() }
+}
+
+fn zeros(c: curve) -> [uint64] = [0; montgomery.size(c.p)]
+
+fn one(c: curve) -> [uint64] = montgomery.enter(c.p, montgomery.unit(c.p))
+
+fn infinity(c: curve) -> point = point { x: zeros(c), y: one(c), z: zeros(c) }
+
+/// Algorithm 4 of the paper.
+fn sum(c: curve, a: point, d: point) -> point {
+    const t0 = montgomery.mul(c.p, a.x, d.x)
+    const t1 = montgomery.mul(c.p, a.y, d.y)
+    const t2 = montgomery.mul(c.p, a.z, d.z)
+    var t3 = montgomery.mul(c.p, montgomery.add(c.p, a.x, a.y), montgomery.add(c.p, d.x, d.y))
+    t3 = montgomery.sub(c.p, t3, montgomery.add(c.p, t0, t1))
+    var t4 = montgomery.mul(c.p, montgomery.add(c.p, a.y, a.z), montgomery.add(c.p, d.y, d.z))
+    t4 = montgomery.sub(c.p, t4, montgomery.add(c.p, t1, t2))
+    var y3 = montgomery.mul(c.p, montgomery.add(c.p, a.x, a.z), montgomery.add(c.p, d.x, d.z))
+    y3 = montgomery.sub(c.p, y3, montgomery.add(c.p, t0, t2))
+    var x3 = montgomery.sub(c.p, y3, montgomery.mul(c.p, c.b, t2))
+    x3 = montgomery.add(c.p, x3, montgomery.add(c.p, x3, x3))
+    var z3 = montgomery.sub(c.p, t1, x3)
+    x3 = montgomery.add(c.p, t1, x3)
+    y3 = montgomery.mul(c.p, c.b, y3)
+    const three2 = montgomery.add(c.p, t2, montgomery.add(c.p, t2, t2))
+    y3 = montgomery.sub(c.p, montgomery.sub(c.p, y3, three2), t0)
+    y3 = montgomery.add(c.p, y3, montgomery.add(c.p, y3, y3))
+    var u0 = montgomery.add(c.p, t0, montgomery.add(c.p, t0, t0))
+    u0 = montgomery.sub(c.p, u0, three2)
+    const u1 = montgomery.mul(c.p, t4, y3)
+    const u2 = montgomery.mul(c.p, u0, y3)
+    y3 = montgomery.add(c.p, montgomery.mul(c.p, x3, z3), u2)
+    x3 = montgomery.sub(c.p, montgomery.mul(c.p, t3, x3), u1)
+    z3 = montgomery.add(c.p, montgomery.mul(c.p, t4, z3), montgomery.mul(c.p, t3, u0))
+    point { x: x3, y: y3, z: z3 }
+}
+
+/// `scalar` (big-endian) times `q`, four bits at a time, reading the whole table for each.
+fn times(c: curve, q: point, scalar: [byte]) -> point {
+    var table: [point] = [infinity(c)]
+    for i of 1..16 { table.push!(sum(c, table[i - 1], q)) }
+    var acc = infinity(c)
+    for i of 0..scalar.len() * 2 {
+        const e = scalar[i / 2] to int
+        const w = i % 2 == 0 ? e >> 4 : e & 15
+        for d of 0..4 { acc = sum(c, acc, acc) }
+        var x = zeros(c)
+        var y = zeros(c)
+        var z = zeros(c)
+        for j of 0..16 {
+            const same = montgomery.zeroMask(rtCast<int, uint64>(j ^ w))
+            for l of 0..x.len() {
+                x[l] = x[l] | (table[j].x[l] & same)
+                y[l] = y[l] | (table[j].y[l] & same)
+                z[l] = z[l] | (table[j].z[l] & same)
+            }
+        }
+        acc = sum(c, acc, point { x: x, y: y, z: z })
+    }
+    acc
+}
+
+fn base(c: curve) -> point = point { x: copy c.gx, y: copy c.gy, z: one(c) }
+
+/// The affine coordinates as plain numbers; only for a point that is not at infinity.
+fn affine(c: curve, q: point) -> ([uint64], [uint64]) {
+    const zi = montgomery.pow(c.p, q.z, c.pm2)
+    (
+        montgomery.leave(c.p, montgomery.mul(c.p, q.x, zi)),
+        montgomery.leave(c.p, montgomery.mul(c.p, q.y, zi)),
+    )
+}
+
+fn encode(c: curve, q: point) -> [byte] {
+    const (x, y) = affine(c, q)
+    var out: [byte] = [4]
+    for b of montgomery.toBytes(x, c.len) { out.push!(b) }
+    for b of montgomery.toBytes(y, c.len) { out.push!(b) }
+    out
+}
+
+fn part(bytes: [byte], from: int, len: int) -> [byte] {
+    var out: [byte] = []
+    for i of from..from + len { out.push!(bytes[i]) }
+    out
+}
+
+/// The point of `04 || x || y`, when it is on the curve.
+fn decode(c: curve, publicKey: [byte]) -> point? {
+    if publicKey.len() != 1 + 2 * c.len || publicKey[0] != 4 { return none }
+    const k = montgomery.size(c.p)
+    const px = montgomery.fromBytes(part(publicKey, 1, c.len), k)
+    const py = montgomery.fromBytes(part(publicKey, 1 + c.len, c.len), k)
+    const p = montgomery.value(c.p)
+    if montgomery.less(px, p) == 0 || montgomery.less(py, p) == 0 { return none }
+    const x = montgomery.enter(c.p, px)
+    const y = montgomery.enter(c.p, py)
+    var right = montgomery.mul(c.p, montgomery.mul(c.p, x, x), x)
+    right = montgomery.sub(c.p, right, montgomery.add(c.p, x, montgomery.add(c.p, x, x)))
+    right = montgomery.add(c.p, right, c.b)
+    if montgomery.equal(montgomery.mul(c.p, y, y), right) == 0 { return none }
+    point { x: x, y: y, z: one(c) }
+}
+
+/// A number of `len` bytes that is above 0 and below the group order.
+fn scalarOf(c: curve, bytes: [byte]) -> [uint64]? {
+    if bytes.len() != c.len { return none }
+    const v = montgomery.fromBytes(bytes, montgomery.size(c.n))
+    if montgomery.less(v, montgomery.value(c.n)) & (1 - montgomery.isZero(v)) == 0 { return none }
+    v
+}
+
+//~ The public key `04 || x || y` of a secret key; `none` when that is not a number from 1 to the order less 1.
+pub fn publicKey(c: curve, secretKey: [byte]) -> [byte]? {
+    if scalarOf(c, secretKey) is none { return none }
+    encode(c, times(c, base(c), secretKey))
+}
+
+//~ The ECDH secret, the `x` coordinate of `secretKey` times `theirPublic`; `none` for a key that is not valid.
+pub fn shared(c: curve, secretKey: [byte], theirPublic: [byte]) -> [byte]? {
+    if scalarOf(c, secretKey) is none { return none }
+    if decode(c, theirPublic) is some(q) {
+        const (x, y) = affine(c, times(c, q, secretKey))
+        return montgomery.toBytes(x, c.len)
+    }
+    none
+}
+
+/// The leftmost bytes of the digest, as many as the order has, reduced by it.
+fn digestNumber(c: curve, digest: [byte]) -> [uint64] {
+    const len = digest.len() < c.len ? digest.len() : c.len
+    montgomery.reduce(c.n, montgomery.fromBytes(part(digest, 0, len), montgomery.size(c.n)))
+}
+
+fn hmac(size: int, key: [byte], msg: [byte]) -> [byte] {
+    if size == 32 { return mac.sign(sha2.sha256.new(), key, msg) }
+    if size == 48 { return mac.sign(sha2.sha512.new384(), key, msg) }
+    mac.sign(sha2.sha512.new(), key, msg)
+}
+
+fn joined(v: [byte], mark: int, rest: [byte]) -> [byte] {
+    var out: [byte] = copy v
+    out.push!(mark.wrapToByte())
+    for b of rest { out.push!(b) }
+    out
+}
+
+//~ The ECDSA signature `r || s` of a SHA-256, SHA-384 or SHA-512 `digest`, with the nonce of RFC 6979 (no
+//~ randomness needed; the same input gives the same signature). `none` for a key or digest length that is not
+//~ valid.
+pub fn sign(c: curve, secretKey: [byte], digest: [byte]) -> [byte]? {
+    const size = digest.len()
+    if size != 32 && size != 48 && size != 64 { return none }
+    if scalarOf(c, secretKey) is some(d) {
+        const k = montgomery.size(c.n)
+        const e = digestNumber(c, digest)
+        var seed: [byte] = copy secretKey
+        for b of montgomery.toBytes(e, c.len) { seed.push!(b) }
+        var v: [byte] = [1; size]
+        var key: [byte] = [0; size]
+        key = hmac(size, key, joined(v, 0, seed))
+        v = hmac(size, key, v)
+        key = hmac(size, key, joined(v, 1, seed))
+        v = hmac(size, key, v)
+        secret.wipe(seed!)
+        /// A candidate is refused about once in 2^32 keys or less, so the loop's count tells nothing useful.
+        while true {
+            var t: [byte] = []
+            while t.len() < c.len {
+                v = hmac(size, key, v)
+                for b of v { if t.len() < c.len { t.push!(b) } }
+            }
+            if scalarOf(c, t) is some(nonce) {
+                const (x, y) = affine(c, times(c, base(c), t))
+                const r = montgomery.reduce(c.n, x)
+                const inv = montgomery.pow(c.n, montgomery.enter(c.n, nonce), c.nm2)
+                const rd = montgomery.mul(c.n, montgomery.enter(c.n, r), d)
+                const total = montgomery.add(c.n, e, rd)
+                const s = montgomery.mul(c.n, total, inv)
+                if montgomery.isZero(r) == 0 && montgomery.isZero(s) == 0 {
+                    var out = montgomery.toBytes(r, c.len)
+                    for b of montgomery.toBytes(s, c.len) { out.push!(b) }
+                    secret.wipe(t!)
+                    secret.wipe(key!)
+                    secret.wipe(v!)
+                    return out
+                }
+            }
+            const none4: [byte] = []
+            key = hmac(size, key, joined(v, 0, none4))
+            v = hmac(size, key, v)
+        }
+    }
+    none
+}
+
+//~ Whether `signature` (`r || s`) is the ECDSA signature of `digest` under `publicKey`. All inputs are public.
+pub fn verify(c: curve, publicKey: [byte], digest: [byte], signature: [byte]) -> bool {
+    if signature.len() != 2 * c.len || digest.len() == 0 { return false }
+    if scalarOf(c, part(signature, 0, c.len)) is some(r) {
+        if scalarOf(c, part(signature, c.len, c.len)) is some(s) {
+            if decode(c, publicKey) is some(q) {
+                const inv = montgomery.pow(c.n, montgomery.enter(c.n, s), c.nm2)
+                const u1 = montgomery.mul(c.n, digestNumber(c, digest), inv)
+                const u2 = montgomery.mul(c.n, r, inv)
+                const at = sum(
+                    c,
+                    times(c, base(c), montgomery.toBytes(u1, c.len)),
+                    times(c, q, montgomery.toBytes(u2, c.len)),
+                )
+                if montgomery.isZero(at.z) == 1 { return false }
+                const (x, y) = affine(c, at)
+                return montgomery.equal(montgomery.reduce(c.n, x), r) == 1
+            }
+        }
+    }
+    false
+}

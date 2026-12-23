@@ -186,6 +186,9 @@ struct Walker<'a> {
     changers: HashMap<DefId, Vec<DefId>>,
     /// The same for each closure expression, by where it starts.
     closure_changes: HashMap<u32, Vec<DefId>>,
+    /// Names of a `const` / `var` pattern that view a part of a value which is dropped as a whole (under a
+    /// list, a case, an `obj` or a type with `deinit`), so they cannot be moved out.
+    viewed_parts: HashSet<DefId>,
     state: State,
     loops: Vec<LoopFrame>,
     closures: Vec<ClosureFrame>,
@@ -216,6 +219,7 @@ impl<'a> Walker<'a> {
             closure_changes: HashMap::new(),
             depths: HashMap::new(),
             elements: HashSet::new(),
+            viewed_parts: HashSet::new(),
             state: State::default(),
             loops: Vec::new(),
             closures: Vec::new(),
@@ -792,6 +796,12 @@ impl<'a> Walker<'a> {
             DeclKind::Const => Bind::Const,
         };
         self.bind_pattern(&d.pattern, kind);
+        let whole = d
+            .init
+            .as_ref()
+            .and_then(|i| self.typed.tys.get(&(self.file, i.span.start, i.span.end)))
+            .copied();
+        self.note_viewed_parts(&d.pattern, whole);
         if let (PatternKind::Binding { name, .. }, Some(init)) = (&d.pattern.kind, &d.init) {
             if let Some(&def) = self.res.decls.get(&(self.file, name.span.start)) {
                 self.track_view(def, init);
@@ -800,6 +810,42 @@ impl<'a> Walker<'a> {
                 if let Some(c) = self.closure_changes.get(&Self::strip(init).span.start) {
                     self.changers.insert(def, c.clone());
                 }
+            }
+        }
+    }
+
+    /// A tuple or a plain struct is taken apart, so each name owns its part (`lower`'s `take_apart` does
+    /// the same split). Anything else is dropped as one value and its names only view it.
+    fn note_viewed_parts(&mut self, p: &Pattern, t: Option<Ty>) {
+        let kind = t.map(|t| self.typed.types.kind_of(t).clone());
+        match (&p.kind, kind) {
+            (PatternKind::Binding { .. } | PatternKind::Wildcard, _) => {}
+            (PatternKind::Tuple(ps), Some(TyKind::Tuple(ts))) if ps.len() == ts.len() => {
+                for (s, t) in ps.iter().zip(ts) {
+                    self.note_viewed_parts(s, Some(t));
+                }
+            }
+            (PatternKind::Struct { fields, .. }, Some(TyKind::Adt(d, _)))
+                if self.res.def(d).kind == DefKind::Struct
+                    && self.res.member(d, "deinit").is_none() =>
+            {
+                let typed = self.typed;
+                for f in fields {
+                    let Some(s) = &f.pattern else { continue };
+                    let name = self.text(f.name.span);
+                    let ft = typed.adts.get(&d).and_then(|a| {
+                        a.fields
+                            .iter()
+                            .find(|(fd, _)| self.res.def(*fd).name == name)
+                            .map(|(_, t)| *t)
+                    });
+                    self.note_viewed_parts(s, ft);
+                }
+            }
+            _ => {
+                let mut names = Vec::new();
+                self.pattern_defs(p, &mut names);
+                self.viewed_parts.extend(names);
             }
         }
     }
@@ -1095,6 +1141,16 @@ impl<'a> Walker<'a> {
                     self.pattern_defs(&a.pattern, out);
                 }
             }
+            PatternKind::Struct { fields, .. } => {
+                for f in fields {
+                    match &f.pattern {
+                        Some(s) => self.pattern_defs(s, out),
+                        None => {
+                            out.extend(self.res.decls.get(&(self.file, f.name.span.start)).copied())
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1205,6 +1261,16 @@ impl<'a> Walker<'a> {
         let n = self.name_of(d);
         if self.elements.contains(&d) {
             self.report_element(d, span);
+            return;
+        }
+        if self.viewed_parts.contains(&d) {
+            self.report(
+                span,
+                "take",
+                format!(
+                    "`{n}` is part of another value, so it cannot be moved out; write `copy {n}`"
+                ),
+            );
             return;
         }
         match bind {
