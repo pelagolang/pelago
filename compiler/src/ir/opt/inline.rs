@@ -23,6 +23,11 @@ const SMALL: usize = 60;
 /// A callee this big is still copied at a call a profile shows to be hot.
 const HOT: usize = 400;
 
+/// A caller stops growing at this cost: above it only small callees are still copied. Several passes
+/// take much more than twice as long on a function twice the size, and a call costs little next to
+/// the body of a function that does not fit.
+const CALLER_LIMIT: usize = 8000;
+
 /// Callees by caller, as a profile gives them.
 pub type HotCalls = std::collections::HashMap<String, std::collections::HashSet<String>>;
 
@@ -156,7 +161,10 @@ fn find_site(
                 continue;
             }
             let c = cost(&m.funcs[g]);
-            if c <= SMALL || sites[g] == 1 || (c <= HOT && is_hot(&f.name, &m.funcs[g].name)) {
+            let worth = sites[g] == 1 || (c <= HOT && is_hot(&f.name, &m.funcs[g].name));
+            // A `@leaf` or `@checkfree` caller keeps its promise only when its callees are copied into it.
+            let fits = || cost(f) + c <= CALLER_LIMIT || f.leaf.is_some() || f.checkfree.is_some();
+            if c <= SMALL || (worth && fits()) {
                 return Some((bi, pos, g));
             }
             seen_bad.insert(g);
