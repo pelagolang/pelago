@@ -55,7 +55,7 @@ pub fn program_with_core() -> Program {
 /// the server went away without one.
 pub fn worker_job() -> Option<Vec<String>> {
     IN_WORKER.store(true, Ordering::Relaxed);
-    WARM.with(|w| *w.borrow_mut() = Some(Program::with_core()));
+    WARM.with(|w| *w.borrow_mut() = Some(crate::warm::prepare()));
     let job = Json::parse(&read_job_line()?).ok()?;
     if let Some(dir) = job.get("cwd").and_then(Json::str) {
         if let Err(e) = std::env::set_current_dir(dir) {

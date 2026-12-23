@@ -7,11 +7,15 @@ use crate::token::Punct;
 impl<'p> Resolver<'p> {
     // ---- Entry --------------------------------------------------------------------------
 
-    pub(super) fn resolve_all_bodies(&mut self) {
+    pub(super) fn resolve_all_bodies(&mut self, core: bool) {
+        let core_package = self.program.find_package("core");
         let n = self.scopes.len();
         // File modules; inline modules are handled when their `mod` item is met.
         let files = self.program.modules.len();
         for idx in 0..files.min(n) {
+            if (Some(self.scopes[idx].package) == core_package) != core {
+                continue;
+            }
             self.cur_scope = idx;
             self.cur_file = self.scopes[idx].file;
             self.frames.clear();
