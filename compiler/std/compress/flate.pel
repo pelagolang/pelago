@@ -661,6 +661,29 @@ fn distCode(dist: int) -> int {
     2 * n + (v >> n)
 }
 
+/// How many bytes from `a` and from `b` are the same, up to `most`: eight at a time, lowest byte first (every
+/// target is little-endian). The caller has checked that both run that far.
+fn common(p: ptr, a: int, b: int, most: int) -> int {
+    var n = 0
+    while n + 8 <= most {
+        var x = rtLoadInt(rtOffset(p, a + n)) ^ rtLoadInt(rtOffset(p, b + n))
+        if x != 0 {
+            if (x & 0xffffffff) == 0 {
+                n += 4
+                x = x >> 32
+            }
+            if (x & 0xffff) == 0 {
+                n += 2
+                x = x >> 16
+            }
+            return (x & 0xff) == 0 ? n + 1 : n
+        }
+        n += 8
+    }
+    while n < most && rtLoadByte(rtOffset(p, a + n)) == rtLoadByte(rtOffset(p, b + n)) { n += 1 }
+    n
+}
+
 /// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
 /// none is longer than `over`.
 fn longest(
@@ -675,6 +698,11 @@ fn longest(
 ) -> int {
     const most = min(258, have - at)
     var best = max(over, 2)
+    if most > 0 {
+        /// One check for all that `common` loads: it stays below `at + most`, and `cand` is below `at`.
+        const _last = buf[at + most - 1]
+    }
+    const p = rtHdrData(rtAddrOf(buf))
     var found = 0
     var cand = from
     var left = tries
@@ -682,8 +710,7 @@ fn longest(
         const d = at - cand
         if d > 32768 { break }
         if buf[cand + best] == buf[at + best] {
-            var n = 0
-            while n < most && buf[cand + n] == buf[at + n] { n += 1 }
+            const n = common(p, cand, at, most)
             if n > best && !(n == 3 && d > tooFar) {
                 best = n
                 found = (n << 16) | d
