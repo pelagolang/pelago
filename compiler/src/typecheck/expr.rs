@@ -1842,7 +1842,23 @@ impl<'p> Checker<'p> {
         };
         let vt = self.check_expr(value, want);
         if checked {
-            // `a to? dog`: a downcast, giving an option.
+            // `a to? dog`: a downcast, giving an option. Only an object, or an `any` value,
+            // carries the kind that is tested at run time.
+            let has_kind = match self.kind_of(vt) {
+                TyKind::Adt(d, _) => self.def(d).kind == DefKind::Obj,
+                TyKind::Any(_) | TyKind::Param(_) | TyKind::Unknown | TyKind::Error => true,
+                _ => false,
+            };
+            if !has_kind {
+                let a = self.show(vt);
+                self.err(
+                    e.span,
+                    format!(
+                        "`to?` asks which kind of object a value is, and `{a}` is not an object"
+                    ),
+                );
+                return self.tt.option(target);
+            }
             if let (TyKind::Adt(from, fa), TyKind::Adt(to, ta)) =
                 (self.kind_of(vt), self.kind_of(target))
             {
