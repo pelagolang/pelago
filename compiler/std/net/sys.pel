@@ -584,36 +584,103 @@ meta if target.os == windows {
     ext "C" fn winPoll(fds: ptr, count: uint32, millis: int32) -> int32
 
     @link("ws2_32")
-    @symbol("getaddrinfo")
-    ext "C" fn winResolve(node: ptr, service: ptr, hints: ptr, result: ptr) -> int32
+    @symbol("GetAddrInfoExW")
+    ext "C" fn winResolve(
+        name: ptr,
+        service: ptr,
+        nameSpace: uint32,
+        provider: ptr,
+        hints: ptr,
+        result: ptr,
+        timeout: ptr,
+        overlapped: ptr,
+        completion: ptr,
+        handle: ptr,
+    ) -> int32
 
     @link("ws2_32")
-    @symbol("freeaddrinfo")
+    @symbol("GetAddrInfoExOverlappedResult")
+    ext "C" fn winResolved(overlapped: ptr) -> int32
+
+    @link("ws2_32")
+    @symbol("FreeAddrInfoExW")
     ext "C" fn winFreeResolved(list: ptr)
 
-    //~ Asks the system's resolver for the addresses of a name: 0 or the Windows error number, negated.
+    @link("kernel32")
+    @symbol("CreateEventW")
+    ext "C" fn winNewEvent(security: ptr, manual: int32, state: int32, name: ptr) -> int
+
+    @link("kernel32")
+    @symbol("WaitForSingleObject")
+    ext "C" fn winWaitFor(handle: int, millis: uint32) -> uint32
+
+    @link("kernel32")
+    @symbol("CloseHandle")
+    ext "C" fn winCloseEvent(handle: int) -> int32
+
+    //~ Asks the system's resolver for the addresses of a name: 0 or the Windows error number, negated. The
+    //~ question is asked without blocking the worker: other tasks go on while the answer is waited for.
     pub fn resolve(name: str, inout out: [ip.address]) -> int {
         const up = startUp()
         if up < 0 { return up }
-        const node = zeroed(name.len() + 1)
-        for i of 0..name.len() { put(node, i, name.byteAt(i) to int) }
-        /// `struct addrinfo` hints: any family, stream sockets (so each address comes once).
-        const hints = zeroed(48)
+        /// The name as UTF-16. A name beyond ASCII is written in its `xn--` form.
+        const node = zeroed(2 * name.len() + 2)
+        for i of 0..name.len() {
+            const b = name.byteAt(i) to int
+            if b >= 128 {
+                rtFree(node)
+                /// `WSAHOST_NOT_FOUND`
+                return -11001
+            }
+            put(node, 2 * i, b)
+        }
+        /// `struct addrinfoexW` hints: any family, stream sockets (so each address comes once).
+        const hints = zeroed(72)
         put(hints, 8, 1)
         const result = zeroed(8)
-        const rc = (unsafe { winResolve(node, rtIntAddr(0), hints, result) }) to int
+        /// `OVERLAPPED`, with the event that says the answer has come at 24.
+        const overlapped = zeroed(32)
+        const event = unsafe { winNewEvent(rtIntAddr(0), 1, 0, rtIntAddr(0)) }
+        rtStoreInt(rtOffset(overlapped, 24), event)
+        const handle = zeroed(8)
+        var rc = (unsafe {
+            winResolve(
+                node,
+                rtIntAddr(0),
+                0,
+                rtIntAddr(0),
+                hints,
+                result,
+                rtIntAddr(0),
+                overlapped,
+                rtIntAddr(0),
+                handle,
+            )
+        }) to int
+        /// `WSA_IO_PENDING`
+        if rc == 997 {
+            var nap: uint32 = 0
+            /// `WAIT_TIMEOUT`
+            while (unsafe { winWaitFor(event, rtQueued == 0 ? nap : 0) }) == 258 {
+                yield_now()
+                if nap < 10 { nap += 1 }
+            }
+            rc = (unsafe { winResolved(overlapped) }) to int
+        }
         if rc == 0 {
-            const list = rtLoadPtr(result)
-            var entry = list
+            var entry = rtLoadPtr(result)
             while rtAddrInt(entry) != 0 {
                 const family = get(entry, 4)
                 if family == 2 || family == familyV6 {
                     out.push!(decode(rtLoadPtr(rtOffset(entry, 32))).address)
                 }
-                entry = rtLoadPtr(rtOffset(entry, 40))
+                entry = rtLoadPtr(rtOffset(entry, 64))
             }
-            unsafe { winFreeResolved(list) }
         }
+        if rtAddrInt(rtLoadPtr(result)) != 0 { unsafe { winFreeResolved(rtLoadPtr(result)) } }
+        unsafe { winCloseEvent(event) }
+        rtFree(handle)
+        rtFree(overlapped)
         rtFree(result)
         rtFree(hints)
         rtFree(node)

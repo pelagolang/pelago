@@ -88,6 +88,8 @@ fn extras() -> void ! io_error {
     /// A machine without IPv6 runs the rest over IPv4.
     const six = tcp.listen(ip.endpoint { address: ip.any6(), port: 0 }).isOk()
     const every = six ? ip.any6() : ip.any()
+    /// Whether IPv6 runs here: the test knows what the machine has.
+    print("ipv6 #six")
     var server = tcp.listen(ip.endpoint { address: every, port: 0 })?
     const bound = server.local()?
     const port = bound.port
@@ -282,7 +284,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ntrue\ntrue\n2 true 104\n2 false\ntrue\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\nipv6 SIX\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ntrue\ntrue\n2 true 104\n2 false\ntrue\ndone\n";
 
 /// 500 round trips while 200 other tasks wait for their sockets: each wait must not slow the others down.
 const MANY_WAITERS: &str = r#"
@@ -376,5 +378,7 @@ fn many_waiting_sockets() {
 #[test]
 fn sockets_over_loopback() {
     let (text, errors) = run("net", PROGRAM);
-    assert_eq!(text, OUTPUT, "{errors}");
+    // A machine with IPv6 must have run the IPv6 part, not skipped it.
+    let six = std::net::TcpListener::bind("[::1]:0").is_ok();
+    assert_eq!(text, OUTPUT.replace("SIX", &six.to_string()), "{errors}");
 }
