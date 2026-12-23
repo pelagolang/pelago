@@ -2163,10 +2163,12 @@ pub fn rtGlobalReady(state: ptr) {
 /// ---- Fault domains (prototype: Linux x86-64) ---------------------------------------------------------
 ///
 /// The region is 64 slots of 16 MiB, its base a multiple of the slot size. A slot: a header page, 1 MiB of
-/// stack, then the heap. Header: 0 bump, 8 end, 16 parent stack, 24 faulted, 32 allocate outside, 40 files
+/// stack, then the heap. Header: 0 bump, 8 the end of what is usable, 16 parent stack, 24 faulted, 32 allocate outside, 40 files
 /// held, 48 lock held, 64 to 448 free lists, 512 the files, 896 the closure, 912 a scratch word.
 
-const RT_DOM_SLOT: int = 16777216
+const RT_DOM_SLOT: int = 268435456
+/// What a new slot has usable; the heap grows from there a few MiB at a time, up to the slot's end.
+const RT_DOM_FIRST: int = 4194304
 const RT_DOM_SLOTS: int = 64
 
 /// The slot whose stack the caller runs on, or 0. (Data word 56: the region.)
@@ -2249,7 +2251,8 @@ fn rtDomTake() -> int {
         if rtAtomicCas(flag, 1, 2) == 1 { return base + k * RT_DOM_SLOT }
         if rtAtomicCas(flag, 0, 2) == 0 {
             const d = base + k * RT_DOM_SLOT
-            if rtOsCommit(rtIntAddr(d), RT_DOM_SLOT) != 0 { panic("out of memory for a domain") }
+            if rtOsCommit(rtIntAddr(d), RT_DOM_FIRST) != 0 { panic("out of memory for a domain") }
+            rtStoreInt(rtDomWord(d, 8), d + RT_DOM_FIRST)
             return d
         }
     }
@@ -2291,6 +2294,15 @@ fn rtDomZero(p: int, size: int) {
     }
 }
 
+/// Makes the slot usable up to `need`, in steps of 4 MiB.
+fn rtDomGrow(d: int, need: int) {
+    if need > d + RT_DOM_SLOT { panic("out of memory in a domain") }
+    const have = rtLoadInt(rtDomWord(d, 8))
+    const end = d + ((need - d + RT_DOM_FIRST - 1) & -RT_DOM_FIRST)
+    if rtOsCommit(rtIntAddr(have), end - have) != 0 { panic("out of memory in a domain") }
+    rtStoreInt(rtDomWord(d, 8), end)
+}
+
 fn rtDomBlock(d: int, n: int) -> int {
     var cap = (n + 15) & -16
     if cap < 16 { cap = 16 }
@@ -2309,7 +2321,7 @@ fn rtDomBlock(d: int, n: int) -> int {
         rtStoreInt(list, rtLoadInt(rtIntAddr(p)))
     } else {
         const at = rtLoadInt(rtDomWord(d, 0))
-        if at + 16 + cap > rtLoadInt(rtDomWord(d, 8)) { panic("out of memory in a domain") }
+        if at + 16 + cap > rtLoadInt(rtDomWord(d, 8)) { rtDomGrow(d, at + 16 + cap) }
         rtStoreInt(rtDomWord(d, 0), at + 16 + cap)
         rtStoreInt(rtIntAddr(at), cap)
         rtStoreInt(rtIntAddr(at + 8), class)
@@ -2364,7 +2376,6 @@ fn rtDomainEntry() {
 pub fn isolate<T>(sink f: once fn() -> T) -> T? {
     const d = rtDomTake()
     rtStoreInt(rtDomWord(d, 0), d + 4096 + 1048576)
-    rtStoreInt(rtDomWord(d, 8), d + RT_DOM_SLOT)
     rtStoreInt(rtDomWord(d, 24), 0)
     rtStoreInt(rtDomWord(d, 32), 0)
     rtStoreInt(rtDomWord(d, 40), 0)

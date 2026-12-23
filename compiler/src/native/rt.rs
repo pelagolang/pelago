@@ -38,7 +38,7 @@ pub const STATE_SIZE: usize = 288;
 /// A stack or block address inside it names its slot, so there is no "current domain" to keep per thread.
 const DOM_BASE: u32 = 272;
 const DOM_SIZE: u32 = 280;
-const DOM_SLOT: i32 = 16 << 20;
+const DOM_SLOT: i32 = 256 << 20;
 // Words of a slot's header.
 const SLOT_PARENT: i32 = 16;
 const SLOT_FAULT: i32 = 24;
