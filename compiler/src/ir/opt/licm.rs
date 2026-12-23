@@ -90,6 +90,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
                 )
             })
     });
+    let branch_only = branch_only_compares(f);
     let mut moved = vec![false; f.values.len()];
     let outside = |v: Value, moved: &[bool]| {
         let h = home[v.0 as usize];
@@ -105,7 +106,6 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
             let Some(r) = inst.result else { continue };
             let ok = match &inst.op {
                 Op::Const(..)
-                | Op::Cmp(..)
                 | Op::Select(..)
                 | Op::Neg(_)
                 | Op::Not(_)
@@ -114,6 +114,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
                 | Op::DataAddr(_)
                 | Op::FuncAddr(_) => true,
                 op @ Op::Bin(..) => f.may_speculate(op, defs),
+                Op::Cmp(..) => !branch_only[r.0 as usize],
                 Op::Load(_, a) => !writes && (b == lp.header || is_slot_address(f, defs, *a)),
                 _ => false,
             };
@@ -147,6 +148,39 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
         _ => true,
     });
     out
+}
+
+/// The comparisons that only decide the branch ending their own block. The code generator makes
+/// compare-and-jump of each; moved away, the answer would be kept in a register or on the stack and
+/// tested again on every turn, which costs more than comparing.
+fn branch_only_compares(f: &Func) -> Vec<bool> {
+    let mut only = vec![false; f.values.len()];
+    for b in &f.blocks {
+        let Some(Term::Branch(cond, ..)) = &b.term else {
+            continue;
+        };
+        let here = |&ii: &usize| {
+            f.insts[ii].result == Some(*cond) && matches!(f.insts[ii].op, Op::Cmp(..))
+        };
+        only[cond.0 as usize] = b.insts.iter().any(here);
+    }
+    for b in &f.blocks {
+        for &ii in &b.insts {
+            f.insts[ii]
+                .op
+                .for_each_value(|v| only[v.0 as usize] = false);
+        }
+        match &b.term {
+            Some(Term::Jump(t)) => t.args.iter().for_each(|a| only[a.0 as usize] = false),
+            Some(Term::Branch(_, t, e)) => {
+                let args = t.args.iter().chain(&e.args);
+                args.for_each(|a| only[a.0 as usize] = false);
+            }
+            Some(Term::Return(Some(v))) => only[v.0 as usize] = false,
+            _ => {}
+        }
+    }
+    only
 }
 
 /// Is the address a slot of this function plus constants? Such a read cannot fault.

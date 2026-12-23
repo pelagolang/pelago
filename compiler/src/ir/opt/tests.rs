@@ -1028,6 +1028,19 @@ fn a_load_moves_only_when_the_loop_writes_no_memory() {
 }
 
 #[test]
+fn a_comparison_that_only_decides_its_branch_stays_in_the_loop() {
+    // The loop's own test is `i < n` against a constant: compared in place, it needs no register.
+    let f = invariant_loop(BinOp::Mul, false, 5);
+    let mut g = f.clone();
+    licm::run(&mut g);
+    assert!(in_loop_blocks(&g, |o| matches!(o, Op::Cmp(..))));
+    assert!(!in_loop_blocks(&g, |o| matches!(
+        o,
+        Op::Bin(BinOp::Mul, ..)
+    )));
+}
+
+#[test]
 fn a_loop_is_laid_out_with_its_test_at_the_bottom() {
     // entry, head, body, done  ->  entry, body, head, done
     let f = counter_loop(Some(0), 1, BinOp::Add, CmpOp::Lt, Some(10));
