@@ -82,12 +82,26 @@ struct settings {
     servers: [ip.endpoint]
     search: [string]
     ndots: int
+    //~ How long one server is waited for, in milliseconds, and how many times each is asked.
+    millis: int
+    attempts: int
+}
+
+/// The number of a `name:number` option of `/etc/resolv.conf`.
+fn numbered(word: str, name: str) -> int? {
+    if !word.startsWith(name) { return none }
+    switch word[name.len()..word.len()].parseInt() {
+        case ok(n): n
+        case err(_): none
+    }
 }
 
 fn readSettings(text: str) -> settings {
     var servers: [ip.endpoint] = []
     var search: [string] = []
     var ndots = 1
+    var millis = patience
+    var attempts = tries
     for line of text.lines().toList() {
         const words = fields(line)
         if words.len() < 2 { continue }
@@ -101,17 +115,21 @@ fn readSettings(text: str) -> settings {
             for i of 1..words.len() { search.push!(copy words[i]) }
         } else if words[0] == "options" {
             for i of 1..words.len() {
-                if words[i].startsWith("ndots:") {
-                    switch words[i][6..words[i].len()].parseInt() {
-                        case ok(n): ndots = n
-                        case err(_): {}
-                    }
-                }
+                if numbered(words[i], "ndots:") is some(n) { ndots = n }
+                /// The limits of the C library's resolver.
+                if numbered(
+                    words[i],
+                    "timeout:",
+                ) is some(n) { millis = n < 1 ? 1000 : (n > 30 ? 30000 : n * 1000) }
+                if numbered(
+                    words[i],
+                    "attempts:",
+                ) is some(n) { attempts = n < 1 ? 1 : (n > 5 ? 5 : n) }
             }
         }
     }
     if servers.len() == 0 { servers.push!(ip.endpoint { address: ip.localhost(), port: 53 }) }
-    settings { servers: servers, search: search, ndots: ndots }
+    settings { servers: servers, search: search, ndots: ndots, millis: millis, attempts: attempts }
 }
 
 const typeA = 1
@@ -224,7 +242,9 @@ fn readReply(data: [byte], asked: [byte]) -> reply {
     reply { code: code, cut: cut, found: found, ttl: ttl }
 }
 
-const patience = 2000
+/// The defaults of `resolv.conf`'s `timeout` and `attempts`.
+const patience = 5000
+const tries = 2
 
 /// The longest an answer, and a "no such name", stay in the cache, in seconds; and the most names it holds.
 const longest = 300
@@ -302,9 +322,8 @@ fn multicast(name: str, kind: int, tries: int, millis: int) -> reply ! io_error 
         while true {
             switch s.receiveFrom!(buf[..]!) {
                 case ok(got): {
-                    const (n, _) = got
                     var data: [byte] = []
-                    for i of 0..n { data.push!(buf[i]) }
+                    for i of 0..got.len { data.push!(buf[i]) }
                     /// A reply to a one-shot question repeats the question and its id (section 6.7).
                     const r = readReply(data, asked)
                     if r.code == 0 { return ok(r) }
@@ -321,27 +340,29 @@ fn multicast(name: str, kind: int, tries: int, millis: int) -> reply ! io_error 
 
 fn soon(millis: int) -> time.instant ! io_error = time.deadline(time.millis(millis))
 
-fn overUdp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
+fn overUdp(server: ip.endpoint, asked: [byte], millis: int) -> reply ! io_error {
     const from = server.address.bits() == 32 ? ip.any() : ip.any6()
     var s = udp.bind(ip.endpoint { address: from, port: 0 })?
-    s.deadline!(soon(patience)?)
+    s.deadline!(soon(millis)?)
     s.sendTo!(asked, server)?
     var buf: [byte] = []
     for _ of 0..1500 { buf.push!(0) }
     /// Datagrams from elsewhere, or for another question, are not the answer.
     for _ of 0..16 {
-        const (n, sender) = s.receiveFrom!(buf[..]!)?
-        if sender != server { continue }
+        const packet = s.receiveFrom!(buf[..]!)?
+        if packet.from != server { continue }
         var got: [byte] = []
-        for i of 0..n { got.push!(buf[i]) }
-        const r = readReply(got, asked)
+        for i of 0..packet.len { got.push!(buf[i]) }
+        var r = readReply(got, asked)
+        /// A reply too long for the buffer is cut, whatever it says of itself.
+        if packet.truncated { r.cut = true }
         if r.code >= 0 { return ok(r) }
     }
     ok(noReply())
 }
 
-fn overTcp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
-    const by = soon(patience)?
+fn overTcp(server: ip.endpoint, asked: [byte], millis: int) -> reply ! io_error {
+    const by = soon(millis)?
     var c = tcp.connectBy(server, by)?
     c.deadline!(by)
     var framed: [byte] = []
@@ -356,18 +377,24 @@ fn overTcp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
     ok(readReply(got, asked))
 }
 
-/// One name, one kind, asked of each server in turn, twice over.
-fn ask(servers: [ip.endpoint], name: str, kind: int) -> reply ! io_error {
+/// One name, one kind, asked of each server in turn, as often as the settings say.
+fn ask(
+    servers: [ip.endpoint],
+    name: str,
+    kind: int,
+    millis: int,
+    attempts: int,
+) -> reply ! io_error {
     const id = random.bytes(2)?
     const asked = question(at16(id, 0), name, kind)
     if asked.len() == 0 { return err(failed(name, "not a host name")) }
     var trouble = "no server answered"
-    for _ of 0..2 {
+    for _ of 0..attempts {
         for server of servers {
-            var got = overUdp(server, asked)
+            var got = overUdp(server, asked, millis)
             switch got {
                 case ok(r): {
-                    if r.code >= 0 && r.cut { got = overTcp(server, asked) }
+                    if r.code >= 0 && r.cut { got = overTcp(server, asked, millis) }
                 }
                 case err(_): {}
             }
@@ -391,28 +418,54 @@ struct answers {
 fn isLocal(name: str) -> bool = name.toLower().endsWith(".local") ||
     name.toLower().endsWith(".local.")
 
-/// The IPv4 then the IPv6 addresses of exactly this name; none when it does not exist or has none. When one of
-/// the two questions fails and the other gives addresses, those are the answer (and are not kept long).
-fn both(servers: [ip.endpoint], name: str, local: bool) -> answers ! io_error {
+/// The IPv4 then the IPv6 addresses of exactly this name; none when it does not exist or has none. The two are
+/// asked at the same time. When one of the two questions fails and the other gives addresses, those are the
+/// answer (and are not kept long).
+fn both(servers: [ip.endpoint], name: str, millis: int, attempts: int) -> answers ! io_error {
+    var others: [ip.endpoint] = []
+    for server of servers { others.push!(server) }
+    const whole = "#name"
+    const six = spawn([sink others, sink whole, sink millis, sink attempts] () ~> ask(others, whole, typeAAAA, millis, attempts))
+    const first = ask(servers, name, typeA, millis, attempts)
+    const second = six.join!!()
+    var out: [ip.address] = []
+    var ttl = longest
+    var missing = false
+    var trouble: option<io_error> = none
+    for got of [first, second] {
+        switch got {
+            case ok(r): {
+                if r.code == 3 { missing = true }
+                for a of r.found { out.push!(a) }
+                if r.found.len() > 0 && r.ttl < ttl { ttl = r.ttl }
+            }
+            case err(e): trouble = copy e
+        }
+    }
+    if missing { return ok(answers { found: [], ttl: longestMissing }) }
+    if out.len() == 0 {
+        switch trouble {
+            case some(e): return err(copy e)
+            case none: ttl = longestMissing
+        }
+    }
+    ok(answers { found: out, ttl: ttl })
+}
+
+/// The same for a `.local` name, by multicast. With one kind of address in hand the other is waited for only
+/// briefly: many responders say nothing about a kind they do not have.
+fn onLink(name: str) -> answers ! io_error {
     var out: [ip.address] = []
     var ttl = longest
     var trouble: option<io_error> = none
     for kind of [typeA, typeAAAA] {
-        /// With one kind of address in hand, the other is waited for only briefly: many responders say nothing
-        /// about a kind they do not have.
-        const got = local ? multicast(
-            name,
-            kind,
-            out.len() == 0 ? 2 : 1,
-            out.len() == 0 ? 1000 : 250,
-        ) : ask(servers, name, kind)
+        const got = multicast(name, kind, out.len() == 0 ? 2 : 1, out.len() == 0 ? 1000 : 250)
         switch got {
             case ok(r): {
-                if r.code == 3 { return ok(answers { found: [], ttl: longestMissing }) }
                 for a of r.found { out.push!(a) }
                 if r.found.len() > 0 && r.ttl < ttl { ttl = r.ttl }
                 /// A question nobody answered on the link says nothing about the other kind.
-                if local && r.code < 0 { ttl = longestMissing }
+                if r.code < 0 { ttl = longestMissing }
             }
             case err(e): trouble = copy e
         }
@@ -429,7 +482,7 @@ fn both(servers: [ip.endpoint], name: str, local: bool) -> answers ! io_error {
 //~ The addresses of the name, asked of one server only: no hosts file, no search list. The IPv4 ones come
 //~ first. A name that does not exist, or has no address, is a `notFound` error.
 pub fn lookupAt(name: str, server: ip.endpoint) -> [ip.address] ! io_error {
-    const got = both([server], name, false)?
+    const got = both([server], name, patience, tries)?
     if got.found.len() == 0 { return err(unknown(name)) }
     var out: [ip.address] = []
     for a of got.found { out.push!(a) }
@@ -492,7 +545,7 @@ meta if target.os == windows {
     }
 
     fn search(name: str) -> answers ! io_error {
-        if isLocal(name) { return both([], name, true) }
+        if isLocal(name) { return onLink(name) }
         const conf = readSettings(textOf("/etc/resolv.conf"))
         var names: [string] = []
         var dots = 0
@@ -506,7 +559,7 @@ meta if target.os == windows {
             if dots < conf.ndots { names.push!("#name") }
         }
         for candidate of names {
-            const got = both(conf.servers, candidate, false)?
+            const got = both(conf.servers, candidate, conf.millis, conf.attempts)?
             if got.found.len() > 0 { return ok(got) }
         }
         ok(answers { found: [], ttl: longestMissing })

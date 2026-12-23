@@ -9,8 +9,8 @@
 ///     var b = udp.bind(ip.endpoint { address: ip.localhost(), port: 0 })?
 ///     a.sendTo!("ping".bytes().toList(), b.local()?)?
 ///     var got: [byte; 1500] = [0; 1500]
-///     const (n, from) = b.receiveFrom!(got[..]!)?
-///     print(n, from)
+///     const got_ = b.receiveFrom!(got[..]!)?
+///     print(got_.len, got_.from)
 /// }
 /// ```
 ///
@@ -26,6 +26,14 @@ fn failed(code: int, verb: str, what: str) -> io_error {
         return io_error { kind: io_kind.other, code: 0, message: "#verb #what: sockets are not supported here" }
     }
     io.failure(code, verb, what)
+}
+
+//~ One datagram received: how many bytes of it are in the buffer, who sent it, and whether it was longer
+//~ than the buffer (the rest is dropped).
+pub struct datagram {
+    pub len: int
+    pub from: ip.endpoint
+    pub truncated: bool
 }
 
 //~ A bound datagram socket.
@@ -77,14 +85,15 @@ impl socket {
         unreachable()
     }
 
-    //~ The next datagram: how many bytes of it are in `buf`, and who sent it. What does not fit is dropped.
-    pub fn receiveFrom(inout self, buf!: [byte..]) -> (int, ip.endpoint) ! io_error {
+    //~ The next datagram and who sent it.
+    pub fn receiveFrom(inout self, buf!: [byte..]) -> datagram ! io_error {
+        const room = buf.len()
         const dst = rtHdrData(rtAddrOf(buf))
         if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "receiving on", "a socket")) }
         var from = ip.endpoint { address: ip.any(), port: 0 }
         while true {
-            const n = sys.receiveFrom(self.fd, dst, buf.len(), inout from)
-            if n >= 0 { return ok((n, from)) }
+            const n = sys.receiveFrom(self.fd, dst, room, inout from)
+            if n >= 0 { return ok(datagram { len: n > room ? room : n, from: from, truncated: n > room }) }
             if n == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, false, self.until)
                 if rc < 0 { return err(failed(rc, "receiving on", "a socket")) }
@@ -93,6 +102,40 @@ impl socket {
             }
         }
         unreachable()
+    }
+
+    //~ Takes `to_` as the one peer: `send` goes to it, only its datagrams arrive, and a peer whose port nobody
+    //~ listens on is reported as an error by a later call. Nothing is sent by this.
+    pub fn connect(inout self, to_: ip.endpoint) -> void ! io_error {
+        const rc = sys.connect(self.fd, to_)
+        if rc < 0 { return err(failed(rc, "connecting to", "#to_")) }
+    }
+
+    //~ Sends one datagram to the connected peer, and gives its length.
+    pub fn send(inout self, data: [byte..]) -> int ! io_error {
+        const n = data.len()
+        const src = rtHdrData(rtAddrOf(data))
+        if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "sending on", "a socket")) }
+        while true {
+            const k = sys.send(self.fd, src, n)
+            if k >= 0 { return ok(k) }
+            if k == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, true, self.until)
+                if rc < 0 { return err(failed(rc, "sending on", "a socket")) }
+            } else if k != 0 - sys.eInterrupted {
+                return err(failed(k, "sending on", "a socket"))
+            }
+        }
+        unreachable()
+    }
+
+    //~ The next datagram from the connected peer.
+    pub fn receive(inout self, buf!: [byte..]) -> datagram ! io_error = self.receiveFrom!(buf[..]!)
+
+    //~ Lets the socket send to a broadcast address, such as `255.255.255.255`.
+    pub fn broadcast(inout self, on: bool) -> void ! io_error {
+        const rc = sys.broadcast(self.fd, on)
+        if rc < 0 { return err(failed(rc, "setting", "an option of a socket")) }
     }
 
     //~ The address it is bound to.
