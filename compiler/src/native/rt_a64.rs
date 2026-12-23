@@ -37,6 +37,7 @@ use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
 
 pub use super::rt::STATE_SIZE;
+use super::rt::{DOM_BASE, DOM_SIZE, DOM_SLOT, SLOT_FAULT, SLOT_PARENT};
 
 const PRINT_BUF: i64 = 64 * 1024;
 const CHUNK: i64 = 1 << 20;
@@ -1234,6 +1235,32 @@ pub fn emit_for(
     a.bind(rt.stop);
     a.mov_ri(X2, 0);
     a.bind(rt.stop_at);
+    if uses.state && uses.ctx {
+        // On a domain's stack, a stop abandons the domain: none of its frames runs again.
+        let fatal = a.new_label();
+        a.mov_from_sp(X9);
+        state(a, X10, DOM_BASE);
+        a.ldr(X11, X10, 0, 8);
+        a.sub_rr(X11, X9, X11);
+        a.ldr(X12, X10, (DOM_SIZE - DOM_BASE) as i32, 8);
+        a.cmp_rr(X11, X12);
+        a.b_cond(Cond::Hs, fatal);
+        a.mov_ri(X10, -(DOM_SLOT as i64));
+        a.and_rr(X9, X9, X10);
+        a.mov_ri(X10, 1);
+        a.str(X10, X9, SLOT_FAULT, 8);
+        a.ldr(X9, X9, SLOT_PARENT, 8);
+        // The other half of `rtCtxSwitch`: take the parent's saved registers and return into it.
+        a.mov_to_sp(X9);
+        a.ldp(FP, LR, SP, 80);
+        a.ldp(X27, X28, SP, 64);
+        a.ldp(X25, X26, SP, 48);
+        a.ldp(X23, X24, SP, 32);
+        a.ldp(X21, X22, SP, 16);
+        a.ldp_post(X19, X20, SP, 96);
+        a.ret();
+        a.bind(fatal);
+    }
     a.mov_rr(X19, X0);
     a.mov_rr(X20, X1);
     a.mov_rr(X21, X2);

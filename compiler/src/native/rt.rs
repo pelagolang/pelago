@@ -34,14 +34,14 @@ use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
 
 pub const STATE_SIZE: usize = 288;
-/// Fault domains (prototype, Linux x86-64): the region the slots lie in, its base a multiple of the slot size.
+/// Fault domains: the region the slots lie in, its base a multiple of the slot size.
 /// A stack or block address inside it names its slot, so there is no "current domain" to keep per thread.
-const DOM_BASE: u32 = 272;
-const DOM_SIZE: u32 = 280;
-const DOM_SLOT: i32 = 256 << 20;
+pub(super) const DOM_BASE: u32 = 272;
+pub(super) const DOM_SIZE: u32 = 280;
+pub(super) const DOM_SLOT: i32 = 256 << 20;
 // Words of a slot's header.
-const SLOT_PARENT: i32 = 16;
-const SLOT_FAULT: i32 = 24;
+pub(super) const SLOT_PARENT: i32 = 16;
+pub(super) const SLOT_FAULT: i32 = 24;
 
 /// Jumps to `no` unless `reg` holds an address inside the domain region. Clobbers `rax` and `r10`.
 fn emit_in_region(a: &mut Asm, reg: Reg, no: Label) {
@@ -1236,7 +1236,7 @@ pub fn emit_for(
     a.bind(rt.stop);
     a.alu_rr(Alu::Xor, RDX, RDX, 4);
     a.bind(rt.stop_at);
-    if uses.state && uses.ctx && !win {
+    if uses.state && uses.ctx {
         // On a domain's stack, a stop abandons the domain: none of its frames runs again.
         let fatal = a.new_label();
         emit_in_region(a, RSP, fatal);

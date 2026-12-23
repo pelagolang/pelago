@@ -9,7 +9,7 @@ fn text(i: int) -> string {
     out
 }
 fn openThenFail(i: int) -> int {
-    const f = fs.create("/tmp/probe/dom.txt")
+    const f = fs.create("dom.txt")
     var xs = [1]
     xs[i]
 }
