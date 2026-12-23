@@ -16,7 +16,7 @@
 //! The generated code stands alone: it needs no import.
 
 use crate::ast::*;
-use crate::regexdfa::{self, Automata, Code, Dfa};
+use crate::regexdfa::{self, Automata, Code, Dfa, Fixed};
 use crate::regexunicode::{self as uni, Set};
 use crate::span::Span;
 use std::fmt::Write;
@@ -1386,6 +1386,17 @@ fn automata_source(a: &Automata) -> String {
         }
     };
     let captures = match &a.captures {
+        _ if a.fixed.is_some() => {
+            let mut set = String::new();
+            for (i, f) in a.fixed.iter().flatten().enumerate() {
+                let at = match f {
+                    Fixed::AfterStart(d) => format!("start + {d}"),
+                    Fixed::BeforeEnd(d) => format!("end - {d}"),
+                };
+                let _ = write!(set, "\n    s[{}] = {at}", i + 2);
+            }
+            CAPTURES_FIXED.replace("@SET@", &set)
+        }
         Some(c) => CAPTURES_ONE_PASS
             .replace(
                 "@NODES@",
@@ -1408,7 +1419,17 @@ fn automata_source(a: &Automata) -> String {
         Some(w) => (
             String::new(),
             SEARCH_WINDOW
-                .replace("@SHIFT@", &packed(w.shift.iter().copied()))
+                .replace(
+                    "@CANDIDATE@",
+                    &match &w.set {
+                        Some(f) => CANDIDATE_SET
+                            .replace("@TABLE@", &packed(f.table.iter().map(|&b| u32::from(b))))
+                            .replace("@OFFSET@", &f.offset.to_string()),
+                        None => {
+                            CANDIDATE_SHIFT.replace("@SHIFT@", &packed(w.shift.iter().copied()))
+                        }
+                    },
+                )
                 .replace("@LENGTH@", &w.length.to_string())
                 .replace("@ANCHORED@", &dfa(&w.anchored))
                 .replace("@ASTART@", &start(&w.anchored)),
@@ -1789,21 +1810,7 @@ pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
 
 /// The search of a pattern with a window filter: the filter proposes a start, the anchored automaton confirms it.
 const SEARCH_WINDOW: &str = r##"
-/// The first place at or after `from` where a match may start (`-1` when there is none).
-fn @N@Candidate(text: str, from: int) -> int {
-    const shift: str = @SHIFT@
-    const n = text.len()
-    var last = from + @LENGTH@ - 1
-    while last < n {
-        const hash = ((text.byteAt(last - 3) to int) % 8) * 512 + ((text.byteAt(last - 2) to int) % 8) * 64 +
-            ((text.byteAt(last - 1) to int) % 8) * 8 + (text.byteAt(last) to int) % 8
-        const move = shift.byteAt(hash) to int
-        if move == 0 { return last - @LENGTH@ + 1 }
-        last += move
-    }
-    -1
-}
-
+@CANDIDATE@
 /// Where the match that starts at `start` ends (`-1` when none does).
 fn @N@EndAt(text: str, start: int) -> int {
     const classOf: str = @CLASSOF@
@@ -1865,6 +1872,32 @@ pub fn @N@IsMatch(text: str) -> bool {
 }
 "##;
 
+const CANDIDATE_SHIFT: &str = r##"
+/// The first place at or after `from` where a match may start (`-1` when there is none).
+fn @N@Candidate(text: str, from: int) -> int {
+    const shift: str = @SHIFT@
+    const n = text.len()
+    var last = from + @LENGTH@ - 1
+    while last < n {
+        const hash = ((text.byteAt(last - 3) to int) % 8) * 512 + ((text.byteAt(last - 2) to int) % 8) * 64 +
+            ((text.byteAt(last - 1) to int) % 8) * 8 + (text.byteAt(last) to int) % 8
+        const move = shift.byteAt(hash) to int
+        if move == 0 { return last - @LENGTH@ + 1 }
+        last += move
+    }
+    -1
+}
+"##;
+
+const CANDIDATE_SET: &str = r##"
+/// The first place at or after `from` where a match may start (`-1` when there is none).
+fn @N@Candidate(text: str, from: int) -> int {
+    const table: str = @TABLE@
+    const at = rtFindSet(text, from + @OFFSET@, table)
+    at < 0 ? -1 : at - @OFFSET@
+}
+"##;
+
 /// The two scans of the unfiltered search.
 const SCANS: &str = r##"
 /// Where the first match at or after `from` ends (`-1` when there is none).
@@ -1914,6 +1947,15 @@ const SKIP: &str = r##"
         }"##;
 
 /// Groups of a one-pass pattern: each byte decides the only way forward.
+const CAPTURES_FIXED: &str = r##"
+fn @N@Groups(text: str, start: int, end: int) -> [int; @S@] {
+    var s: [int; @S@] = [-1; @S@]
+    s[0] = start
+    s[1] = end@SET@
+    s
+}
+"##;
+
 const CAPTURES_ONE_PASS: &str = r##"
 fn @N@Set(inout s: [int; @S@], mask: int, pos: int) {
     var rest = mask

@@ -627,7 +627,17 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             );
         }
     }
-    // The AArch64 build (run under qemu on other machines) must print the same and leak nothing.
+    // The AArch64 build (run under qemu on other machines) must print the same and leak nothing. A module
+    // that makes raw system calls was lowered with this machine's numbers for them, so on another
+    // processor it says nothing (the AArch64 CI runners run it lowered for themselves).
+    let raw_calls = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.insts)
+        .any(|i| matches!(&i.op, crate::ir::Op::Os(crate::ir::OsKind::Syscall, ..)));
+    if raw_calls && !cfg!(target_arch = "aarch64") {
+        return;
+    }
     if let Some(r) = exec::build_and_run_a64(m, true) {
         assert_eq!(r.out, want, "AArch64 output ({what}) differs in {src}");
         assert_eq!(
@@ -4757,4 +4767,41 @@ fn a_multiple_test_agrees_with_the_remainder() {
     // Odd and even divisors, both signs of the dividend, and narrow and unsigned types.
     let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
     agree(src);
+}
+
+#[test]
+fn a_vectorised_checked_loop_traps_exactly_at_the_edges() {
+    // One element sits `room` below the top (or above the bottom) of the range, in every lane of a
+    // pass, in the scalar tail, and with the addend written down or only known at run time.
+    let max = "9223372036854775807";
+    let min = "(-9223372036854775807 - 1)";
+    let shapes = [
+        ("+", "2", max, -1),
+        ("-", "2", min, 1),
+        ("+", "(-2)", min, 1),
+        ("-", "(-2)", max, -1),
+        ("+", "r", max, -1),
+        ("-", "r", min, 1),
+    ];
+    for (op, addend, edge, away) in shapes {
+        for pos in [0, 1, 3, 6, 7, 8, 1002] {
+            for room in [1i64, 2] {
+                for to in ["ys", "xs"] {
+                    let src = format!(
+                        "fn main() {{\n var xs: list<int> = []\n var ys: list<int> = []\n for i in 0..1003 {{ xs.push!(i); ys.push!(0) }}\n var r = 0\n for i in 0..2 {{ r += 1 }}\n xs[{pos}] = {edge} + ({})\n for i in 0..1003 {{ {to}[i] = xs[i] {op} {addend} }}\n var t = 0\n for i in 0..1003 {{ t +%= {to}[i] *% (i + 1) }}\n print(t, r) }}\n",
+                        away * room,
+                    );
+                    agree(&src);
+                }
+            }
+        }
+    }
+    // A negative run-time addend leaves the loop to the scalar code.
+    agree("fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i) }\n var r = 0\n for i in 0..2 { r -= 1 }\n for i in 0..1003 { xs[i] = xs[i] + r }\n print(xs[0], xs[1002]) }\n");
+    let l = lowered("fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i) }\n for i in 0..xs.len() { xs[i] = xs[i] + 1 }\n print(xs[1002]) }\n");
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
 }

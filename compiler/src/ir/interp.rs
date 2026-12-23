@@ -4,6 +4,10 @@
 //! Integers are kept as bits masked to their width; operations that care about signedness (division,
 //! comparison, shifts, checked arithmetic) read them as signed or unsigned.
 
+mod files;
+mod process;
+mod signal;
+
 use super::*;
 use std::collections::BTreeMap;
 
@@ -155,6 +159,8 @@ struct OsState {
     block: usize,
     /// Files opened by `os_open`: descriptor `3 + i` is `files[i]` (a closed one is `None`).
     files: Vec<Option<std::fs::File>>,
+    /// Programs started by `std.process`: handle `1 + i` is `children[i]` (a finished one is `None`).
+    children: Vec<Option<std::process::Child>>,
     /// The entries of a directory opened for reading, by descriptor: (name, type) and how many were handed
     /// out by `Dents`.
     dirs: std::collections::HashMap<i64, (Vec<(String, u8)>, usize)>,
@@ -189,6 +195,8 @@ pub struct OsEnv {
     pub sandbox: Option<Sandbox>,
     /// Refuse whatever would change the file system; reading stays allowed.
     pub read_only_files: bool,
+    /// Count the calls between functions (see `Outcome::calls`), for a profile.
+    pub count_calls: bool,
 }
 
 /// What a sandboxed run may use. It may not touch files, and it gets no more than this. Time and the amount
@@ -306,6 +314,8 @@ struct Machine<'m> {
     threads: Vec<std::thread::JoinHandle<()>>,
     hook: Option<Box<dyn DebugHook>>,
     frames: Vec<DebugFrame>,
+    /// With `OsEnv::count_calls`: times each function (by its address) called each other one.
+    calls: Option<std::collections::HashMap<(usize, u32), u64>>,
 }
 
 /// What a run gave: the result (or the message of a stop), the text written, and the bytes of heap
@@ -325,6 +335,8 @@ pub struct Outcome {
     /// every operand of a division, in order. Two runs that differ only in a secret must give the same
     /// one. Otherwise 0.
     pub path: u64,
+    /// With `OsEnv::count_calls`: caller, callee and how often, for every call by name that ran.
+    pub calls: Vec<crate::profile::Call>,
     /// When the run stopped with an error: the functions that were running, innermost first (at most 12).
     pub trace: Vec<String>,
     /// When the run stopped with an error: the file and line of the instruction that stopped it, when the
@@ -411,6 +423,7 @@ fn run_inner(
                 leaked: 0,
                 steps: 0,
                 path: 0,
+                calls: Vec::new(),
                 trace: Vec::new(),
                 stop_at: None,
             },
@@ -454,6 +467,7 @@ fn run_inner(
             exit: None,
             block: 0,
             files: Vec::new(),
+            children: Vec::new(),
             dirs: std::collections::HashMap::new(),
             cwd: None,
         },
@@ -480,6 +494,7 @@ fn run_inner(
         me: 0,
         hook,
         frames: Vec::new(),
+        calls: os.count_calls.then(Default::default),
         baton: std::sync::Arc::new(Ctxs {
             baton: std::sync::Mutex::new(Baton {
                 current: 0,
@@ -541,6 +556,21 @@ fn run_inner(
         .filter(|(_, live)| *live && mc.os.exit.is_none())
         .map(|(s, _)| *s)
         .sum();
+    // The counts are by the caller's address, which names it again here.
+    let calls = mc.calls.take().map_or_else(Vec::new, |counts| {
+        let names: std::collections::HashMap<usize, &str> = m
+            .funcs
+            .iter()
+            .map(|f| (f as *const Func as usize, f.name.as_str()))
+            .collect();
+        counts
+            .into_iter()
+            .filter_map(|((from, to), times)| {
+                let caller = names.get(&from)?.to_string();
+                Some((caller, m.funcs[to as usize].name.clone(), times))
+            })
+            .collect()
+    });
     let outcome = Outcome {
         result,
         status,
@@ -549,6 +579,7 @@ fn run_inner(
         leaked,
         steps: mc.steps,
         path: mc.path,
+        calls,
         trace: std::mem::take(&mut mc.trace),
         stop_at: mc
             .stop_at
@@ -1535,6 +1566,9 @@ impl Machine<'_> {
                 std::thread::sleep(std::time::Duration::new(a as u64, b as u32));
                 0
             }
+            OsKind::Fs if (20..=23).contains(&a) => return self.process_op(a, b, c),
+            OsKind::Fs if (24..=26).contains(&a) => return self.signal_op(a, b, c),
+            OsKind::Fs if (27..=30).contains(&a) => return self.file_op(a, b, c),
             OsKind::Fs => {
                 // The calls that take no path: the current directory (6), the process id (8) and the system's
                 // identification record, whose second field is the host name (9).
@@ -1898,6 +1932,11 @@ impl Machine<'_> {
             }
             Op::Cast(k, a, to) => cast(*k, get(a), bits_of(ty(a)), *to),
             Op::Call(callee, args) => {
+                if let Some(calls) = &mut self.calls {
+                    *calls
+                        .entry((f as *const Func as usize, callee.0))
+                        .or_insert(0) += 1;
+                }
                 let argv: Vec<Val> = args.iter().map(get).collect();
                 (if DBG {
                     self.call_watched(callee.0 as usize, &argv)
@@ -2005,6 +2044,20 @@ impl Machine<'_> {
                 let a = addr(&get(p))?;
                 self.seen(a as u64);
                 self.read(*t, a)?
+            }
+            Op::ScanSet(p, t) => {
+                let (a, t) = (addr(&get(p))?, addr(&get(t))?);
+                self.check(a, 19)?;
+                self.check(t, 128)?;
+                let m = &self.mem;
+                let at = (0..16).find(|&i| {
+                    let groups = (0..4).fold(!0u8, |g, k| {
+                        let b = usize::from(m[a + i + k]);
+                        g & m[t + 32 * k + b % 16] & m[t + 32 * k + 16 + b / 16]
+                    });
+                    groups != 0
+                });
+                Val::Int(at.unwrap_or(16) as _)
             }
             Op::Scan(kind, p) => {
                 let a = addr(&get(p))?;

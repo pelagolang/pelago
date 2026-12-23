@@ -1,0 +1,50 @@
+/// Signals the program asked for wait to be taken instead of stopping it.
+import std.os
+import std.signal
+import std.process
+
+fn name(k: signal.kind) -> str {
+    switch k {
+        case signal.kind.interrupt: "interrupt"
+        case signal.kind.terminate: "terminate"
+        case signal.kind.hangup: "hangup"
+        case signal.kind.user1: "user1"
+        case signal.kind.user2: "user2"
+    }
+}
+
+meta if target.os != windows {
+    fn more() -> void ! io_error {
+        var all = signal.notify([signal.kind.hangup, signal.kind.user1])?
+        signal.send(os.pid(), signal.kind.user1)?
+        const got = all.recv!()?
+        print(name(got))
+        /// A program started afterwards is stopped by the signal as usual.
+        var long = process.command("sleep").arg("5").start()?
+        long.kill!()?
+        const stopped = long.wait!()?
+        print(stopped.success())
+    }
+}
+
+meta if target.os == windows {
+    fn more() -> void ! io_error {
+        print(name(signal.kind.user1))
+        print(false)
+    }
+}
+
+fn main() -> void ! io_error {
+    var stop = signal.notify([signal.kind.interrupt, signal.kind.terminate])?
+    const before = stop.tryRecv!()?
+    print(before is none)
+    signal.send(os.pid(), signal.kind.terminate)?
+    const first = stop.recv!()?
+    print(name(first))
+    signal.send(os.pid(), signal.kind.interrupt)?
+    const second = stop.recv!()?
+    print(name(second))
+    const after = stop.tryRecv!()?
+    print(after is none)
+    more()?
+}

@@ -28,6 +28,7 @@ cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
 # `run --cache` (or `PELAGO_CACHE=1`) keeps the executable and runs it again while the sources, flags and compiler are unchanged
 # `build --cache` and `run --cache` also keep what the optimiser made of each function (`.pmir` files), so a rebuild redoes only what changed
+# `run --profile-out=<file>` measures a run (in the interpreter); `build --profile-use=<file>` inlines the calls it shows to be hot
 # `run --sandbox` runs untrusted code in a child: no files, `--fuel=`, `--memory-mb=`, `--timeout-ms=`, a JSON outcome
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
@@ -36,6 +37,7 @@ python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [na
 cargo run -- fmt [--check] <path>   # format .pel files in place (`-` filters stdin)
 cargo run -- highlight <file>    # colour a `.pel` file (`--ansi`, `--html`, `--html-page`, `--plain`, `--theme dark|light`)
 cargo run -- lsp                  # the language server (stdio)
+cargo run -- serve                # warm server: JSON requests (check, ir, build, run, test) on stdin, answers on stdout (`serve/mod.rs`)
 cargo run -- grammar             # print the generated TextMate grammar; `keywords --json` prints the word lists
 BLESS=1 cargo test editors       # regenerate editors/textmate after a keyword change
 BLESS=1 cargo test               # rewrite compiler/tests/golden/*.ast after an intended syntax change

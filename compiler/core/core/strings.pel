@@ -528,6 +528,32 @@ pub fn rtFindByte(p: ptr, from: int, to: int, b: int) -> int {
     i
 }
 
+//~ The first position from `from` whose next four bytes match a group of `table`, or -1. `table` is 128
+//~ bytes laid out as `rtScanSet` takes them.
+pub fn rtFindSet(text: str, from: int, table: str) -> int {
+    const n = text.len()
+    const p = rtHdrData(rtAddrOf(text))
+    const t = rtHdrData(rtAddrOf(table))
+    var i = from
+    while i + 19 <= n {
+        const k = rtScanSet(rtOffset(p, i), t)
+        if k < 16 { return i + k }
+        i += 16
+    }
+    while i + 4 <= n {
+        var groups = 127
+        var k = 0
+        while k < 4 {
+            const b = rtLoadByte(rtOffset(p, i + k)) to int
+            groups &= (rtLoadByte(rtOffset(t, 32 * k + b % 16)) to int) & (rtLoadByte(rtOffset(t, 32 * k + 16 + b / 16)) to int)
+            k += 1
+        }
+        if groups != 0 { return i }
+        i += 1
+    }
+    -1
+}
+
 //~ The position of the first occurrence of `part` in `text`, or -1.
 pub fn rtFind(text: str, part: str) -> int {
     const n = text.len()

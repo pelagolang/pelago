@@ -30,7 +30,7 @@ fn consumers() {
             const i = copy items
             const a = copy added
             const t = copy total
-            s.spawn(() ~> {
+            s.spawn([sink i, sink a, sink t] () ~> {
                 for n of 0..50 {
                     t.add(a.waitUntil(i, q ~> q.len() > 0, q ~> q.pop!() ?? 0))
                 }

@@ -1,0 +1,95 @@
+/// Base64 (RFC 4648), standard and URL alphabets.
+///
+/// ```
+/// import std.base64
+///
+/// fn main() {
+///     const text = base64.encode("hello".bytes().toList())
+///     print(text)                                      /// aGVsbG8=
+///     if base64.decode(text) is some(back) { print(back.len()) }   /// 5
+/// }
+/// ```
+///
+/// Constant time in the data: characters are mapped with arithmetic, never a table, so keys can pass through
+/// (only the length, the place of padding and whether the text is valid show in the timing). Decoding is strict:
+/// no spaces or line breaks, and the unused bits of the last character must be zero, so each value has one text.
+
+/// All ones when `a < b`, else zero; both small non-negative numbers.
+fn below(a: int, b: int) -> int = (a - b) >> 63
+
+/// The character of the 6-bit value `v`; `c62` and `c63` are the last two of the alphabet.
+fn charOf(v: int, c62: int, c63: int) -> int {
+    const upper = below(v, 26)
+    const lower = below(v, 52) & ~upper
+    const digit = below(v, 62) & ~below(v, 52)
+    const is62 = below(v, 63) & ~below(v, 62)
+    const is63 = ~below(v, 63)
+    (upper & (65 + v)) | (lower & (97 + v - 26)) | (digit & (48 + v - 52)) | (is62 & c62) | (is63 & c63)
+}
+
+/// The value of the character `c`, or -1.
+fn valueOf(c: int, c62: int, c63: int) -> int {
+    const upper = ~below(c, 65) & below(c, 91)
+    const lower = ~below(c, 97) & below(c, 123)
+    const digit = ~below(c, 48) & below(c, 58)
+    const is62 = ~below(c, c62) & below(c, c62 + 1)
+    const is63 = ~below(c, c63) & below(c, c63 + 1)
+    const known = upper | lower | digit | is62 | is63
+    (upper & (c - 65)) | (lower & (c - 71)) | (digit & (c + 4)) | (is62 & 62) | (is63 & 63) | ~known
+}
+
+fn encodeWith(data: [byte..], c62: int, c63: int, pad: bool) -> string {
+    var out = ""
+    var i = 0
+    while i < data.len() {
+        const left = data.len() - i
+        const b0 = data[i] to int
+        const b1 = left > 1 ? (data[i + 1] to int) : 0
+        const b2 = left > 2 ? (data[i + 2] to int) : 0
+        const all = (b0 << 16) | (b1 << 8) | b2
+        const chars = left > 2 ? 4 : left + 1
+        for k of 0..chars { out.pushByte!(charOf((all >> (18 - 6 * k)) & 63, c62, c63).wrapToByte()) }
+        if pad { for k of chars..4 { out.pushByte!(61) } }
+        i += 3
+    }
+    out
+}
+
+fn decodeWith(text: str, c62: int, c63: int) -> [byte]? {
+    var n = text.len()
+    /// Padding is all or nothing: with it, the length is a multiple of four.
+    if n > 0 && n % 4 == 0 {
+        if text.byteAt(n - 1) == 61 { n -= 1 }
+        if text.byteAt(n - 1) == 61 { n -= 1 }
+    }
+    if n % 4 == 1 { return none }
+    var out: [byte] = []
+    out.reserve!(n / 4 * 3 + 2)
+    var held = 0
+    var bits = 0
+    var bad = 0
+    for i of 0..n {
+        const v = valueOf(text.byteAt(i) to int, c62, c63)
+        bad = bad | v
+        held = ((held << 6) | (v & 63)) & 4095
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push!(((held >> bits) & 255).wrapToByte())
+        }
+    }
+    if bad < 0 || held & ((1 << bits) - 1) != 0 { return none }
+    out
+}
+
+//~ The standard alphabet (`+` and `/`), padded with `=`.
+pub fn encode(data: [byte..]) -> string = encodeWith(data, 43, 47, true)
+
+//~ The URL and file name alphabet (`-` and `_`), without padding.
+pub fn encodeUrl(data: [byte..]) -> string = encodeWith(data, 45, 95, false)
+
+//~ The bytes of standard base64, padded or not; `none` when `text` is not valid.
+pub fn decode(text: str) -> [byte]? = decodeWith(text, 43, 47)
+
+//~ The bytes of URL-alphabet base64, padded or not; `none` when `text` is not valid.
+pub fn decodeUrl(text: str) -> [byte]? = decodeWith(text, 45, 95)

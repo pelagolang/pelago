@@ -1,0 +1,84 @@
+/// PEM (RFC 7468): DER bytes as base64 between `-----BEGIN label-----` and `-----END label-----` lines,
+/// the usual file form of certificates and keys.
+///
+/// ```
+/// import std.pem
+///
+/// fn main() {
+///     const text = pem.encode("GREETING", "hello".bytes().toList())
+///     print(text)
+///     if pem.decode(text) is some(blocks) { print(blocks.len(), blocks[0].label) }   /// 1 GREETING
+/// }
+/// ```
+///
+/// Text outside the blocks is skipped, as the standard allows (certificate bundles carry comments there).
+
+import std.base64
+
+//~ One block: what the `BEGIN` line calls it, and its bytes.
+pub struct block {
+    pub label: string
+    pub data: [byte]
+}
+
+/// `line` without spaces, tabs and a carriage return at either end.
+fn trimmed(line: str) -> str {
+    var a = 0
+    var b = line.len()
+    while a < b && (line.byteAt(a) == 32 || line.byteAt(a) == 9) { a += 1 }
+    while b > a &&
+        (line.byteAt(b - 1) == 32 || line.byteAt(b - 1) == 9 || line.byteAt(b - 1) == 13) { b -= 1 }
+    line[a..b]
+}
+
+//~ Every block of `text`, in order. `none` when a block is broken: no matching `END` line, or a body that is
+//~ not base64 (headers inside a block, as old encrypted keys have, are not supported).
+pub fn decode(text: str) -> [block]? {
+    var out: [block] = []
+    var label = ""
+    var body = ""
+    var inside = false
+    var start = 0
+    var i = 0
+    while i <= text.len() {
+        if i == text.len() || text.byteAt(i) == 10 {
+            const line = trimmed(text[start..i])
+            start = i + 1
+            if inside {
+                if line.startsWith("-----END ") {
+                    if line != "-----END #label-----" { return none }
+                    if base64.decode(body) is some(data) {
+                        out.push!(block { label: copy label, data: data })
+                    } else {
+                        return none
+                    }
+                    inside = false
+                } else {
+                    body.pushStr!(line)
+                }
+            } else if line.startsWith("-----BEGIN ") && line.endsWith("-----") && line.len() >= 16 {
+                label = "#(line[11..line.len() - 5])"
+                body = ""
+                inside = true
+            }
+        }
+        i += 1
+    }
+    if inside { return none }
+    out
+}
+
+//~ One block as text, the base64 wrapped at 64 characters.
+pub fn encode(label: str, data: [byte..]) -> string {
+    const body = base64.encode(data)
+    var out = "-----BEGIN #label-----\n"
+    var at = 0
+    while at < body.len() {
+        const end = at + 64 < body.len() ? at + 64 : body.len()
+        out.pushStr!(body[at..end])
+        out.pushChar!('\n')
+        at = end
+    }
+    out.pushStr!("-----END #label-----\n")
+    out
+}
