@@ -1,0 +1,23 @@
+/// Every way out of a `scope` waits for its tasks before the scope's variables go.
+
+fn early(stop: bool) -> int {
+    scope s {
+        const name = "n-" + "x"
+        s.spawn(() ~> print("task sees", name))
+        if stop { return 1 }
+        print("body")
+    }
+    0
+}
+
+fn main() {
+    scope s {
+        {
+            print("inner block")
+        }
+        const xs = [1, 2, 3]
+        s.spawn(() ~> print(xs))
+    }
+    print(early(true))
+    print(early(false))
+}

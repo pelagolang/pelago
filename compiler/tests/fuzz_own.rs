@@ -37,6 +37,9 @@ struct holder {
 }
 fn peek(s: string) -> int = s.len()
 fn take(sink s: string) -> int = s.len()
+fn pair(sink a: string, sink b: string) -> (string, string)? {
+    (a, b)
+}
 fn make(n: int) -> string = \"made-#n\"
 ";
 
@@ -100,7 +103,30 @@ impl Gen {
     }
 
     fn statement(&mut self) {
-        match self.r.below(14) {
+        match self.r.below(17) {
+            14 => {
+                let (a, b) = (self.give(), self.give());
+                let (x, y) = (self.name("x"), self.name("y"));
+                self.line(format!("if pair({a}, {b}) is some(({x}, {y})) {{"));
+                self.line(format!("    total += peek({x})"));
+                self.line(format!("    list.push!(sink {y})"));
+                self.line("}".to_string());
+            }
+            15 => {
+                let (a, b) = (self.give(), self.give());
+                let (x, y) = (self.name("x"), self.name("y"));
+                self.line(format!("guard pair({a}, {b}) is some(({x}, {y})) else {{ return }}"));
+                self.line(format!("total += peek({x})"));
+                self.line(format!("kept.push!(sink {y})"));
+            }
+            16 => {
+                let (a, b) = (self.give(), self.give());
+                let y = self.name("y");
+                self.line(format!("switch pair({a}, {b}) {{"));
+                self.line(format!("    case some((_, {y})): {{ kept.push!(sink {y}) }}"));
+                self.line("    case none: {}".to_string());
+                self.line("}".to_string());
+            }
             0 => {
                 self.declare();
             }
