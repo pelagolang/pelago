@@ -1,0 +1,30 @@
+ok early secret
+ok handshake secret
+ok client handshake traffic
+ok server handshake traffic
+ok master secret
+ok record key
+ok record iv
+ok server flight opens
+plain: 40000 bytes true, answer 4, closed true, alpn '', name 'pelago.test'
+alpn: 40000 bytes true, answer 4, closed true, alpn 'http/1.1', name 'pelago.test'
+byte by byte: 40000 bytes true, answer 4, closed true, alpn 'h2', name 'pelago.test'
+no common protocol: server: no application protocol in common [120]
+wrong name: client: other.test: the certificate is for another name (CN=pelago.test) [42]
+wrong name: server: the other side reported alert 42 (bad certificate) [42]
+expired: client: pelago.test: the certificate has expired (the clock reads 2100000000 seconds) [45]
+expired: server: the other side reported alert 45 (certificate expired) [45]
+unknown issuer: client: pelago.test: issued by an authority that is not trusted [48]
+unknown issuer: server: the other side reported alert 48 (unknown authority) [48]
+changed server hello: client: the server hello is wrong [47]
+changed server hello: server: the other side reported alert 47 (illegal parameter) [47]
+changed server flight: client: a record could not be decrypted [20]
+changed server flight: server: the other side reported alert 20 (bad record) [20]
+changed client finished: server: a record could not be decrypted [20]
+http: the other side does not speak TLS [10]
+huge record: a record is too long [22]
+empty handshake: a message arrived out of order [10]
+short hello: a handshake message is malformed [50]
+huge message: a handshake message is too long [50]
+data first: a message arrived out of order [10]
+finished first: a message arrived out of order [10]
