@@ -31,6 +31,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--lib-path=",
             "--cache",
             "--profile-use=",
+            "--tiered",
         ],
     ),
     (
@@ -344,6 +345,7 @@ pub fn ir_or_run(
         !flags.contains(&"--no-opt")
             && !flags.contains(&"--tier=1")
             && !flags.contains(&"--tier=auto")
+            && !flags.contains(&"--tiered")
     } else {
         flags.contains(&"--opt")
     };
@@ -643,7 +645,7 @@ fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     native
         && target_os != "linux"
         && !flags.contains(&"--leak-check")
-        && !flags.iter().any(|f| f.starts_with("--tier="))
+        && !flags.iter().any(|f| f.starts_with("--tier"))
 }
 
 /// What `target` means in a `meta if`: the system the program is built for (`--target=`, `--arch=`), the host's
@@ -666,6 +668,59 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
 /// Tells the user that a run that asked for a tier is built ahead of time instead, and why.
 fn jit_handed_back(why: &str) {
     eprintln!("note: the JIT cannot run this program ({why}); building it ahead of time instead");
+}
+
+/// `build --tiered`: the runner with the program's IR behind it ([`crate::embed`]).
+fn build_tiered(
+    module: &crate::ir::Module,
+    path: &str,
+    flags: &[&str],
+    target: (crate::native::Os, crate::native::Arch),
+    out_name: Option<String>,
+) {
+    let fail = |why: String| -> ! {
+        eprintln!("cannot build with `--tiered`: {why}");
+        std::process::exit(1);
+    };
+    if !crate::embed::SUPPORTED {
+        fail("there is no tiered runner for this system yet".to_string());
+    }
+    if (Some(target.0), Some(target.1)) != (crate::native::Os::host(), crate::native::Arch::host())
+    {
+        fail("it builds for this machine only for now".to_string());
+    }
+    if let Some(flag) = [
+        "--lib",
+        "--leak-check",
+        "--cache",
+        "--profile-use",
+        "--heap=pelago",
+    ]
+    .iter()
+    .find(|no| {
+        flags
+            .iter()
+            .any(|f| f == *no || f.starts_with(&format!("{no}=")))
+    }) {
+        fail(format!("it does not go with `{flag}`"));
+    }
+    let program = crate::ir::image::write(module).unwrap_or_else(|e| fail(e));
+    if let Err(e) = crate::embed::check(module) {
+        fail(e);
+    }
+    let out = out_name.unwrap_or_else(|| {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map_or_else(|| "a.out".into(), |s| s.to_string_lossy().into_owned());
+        if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem
+        }
+    });
+    let size = crate::embed::write_executable(&program, std::path::Path::new(&out))
+        .unwrap_or_else(|e| fail(e));
+    println!("wrote {out} ({size} bytes)");
 }
 
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
@@ -706,6 +761,12 @@ fn native_build(
     {
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
+    }
+    if build && flags.contains(&"--tiered") {
+        build_tiered(module, path, flags, (os, arch), out_name);
+        timer.lap("write executable");
+        timer.report();
+        return;
     }
     // `@link` names that are object files or static libraries are found now and linked in.
     let base = std::path::Path::new(path);
@@ -790,6 +851,7 @@ fn native_build(
         let jopts = crate::native::jit::JitOptions {
             limit: usize::MAX,
             tiered: flags.contains(&"--tier=auto"),
+            process: false,
         };
         // What the engine cannot compile, or a bug in it, must not stop a program that builds: it is
         // built and run the ordinary way instead.

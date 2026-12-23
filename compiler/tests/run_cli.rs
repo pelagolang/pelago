@@ -1330,3 +1330,53 @@ fn a_module_var_is_made_before_any_thread_reads_it() {
         assert_eq!(code, 0, "{flags:?}");
     }
 }
+
+/// `build --tiered`: the executable compiles its program while it runs and behaves as a built one does.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+))]
+#[test]
+fn a_tiered_executable_behaves_as_a_built_one() {
+    let dir = std::env::temp_dir().join(format!("pelago-tiered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "import std.env\nimport std.os\n\nfn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main(args: [string]) {\n    print(\"#(args[1])\")\n    print(\"#(env.get(\"GREETING\"))\")\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n    os.exit(3)\n}\n",
+    )
+    .unwrap();
+    let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let build = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    build(&["-o", exe("aot").to_str().unwrap(), "p.pel"]);
+    build(&["--tiered", "-o", exe("tiered").to_str().unwrap(), "p.pel"]);
+    let ran = |name: &str, eager: bool| {
+        let mut c = std::process::Command::new(exe(name));
+        c.arg("two words").env("GREETING", "hey");
+        if eager {
+            c.env("PELAGO_TIER_EAGER", "1");
+        } else {
+            c.env("PELAGO_TIER2_AFTER", "2");
+        }
+        let o = c.output().unwrap();
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            o.status.code(),
+        )
+    };
+    let built = ran("aot", false);
+    assert_eq!(built.1, Some(3));
+    assert_eq!(ran("tiered", false), built);
+    assert_eq!(ran("tiered", true), built);
+    let _ = std::fs::remove_dir_all(&dir);
+}

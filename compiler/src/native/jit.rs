@@ -281,6 +281,8 @@ pub struct JitOptions {
     pub limit: usize,
     /// Count calls and replace hot functions with optimised code.
     pub tiered: bool,
+    /// The caller gives the start-up block, so the program may use arguments, files and its exit status.
+    pub process: bool,
 }
 
 /// A program in memory.
@@ -315,7 +317,7 @@ impl Jit {
         // With tiers, the loops get counters and optimised variants (see `ir::opt::osr`).
         let planned = opts.tiered.then(|| crate::ir::opt::osr::plan(&plain));
         let m = planned.as_ref().map_or(&plain, |p| &p.baseline);
-        if super::uses_process(m) {
+        if !opts.process && super::uses_process(m) {
             return Err(super::PROCESS_REFUSED.to_string());
         }
         let main_fn = m
