@@ -113,6 +113,74 @@ pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynam
     dynamic
 }
 
+/// The module with its `@link`ed C objects and static libraries as ordinary foreign functions, and the paths
+/// of those inputs: a static library leaves them for the C linker to resolve. `None` when there are none.
+pub fn without_static(m: &crate::ir::Module) -> Option<(crate::ir::Module, Vec<String>)> {
+    if !crate::link::has_static(m) {
+        return None;
+    }
+    let mut plain = m.clone();
+    let mut inputs = Vec::new();
+    for f in &mut plain.foreign {
+        if crate::link::is_static(f) {
+            if let Some(path) = f.lib.take() {
+                inputs.push(path[crate::link::STATIC.len()..].to_string());
+            }
+        }
+    }
+    inputs.sort();
+    inputs.dedup();
+    Some((plain, inputs))
+}
+
+/// The table words a static library's code calls through, each with the name the C linker is to put there.
+fn import_words(m: &crate::ir::Module, os: Os) -> Vec<(u64, String)> {
+    let mut words = Vec::new();
+    if os == Os::Windows {
+        for (n, name) in rt::IMPORTS.iter().enumerate() {
+            words.push((u64::from(pe::iat_slot(n)), (*name).to_string()));
+        }
+    }
+    let list = import_list(m, os);
+    let slots = match os {
+        Os::Windows => pe::foreign_slots(&list),
+        _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
+    };
+    if uses_foreign(m) {
+        words.extend(
+            slots
+                .into_iter()
+                .zip(list)
+                .map(|(at, (_, s))| (u64::from(at), s)),
+        );
+    }
+    words
+}
+
+/// The archive of a static library: the program's object, then the objects of the C inputs it links.
+fn static_library(
+    m: &crate::ir::Module,
+    mut program: obj::Program,
+    inputs: &[String],
+    os: Os,
+    arch: Arch,
+) -> Result<Vec<u8>, String> {
+    // Only the table words the code uses name a symbol, so nothing else has to be there at link time.
+    let used: std::collections::HashSet<u64> = program
+        .refs
+        .iter()
+        .filter(|r| r.area == obj::Area::Imports)
+        .map(|r| r.offset)
+        .collect();
+    program.imports = import_words(m, os);
+    program.imports.retain(|(at, _)| used.contains(at));
+    let mut members = vec![obj::object(&program, os, arch)];
+    for path in inputs {
+        members.extend(crate::link::members(path, os, arch)?);
+    }
+    Ok(obj::archive(os, &members))
+}
+
 /// What a shared library cannot yet be.
 pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
     if m.exports.is_empty() {
@@ -460,6 +528,7 @@ pub mod load;
 pub mod load;
 pub mod macho;
 pub mod mir;
+pub mod obj;
 pub mod outcome;
 #[cfg(target_os = "linux")]
 pub mod outcome_fork;

@@ -414,6 +414,7 @@ fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native
         lib_path: Vec::new(),
         beside: false,
         lib: None,
+        static_lib: false,
     };
     let image = match Arch::host() {
         Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
@@ -605,6 +606,7 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let image = match gen::compile(m, "main", &opts) {
                 Ok(i) => i,
@@ -1831,6 +1833,7 @@ fn native_clock_on_macos() {
         lib_path: Vec::new(),
         beside: false,
         lib: None,
+        static_lib: false,
     };
     let image = crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap();
     let r = exec::run_image_arch(Arch::Aarch64, Os::MacOs, &image).unwrap();
@@ -1862,6 +1865,7 @@ fn native_sleep_waits() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1909,6 +1913,7 @@ fn native_stop_names_its_place() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = gen::compile(&l.module, "main", &opts).unwrap();
         let r = exec::run_image(os, &image).unwrap();
@@ -2004,6 +2009,7 @@ fn native_args_and_environment() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2064,6 +2070,7 @@ fn native_file_system_calls() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2114,6 +2121,7 @@ fn agree(src: &str) {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         gen::REG_LIMIT.with(|l| l.set(limit));
         let image = gen::compile(m, "main", &opts).unwrap();
@@ -3138,6 +3146,7 @@ fn native_runaway_recursion_stops_cleanly() {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let image = gen::compile(&l.module, "main", &opts).unwrap();
             let r = exec::run_image(os, &image).unwrap();
@@ -4427,6 +4436,7 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let x86 = gen::compile(m, "main", &opts);
             let a64 = gen_a64::compile(m, "main", &opts);
