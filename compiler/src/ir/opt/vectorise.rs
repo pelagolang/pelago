@@ -269,7 +269,11 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
 
     // Which body instructions are vector work, and is it worth it.
     let mut work = 0usize; // vector operations per copy
-    let mut scalar_ops = 0usize; // instructions of one iteration (without constants)
+    let mut scalar_ops = 0usize;
+    // Element-wise checked operations (by instruction): whether each can only pass the top of the
+    // range (else only the bottom), and the addends that have to be non-negative at run time for that.
+    let mut upward: HashMap<usize, bool> = HashMap::default();
+    let mut signs: Vec<Value> = Vec::new();
     let mut loads = 0usize;
     let mut stores = 0usize;
     // The constants that become splats (a shift count does not), by value.
@@ -345,6 +349,31 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 work += 1;
                 scalar_ops += 1;
             }
+            // An element-wise checked operation: a flag is made from its operands and result.
+            // Only with an addend the loop does not change: its sign, known or tested on the way in,
+            // makes the overflow test two operations instead of four.
+            Op::Checked(o @ (BinOp::Add | BinOp::Sub), true, x, y) => {
+                let fixed = |v: &Value| konst(*v).is_some() || !inside.contains(v);
+                let c = if fixed(y) {
+                    *y
+                } else if *o == BinOp::Add && fixed(x) {
+                    *x
+                } else {
+                    return None;
+                };
+                let negative = match konst(c) {
+                    Some(n) => n < 0,
+                    None => {
+                        if !signs.contains(&c) {
+                            signs.push(c);
+                        }
+                        false
+                    }
+                };
+                upward.insert(k, (*o == BinOp::Add) != negative);
+                work += 2;
+                scalar_ops += 2;
+            }
             Op::Bin(BinOp::Shl | BinOp::UShr, _, s)
                 if konst(*s).is_some_and(|s| (0..64).contains(&s)) =>
             {
@@ -403,6 +432,10 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     }
     // A stored element must be the counter's own: with another offset one lane could read what the
     // other writes.
+    // Checked sums have a guard of their own, which counts on every element being a plain load.
+    if !upward.is_empty() && guarded {
+        return None;
+    }
     if stores > 0 && idx_muls.values().any(|k| *k != 0) {
         return None;
     }
@@ -460,8 +493,15 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
             Kind::Counter(_) => {}
         }
     }
+    // A checked pass ends by adding up its overflow flags and branching, so over one array it does
+    // twice as much at once. Over two, memory sets the pace and the shorter pass is faster and smaller.
+    let width = if upward.is_empty() || bases.len() > 1 {
+        U
+    } else {
+        2 * U
+    };
     let flag = usize::from(checked_loads > 0);
-    let live = U * vec_params.len() + flag + splats.len() + vec_params.len() + 2 * flag;
+    let live = width * vec_params.len() + flag + splats.len() + vec_params.len() + 2 * flag;
     if live > MAX_LIVE || (vec_params.is_empty() && stores == 0) {
         return None;
     }
@@ -469,20 +509,20 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
         .iter()
         .filter(|i| matches!(kinds[**i], Kind::Counter(_)))
         .count();
-    let scalar = 2 * U * (scalar_ops + 1);
+    let scalar = 2 * width * (scalar_ops + 1);
     let mem = usize::from(loads + stores > 0);
-    let vector = U * (work + counters + 2 * checked_loads) + 3 + mem * (1 + U);
+    let vector = width * (work + counters + 2 * checked_loads) + 3 + mem * (1 + width);
     if vector * 5 > scalar * 4 {
         return None;
     }
 
     // ---- Build -----------------------------------------------------------------------------------
     let v2 = IrTy::V2I64;
-    let span = ((2 * U as i128) - 1) * step;
+    let span = ((2 * width as i128) - 1) * step;
     let tys: Vec<IrTy> = hb.params.iter().map(|p| f.ty(*p)).collect();
     let pre = f.new_block(&tys);
     let mut vtys = vec![i64t];
-    vtys.extend(std::iter::repeat_n(v2, U * vec_params.len() + flag));
+    vtys.extend(std::iter::repeat_n(v2, width * vec_params.len() + flag));
     let h2 = f.new_block(&vtys);
     let b2 = f.new_block(&[]);
     let exit = f.new_block(&vtys);
@@ -501,7 +541,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     let mut init: Vec<Value> = vec![pre_args[ix]];
     for &idx in &vec_params {
         let p0 = pre_args[idx];
-        for u in 0..U {
+        for u in 0..width {
             let v = match kinds[idx] {
                 Kind::Acc { .. } if u == 0 => {
                     cx.f.emit(pre, Op::VBin(VBin::Build, p0, zero), Some(v2))
@@ -584,9 +624,9 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     );
 
     // The body, once per vector of the pass.
-    let slot = |pos: usize, u: usize| 1 + pos * U + u;
-    let flag_slot = 1 + U * vec_params.len();
-    let mut next_state: Vec<Value> = vec![h2p[0]; U * vec_params.len()];
+    let slot = |pos: usize, u: usize| 1 + pos * width + u;
+    let flag_slot = 1 + width * vec_params.len();
+    let mut next_state: Vec<Value> = vec![h2p[0]; width * vec_params.len()];
     // The offset of the first element of the pass, and of each vector in it.
     let first = if loads + stores > 0 {
         let e = cx.konst(ELEM);
@@ -604,7 +644,11 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     } else {
         None
     };
-    for u in 0..U {
+    // The overflow flag of the pass (its sign bits), and the stores, which wait until it is read.
+    let konst_or_outer = |v: Value| konst(v).is_some() || !inside.contains(&v);
+    let mut over: Option<Value> = None;
+    let mut late: Vec<(Value, Value, crate::span::Span)> = Vec::new();
+    for u in 0..width {
         let mut env: HashMap<Value, Lane> = HashMap::default();
         for (pos, &idx) in vec_params.iter().enumerate() {
             if matches!(kinds[idx], Kind::Counter(_)) {
@@ -670,7 +714,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 let n =
                     cx.f.emit_at(b2, Op::VBin(o, a, ve), Some(v2), inst.span)
                         .expect("a vector");
-                next_state[pos * U + u] = n;
+                next_state[pos * width + u] = n;
                 continue;
             }
             // Only an offset is made from it (or it only goes round again).
@@ -741,7 +785,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                     let at =
                         cx.f.emit_at(b2, Op::PtrAdd(base, offset?), Some(IrTy::Ptr), inst.span)
                             .expect("an address");
-                    cx.f.emit_at(b2, Op::Store(at, vx), None, inst.span);
+                    late.push((at, vx, inst.span));
                     continue;
                 }
                 Op::Bin(o @ (BinOp::Shl | BinOp::UShr), a, s) => {
@@ -758,6 +802,31 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                         cx.f.emit_at(b2, Op::VUn(un, va), Some(v2), inst.span)
                             .expect("a vector"),
                     )
+                }
+                Op::Checked(o, _, a, c) => {
+                    let up = upward[&k];
+                    let (la, lc) = (lane(&env, *a), lane(&env, *c));
+                    let (x, y) = (cx.vec(la)?, cx.vec(lc)?);
+                    let vo = if *o == BinOp::Add {
+                        VBin::Add
+                    } else {
+                        VBin::Sub
+                    };
+                    let mut v = |op: VBin, a: Value, b: Value| {
+                        cx.f.emit_at(b2, Op::VBin(op, a, b), Some(v2), inst.span)
+                            .expect("a vector")
+                    };
+                    let z = v(vo, x, y);
+                    // Overflow, read in the sign bit. `e` is the operand that changes: going up,
+                    // `!e & z` (it was not negative and the result is); going down, `e & !z`.
+                    let e = if konst_or_outer(*c) { x } else { y };
+                    let differ = v(VBin::Xor, e, z);
+                    let bad = v(VBin::And, differ, if up { z } else { e });
+                    over = Some(match over {
+                        Some(o) => v(VBin::Or, o, bad),
+                        None => bad,
+                    });
+                    Lane::V(z)
                 }
                 Op::Bin(o, a, c) => {
                     let (la, lc) = (lane(&env, *a), lane(&env, *c));
@@ -789,25 +858,60 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
         // The counters' next vectors.
         for (pos, &idx) in vec_params.iter().enumerate() {
             if let Kind::Counter(k) = kinds[idx] {
-                let step = cx.konst(2 * U as i128 * k);
+                let step = cx.konst(2 * width as i128 * k);
                 let sv = cx.splat(step);
                 let cur = h2p[slot(pos, u)];
                 let n =
                     cx.f.emit(b2, Op::VBin(VBin::Add, cur, sv), Some(v2))
                         .expect("a vector");
-                next_state[pos * U + u] = n;
+                next_state[pos * width + u] = n;
             }
         }
     }
-    let step_i = cx.konst(2 * U as i128 * step);
+    let step_i = cx.konst(2 * width as i128 * step);
     let i2 =
         cx.f.emit(b2, Op::Bin(BinOp::Add, h2p[0], step_i), Some(i64t))
             .expect("a sum");
     let mut jump = vec![i2];
     jump.extend(next_state);
     jump.extend(flags);
+    // A pass in which an operation would overflow stores nothing: the original loop takes over at
+    // its first element, and stops exactly where it did.
+    let mut last = b2;
+    if let Some(o) = over {
+        let sign =
+            cx.f.emit(b2, Op::VUn(VUn::UShr(63), o), Some(v2))
+                .expect("a vector");
+        let n =
+            cx.f.emit(b2, Op::VUn(VUn::ReduceAdd, sign), Some(i64t))
+                .expect("a sum");
+        let z =
+            cx.f.emit(b2, Op::Const(i64t, Const::Int(0)), Some(i64t))
+                .expect("a constant");
+        let bad =
+            cx.f.emit(b2, Op::Cmp(CmpOp::Ne, n, z), Some(IrTy::Bool))
+                .expect("a comparison");
+        last = cx.f.new_block(&[]);
+        cx.f.terminate(
+            b2,
+            Term::Branch(
+                bad,
+                Target {
+                    block: exit,
+                    args: h2p.clone(),
+                },
+                Target {
+                    block: last,
+                    args: vec![],
+                },
+            ),
+        );
+    }
+    for (at, v, span) in late {
+        cx.f.emit_at(last, Op::Store(at, v), None, span);
+    }
     cx.f.terminate(
-        b2,
+        last,
         Term::Jump(Target {
             block: h2,
             args: jump,
@@ -852,7 +956,7 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
             Kind::Acc { .. } => {
                 let pos = vec_params.iter().position(|q| *q == idx).expect("listed");
                 let mut sum = ep[slot(pos, 0)];
-                for u in 1..U {
+                for u in 1..width {
                     sum =
                         cx.f.emit(exit, Op::VBin(VBin::Add, sum, ep[slot(pos, u)]), Some(v2))
                             .expect("a vector");
@@ -908,7 +1012,12 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     );
     let f = cx.f;
     let mut gates = Vec::new();
-    let entry = gate(f, h, pre, &tys, &stored, &bases, &mut gates);
+    // A checked loop with a bound only known at run time may well be short: such a call goes
+    // straight to the original loop and pays one comparison.
+    let short = (!upward.is_empty() && bound.is_none()).then_some((n, span));
+    let entry = gate(
+        f, h, pre, &tys, width, &stored, &bases, &signs, short, &mut gates,
+    );
     // Everything that entered the loop from outside goes through the entry block.
     let preds = f.predecessors();
     for p in preds[h.0 as usize].clone() {
@@ -939,8 +1048,11 @@ fn gate(
     h: BlockId,
     pre: BlockId,
     tys: &[IrTy],
+    width: usize,
     stored: &[Value],
     bases: &[Value],
+    signs: &[Value],
+    short: Option<(Value, i128)>,
     gates: &mut Vec<BlockId>,
 ) -> BlockId {
     let mut pairs = Vec::new();
@@ -953,7 +1065,7 @@ fn gate(
                 .map(|&s| (d, s)),
         );
     }
-    if pairs.is_empty() {
+    if pairs.is_empty() && signs.is_empty() && short.is_none() {
         return pre;
     }
     let t = IrTy::I64;
@@ -971,7 +1083,15 @@ fn gate(
         |f: &mut Func, at: BlockId, c: i128| op(f, at, Op::Const(IrTy::I64, Const::Int(c)), t);
     let mut at = entry;
     gates.push(at);
-    let pass = 2 * U as i128 * ELEM;
+    if let Some((n, span)) = short {
+        let least = konst(f, at, span);
+        let few = op(f, at, Op::Cmp(CmpOp::Le, n, least), IrTy::Bool);
+        let next = f.new_block(&[]);
+        f.terminate(at, Term::Branch(few, to(h, &args), to(next, &[])));
+        gates.push(next);
+        at = next;
+    }
+    let pass = 2 * width as i128 * ELEM;
     for (d, s) in pairs {
         let di = op(f, at, Op::Cast(CastKind::PtrToInt, d, t), t);
         let si = op(f, at, Op::Cast(CastKind::PtrToInt, s, t), t);
@@ -987,6 +1107,14 @@ fn gate(
         let same = op(f, close, Op::Cmp(CmpOp::Eq, apart, zero), IrTy::Bool);
         f.terminate(close, Term::Branch(same, to(next, &[]), to(h, &args)));
         gates.extend([close, next]);
+        at = next;
+    }
+    for &c in signs {
+        let zero = konst(f, at, 0);
+        let negative = op(f, at, Op::Cmp(CmpOp::Lt, c, zero), IrTy::Bool);
+        let next = f.new_block(&[]);
+        f.terminate(at, Term::Branch(negative, to(h, &args), to(next, &[])));
+        gates.push(next);
         at = next;
     }
     f.terminate(at, Term::Jump(to(pre, &args)));
