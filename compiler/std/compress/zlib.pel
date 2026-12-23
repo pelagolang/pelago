@@ -1,0 +1,273 @@
+/// The zlib format (RFC 1950): DEFLATE between a two-byte header and an Adler-32 of the plain bytes. It is also what
+/// HTTP calls `deflate`.
+///
+/// ```
+/// import std.compress.zlib
+/// import { compress_error, stream_reader, stream_writer, readerOf, writerOf, decompressWith, compressWith, level, flush, squeezer} = std.compress
+///
+/// fn main() -> void ! compress_error {
+///     const packed: [byte] = [120, 156, 203, 72, 205, 201, 201, 7, 0, 6, 44, 2, 21]
+///     print(zlib.decompress(packed, 1024)?.len())      /// 5
+/// }
+/// ```
+
+import std.checksum
+import std.compress.flate
+import std.io
+import { adler32 } = std.checksum
+import { coder, compressWith, compress_error, compress_kind, decompressWith, flush, level, progress, readerOf, squeezer, status, stream_reader, stream_writer, writerOf } = std.compress
+
+const inHead = 0
+const inDictionaryId = 1
+const inBody = 2
+const inTrailer = 3
+const atEnd = 4
+
+//~ Decompresses one zlib stream, with no I/O.
+pub struct decoder {
+    state: int
+    body: flate.decoder
+    sum: adler32
+    /// The fixed-size field being gathered, and how many of its bytes have come.
+    held: int
+    have: int
+    dictionary: [byte]
+    total: int
+    failed: compress_error?
+
+    //~ A decoder at the start of a stream.
+    init() {
+        self.state = inHead
+        self.body = flate.decoder()
+        self.sum = adler32.new()
+        self.held = 0
+        self.have = 0
+        self.dictionary = []
+        self.total = 0
+        self.failed = none
+    }
+}
+
+impl decoder {
+    //~ The preset dictionary for a stream that names one; set it before the first `advance!`.
+    pub fn withDictionary(inout self, bytes: [byte..]) {
+        self.dictionary = []
+        for i of 0..bytes.len() { self.dictionary.push!(bytes[i]) }
+    }
+
+    fn refuse(inout self, kind: compress_kind, message: str) -> compress_error {
+        const e = compress_error { kind: kind, message: message to string, offset: self.total }
+        self.failed = copy e
+        e
+    }
+
+    //~ Decompresses from `src` into `dst` until one of them runs out or the stream ends.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error {
+        if self.failed is some(e) { return err(copy e) }
+        const n = src.len()
+        var ip = 0
+        var op = 0
+        var why = status.needInput
+        while true {
+            if self.state == inBody {
+                var p = progress { consumed: 0, produced: 0, status: status.needInput }
+                switch self.body.advance!(src[ip..], dst[op..]!) {
+                    case ok(x): p = x
+                    case err(e): return err(self.refuse!(e.kind, e.message))
+                }
+                self.sum.feed!(dst[op..op + p.produced])
+                ip += p.consumed
+                op += p.produced
+                self.total += p.consumed
+                if p.status != status.done {
+                    why = p.status
+                    break
+                }
+                self.state = inTrailer
+            } else if self.state == atEnd {
+                why = status.done
+                break
+            } else {
+                const need = self.state == inHead ? 2 : 4
+                if ip == n { break }
+                self.held = ((self.held << 8) | (src[ip] to int)) & 0xffffffff
+                ip += 1
+                self.total += 1
+                self.have += 1
+                if self.have < need { continue }
+                const value = self.held
+                self.held = 0
+                self.have = 0
+                if self.state == inHead {
+                    if value % 31 != 0 || ((value >> 8) & 15) != 8 || (value >> 12) > 7 {
+                        return err(self.refuse!(compress_kind.badHeader, "not a zlib stream"))
+                    }
+                    if (value & 32) != 0 {
+                        self.state = inDictionaryId
+                    } else {
+                        self.state = inBody
+                    }
+                } else if self.state == inDictionaryId {
+                    var id = adler32.new()
+                    id.feed!(self.dictionary[..])
+                    if self.dictionary.len() == 0 || id.value() != value {
+                        return err(self.refuse!(compress_kind.needDictionary, "the stream needs a preset dictionary"))
+                    }
+                    self.body.withDictionary!(self.dictionary[..])
+                    self.state = inBody
+                } else {
+                    if self.sum.value() != value {
+                        return err(self.refuse!(compress_kind.badChecksum, "the checksum does not match"))
+                    }
+                    self.state = atEnd
+                }
+            }
+        }
+        ok(progress { consumed: ip, produced: op, status: why })
+    }
+
+    //~ Says that the input is over: an error unless the stream has ended.
+    pub fn end(self) -> void ! compress_error {
+        if self.state != atEnd {
+            return err(compress_error { kind: compress_kind.truncated, message: "the stream is cut short",
+                offset: self.total })
+        }
+    }
+
+    //~ Starts again, ready for another stream.
+    pub fn reset(inout self) {
+        self.state = inHead
+        self.body.reset!()
+        self.sum = adler32.new()
+        self.held = 0
+        self.have = 0
+        self.total = 0
+        self.failed = none
+    }
+}
+
+impl coder for decoder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error = self.advance!(
+        src,
+        dst!,
+    )
+    fn finished(self) -> void ! compress_error = self.end()
+    fn nextMember(inout self) -> bool = false
+}
+
+//~ Reads the plain bytes of a zlib stream from `inner`.
+pub fn reader<R: io.reader>(sink inner: R) -> stream_reader<R, decoder> = readerOf(
+    inner,
+    decoder(),
+)
+
+//~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
+pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    var d = decoder()
+    decompressWith(d!, data, maxOutput)
+}
+
+//~ Compresses one zlib stream, with no I/O.
+pub struct encoder {
+    body: flate.encoder
+    sum: adler32
+    level: level
+    length: int
+    /// The header or trailer bytes still to be handed out.
+    frame: [byte]
+    frameAt: int
+    started: bool
+    ended: bool
+
+    //~ An encoder at the start of a stream.
+    init(level: level) {
+        self.body = flate.encoder(level)
+        self.sum = adler32.new()
+        self.level = level
+        self.length = 0
+        self.frame = []
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl encoder {
+    fn head(inout self) {
+        const check: byte = self.level == level.best ? 218 : self.level == level.balanced ? 156 : 1
+        self.frame = [120, check]
+    }
+
+    fn tail(inout self) {
+        const v = self.sum.value()
+        for i of 0..4 { self.frame.push!(((v >> (24 - 8 * i)) & 255).wrapToByte()) }
+    }
+
+    //~ Compresses from `src` into `dst`, as `flate.encoder.advance!` does.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress {
+        if !self.started {
+            self.started = true
+            self.head!()
+        }
+        var ip = 0
+        var op = 0
+        var why = status.needOutput
+        while true {
+            while self.frameAt < self.frame.len() && op < dst.len() {
+                dst[op] = self.frame[self.frameAt]
+                op += 1
+                self.frameAt += 1
+            }
+            if self.frameAt < self.frame.len() { break }
+            if self.ended {
+                why = status.done
+                break
+            }
+            const p = self.body.advance!(src[ip..], dst[op..]!, mode)
+            self.sum.feed!(src[ip..ip + p.consumed])
+            self.length += p.consumed
+            ip += p.consumed
+            op += p.produced
+            if p.status != status.done {
+                why = p.status
+                break
+            }
+            self.ended = true
+            self.frame.truncate!(0)
+            self.frameAt = 0
+            self.tail!()
+        }
+        progress { consumed: ip, produced: op, status: why }
+    }
+
+    //~ Starts another stream.
+    pub fn reset(inout self) {
+        self.body.reset!()
+        self.sum = adler32.new()
+        self.length = 0
+        self.frame.truncate!(0)
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl squeezer for encoder {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress = self.advance!(
+        src,
+        dst!,
+        mode,
+    )
+}
+
+//~ Takes plain bytes and writes them to `inner` as zlib stream.
+pub fn writer<W: io.writer>(sink inner: W, level: level) -> stream_writer<W, encoder> = writerOf(
+    inner,
+    encoder(level),
+)
+
+//~ Compresses a whole buffer.
+pub fn compress(data: [byte..], level: level) -> [byte] {
+    var e = encoder(level)
+    compressWith(e!, data)
+}

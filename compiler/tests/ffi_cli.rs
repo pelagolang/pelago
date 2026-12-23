@@ -116,8 +116,20 @@ import std.ffi
 
 ext "C" fn strlen(s: ptr) -> ffi.csize
 ext "C" fn abs(x: ffi.cint) -> ffi.cint
+ext "C" fn memset(p: ptr, byte: ffi.cint, n: ffi.csize) -> ptr
+
+fn pointers() {
+    const b = ffi.buffer(8)
+    unsafe { memset(b.ptr(), 1, 4) }
+    print(b.len(), unsafe { ffi.read<uint64>(b.ptr(), 0) })
+    var xs: list<int32> = [7, 8, 9]
+    unsafe { memset(ffi.dataMut(xs!), 0, 8) }
+    print(xs[0], xs[2], unsafe { ffi.read<int32>(ffi.offset(ffi.data(xs), 8), 0) })
+    print(ffi.isNull(ffi.nullPtr()), ffi.isNull(b.ptr()))
+}
 
 fn main() {
+    pointers()
     if ffi.cstr("pelago") is some(s) {
         print(unsafe { strlen(s.ptr()) })
     }
@@ -127,7 +139,18 @@ fn main() {
 }
 "#;
 
-const STD_FFI_OUT: &str = "6\n5\ntrue\n0\n";
+const STD_FFI_OUT: &str = "8 16843009\n0 9 9\ntrue false\n6\n5\ntrue\n0\n";
+
+/// A C global variable is refused with a message, not left to fail while building.
+#[test]
+fn a_c_global_variable_is_refused() {
+    let (out, err, code, _) = pelago(&["check"], "ext \"C\" var opterr: int32\nfn main() {}\n");
+    assert_ne!(code, 0);
+    assert!(
+        format!("{out}{err}").contains("C global variables are not supported yet"),
+        "{out}{err}"
+    );
+}
 
 /// `workers(4)` in a program that calls C: every worker must be a thread the C library knows, or `malloc`,
 /// `errno` and `printf` on it fail. The tasks allocate on both heaps while they run.
@@ -320,6 +343,14 @@ ext "C" fn mixed_args(f: fn(int8, float64, uint8, float32) -> int32) -> int32
 ext "C" fn count_if(pred: fn(int32) -> bool, n: int32) -> int32
 @link("LIB")
 ext "C" fn each(f: fn(ptr, int32), ud: ptr, n: int32)
+@link("LIB")
+ext "C" fn many(f: fn(int, float64, int, float64, int, int, int, int, int, float64, float64, float64, float64, float64, float64, float64, float64, float64) -> float64) -> float64
+
+fn weigh(a: int, b: float64, c: int, d: float64, e: int, f: int, g: int, h: int, i: int, j: float64, k: float64, l: float64, m: float64, n: float64, o: float64, p: float64, q: float64, r: float64) -> float64 {
+    const ints = a + 10 * c + 100 * e + 1000 * f + 10000 * g + 100000 * h + 1000000 * i
+    const floats = b + d + j + 2.0 * k + 3.0 * l + 4.0 * m + 5.0 * n + 6.0 * o + 7.0 * p + 8.0 * q + 9.0 * r
+    (ints to float64) + floats
+}
 
 fn ascending(a: ptr, b: ptr) -> int32 {
     const x = unsafe { ffi.read<int32>(a, 0) }
@@ -365,10 +396,89 @@ fn main() {
     unsafe { ffi.write<int64>(sum, 0, 0) }
     unsafe { each(total, sum, 100) }
     print(unsafe { ffi.read<int64>(sum, 0) })
+    print(unsafe { many(weigh) })
 }
 "##;
 
-const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n";
+const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n7654606.75\n";
+
+/// C function pointers: struct fields, results, `to ptr` and back, and callbacks with more parameters than
+/// the registers hold.
+const C_POINTERS: &str = r##"
+import std.ffi
+
+@c
+struct pair {
+    a: int
+    b: float64
+}
+
+@c
+struct big {
+    a: int
+    b: int
+    c: int
+}
+
+fn grow(p: pair, n: int8) -> pair = pair { a: p.a + (n to int), b: p.b * 2.0 }
+fn spread(x: big, y: pair) -> big = big { a: x.c + y.a, b: x.a, c: x.b }
+
+@c
+struct ops {
+    add: ext "C" fn(int32, int32) -> int32
+    log: ext "C" fn(int32)
+}
+
+ext "C" fn qsort(base: ptr, n: int, size: int, compare: ext "C" fn(ptr, ptr) -> int32)
+ext "C" fn abs(x: int32) -> int32
+
+fn add(a: int32, b: int32) -> int32 = a + b
+fn show(x: int32) { print("show", x) }
+
+fn six(a: int32, b: int8, c: int, d: float64, e: bool, f: int32) -> int {
+    print(a, b, c, d, e, f)
+    c + 1
+}
+
+fn nine(a: int, b: float64, c: int, d: float64, e: int, f: int, g: int, h: int, i: int) -> int {
+    print(a, b, c, d, e, f, g, h, i)
+    a + i
+}
+
+fn up(a: ptr, b: ptr) -> int32 {
+    unsafe { ffi.read<int32>(a, 0) - ffi.read<int32>(b, 0) }
+}
+
+fn pick() -> ext "C" fn(int32, int32) -> int32 = add
+
+fn main() {
+    const t = ops { add: add, log: show }
+    unsafe {
+        print((t.add)(2, 3), t.add(4, 5))
+        t.log(7)
+    }
+    const g = pick()
+    print(unsafe { g(10, 20) })
+    const s: ext "C" fn(int32, int8, int, float64, bool, int32) -> int = six
+    print(unsafe { s(1, -2, 3000000000, 4.5, true, 6) })
+    const n: ext "C" fn(int, float64, int, float64, int, int, int, int, int) -> int = nine
+    print(unsafe { n(1, 2.5, 3, 4.5, 5, 6, 7, 8, 9) })
+    var xs: list<int32> = [3, 1, 2]
+    unsafe { qsort(ffi.dataMut(xs!), 3, 4, up) }
+    print(xs[0], xs[1], xs[2])
+    const p = g to ptr
+    const back = unsafe { p to ext "C" fn(int32, int32) -> int32 }
+    print(unsafe { back(1, 1) })
+    const gr: ext "C" fn(pair, int8) -> pair = grow
+    const q = unsafe { gr(pair { a: 40, b: 1.5 }, 2) }
+    print(q.a, q.b)
+    const sp: ext "C" fn(big, pair) -> big = spread
+    const w = unsafe { sp(big { a: 1, b: 2, c: 3 }, q) }
+    print(w.a, w.b, w.c)
+}
+"##;
+
+const C_POINTERS_OUT: &str = "5 9\nshow 7\n30\n1 -2 3000000000 4.5 true 6\n3000000001\n1 2.5 3 4.5 5 6 7 8 9\n10\n1 2 3\n2\n42 3\n45 1 2\n";
 
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
@@ -548,9 +658,112 @@ fn a_library_path_that_is_not_there_is_refused() {
     assert_eq!(code, 2);
 }
 
+/// `build --lib`: a C program includes the header, links the library and calls it, also from several
+/// threads at once. `runner` is the emulator of a cross build.
+fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
+    let library = if cfg!(target_os = "macos") {
+        "libcalc.dylib"
+    } else if cfg!(windows) {
+        "calc.dll"
+    } else {
+        "libcalc.so"
+    };
+    // One directory per build: the tests run side by side.
+    let dir = std::env::temp_dir().join(format!(
+        "pelago-export-{}-{}",
+        std::process::id(),
+        flags.join("")
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("calc.pel"), include_str!("ffi/exports.pel")).unwrap();
+    std::fs::write(dir.join("main.c"), include_str!("ffi/exports.c")).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--lib"])
+        .args(flags)
+        .args(["-o", library, "calc.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // A library that never prints leaves the output buffer out of its runtime.
+    std::fs::write(dir.join("quiet.pel"), "@export\nfn q(a: int) -> int = a\n").unwrap();
+    let quiet = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--lib"])
+        .args(flags)
+        .args(["-o", "libquiet", "quiet.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        quiet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    let mut link = Command::new(cc);
+    link.current_dir(&dir).arg("main.c");
+    if cfg!(windows) {
+        // MinGW links against the DLL itself.
+        link.arg(library);
+    } else {
+        link.args(["-L.", "-lcalc"])
+            .arg(format!("-Wl,-rpath,{}", dir.display()));
+    }
+    let linked = link.args(["-lpthread", "-o", "main"]).output().unwrap();
+    assert!(
+        linked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let program = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
+    let run = |args: &[&str]| {
+        let mut c = match runner.split_first() {
+            Some((first, rest)) => {
+                let mut c = Command::new(first);
+                c.args(rest)
+                    .arg("-E")
+                    .arg(format!("LD_LIBRARY_PATH={}", dir.display()))
+                    .arg(&program);
+                c
+            }
+            None => Command::new(&program),
+        };
+        c.args(args).env("LD_LIBRARY_PATH", &dir).output().unwrap()
+    };
+    let out = run(&[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+        "1275\n10936\n11 22\n2 4 19 5 12\n8 5\n[hello, bob] 4 0\nfirst second \n6 0 2 4 6 14\n\
+         4999950000\n4999950000\n4999950000\n4999950000\n7 42\n2 4 2 1\ndone\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+    // A stop ends the host with the message and status 1.
+    let out = run(&["trap"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("stopped: arithmetic overflow"), "{err}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use super::*;
+
+    #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        let Some(cc) = ["cc", "gcc", "clang"]
+            .into_iter()
+            .find(|c| Command::new(c).arg("--version").output().is_ok())
+        else {
+            assert!(std::env::var_os("CI").is_none(), "no C compiler");
+            return;
+        };
+        run_exporting(cc, &[], &[]);
+    }
 
     #[test]
     fn raw_system_calls() {
@@ -563,6 +776,13 @@ mod linux_x86_64 {
     fn a_library_of_the_programs_own_is_found() {
         if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libpelt.so") {
             find_own_library(&dir, "libpelt.so", &[], &[]);
+        }
+    }
+
+    #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["cc", "gcc", "clang"], "libpelt.so") {
+            run_loaded(&dir, "libpelt.so", &[], &[]);
         }
     }
 
@@ -597,6 +817,13 @@ mod linux_x86_64 {
             assert_eq!(out, WORKERS_OUT, "{err}");
             assert_eq!(code, 0);
         }
+    }
+
+    #[test]
+    fn c_function_pointers_work() {
+        let (out, err, code, _) = pelago(&["run"], C_POINTERS);
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
+        assert_eq!(code, 0);
     }
 
     #[test]
@@ -742,6 +969,39 @@ mod linux_aarch64 {
     }
 
     #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        let Some(runner) = runner() else { return };
+        let cc = if cfg!(target_arch = "aarch64") {
+            "cc"
+        } else {
+            "aarch64-linux-gnu-gcc"
+        };
+        if Command::new(cc).arg("--version").output().is_err() {
+            return;
+        }
+        run_exporting(cc, &["--arch=aarch64"], &runner);
+    }
+
+    #[test]
+    fn a_library_is_loaded_while_running() {
+        let Some(runner) = runner() else { return };
+        let cc: &[&str] = if cfg!(target_arch = "aarch64") {
+            &["cc", "gcc", "clang"]
+        } else if Command::new("aarch64-linux-gnu-gcc")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            &["aarch64-linux-gnu-gcc"]
+        } else {
+            return;
+        };
+        if let Some(dir) = c_library(cc, "libpelt.so") {
+            run_loaded(&dir, "libpelt.so", &["--arch=aarch64"], &runner);
+        }
+    }
+
+    #[test]
     fn inout_parameters_are_copied_in_and_out() {
         let Some((out, err, code)) = run_built(OUTPARAMS) else {
             return;
@@ -756,6 +1016,15 @@ mod linux_aarch64 {
             return;
         };
         assert_eq!(out, WORKERS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn c_function_pointers_work() {
+        let Some((out, err, code)) = run_built(C_POINTERS) else {
+            return;
+        };
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
@@ -801,9 +1070,116 @@ mod windows {
     }
 
     #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        // MinGW's `gcc` links against a DLL itself. It must build for this machine: the Windows ARM runner's
+        // `gcc` builds x86-64 programs, which cannot load an ARM64 library (the test below still calls one).
+        let native = Command::new("gcc")
+            .arg("-dumpmachine")
+            .output()
+            .is_ok_and(|o| o.stdout.starts_with(std::env::consts::ARCH.as_bytes()));
+        if native {
+            run_exporting("gcc", &[], &[]);
+        }
+    }
+
+    /// `build --lib`: a Pelago program loads the DLL and calls it. (`run_exporting` is the C side.)
+    #[test]
+    fn a_dll_of_pelago_functions_is_called() {
+        let dir = std::env::temp_dir().join(format!("pelago-ffi-dll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("calc.pel"), EXPORTING).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib", "-o", "calc.dll", "calc.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let path = dir
+            .join("calc.dll")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let user = CALLING_A_DLL.replace("OPEN", &format!("\"{path}\""));
+        std::fs::write(dir.join("user.pel"), user).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--native", "user.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+            "hello from pelago 3\n42\n10\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    const CALLING_A_DLL: &str = r#"
+import std.ffi.library
+
+@indirect
+ext "C" fn add(at: ptr, a: int, b: int) -> int
+@indirect
+ext "C" fn scale(at: ptr, x: float64, n: int32) -> float64
+@indirect
+ext "C" fn hello(at: ptr, n: int)
+
+fn main() {
+    switch library.open(OPEN) {
+        case ok(m): {
+            switch m.symbol("pel_hello") {
+                case some(at): unsafe { hello(at, 3) }
+                case none: print("no hello")
+            }
+            switch m.symbol("pel_add") {
+                case some(at): print(unsafe { add(at, 40, 2) })
+                case none: print("no add")
+            }
+            switch m.symbol("pel_scale") {
+                case some(at): print(unsafe { scale(at, 2.5, 4) })
+                case none: print("no scale")
+            }
+        }
+        case err(why): print(why)
+    }
+}
+"#;
+
+    const EXPORTING: &str = r#"
+@export
+fn pel_add(a: int, b: int) -> int = a + b
+
+@export
+fn pel_scale(x: float64, n: int32) -> float64 = x * (n to float64)
+
+@export
+fn pel_hello(times: int) {
+    print("hello from pelago", times)
+}
+"#;
+
+    #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["clang", "gcc"], "pelt.dll") {
+            run_loaded(&dir, "pelt.dll", &[], &[]);
+        }
+    }
+
+    #[test]
     fn inout_parameters_are_copied_in_and_out() {
         let (out, err, code, _) = pelago(&["run"], OUTPARAMS);
         assert_eq!(out, OUTPARAMS_OUT, "{err}");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn c_function_pointers_work() {
+        let (out, err, code, _) = pelago(&["run"], C_POINTERS);
+        assert_eq!(out, C_POINTERS_OUT, "{err}");
         assert_eq!(code, 0);
     }
 
@@ -903,6 +1279,18 @@ mod macos {
     }
 
     #[test]
+    fn a_c_program_calls_a_pelago_library() {
+        run_exporting("cc", &[], &[]);
+    }
+
+    #[test]
+    fn a_library_is_loaded_while_running() {
+        if let Some(dir) = c_library(&["cc", "clang"], "libpelt.dylib") {
+            run_loaded(&dir, "libpelt.dylib", &[], &[]);
+        }
+    }
+
+    #[test]
     fn structs_and_callbacks_cross() {
         if let Some(dir) = c_library(&["cc", "clang"], "libt.dylib") {
             let link = dir.join("libt.dylib");
@@ -937,5 +1325,82 @@ fn the_interpreter_says_why_it_cannot_call_foreign_code() {
     let (out, err, code, _) = pelago(&["run", "--interp"], NUMBERS);
     assert_eq!(out, "");
     assert!(err.contains("foreign function"), "{err}");
+    assert_ne!(code, 0);
+}
+
+/// `std.ffi.library`: a library opened while the program runs, its symbols called through `@indirect`
+/// declaration with enough operands to need the stack.
+const LOADED: &str = r#"
+import std.ffi.library
+
+@indirect
+ext "C" fn nine(at: ptr, a: float32, b: float32, c: float32, d: float32, e: float32, f: float32, g: float32, h: float32, i: float32, j: float32) -> float32
+
+fn main() {
+    switch library.open(OPEN) {
+        case ok(m): {
+            switch m.symbol("nine") {
+                case some(at): print(unsafe { nine(at, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0) })
+                case none: print("no symbol")
+            }
+            print(m.symbol("nothing_of_this_name") == none)
+        }
+        case err(why): print(why)
+    }
+    switch library.open("no-such-library") {
+        case ok(_): print("opened")
+        case err(_): print("refused")
+    }
+}
+"#;
+
+/// Builds `LOADED` against the library `file` in `dir` and runs it.
+fn run_loaded(dir: &std::path::Path, file: &str, flags: &[&str], runner: &[&str]) {
+    let path = dir.join(file).display().to_string().replace('\\', "/");
+    let source = dir.join("loaded.pel");
+    std::fs::write(&source, LOADED.replace("OPEN", &format!("\"{path}\""))).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        "loaded.exe"
+    } else {
+        "loaded"
+    });
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .arg("build")
+        .args(flags)
+        .arg("-o")
+        .arg(&exe)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut cmd = match runner.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => Command::new(&exe),
+    };
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "328\ntrue\nrefused\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn an_indirect_declaration_needs_an_address_first() {
+    let (_, err, code, _) = pelago(
+        &["check"],
+        "@indirect\next \"C\" fn f(x: int)\nfn main() {}\n",
+    );
+    assert!(err.contains("`@indirect`"), "{err}");
     assert_ne!(code, 0);
 }

@@ -632,6 +632,43 @@ fn par_for_bodies_change_nothing_from_outside() {
 }
 
 #[test]
+fn a_loop_holds_what_it_walks() {
+    const XS: &str = "var xs = [\"a\" + \"b\"]";
+    for change in [
+        "xs.push!(\"z\")",
+        "xs.clear!()",
+        "xs = []",
+        "xs[0] = \"z\"",
+        "grow(inout xs)",
+    ] {
+        for over in ["xs", "xs[0..1]"] {
+            flagged(
+                &format!("fn grow(inout a: [string]) {{ a.push!(\"z\") }}\nfn t() {{ {XS}\n for x of {over} {{ {change}\n print(x) }} }}"),
+                "goes over it",
+            );
+        }
+    }
+    flagged(
+        &format!("fn t() {{ {XS}\n const f = [inout xs] i ~> xs.push!(\"z\")\n for x of xs {{ f(1)\n print(x) }} }}"),
+        "goes over it",
+    );
+    flagged(
+        "fn t() { var s = \"a\" + \"b\"\n for c of s.chars() { s += \"z\"\n print(c) } }",
+        "goes over it",
+    );
+    flagged(
+        "struct h { items: [string] }\nfn t() { var v = h { items: [] }\n for x of v.items { v.items.push!(\"z\")\n print(x) } }",
+        "goes over it",
+    );
+    // Writing plain data in place frees nothing, and other lists are free to change.
+    clean("fn t() { var xs = [1, 2]\n for i, x of xs { xs[i] = x + 1 } }");
+    clean(&format!("fn t() {{ {XS}\n var out: [string] = []\n for x of xs {{ out.push!(copy x) }}\n xs.push!(\"z\") }}"));
+    clean(&format!(
+        "fn t() {{ {XS}\n for x of copy xs {{ xs.push!(copy x) }} }}"
+    ));
+}
+
+#[test]
 fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
     const E: &str = "enum e { a(s: string), b }\n";
     flagged(
@@ -644,4 +681,31 @@ fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
     );
     clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
     clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
+}
+
+#[test]
+fn a_part_of_a_value_dropped_as_a_whole_cannot_be_moved_out() {
+    const S: &str = "struct s {\n a: [int]\n deinit { print(1) }\n }\n";
+    flagged(
+        &format!("{S}fn t() {{ var keep: [[int]] = []\n const s {{ a }} = s {{ a: [1] }}\n keep.push!(sink a) }}"),
+        "part of another value",
+    );
+    flagged(
+        "struct s {\n a: [int]\n }\nfn t() { var keep: [[int]] = []\n const [s { a }] = [s { a: [1] }]\n keep.push!(sink a) }",
+        "part of another value",
+    );
+    clean("struct s {\n a: [int]\n }\nfn t() { var keep: [[int]] = []\n const s { a } = s { a: [1] }\n keep.push!(sink a) }");
+    clean("fn t() { var keep: [[int]] = []\n const (a, (b, c)) = ([1], ([2], [3]))\n keep.push!(sink b) }");
+}
+
+#[test]
+fn a_value_made_each_round_can_be_given_to_its_own_task() {
+    const E: &str = "fn eat(sink r: string) {}\n";
+    clean(&format!(
+        "{E}fn t() {{ scope s {{ for i in 0..3 {{ const p = \"a\" + \"b\"\n s.spawn([sink p] () ~> eat(sink p)) }} }} }}"
+    ));
+    flagged(
+        &format!("{E}fn t() {{ const p = \"a\" + \"b\"\n scope s {{ for i in 0..3 {{ s.spawn([sink p] () ~> eat(sink p)) }} }} }}"),
+        "`p`",
+    );
 }

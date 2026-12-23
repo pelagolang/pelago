@@ -1,0 +1,403 @@
+/// The gzip format (RFC 1952): DEFLATE with a header and a CRC-32 and length of the plain bytes. A file may hold
+/// several members one after another; `decompress` and `reader` give them all as one, as `gzip -d` does.
+///
+/// ```
+/// import std.compress.gzip
+/// import { compress_error, stream_reader, stream_writer, readerOf, writerOf, decompressWith, compressWith, level, flush, squeezer} = std.compress
+///
+/// fn main() -> void ! compress_error {
+///     const packed: [byte] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54,
+///         5, 0, 0, 0]
+///     print(gzip.decompress(packed, 1024)?.len())      /// 5
+/// }
+/// ```
+
+import std.checksum
+import std.compress.flate
+import std.io
+import { crc } = std.checksum
+import { coder, compressWith, compress_error, compress_kind, decompressWith, flush, level, progress, readerOf, squeezer, status, stream_reader, stream_writer, writerOf } = std.compress
+
+//~ What a member's header says. `name` and `comment` are bytes from whoever made the file: never a path to use.
+pub struct header {
+    pub modified: int
+    pub name: [byte]?
+    pub comment: [byte]?
+    pub extra: [byte]
+    pub os: byte
+}
+
+const inFixed = 0
+const inExtraLen = 1
+const inExtra = 2
+const inName = 3
+const inComment = 4
+const inHeadCheck = 5
+const inBody = 6
+const inTrailer = 7
+const atEnd = 8
+
+/// The most bytes of one header field.
+const fieldLimit = 65536
+
+//~ Decompresses one gzip member, with no I/O.
+pub struct decoder {
+    state: int
+    body: flate.decoder
+    sum: crc
+    headSum: crc
+    length: int
+    flags: int
+    /// The bytes of the field being gathered.
+    field: [byte]
+    extraLen: int
+    modified: int
+    os: byte
+    name: [byte]
+    comment: [byte]
+    extra: [byte]
+    total: int
+    failed: compress_error?
+
+    //~ A decoder at the start of a member.
+    init() {
+        self.state = inFixed
+        self.body = flate.decoder()
+        self.sum = crc.crc32()
+        self.headSum = crc.crc32()
+        self.length = 0
+        self.flags = 0
+        self.field = []
+        self.extraLen = 0
+        self.modified = 0
+        self.os = 255
+        self.name = []
+        self.comment = []
+        self.extra = []
+        self.total = 0
+        self.failed = none
+    }
+}
+
+/// Appends `v` as `n` little-endian bytes.
+fn append_le(inout out: [byte], v: int, n: int) {
+    for i of 0..n { out.push!(((v >> (8 * i)) & 255).wrapToByte()) }
+}
+
+/// A little-endian number of `n` bytes at `at`.
+fn number(bytes: [byte], at: int, n: int) -> int {
+    var v = 0
+    for i of 0..n { v = v | ((bytes[at + i] to int) << (8 * i)) }
+    v
+}
+
+impl decoder {
+    //~ The header, once it has been read.
+    pub fn header(self) -> header? {
+        if self.state < inBody { return none }
+        header {
+            modified: self.modified,
+            name: (self.flags & 8) != 0 ? copy self.name : none,
+            comment: (self.flags & 16) != 0 ? copy self.comment : none,
+            extra: copy self.extra,
+            os: self.os,
+        }
+    }
+
+    fn refuse(inout self, kind: compress_kind, message: str) -> compress_error {
+        const e = compress_error { kind: kind, message: message to string, offset: self.total }
+        self.failed = copy e
+        e
+    }
+
+    /// The first part of the header at or after `from` that the flags say is there.
+    fn after(self, from: int) -> int {
+        if from <= inExtraLen && (self.flags & 4) != 0 { return inExtraLen }
+        if from <= inName && (self.flags & 8) != 0 { return inName }
+        if from <= inComment && (self.flags & 16) != 0 { return inComment }
+        if from <= inHeadCheck && (self.flags & 2) != 0 { return inHeadCheck }
+        inBody
+    }
+
+    /// Takes one byte of the header or the trailer.
+    fn take(inout self, b: byte) -> bool ! compress_error {
+        self.total += 1
+        const state = self.state
+        if state < inHeadCheck {
+            const one: [byte] = [b]
+            self.headSum.feed!(one[..])
+        }
+        if state == inName || state == inComment {
+            if b != 0 {
+                const len = state == inName ? self.name.len() : self.comment.len()
+                if len == fieldLimit { return err(self.refuse!(compress_kind.badHeader, "a header field is too long")) }
+                if state == inName { self.name.push!(b) } else { self.comment.push!(b) }
+            } else {
+                self.state = self.after(state + 1)
+            }
+            return ok(true)
+        }
+        self.field.push!(b)
+        const have = self.field.len()
+        if state == inFixed {
+            if (have == 1 && b != 31) || (have == 2 && b != 139) {
+                return err(self.refuse!(compress_kind.badHeader, "not a gzip stream"))
+            }
+            if have < 10 { return ok(true) }
+            if self.field[2] != 8 { return err(self.refuse!(compress_kind.unsupported, "unknown compression method")) }
+            self.flags = self.field[3] to int
+            if (self.flags & 224) != 0 { return err(self.refuse!(compress_kind.badHeader, "reserved flags are set")) }
+            self.modified = number(self.field, 4, 4)
+            self.os = self.field[9]
+            self.state = self.after(inExtraLen)
+        } else if state == inExtraLen {
+            if have < 2 { return ok(true) }
+            self.extraLen = number(self.field, 0, 2)
+            self.state = self.extraLen > 0 ? inExtra : self.after(inName)
+        } else if state == inExtra {
+            self.extra.push!(b)
+            if self.extra.len() == self.extraLen { self.state = self.after(inName) }
+        } else if state == inHeadCheck {
+            if have < 2 { return ok(true) }
+            if number(self.field, 0, 2) != rtCast<uint64, int>(self.headSum.value() & 0xffff) {
+                return err(self.refuse!(compress_kind.badChecksum, "the header checksum does not match"))
+            }
+            self.state = inBody
+        } else {
+            if have < 8 { return ok(true) }
+            if number(self.field, 0, 4) != rtCast<uint64, int>(self.sum.value()) {
+                return err(self.refuse!(compress_kind.badChecksum, "the checksum does not match"))
+            }
+            if number(self.field, 4, 4) != (self.length & 0xffffffff) {
+                return err(self.refuse!(compress_kind.badLength, "the length does not match"))
+            }
+            self.state = atEnd
+        }
+        self.field.truncate!(0)
+        ok(true)
+    }
+
+    //~ Decompresses from `src` into `dst` until one of them runs out or the member ends.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error {
+        if self.failed is some(e) { return err(copy e) }
+        const n = src.len()
+        var ip = 0
+        var op = 0
+        var why = status.needInput
+        while true {
+            if self.state == inBody {
+                var p = progress { consumed: 0, produced: 0, status: status.needInput }
+                switch self.body.advance!(src[ip..], dst[op..]!) {
+                    case ok(x): p = x
+                    case err(e): return err(self.refuse!(e.kind, e.message))
+                }
+                self.sum.feed!(dst[op..op + p.produced])
+                self.length += p.produced
+                ip += p.consumed
+                op += p.produced
+                self.total += p.consumed
+                if p.status != status.done {
+                    why = p.status
+                    break
+                }
+                self.state = inTrailer
+            } else if self.state == atEnd {
+                why = status.done
+                break
+            } else {
+                if ip == n { break }
+                self.take!(src[ip])?
+                ip += 1
+            }
+        }
+        ok(progress { consumed: ip, produced: op, status: why })
+    }
+
+    //~ Says that the input is over: an error unless the member has ended.
+    pub fn end(self) -> void ! compress_error {
+        if self.state != atEnd {
+            return err(compress_error { kind: compress_kind.truncated, message: "the stream is cut short",
+                offset: self.total })
+        }
+    }
+
+    //~ Starts again, ready for another member.
+    pub fn reset(inout self) {
+        self.state = inFixed
+        self.body.reset!()
+        self.sum.reset!()
+        self.headSum.reset!()
+        self.length = 0
+        self.flags = 0
+        self.field.truncate!(0)
+        self.extraLen = 0
+        self.modified = 0
+        self.os = 255
+        self.name.truncate!(0)
+        self.comment.truncate!(0)
+        self.extra.truncate!(0)
+        self.total = 0
+        self.failed = none
+    }
+}
+
+impl coder for decoder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error = self.advance!(
+        src,
+        dst!,
+    )
+    fn finished(self) -> void ! compress_error = self.end()
+    fn nextMember(inout self) -> bool {
+        self.reset!()
+        true
+    }
+}
+
+//~ Reads the plain bytes of a gzip stream from `inner`.
+pub fn reader<R: io.reader>(sink inner: R) -> stream_reader<R, decoder> = readerOf(
+    inner,
+    decoder(),
+)
+
+//~ Decompresses a whole gzip file held in memory, refusing to give more than `maxOutput` bytes.
+pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    var d = decoder()
+    decompressWith(d!, data, maxOutput)
+}
+
+//~ Compresses one gzip member, with no I/O.
+pub struct encoder {
+    body: flate.encoder
+    sum: crc
+    level: level
+    length: int
+    /// The header or trailer bytes still to be handed out.
+    frame: [byte]
+    frameAt: int
+    started: bool
+    ended: bool
+    info: header
+
+    //~ An encoder at the start of a stream.
+    init(level: level) {
+        self.body = flate.encoder(level)
+        self.sum = crc.crc32()
+        self.level = level
+        self.length = 0
+        self.frame = []
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+        self.info = header { modified: 0, name: none, comment: none, extra: [], os: 255 }
+    }
+}
+
+impl encoder {
+    fn head(inout self) {
+        var flags = 0
+        if self.info.extra.len() > 0 { flags += 4 }
+        if self.info.name is some(_) { flags += 8 }
+        if self.info.comment is some(_) { flags += 16 }
+        const best: byte = self.level == level.best ? 2 : self.level == level.fast ? 4 : 0
+        self.frame = [31, 139, 8, flags.wrapToByte()]
+        append_le(self.frame!, self.info.modified, 4)
+        self.frame.push!(best)
+        self.frame.push!(self.info.os)
+        if self.info.extra.len() > 0 {
+            append_le(self.frame!, self.info.extra.len(), 2)
+            for b of self.info.extra { self.frame.push!(b) }
+        }
+        if self.info.name is some(name) {
+            for b of name { self.frame.push!(b) }
+            self.frame.push!(0)
+        }
+        if self.info.comment is some(comment) {
+            for b of comment { self.frame.push!(b) }
+            self.frame.push!(0)
+        }
+    }
+
+    fn tail(inout self) {
+        append_le(self.frame!, rtCast<uint64, int>(self.sum.value()), 4)
+        append_le(self.frame!, self.length & 0xffffffff, 4)
+    }
+
+    //~ Compresses from `src` into `dst`, as `flate.encoder.advance!` does.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress {
+        if !self.started {
+            self.started = true
+            self.head!()
+        }
+        var ip = 0
+        var op = 0
+        var why = status.needOutput
+        while true {
+            while self.frameAt < self.frame.len() && op < dst.len() {
+                dst[op] = self.frame[self.frameAt]
+                op += 1
+                self.frameAt += 1
+            }
+            if self.frameAt < self.frame.len() { break }
+            if self.ended {
+                why = status.done
+                break
+            }
+            const p = self.body.advance!(src[ip..], dst[op..]!, mode)
+            self.sum.feed!(src[ip..ip + p.consumed])
+            self.length += p.consumed
+            ip += p.consumed
+            op += p.produced
+            if p.status != status.done {
+                why = p.status
+                break
+            }
+            self.ended = true
+            self.frame.truncate!(0)
+            self.frameAt = 0
+            self.tail!()
+        }
+        progress { consumed: ip, produced: op, status: why }
+    }
+
+    //~ Starts another stream.
+    pub fn reset(inout self) {
+        self.body.reset!()
+        self.sum.reset!()
+        self.length = 0
+        self.frame.truncate!(0)
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl squeezer for encoder {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress = self.advance!(
+        src,
+        dst!,
+        mode,
+    )
+}
+
+//~ Takes plain bytes and writes them to `inner` as gzip member.
+pub fn writer<W: io.writer>(sink inner: W, level: level) -> stream_writer<W, encoder> = writerOf(
+    inner,
+    encoder(level),
+)
+
+//~ Compresses a whole buffer.
+pub fn compress(data: [byte..], level: level) -> [byte] {
+    var e = encoder(level)
+    compressWith(e!, data)
+}
+
+//~ A writer whose header carries `head`. A `name` or `comment` must not hold a zero byte.
+pub fn writerWith<W: io.writer>(
+    sink inner: W,
+    level: level,
+    sink head: header,
+) -> stream_writer<W, encoder> {
+    var e = encoder(level)
+    e.info = head
+    writerOf(inner, sink e)
+}

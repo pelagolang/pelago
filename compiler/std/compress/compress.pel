@@ -1,0 +1,333 @@
+/// Compression, written in Pelago: what `std.compress.flate`, `.gzip` and `.zlib` share. There are three ways in,
+/// the same for each format: `decompress` for bytes held in memory, `reader` for a stream, and `decoder` for code
+/// that owns its buffers.
+///
+/// A reader is fixed to `io_error`: a damaged stream reads as kind `invalidData` (a cut one as `unexpectedEof`), and
+/// `failure()` then gives the `compress_error` behind it.
+
+import std.io
+
+//~ Why a stream was refused.
+pub enum compress_kind {
+    badHeader
+    badData
+    badChecksum
+    badLength
+    truncated
+    trailingData
+    needDictionary
+    unsupported
+    tooLarge
+}
+
+//~ A stream that could not be decompressed: `offset` is the input byte it was noticed at.
+pub struct compress_error {
+    pub kind: compress_kind
+    pub message: string
+    pub offset: int
+}
+
+impl show for compress_error {
+    fn show(self) -> string = "#(self.message) at input byte #(self.offset)"
+}
+
+//~ Why a decoder's `advance!` came back.
+pub enum status {
+    needInput
+    needOutput
+    done
+}
+
+//~ What one `advance!` did.
+pub struct progress {
+    pub consumed: int
+    pub produced: int
+    pub status: status
+}
+
+//~ What `reader` and `decompressWith` need of a decoder.
+pub interface coder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error
+    fn finished(self) -> void ! compress_error
+    /// After `done`, with input left over: gets ready for another member, or says the format has only one.
+    fn nextMember(inout self) -> bool
+}
+
+fn fail(kind: compress_kind, message: str, offset: int) -> compress_error = compress_error {
+    kind: kind, message: message to string, offset: offset,
+}
+
+/// Appends a part of a list in one copy.
+fn append(inout out: [byte], part: [byte..]) {
+    const n = part.len()
+    if n == 0 { return }
+    const h = rtAddrOf(out)
+    const len = rtHdrLen(h)
+    rtGrow(h, 1, len + n)
+    rtCopy(rtOffset(rtHdrData(h), len), rtHdrData(rtAddrOf(part)), n)
+    rtHdrSetLen(h, len + n)
+}
+
+fn zeros(n: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..n { out.push!(0) }
+    out
+}
+
+//~ Runs `d` over all of `data`, refusing to give more than `maxOutput` bytes. The `decompress` of each format.
+pub fn decompressWith<D: coder>(
+    inout d: D,
+    data: [byte..],
+    maxOutput: int,
+) -> [byte] ! compress_error {
+    var out: [byte] = []
+    var room = zeros(32768)
+    var at = 0
+    var members = 0
+    while true {
+        var p = progress { consumed: 0, produced: 0, status: status.needInput }
+        switch d.feed!(data[at..], room[..]!) {
+            case ok(x): p = x
+            case err(e):
+                if members > 0 && e.kind == compress_kind.badHeader {
+                    return err(fail(compress_kind.trailingData, "bytes after the end of the stream", at))
+                }
+                return err(copy e)
+        }
+        at += p.consumed
+        if p.produced > maxOutput - out.len() {
+            return err(fail(compress_kind.tooLarge, "the output is over the limit", at))
+        }
+        append(out!, room[..p.produced])
+        if p.status == status.done {
+            if at == data.len() { break }
+            if !d.nextMember!() {
+                return err(fail(compress_kind.trailingData, "bytes after the end of the stream", at))
+            }
+            members += 1
+        } else if p.status == status.needInput && at == data.len() {
+            d.finished()?
+        }
+    }
+    ok(out)
+}
+
+/// The `io_error` that stands for `e` in a stream.
+fn readError(e: compress_error) -> io_error {
+    const kind = e.kind == compress_kind.truncated ? io_kind.unexpectedEof : io_kind.invalidData
+    io_error { kind: kind, code: 0, message: "reading compressed data: #(e)" }
+}
+
+//~ The plain bytes of a compressed stream, as an `io.reader`. Made by `gzip.reader`, `zlib.reader` and
+//~ `flate.reader`. The inner reader must end where the stream does.
+pub struct stream_reader<R: io.reader, D: coder> {
+    inner: R
+    pub decoder: D
+    buf: [byte]
+    pos: int
+    end: int
+    /// Input bytes taken by the decoder, for the offset of an error made here.
+    taken: int
+    given: int
+    maxOutput: int
+    /// The last member has ended and the next byte of input, if any, starts another.
+    between: bool
+    members: int
+    over: bool
+    failed: compress_error?
+
+    init(sink inner: R, sink decoder: D) {
+        self.inner = inner
+        self.decoder = decoder
+        self.buf = []
+        for i of 0..16384 { self.buf.push!(0) }
+        self.pos = 0
+        self.end = 0
+        self.taken = 0
+        self.given = 0
+        self.maxOutput = -1
+        self.between = false
+        self.members = 0
+        self.over = false
+        self.failed = none
+    }
+}
+
+//~ A reader over `inner` that decodes with `d`.
+pub fn readerOf<R: io.reader, D: coder>(
+    sink inner: R,
+    sink d: D,
+) -> stream_reader<R, D> = stream_reader(inner, d)
+
+impl<R: io.reader, D: coder> stream_reader<R, D> {
+    //~ Refuses to give more than `maxOutput` bytes. There is no limit otherwise: a stream is read in the caller's
+    //~ own pieces.
+    pub fn limit(inout self, maxOutput: int) {
+        self.maxOutput = maxOutput
+    }
+
+    //~ Gives back the inner reader. Bytes read ahead of the end of the stream are lost.
+    pub fn finish(sink self) -> R {
+        const stream_reader { inner, .. } = self
+        inner
+    }
+
+    //~ What was wrong with the stream, after a read failed because of it.
+    pub fn failure(self) -> compress_error? = copy self.failed
+
+    /// Keeps `e` and gives the `io_error` that stands for it.
+    fn refuse(inout self, sink e: compress_error) -> io_error {
+        const out = readError(e)
+        self.failed = copy e
+        out
+    }
+}
+
+impl<R: io.reader, D: coder> io.reader for stream_reader<R, D> {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        if self.failed is some(e) { return err(readError(e)) }
+        if buf.len() == 0 || self.over { return ok(0) }
+        while true {
+            if self.pos == self.end {
+                const k = self.inner.read!(self.buf[..]!)?
+                self.pos = 0
+                self.end = k
+                if k == 0 {
+                    if self.between {
+                        self.over = true
+                        return ok(0)
+                    }
+                    switch self.decoder.finished() {
+                        case ok(_):
+                        case err(e):
+                            const why = copy e
+                            return err(self.refuse!(sink why))
+                    }
+                }
+            }
+            if self.between {
+                if !self.decoder.nextMember!() {
+                    return err(self.refuse!(fail(compress_kind.trailingData, "bytes after the end of the stream",
+                        self.taken)))
+                }
+                self.between = false
+                self.members += 1
+            }
+            var p = progress { consumed: 0, produced: 0, status: status.needInput }
+            switch self.decoder.feed!(self.buf[self.pos..self.end], buf!) {
+                case ok(x): p = x
+                case err(e):
+                    var seen = copy e
+                    if self.members > 0 && seen.kind == compress_kind.badHeader {
+                        seen = fail(
+                            compress_kind.trailingData,
+                            "bytes after the end of the stream",
+                            self.taken,
+                        )
+                    }
+                    return err(self.refuse!(sink seen))
+            }
+            self.pos += p.consumed
+            self.taken += p.consumed
+            if p.status == status.done { self.between = true }
+            if self.maxOutput >= 0 && p.produced > self.maxOutput - self.given {
+                return err(self.refuse!(fail(compress_kind.tooLarge, "the output is over the limit", self.taken)))
+            }
+            self.given += p.produced
+            if p.produced > 0 { return ok(p.produced) }
+        }
+        ok(0)
+    }
+}
+
+//~ How hard an encoder looks for repeats. `store` does not compress.
+pub enum level {
+    store
+    fast
+    balanced
+    best
+}
+
+//~ What an encoder's `advance!` is to do once the input given is used: wait for `more`, make all of it decodable
+//~ (`sync`), or end the stream (`finish`).
+pub enum flush {
+    more
+    sync
+    finish
+}
+
+//~ What `writer` and `compressWith` need of an encoder.
+pub interface squeezer {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress
+}
+
+//~ Runs `e` over all of `data` to the end of the stream. The `compress` of each format.
+pub fn compressWith<E: squeezer>(inout e: E, data: [byte..]) -> [byte] {
+    var out: [byte] = []
+    var room = zeros(32768)
+    var at = 0
+    while true {
+        const p = e.squeeze!(data[at..], room[..]!, flush.finish)
+        at += p.consumed
+        append(out!, room[..p.produced])
+        if p.status == status.done { break }
+    }
+    out
+}
+
+//~ Compresses what is written to it into `inner`, as an `io.writer`. Made by `gzip.writer`, `zlib.writer` and
+//~ `flate.writer`. Call `finish!!` at the end: a writer dropped without it leaves the stream visibly cut short.
+pub struct stream_writer<W: io.writer, E: squeezer> {
+    pub inner: W
+    encoder: E
+    room: [byte]
+
+    init(sink inner: W, sink encoder: E) {
+        self.inner = inner
+        self.encoder = encoder
+        self.room = []
+        for i of 0..16384 { self.room.push!(0) }
+    }
+}
+
+//~ A writer into `inner` that encodes with `e`.
+pub fn writerOf<W: io.writer, E: squeezer>(
+    sink inner: W,
+    sink e: E,
+) -> stream_writer<W, E> = stream_writer(inner, e)
+
+impl<W: io.writer, E: squeezer> stream_writer<W, E> {
+    /// Gives `data` to the encoder and everything it makes to the inner writer.
+    fn send(inout self, data: [byte..], mode: flush) -> void ! io_error {
+        var at = 0
+        while true {
+            const p = self.encoder.squeeze!(data[at..], self.room[..]!, mode)
+            at += p.consumed
+            io.writeAll(self.inner!, self.room[..p.produced])?
+            if p.status != status.needOutput && at == data.len() { break }
+        }
+    }
+
+    //~ Writes the end of the stream, flushes `inner` and gives it back.
+    pub fn finish(sink self) -> W ! io_error {
+        var last = self
+        const nothing: [byte] = []
+        last.send!(nothing[..], flush.finish)?
+        last.inner.flush!()?
+        const stream_writer { inner, .. } = last
+        ok(inner)
+    }
+}
+
+impl<W: io.writer, E: squeezer> io.writer for stream_writer<W, E> {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        self.send!(data, flush.more)?
+        ok(data.len())
+    }
+
+    fn flush(inout self) -> void ! io_error {
+        const nothing: [byte] = []
+        self.send!(nothing[..], flush.sync)?
+        self.inner.flush!()?
+    }
+}

@@ -1,0 +1,131 @@
+//~ The library side of the export tests in `ffi_cli.rs`; `exports.c` calls it.
+
+@c
+struct vec2 {
+    x: float64
+    y: float64
+}
+
+@c
+struct big {
+    a: int32
+    b: int64
+    tag: [uint8; 4]
+    pos: vec2
+}
+
+@c
+struct mixed {
+    n: int
+    f: float64
+}
+
+@export
+fn many(
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    e: int,
+    f: int,
+    g: int,
+    h: int,
+    i: int32,
+    j: int8,
+    k: bool,
+) -> int =
+    a +
+        2 * b +
+        3 * c +
+        4 * d +
+        5 * e +
+        6 * f +
+        7 * g +
+        8 * h +
+        9 * (i to int) +
+        10 * (j to int) +
+        (if k { 1000 } else { 0 })
+
+@export
+fn floats(
+    a: float64,
+    b: float32,
+    c: float64,
+    d: float64,
+    e: float64,
+    f: float64,
+    g: float64,
+    h: float64,
+    i: float64,
+    j: float32,
+) -> float64 =
+    a + (b to float64) + c + d + e + f + g + h + 100.0 * i + 1000.0 * (j to float64)
+
+@export
+fn add2(a: vec2, b: vec2) -> vec2 = vec2 { x: a.x + b.x, y: a.y + b.y }
+
+@export
+fn bump(v: big) -> big {
+    var r = v
+    r.a += 1
+    r.b += 2
+    r.tag[3] = 9
+    r.pos.y = r.pos.y * 2.0
+    r
+}
+
+@export
+fn swap(m: mixed) -> mixed = mixed { n: m.n + 1, f: m.f * 2.0 }
+
+@export
+fn greet(name: string) -> string = "hello, " + name
+
+@export
+fn count(name: string) -> int = name.len()
+
+var kept: [string] = []
+
+@export
+fn keep(name: string) -> int {
+    kept.push!(copy name)
+    kept.len()
+}
+
+@export
+fn recall(i: int) -> string = copy kept[i]
+
+@export
+fn total(xs: slice<int>) -> int {
+    var s = 0
+    for x of xs { s += x }
+    s
+}
+
+@export
+fn twice(inout xs: slice<int32>) {
+    for i of 0..xs.len() { xs[i] = xs[i] * 2 }
+}
+
+@export
+fn lengths(points: slice<vec2>) -> float64 {
+    var s = 0.0
+    for p of points { s += p.x * p.y }
+    s
+}
+
+/// C gives a function pointer and takes one back.
+@export
+fn apply(f: ext "C" fn(int32, int32) -> int32, a: int32, b: int32) -> int32 = unsafe { f(a, b) }
+
+fn mul(a: int32, b: int32) -> int32 = a * b
+
+@export
+fn through(f: ext "C" fn(vec2) -> vec2, v: vec2) -> vec2 = unsafe { f(v) }
+
+fn swapped(v: vec2) -> vec2 = vec2 { x: v.y, y: v.x }
+
+@export
+fn swapper() -> ext "C" fn(vec2) -> vec2 = swapped
+
+@export
+fn multiplier() -> ext "C" fn(int32, int32) -> int32 = mul

@@ -6,7 +6,7 @@ use super::elf::{self, Blob, Symbol};
 use super::rt::{self, Runtime};
 use super::x86::*;
 use super::{pe, Os};
-use crate::ir::{Func, IrTy, Module};
+use crate::ir::{AbiLoc, Func, IrTy, Module};
 
 const INT_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub(super) const MAX_FLOAT_REGS: usize = 8;
@@ -50,6 +50,8 @@ pub struct Options {
     pub lib_path: Vec<String>,
     /// The program is kept and may have its own libraries beside it.
     pub beside: bool,
+    /// Build a shared library of the `@export` functions under this file name, not a program.
+    pub lib: Option<String>,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -93,15 +95,29 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, Os::Linux | Os::Windows) && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    // C objects and static libraries that the program names are read and resolved first: they may ask the
+    // loader for more library functions.
+    let linked = match crate::link::has_static(m) {
+        true => Some(crate::link::link(m, opts.target, super::Arch::X86_64)?),
+        false => None,
+    };
+    let m = linked.as_ref().map_or(m, |(with, _)| with);
+    let linked = linked.as_ref().map(|(_, l)| l);
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -109,11 +125,19 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &used_files(m),
     );
     g.rt = Some(rt);
-    let bss = g.place_data(opts.target == Os::Linux);
+    // Room for the linked constants and data goes in before the program's zeroed blocks are placed.
+    let mut place = linked.map(|l| crate::native::place::Placed::new(l, &mut g.ro, &mut g.data));
+    if let Some(l) = linked {
+        g.foreign_direct = l.entry.iter().map(|e| e.map(|_| g.a.new_label())).collect();
+    }
+    let mut bss = g.place_data(opts.target == Os::Linux);
+    if let Some(p) = &mut place {
+        bss = p.zeroed(g.data.bytes.len(), bss);
+    }
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.
     let mut sets: Vec<Option<super::mir::RegSet>> = vec![None; m.funcs.len()];
@@ -140,7 +164,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         let public = g.funcs[i];
         if f.c_callback && g.win {
             g.funcs[i] = g.a.new_label();
-            g.callback_entry(public, g.funcs[i], &f.params);
+            g.callback_entry(public, g.funcs[i], f);
         }
         g.function(i, mfuncs[i].take().expect("every function is prepared"));
         g.funcs[i] = public;
@@ -150,9 +174,42 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             size: (g.a.here() - start) as u64,
         });
     }
+    let mut exported = Vec::new();
+    if library {
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            exported.push((e.symbol.clone(), syms[body].offset));
+        }
+    }
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
-    match opts.target {
+    if let Some(name) = &opts.lib {
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
+    }
+    if let Some(p) = &mut place {
+        p.code(&mut g.a.code)?;
+        for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
+            if let (Some(l), Some(at)) = (l, at) {
+                g.a.bind_at(*l, at);
+            }
+        }
+        g.a.rebases = p.rebases();
+    }
+    let write = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -174,9 +231,24 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             bss,
             opts.symbols.then_some(&syms[..]),
         ),
-        Os::Windows => pe::write(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
+        Os::Windows => pe::write(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
-    }
+    };
+    let image = write(&g)?;
+    let Some(p) = place else {
+        return Ok(image);
+    };
+    // The addresses are known now: relocate the linked parts and write again, at the same size.
+    let addrs = g.a.seen.get();
+    p.apply(
+        addrs,
+        opts.target,
+        &g.foreign_slots,
+        &mut g.a.code,
+        &mut g.ro,
+        &mut g.data,
+    )?;
+    write(&g)
 }
 
 pub(super) struct Gen<'m> {
@@ -195,6 +267,7 @@ pub(super) struct Gen<'m> {
     pub(super) slot_map: Vec<u32>,
     pub(super) counter: Option<u32>,
     pub(super) foreign_slots: Vec<u32>,
+    pub(super) foreign_direct: Vec<Option<Label>>,
     pub(super) win: bool,
     stop_div0: Label,
     stop_shift: Label,
@@ -225,6 +298,7 @@ impl<'m> Gen<'m> {
             funcs,
             data_off: Vec::new(),
             foreign_slots: Vec::new(),
+            foreign_direct: Vec::new(),
             win: false,
             rt: None,
             slots: None,
@@ -243,7 +317,7 @@ impl<'m> Gen<'m> {
     /// The entry C calls on Windows x64 for a callback (at most four parameters): it keeps `rsi`, `rdi` and
     /// `xmm6` to `xmm15`, which C expects back and our code may change, and puts the arguments, which C
     /// passes by position, where our convention has them.
-    fn callback_entry(&mut self, public: Label, body: Label, params: &[IrTy]) {
+    fn callback_entry(&mut self, public: Label, body: Label, f: &Func) {
         const WIN_INT: [Reg; 4] = [RCX, RDX, R8, R9];
         const OWN_INT: [Reg; 4] = [RDI, RSI, RDX, RCX];
         let a = &mut self.a;
@@ -256,8 +330,30 @@ impl<'m> Gen<'m> {
         for k in 0..10u8 {
             a.movups_store(mem(RSP, 16 * i32::from(k)), Xmm(6 + k));
         }
+        // A function with a C convention of its own reads the registers where C left them; its stack
+        // arguments, past the 32 bytes above the return address, move down to where it looks for them.
+        let stack = f.c_abi.as_ref().map_or(0, |c| {
+            c.params
+                .iter()
+                .filter(|l| matches!(l, AbiLoc::Stack { .. }))
+                .count()
+        });
+        // Their places are numbered by position, so the first one is the fifth.
+        let moved = if stack == 0 {
+            0
+        } else {
+            (8 * (4 + stack as i32) + 15) & !15
+        };
+        if moved > 0 {
+            a.alu_ri(Alu::Sub, RSP, moved, 8);
+            for k in 0..stack as i32 {
+                a.load(RAX, mem(RBP, 48 + 8 * k), 8);
+                a.store(mem(RSP, 8 * (4 + k)), RAX, 8);
+            }
+        }
         // Each destination is written after every later position has its source still in place.
         let (mut ints, mut floats) = (0, 0u8);
+        let params: &[IrTy] = if f.c_abi.is_some() { &[] } else { &f.params };
         for (pos, t) in params.iter().enumerate() {
             if t.is_float() {
                 if usize::from(floats) != pos {
@@ -270,6 +366,9 @@ impl<'m> Gen<'m> {
             }
         }
         a.call(body);
+        if moved > 0 {
+            a.alu_ri(Alu::Add, RSP, moved, 8);
+        }
         for k in 0..10u8 {
             a.movups_load(Xmm(6 + k), mem(RSP, 16 * i32::from(k)));
         }
@@ -286,7 +385,8 @@ impl<'m> Gen<'m> {
 
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
     pub(super) fn place_data(&mut self, bss: bool) -> usize {
-        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
+        let (offs, zeroed) =
+            super::place_module_data(&super::used_data(self.m), &mut self.data, bss);
         self.data_off = offs;
         zeroed
     }
@@ -384,6 +484,7 @@ impl<'m> Gen<'m> {
             funcs: &self.funcs,
             data_off: &self.data_off,
             foreign_slots: &self.foreign_slots,
+            foreign_direct: &self.foreign_direct,
             stops: [
                 self.stop_div0,
                 self.stop_shift,

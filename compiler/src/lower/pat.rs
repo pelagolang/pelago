@@ -46,10 +46,12 @@ impl<'a> Lowerer<'a> {
                 let Some((p, t)) = self.scrutinee(value) else {
                     return;
                 };
-                self.f.bind_flag = self.f.scrut_flag;
+                let whole = self.f.scrut_flag;
+                self.f.bind_flag = whole;
                 let ok = self.pat_test(pattern, p, t, no);
                 self.f.bind_flag = None;
                 if ok {
+                    self.split_temporary(whole, pattern, p, t);
                     self.jump(yes, vec![]);
                 }
             }
@@ -621,6 +623,11 @@ impl<'a> Lowerer<'a> {
                 self.cond_branch(g, ok, next);
                 self.start(ok);
             }
+            // Over a temporary each part gets its own owner, so that moving one name out still drops
+            // the others. (Alternatives share their names' addresses and keep the single owner.)
+            if let [pattern] = arm.patterns.as_slice() {
+                self.split_temporary(scrut_flag, pattern, ptr, sty);
+            }
             let r = self.block(&arm.body, mem_dst, want);
             reached |= self.finish_arm(r, join, repr);
             self.start(next);
@@ -702,6 +709,196 @@ impl<'a> Lowerer<'a> {
         Some(())
     }
 
+    /// Can the value a pattern matched be owned part by part? Not when it is dropped as one: a list,
+    /// an `obj`, a type with `deinit`.
+    fn splits(&mut self, p: &Pattern, t: Ty) -> bool {
+        let tuple = matches!(p.kind, PatternKind::Tuple(_));
+        let fields = matches!(p.kind, PatternKind::Struct { .. });
+        let case = matches!(p.kind, PatternKind::Variant { .. });
+        match self.kind(t) {
+            TyKind::Tuple(_) => tuple,
+            TyKind::Option(_) | TyKind::Result(..) => case,
+            TyKind::Adt(d, _) if self.res.member(d, "deinit").is_none() => {
+                match self.res.def(d).kind {
+                    DefKind::Struct => fields,
+                    DefKind::Enum => case,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// After `p` matched a temporary (whose drop flag is `whole`), hands the value over to one owner
+    /// for each part, where it can be split.
+    fn split_temporary(&mut self, whole: Option<Value>, p: &'a Pattern, ptr: Value, t: Ty) {
+        if let Some(whole) = whole {
+            if self.splits(p, t) {
+                self.clear_flag(whole);
+                self.own_parts(p, ptr, t);
+            }
+        }
+    }
+
+    /// Gives every part of the matched value at `ptr` its own drop in the current scope. Parts are
+    /// registered last field first, so that they are dropped in field order.
+    fn own_parts(&mut self, p: &'a Pattern, ptr: Value, t: Ty) {
+        if !self.splits(p, t) {
+            // Owned as a whole: the names in it share its flag.
+            let (at, flag) = self.own_copy(ptr, t);
+            let mut names = Vec::new();
+            crate::resolve::collect_pattern_names(p, &mut names);
+            for (name, _) in names {
+                let Some(def) = self.binding_def(&name) else {
+                    continue;
+                };
+                // A name for the whole part is read from its new slot; names inside it (of a list,
+                // say) keep their addresses.
+                if let Some(Local::Slot { ptr: was, ty, .. }) = self.f.locals.get(&def).copied() {
+                    let whole = matches!(p.kind, PatternKind::Binding { .. });
+                    let ptr = if whole { at } else { was };
+                    self.bind_local(def, Local::Slot { ptr, ty, flag });
+                }
+            }
+            return;
+        }
+        match &p.kind {
+            PatternKind::Tuple(ps) => {
+                let fs = self.struct_fields(t);
+                for (s, f) in ps.iter().zip(fs.iter()).rev() {
+                    let part = self.addr(ptr, f.off);
+                    self.own_parts(s, part, f.ty);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                let TyKind::Adt(d, _) = self.kind(t) else {
+                    return;
+                };
+                let typed = self.typed;
+                let names: Vec<DefId> = typed
+                    .adts
+                    .get(&d)
+                    .map(|a| a.fields.iter().map(|(f, _)| *f).collect())
+                    .unwrap_or_default();
+                let fs = self.struct_fields(t);
+                for (fd, f) in names.iter().zip(fs.iter()).rev() {
+                    let part = self.addr(ptr, f.off);
+                    let name = &self.res.def(*fd).name;
+                    let found = fields
+                        .iter()
+                        .find(|x| self.src_text(x.name.span) == name.as_str());
+                    match found {
+                        Some(FieldPat {
+                            pattern: Some(s), ..
+                        }) => self.own_parts(s, part, f.ty),
+                        Some(x) => {
+                            let (part, flag) = self.own_copy(part, f.ty);
+                            if let Some(def) = self.binding_def(&x.name) {
+                                self.bind_local(
+                                    def,
+                                    Local::Slot {
+                                        ptr: part,
+                                        ty: f.ty,
+                                        flag,
+                                    },
+                                );
+                            }
+                        }
+                        None => {
+                            self.own_copy(part, f.ty);
+                        }
+                    }
+                }
+            }
+            PatternKind::Variant {
+                leading_dot,
+                path,
+                args,
+                ..
+            } => {
+                let Some((idx, labels)) = self.case_of(*leading_dot, path, t) else {
+                    return;
+                };
+                let Some(info) = self.enum_info(t) else {
+                    return;
+                };
+                let fields = info.variants[idx].clone();
+                // Which pattern (if any) each payload field was matched by.
+                let mut by: Vec<Option<&'a Pattern>> = vec![None; fields.len()];
+                for (n, a) in args.iter().flatten().enumerate() {
+                    let i = a
+                        .label
+                        .as_ref()
+                        .and_then(|l| {
+                            let l = self.src_text(l.span);
+                            labels.iter().position(|x| x.as_deref() == Some(l))
+                        })
+                        .unwrap_or(n);
+                    if let Some(slot) = by.get_mut(i) {
+                        *slot = Some(&a.pattern);
+                    }
+                }
+                for (f, sub) in fields.iter().zip(by).rev() {
+                    let part = self.addr(ptr, f.off);
+                    match sub {
+                        Some(s) => self.own_parts(s, part, f.ty),
+                        None => {
+                            self.own_copy(part, f.ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves a part into its own slot and owns it there: the slot, unlike the part's address, is
+    /// there at the end of the switch whichever arm ran.
+    fn own_copy(&mut self, part: Value, t: Ty) -> (Value, Option<Value>) {
+        if !self.needs_drop(t) {
+            return (part, None);
+        }
+        let slot = self.slot_for(t);
+        self.copy_mem(slot, part, t);
+        (slot, self.own(slot, t, false))
+    }
+
+    /// The position of the case a variant pattern names in the enum `t`, and its payload labels.
+    fn case_of(
+        &mut self,
+        leading_dot: bool,
+        path: &Path,
+        t: Ty,
+    ) -> Option<(usize, Vec<Option<String>>)> {
+        let last = path.segments.last()?;
+        if !leading_dot && path.segments.len() == 1 {
+            if let Some(d) = self.res.use_at(self.f.file, last.span.start) {
+                let def = self.res.def(d);
+                if matches!(def.kind, DefKind::BuiltinFn | DefKind::BuiltinCase) {
+                    let idx = usize::from(matches!(def.name.as_str(), "some" | "err"));
+                    return Some((idx, Vec::new()));
+                }
+            }
+        }
+        let TyKind::Adt(d, _) = self.kind(t) else {
+            return None;
+        };
+        let v = if leading_dot {
+            self.res.member(d, self.src_text(last.span))
+        } else {
+            self.res.use_at(self.f.file, last.span.start)
+        }?;
+        let idx = self.variant_index(d, v)?;
+        let labels = self
+            .typed
+            .adts
+            .get(&d)
+            .and_then(|a| a.variants.get(idx))
+            .map(|(_, fs)| fs.iter().map(|(l, _)| l.clone()).collect())
+            .unwrap_or_default();
+        Some((idx, labels))
+    }
+
     // ---- Destructuring declarations --------------------------------------------------------------------------------------
 
     /// `const (a, b) = pair`, `const point { x, y } = p`: the parts become names.
@@ -714,45 +911,91 @@ impl<'a> Lowerer<'a> {
         if matches!(r, Res::Never) {
             return;
         }
-        // A tuple of plain names: each name takes over its part, so a part can be moved on its own.
-        if let (PatternKind::Tuple(ps), TyKind::Tuple(_)) = (&d.pattern.kind, self.kind(t)) {
-            let simple = ps.iter().all(|p| {
-                matches!(
-                    p.kind,
-                    PatternKind::Binding { mode: None, .. } | PatternKind::Wildcard
-                )
-            });
-            let fs = self.struct_fields(t);
-            if simple && ps.len() == fs.len() {
-                for (p, f) in ps.iter().zip(fs.iter()) {
-                    let part = self.addr(slot, f.off);
-                    match &p.kind {
-                        PatternKind::Binding { name, .. } => {
-                            // The hidden value is only reached through its parts, so the name is the part itself.
-                            let flag = self.own(part, f.ty, true);
-                            if let Some(def) = self.binding_def(name) {
-                                self.bind_local(
-                                    def,
-                                    Local::Slot {
-                                        ptr: part,
-                                        ty: f.ty,
-                                        flag,
-                                    },
-                                );
-                            }
-                        }
-                        _ => {
-                            self.own(part, f.ty, false);
-                        }
-                    }
+        let mut fail = None;
+        self.take_apart(&d.pattern, slot, t, &mut fail);
+    }
+
+    /// Splits the value at `ptr`, which nothing owns yet, along a `const` / `var` pattern. A tuple or a
+    /// plain struct is taken apart and every part gets its own owner, so a name can be moved on its own
+    /// and the other parts are still dropped once. Anything else is owned as a whole and the names view
+    /// it (the checker does not let those be moved out).
+    fn take_apart(&mut self, p: &'a Pattern, ptr: Value, t: Ty, fail: &mut Option<BlockId>) {
+        match (&p.kind, self.kind(t)) {
+            (PatternKind::Wildcard, _) => {
+                self.own(ptr, t, false);
+                return;
+            }
+            (PatternKind::Binding { name, mode: None }, _) => {
+                // The hidden value is only reached through its parts, so the name is the part itself.
+                let flag = self.own(ptr, t, true);
+                if let Some(def) = self.binding_def(name) {
+                    self.bind_local(def, Local::Slot { ptr, ty: t, flag });
                 }
                 return;
             }
+            (PatternKind::Tuple(ps), TyKind::Tuple(_)) => {
+                let fs = self.struct_fields(t);
+                if ps.len() == fs.len() {
+                    for (s, f) in ps.iter().zip(fs.iter()) {
+                        let part = self.addr(ptr, f.off);
+                        self.take_apart(s, part, f.ty, fail);
+                    }
+                    return;
+                }
+            }
+            (PatternKind::Struct { fields, .. }, TyKind::Adt(d, _))
+                if self.res.def(d).kind == DefKind::Struct
+                    && self.res.member(d, "deinit").is_none() =>
+            {
+                let typed = self.typed;
+                let names: Vec<DefId> = typed
+                    .adts
+                    .get(&d)
+                    .map(|a| a.fields.iter().map(|(f, _)| *f).collect())
+                    .unwrap_or_default();
+                let fs = self.struct_fields(t);
+                if names.len() == fs.len() {
+                    for (fd, f) in names.iter().zip(fs.iter()) {
+                        let part = self.addr(ptr, f.off);
+                        let name = &self.res.def(*fd).name;
+                        let found = fields
+                            .iter()
+                            .find(|x| self.src_text(x.name.span) == name.as_str());
+                        match found {
+                            Some(FieldPat {
+                                pattern: Some(s), ..
+                            }) => self.take_apart(s, part, f.ty, fail),
+                            Some(x) if x.mode.is_none() => {
+                                let flag = self.own(part, f.ty, true);
+                                if let Some(def) = self.binding_def(&x.name) {
+                                    self.bind_local(
+                                        def,
+                                        Local::Slot {
+                                            ptr: part,
+                                            ty: f.ty,
+                                            flag,
+                                        },
+                                    );
+                                }
+                            }
+                            Some(x) => {
+                                self.own(part, f.ty, false);
+                                self.bind_alias(&x.name, part, f.ty);
+                            }
+                            None => {
+                                self.own(part, f.ty, false);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {}
         }
-        self.own(slot, t, false);
-        let fail = self.stop_block("pattern did not match");
-        if !self.pat_test(&d.pattern, slot, t, fail) {
-            self.unsupported(d.pattern.span, "this pattern");
+        self.own(ptr, t, false);
+        let fail = *fail.get_or_insert_with(|| self.stop_block("pattern did not match"));
+        if !self.pat_test(p, ptr, t, fail) {
+            self.unsupported(p.span, "this pattern");
         }
     }
 }

@@ -26,6 +26,8 @@ const TEXT_OFF: u64 = 0x100;
 #[derive(Default)]
 pub struct Blob {
     pub bytes: Vec<u8>,
+    /// How many of the first bytes are the runtime's state, which starts as zeros and needs no room in the file.
+    pub front: usize,
 }
 
 impl Blob {
@@ -124,6 +126,14 @@ pub struct Dynamic {
     pub runpath: String,
 }
 
+/// What makes the image a shared library instead of a program.
+pub struct Shared {
+    /// `DT_SONAME`: the file name the library goes by.
+    pub name: String,
+    /// The exported functions: name and offset in the code. The code at offset 0 is the initialiser.
+    pub exports: Vec<(String, u64)>,
+}
+
 /// The program headers of a dynamic program: interpreter, three loads, dynamic, stack (and, with thread-local
 /// storage, one for it).
 const DYN_PHNUM: u64 = 6;
@@ -144,9 +154,19 @@ struct DynBlobs {
     /// Offsets inside `ro`.
     rw_len: usize,
     got_off: usize,
+    /// Where the symbol table, the strings and the hash table are inside `ro`, for the section headers.
+    hash: (usize, usize),
+    symtab: (usize, usize),
+    strtab: (usize, usize),
 }
 
-fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<u8>) {
+fn dyn_blobs(
+    arch: Arch,
+    d: &Dynamic,
+    shared: Option<(&Shared, u64)>,
+    ro_at: u64,
+    rw_at: u64,
+) -> (DynBlobs, Vec<u8>) {
     let mut strtab: Vec<u8> = vec![0];
     let add = |s: &str, t: &mut Vec<u8>| {
         let at = t.len() as u32;
@@ -157,14 +177,25 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     let lib_names: Vec<u32> = d.libs.iter().map(|l| add(l, &mut strtab)).collect();
     let sym_names: Vec<u32> = d.syms.iter().map(|l| add(l, &mut strtab)).collect();
     let runpath = (!d.runpath.is_empty()).then(|| add(&d.runpath, &mut strtab));
+    let soname = shared.map(|(s, _)| add(&s.name, &mut strtab));
+    let exports: Vec<(u32, u64)> = shared.map_or(Vec::new(), |(s, text)| {
+        s.exports
+            .iter()
+            .map(|(name, off)| (add(name, &mut strtab), text + off))
+            .collect()
+    });
     let n = d.syms.len();
     // The hash table has one bucket and no symbol the program defines: lookups from other objects
     // find nothing, as they should.
+    // One bucket: every lookup walks the chain of the exported names (the imported ones are not looked up).
+    let total = 1 + n + exports.len();
     let mut hash = W(Vec::new());
     hash.u32(1);
-    hash.u32(n as u32 + 1);
-    for _ in 0..(1 + n + 1) {
-        hash.u32(0);
+    hash.u32(total as u32);
+    hash.u32(if exports.is_empty() { 0 } else { 1 + n as u32 });
+    for i in 0..total {
+        let next = if i > n && i + 1 < total { i + 1 } else { 0 };
+        hash.u32(next as u32);
     }
     let mut symtab = W(vec![0; 24]);
     for &nm in &sym_names {
@@ -173,6 +204,14 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
         symtab.0.push(0);
         symtab.u16(0);
         symtab.u64(0);
+        symtab.u64(0);
+    }
+    for &(nm, value) in &exports {
+        symtab.u32(nm);
+        symtab.0.push(0x12); // global function, defined in section 1, `.text`
+        symtab.0.push(0);
+        symtab.u16(1);
+        symtab.u64(value);
         symtab.u64(0);
     }
     let align8 = |v: &mut Vec<u8>| {
@@ -192,7 +231,8 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     align8(&mut ro);
     let rela_at = ro_at + ro.len() as u64;
     // The dynamic array: needed libraries, the tables, and the flags that ask for immediate binding.
-    let dyn_entries = d.libs.len() + 12 + usize::from(runpath.is_some());
+    let dyn_entries =
+        d.libs.len() + 12 + usize::from(runpath.is_some()) + 2 * usize::from(shared.is_some());
     let got_off = dyn_entries * 16;
     let glob_dat: u64 = match arch {
         Arch::X86_64 => 6,
@@ -216,6 +256,10 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     if let Some(at) = runpath {
         tag(29, u64::from(at));
     }
+    if let (Some(name), Some((_, text))) = (soname, shared) {
+        tag(14, u64::from(name));
+        tag(12, text); // DT_INIT: the start code
+    }
     tag(4, hash_at);
     tag(5, strtab_at);
     tag(6, symtab_at);
@@ -233,9 +277,12 @@ fn dyn_blobs(arch: Arch, d: &Dynamic, ro_at: u64, rw_at: u64) -> (DynBlobs, Vec<
     rw.extend(std::iter::repeat_n(0u8, 8 * n));
     (
         DynBlobs {
-            ro,
             rw_len: rw.len(),
             got_off,
+            hash: ((hash_at - ro_at) as usize, hash.0.len()),
+            symtab: ((symtab_at - ro_at) as usize, symtab.0.len()),
+            strtab: ((strtab_at - ro_at) as usize, strtab.len()),
+            ro,
         },
         rw,
     )
@@ -260,6 +307,132 @@ impl W {
     }
 }
 
+/// Where the parts of a shared library are: address, file offset and size.
+struct DynPlaces {
+    text: (u64, u64, usize),
+    rodata: (u64, u64, usize),
+    /// The loader's read-only tables.
+    tables: (u64, u64),
+    dynamic: (u64, u64, usize),
+    data: (u64, u64, usize),
+    bss: (u64, usize),
+}
+
+/// The section headers of a shared library: what `ld` needs to link a program against it.
+fn section_headers(w: &mut W, b: &DynBlobs, p: &DynPlaces, shoff_at: usize, shnum_at: usize) {
+    let names: [&str; 9] = [
+        ".text",
+        ".rodata",
+        ".hash",
+        ".dynsym",
+        ".dynstr",
+        ".dynamic",
+        ".data",
+        ".bss",
+        ".shstrtab",
+    ];
+    let mut strings = vec![0u8];
+    let at: Vec<u32> = names
+        .iter()
+        .map(|n| {
+            let at = strings.len() as u32;
+            strings.extend_from_slice(n.as_bytes());
+            strings.push(0);
+            at
+        })
+        .collect();
+    let strings_off = w.0.len() as u64;
+    w.0.extend_from_slice(&strings);
+    w.pad_to(align_up(w.0.len() as u64, 8) as usize);
+    let off = w.0.len() as u64;
+    let table = |part: (usize, usize)| {
+        (
+            p.tables.0 + part.0 as u64,
+            p.tables.1 + part.0 as u64,
+            part.1,
+        )
+    };
+    // (type, flags, place, link, info, entry size)
+    let sections = [
+        (1, 6, p.text, 0, 0, 0),
+        (1, 2, p.rodata, 0, 0, 0),
+        (5, 2, table(b.hash), 4, 0, 4),
+        (11, 2, table(b.symtab), 5, 1, 24),
+        (3, 2, table(b.strtab), 0, 0, 0),
+        (6, 3, p.dynamic, 5, 0, 16),
+        (1, 3, p.data, 0, 0, 0),
+        (
+            8,
+            3,
+            (p.bss.0, p.data.1 + p.data.2 as u64, p.bss.1),
+            0,
+            0,
+            0,
+        ),
+        (3, 0, (0, strings_off, strings.len()), 0, 0, 0),
+    ];
+    w.0.extend_from_slice(&[0; 64]);
+    for (name, (ty, flags, (addr, file, size), link, info, entry)) in at.into_iter().zip(sections) {
+        w.u32(name);
+        w.u32(ty);
+        w.u64(flags);
+        w.u64(addr);
+        w.u64(file);
+        w.u64(size as u64);
+        w.u32(link);
+        w.u32(info);
+        w.u64(8);
+        w.u64(entry);
+    }
+    w.0[shoff_at..shoff_at + 8].copy_from_slice(&off.to_le_bytes());
+    w.0[shnum_at..shnum_at + 2].copy_from_slice(&10u16.to_le_bytes());
+    w.0[shnum_at + 2..shnum_at + 4].copy_from_slice(&9u16.to_le_bytes());
+}
+
+/// The same for AArch64 code.
+pub fn write_a64_shared(
+    asm: &super::a64::Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    dynamic: &Dynamic,
+    shared: &Shared,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        (Arch::Aarch64, 0),
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        None,
+        Some(dynamic),
+        Some(shared),
+    )
+}
+
+/// A shared library (see [`Shared`]).
+pub fn write_shared(
+    asm: &Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    dynamic: &Dynamic,
+    shared: &Shared,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        (Arch::X86_64, 0),
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        None,
+        Some(dynamic),
+        Some(shared),
+    )
+}
+
 /// Builds the executable: `asm` is the code (entry at offset 0), `rodata` and `data` the sections,
 /// `bss` the zeroed bytes that follow `data`, `syms` the functions to name (`None`: no section
 /// headers, symbols or string tables at all; the loader does not read them, and they are 0.6 to 0.8 KB).
@@ -279,6 +452,7 @@ pub fn write(
         data,
         bss,
         syms,
+        None,
         None,
     )
 }
@@ -303,6 +477,7 @@ pub fn write_dyn(
         bss,
         syms,
         Some(dynamic),
+        None,
     )
 }
 
@@ -326,6 +501,7 @@ pub fn write_a64_dyn(
         bss,
         syms,
         Some(dynamic),
+        None,
     )
 }
 
@@ -347,6 +523,7 @@ pub fn write_a64(
         bss,
         syms,
         None,
+        None,
     )
 }
 
@@ -361,6 +538,7 @@ fn write_with(
     bss: usize,
     syms: Option<&[Symbol]>,
     dynamic: Option<&Dynamic>,
+    shared: Option<&Shared>,
 ) -> Result<Vec<u8>, String> {
     let align = page(arch);
     let text_off = if dynamic.is_some() {
@@ -369,24 +547,44 @@ fn write_with(
         TEXT_OFF
     };
     // The loader's read-only tables follow the constants, inside the first segment.
+    // Neither the runtime's state in front of the data nor zeros at its end need bytes in the file: the loader's zeroed
+    // memory after the rest holds them.
+    let front = data.front.next_multiple_of(16).min(data.bytes.len());
+    assert!(
+        data.bytes[..front].iter().all(|&b| b == 0),
+        "the state starts as zeros"
+    );
+    let rest = &data.bytes[front..];
+    let kept = rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let mut bss = bss + (rest.len() - kept);
+    let data = &Blob {
+        bytes: rest[..kept].to_vec(),
+        front: 0,
+    };
     let ro_len = rodata.bytes.len();
+    let shared_at = shared.map(|s| (s, base + text_off));
     let dyn_ro_at = align_up(ro_len as u64, 8);
     let tables = dynamic.map(|d| {
         // Sizes first: the addresses the tables hold depend on where they end up.
-        let probe = dyn_blobs(arch, d, 0, 0);
+        let probe = dyn_blobs(arch, d, shared_at, 0, 0);
         probe.0.ro.len() as u64
     });
     let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
     let lay = layout_at(arch, base, text_off, code_len, ro_total, data.bytes.len());
+    let state = (lay.data + (data.bytes.len() + bss) as u64).next_multiple_of(16);
+    if front > 0 {
+        bss = (state + front as u64 - lay.data) as usize - data.bytes.len();
+    }
     // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
     let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
-    let built = dynamic.map(|d| dyn_blobs(arch, d, lay.rodata + dyn_ro_at, rw_at));
+    let built = dynamic.map(|d| dyn_blobs(arch, d, shared_at, lay.rodata + dyn_ro_at, rw_at));
     let got = built.as_ref().map_or(0, |(b, _)| rw_at + b.got_off as u64);
     let text = finish(SectAddrs {
         text: lay.text,
         rodata: lay.rodata,
         data: lay.data,
         idata: got,
+        front: (front as u32, state),
     })?;
     let ro_off = lay.rodata - base;
     let seg1_size = ro_off + ro_total as u64;
@@ -396,13 +594,14 @@ fn write_with(
     // ELF header
     w.0.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     w.0.extend_from_slice(&[0; 8]);
-    w.u16(2); // executable
+    // A shared library is `ET_DYN`, linked at 0 and placed by the loader; all its code is relative.
+    w.u16(if shared.is_some() { 3 } else { 2 });
     w.u16(match arch {
         Arch::X86_64 => 62,
         Arch::Aarch64 => 183,
     });
     w.u32(1);
-    w.u64(lay.text); // entry
+    w.u64(if shared.is_some() { 0 } else { lay.text }); // entry
     w.u64(EHDR); // program headers
     let shoff_at = w.0.len();
     w.u64(0); // section headers: patched below
@@ -411,7 +610,9 @@ fn write_with(
     w.u16(PHDR as u16);
     // A program with thread-local storage has one more program header.
     let tls = dynamic.map_or(0, |d| d.tls as u64);
-    let phnum = dynamic.map_or(3, |_| DYN_PHNUM + u64::from(tls > 0));
+    let phnum = dynamic.map_or(3, |_| {
+        DYN_PHNUM + u64::from(tls > 0) - u64::from(shared.is_some())
+    });
     w.u16(phnum as u16);
     w.u16(64); // section header size
     let shnum_at = w.0.len();
@@ -433,7 +634,7 @@ fn write_with(
     let interp_off = EHDR + phnum * PHDR;
     // Where the writable segment sits in the file: after the data, a page boundary.
     let rw_off = align_up(data_off + data.bytes.len() as u64, align);
-    if let Some((b, _)) = &built {
+    if let (Some((b, _)), None) = (&built, shared) {
         // PT_INTERP, read-only
         w.u32(3);
         w.u32(4);
@@ -487,7 +688,7 @@ fn write_with(
         w.u64(0);
     }
     w.u64(16);
-    if dynamic.is_some() {
+    if dynamic.is_some() && shared.is_none() {
         w.pad_to(interp_off as usize);
         w.0.extend_from_slice(interp.as_bytes());
         w.0.push(0);
@@ -505,6 +706,20 @@ fn write_with(
     if let Some((_, rw)) = &built {
         w.pad_to(rw_off as usize);
         w.0.extend_from_slice(rw);
+    }
+
+    // A linker reads a shared library through its section headers.
+    if let (Some(_), Some((b, _))) = (shared, &built) {
+        let at = DynPlaces {
+            text: (lay.text, text_off, text.len()),
+            rodata: (lay.rodata, ro_off, rodata.bytes.len()),
+            tables: (lay.rodata + dyn_ro_at, ro_off + dyn_ro_at),
+            dynamic: (rw_at, rw_off, b.got_off),
+            data: (lay.data, data_off, data.bytes.len()),
+            bss: (lay.bss, bss),
+        };
+        section_headers(&mut w, b, &at, shoff_at, shnum_at);
+        return Ok(w.0);
     }
 
     // Section headers, symbols and names (for tools only).

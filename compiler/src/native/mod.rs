@@ -91,6 +91,9 @@ pub struct Uses {
     pub c_exit: Option<u32>,
     /// Threads are made by the C library.
     pub c_threads: Option<CThreads>,
+    /// A shared library: the start code is an initialiser that returns, and exported functions are
+    /// entered under a lock.
+    pub library: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -100,13 +103,39 @@ pub const PROCESS_REFUSED: &str = "the operating system layer is not built for t
 pub const FOREIGN_REFUSED: &str =
     "calling foreign functions (`ext \"C\" fn`) is not built for this target yet";
 
+/// What a library asks of the loader: the imports of its foreign functions, if it has any.
+pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynamic {
+    let mut dynamic = dynamic_imports(m, Os::Linux, &search_dirs(m, Os::Linux, lib_path, true));
+    if !uses_foreign(m) {
+        dynamic.libs.clear();
+        dynamic.syms.clear();
+    }
+    dynamic
+}
+
+/// What a shared library cannot yet be.
+pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
+    if m.exports.is_empty() {
+        return Err("a library needs at least one `@export` function".to_string());
+    }
+    if starts_threads(m) {
+        return Err("a library cannot start threads yet".to_string());
+    }
+    if crate::link::has_static(m) {
+        return Err("a library cannot link C objects or static libraries yet".to_string());
+    }
+    Ok(())
+}
+
 /// Whether the module calls a foreign function.
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
     use crate::ir::Op;
-    m.funcs
-        .iter()
-        .flat_map(|f| &f.insts)
-        .any(|i| matches!(&i.op, Op::CallForeign(..)))
+    // A function that is linked into the program asks nothing of the system's loader.
+    m.foreign.iter().any(|f| !crate::link::is_static(f))
+        && m.funcs
+            .iter()
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(&i.op, Op::CallForeign(..)))
 }
 
 /// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
@@ -147,6 +176,7 @@ pub fn search_dirs(
     let libs: Vec<String> = m
         .foreign
         .iter()
+        .filter(|g| !crate::link::is_static(g))
         .map(|g| library_file(g.lib.as_deref(), os))
         .collect();
     let own = libs.iter().any(|l| match os {
@@ -181,6 +211,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = m
         .foreign
         .iter()
+        .filter(|g| !is_indirect(g) && !crate::link::is_static(g))
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
@@ -268,10 +299,28 @@ fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
 /// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
 pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
     let list = import_list(m, os);
-    match os {
+    let slots: Vec<u32> = match os {
         Os::Windows => pe::foreign_slots(&list),
         _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
-    }
+    };
+    // One per foreign function of the module (unused for one that is `@indirect` or linked in), then the
+    // extra imports.
+    let mut rest = slots.into_iter();
+    let mut out: Vec<u32> = m
+        .foreign
+        .iter()
+        .map(|g| match is_indirect(g) || crate::link::is_static(g) {
+            true => 0,
+            false => rest.next().expect("one slot per import"),
+        })
+        .collect();
+    out.extend(rest);
+    out
+}
+
+/// A foreign entry whose address the program gives at the call (`@indirect`).
+fn is_indirect(g: &crate::ir::ForeignFn) -> bool {
+    g.locs.contains(&crate::ir::AbiLoc::Target)
 }
 
 /// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
@@ -323,6 +372,7 @@ impl Uses {
         state: true,
         c_exit: None,
         c_threads: None,
+        library: false,
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
@@ -386,6 +436,7 @@ pub mod a64_emit;
 pub mod a64_mir;
 pub mod a64_select;
 pub mod clobber;
+pub mod confine;
 pub mod elf;
 pub mod exec;
 pub mod gen;
@@ -413,6 +464,7 @@ pub mod outcome;
 #[cfg(target_os = "linux")]
 pub mod outcome_fork;
 pub mod pe;
+pub mod place;
 pub mod ralloc;
 pub mod regs;
 pub mod rt;
@@ -430,6 +482,23 @@ mod ralloc_tests;
 mod tests;
 #[cfg(test)]
 mod x86_golden;
+
+/// The module's data blocks with those no function takes the address of emptied: pruning removes functions after their
+/// strings were added. The numbers of the blocks stay. Only for a whole program; the JIT adds functions later.
+pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
+    let mut used = vec![false; m.data.len()];
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for &i in &b.insts {
+                if let crate::ir::Op::DataAddr(d) = f.insts[i].op {
+                    used[d as usize] = true;
+                }
+            }
+        }
+    }
+    let keep = |(b, &u): (&Vec<u8>, &bool)| if u { b.clone() } else { Vec::new() };
+    m.data.iter().zip(&used).map(keep).collect()
+}
 
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the

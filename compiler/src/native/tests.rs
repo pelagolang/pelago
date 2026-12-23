@@ -517,6 +517,7 @@ fn slots_read_as_zero_unless_overwritten() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
@@ -547,6 +548,7 @@ fn a64_words(build: fn(&mut super::a64::Asm)) -> String {
     build(&mut a);
     let code = a
         .finish(super::a64::SectAddrs {
+            front: (0, 0),
             text: 0,
             rodata: 0,
             data: 0,

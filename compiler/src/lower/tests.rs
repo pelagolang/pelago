@@ -413,6 +413,7 @@ fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native
         base: Some(base),
         lib_path: Vec::new(),
         beside: false,
+        lib: None,
     };
     let image = match Arch::host() {
         Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
@@ -603,6 +604,7 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
                 base: None,
                 lib_path: Vec::new(),
                 beside: false,
+                lib: None,
             };
             let image = match gen::compile(m, "main", &opts) {
                 Ok(i) => i,
@@ -1828,6 +1830,7 @@ fn native_clock_on_macos() {
         base: None,
         lib_path: Vec::new(),
         beside: false,
+        lib: None,
     };
     let image = crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap();
     let r = exec::run_image_arch(Arch::Aarch64, Os::MacOs, &image).unwrap();
@@ -1858,6 +1861,7 @@ fn native_sleep_waits() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1904,6 +1908,7 @@ fn native_stop_names_its_place() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = gen::compile(&l.module, "main", &opts).unwrap();
         let r = exec::run_image(os, &image).unwrap();
@@ -1998,6 +2003,7 @@ fn native_args_and_environment() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2057,6 +2063,7 @@ fn native_file_system_calls() {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2106,6 +2113,7 @@ fn agree(src: &str) {
             base: None,
             lib_path: Vec::new(),
             beside: false,
+            lib: None,
         };
         gen::REG_LIMIT.with(|l| l.set(limit));
         let image = gen::compile(m, "main", &opts).unwrap();
@@ -3129,6 +3137,7 @@ fn native_runaway_recursion_stops_cleanly() {
                 base: None,
                 lib_path: Vec::new(),
                 beside: false,
+                lib: None,
             };
             let image = gen::compile(&l.module, "main", &opts).unwrap();
             let r = exec::run_image(os, &image).unwrap();
@@ -4417,6 +4426,7 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
                 base: None,
                 lib_path: Vec::new(),
                 beside: false,
+                lib: None,
             };
             let x86 = gen::compile(m, "main", &opts);
             let a64 = gen_a64::compile(m, "main", &opts);
@@ -4549,6 +4559,8 @@ fn secret_code_takes_one_path_for_every_key() {
         ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
         ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
         ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
+        ("montgomery", "import std.montgomery", "    var odd: [byte] = copy key\n    odd[0] = odd[0] | 128\n    odd[31] = odd[31] | 1\n    const m = montgomery.new(odd)\n    const x = montgomery.enter(m, montgomery.fromBytes(key, montgomery.size(m)))\n    assert(montgomery.toBytes(montgomery.pow(m, x, key), 32).len() == 32)"),
+        ("p256", "import std.p256", "    assert(!(p256.publicKey(key) is none))"),
     ];
     for (name, imports, body) in cases {
         let [a, b] = paths(imports, body);
@@ -4643,7 +4655,96 @@ fn a_loop_over_two_arrays_that_stores_is_vectorised() {
 }
 
 #[test]
+fn a_loop_reading_neighbouring_elements_is_vectorised() {
+    let src = "fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i * i % 997) }\n var t = 0\n var u = 0\n for r in 0..3 { for i in 0..xs.len() - 1 { t +%= xs[i + 1] -% xs[i] }\n for i in 1..xs.len() { u +%= xs[i - 1] & (r + 5) } }\n print(t, u) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
+
+#[test]
+fn str_find_agrees_with_looking_at_every_position() {
+    // Lengths around the eight bytes looked at together, bytes next to the wanted one (which the
+    // word test may also mark), high bytes, and parts longer than the text.
+    let src = r#"fn slow(text: str, part: str) -> int {
+    const t = text.bytes().toList()
+    const p = part.bytes().toList()
+    if p.len() == 0 { return 0 }
+    var i = 0
+    while i + p.len() <= t.len() {
+        var k = 0
+        while k < p.len() && t[i + k] == p[k] { k += 1 }
+        if k == p.len() { return i }
+        i += 1
+    }
+    -1
+}
+fn main() {
+    const parts = ["", "a", "b", "`a", "ab", "é", "aaaaaaaaab", "zzz"]
+    var text = ""
+    var checked = 0
+    var wrong = 0
+    for round in 0..40 {
+        for part in parts {
+            if (text.find(part) ?? -1) != slow(text, part) { wrong += 1 }
+            checked += 1
+        }
+        text.pushStr!(round % 7 == 3 ? "b" : round % 11 == 5 ? "é" : "`a")
+    }
+    print(checked, wrong)
+}
+"#;
+    assert_eq!(output_of(src), "320 0\n");
+    agree(src);
+}
+
+#[test]
 fn a_condvar_nobody_can_signal_is_a_deadlock() {
     let src = "fn main() {\n    const cv = condvar()\n    cv.wait(cv.ticket())\n}\n";
     assert_eq!(run_main(src).result.map(|_| ()), Err("panic".to_string()));
+}
+
+/// How many stores of a zero byte are left after the passes a native build runs.
+fn zero_byte_stores(src: &str) -> usize {
+    let mut m = lowered(src).module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    crate::ir::opt::prune(&mut m, &["main"]);
+    let mut count = 0;
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for &i in &b.insts {
+                let Op::Store(_, v) = f.insts[i].op else {
+                    continue;
+                };
+                let zero = f
+                    .insts
+                    .iter()
+                    .any(|d| d.result == Some(v) && matches!(d.op, Op::Const(_, Const::Int(0))));
+                if zero && f.values[v.0 as usize] == IrTy::I8 {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn wiping_a_secret_that_is_about_to_be_freed_is_not_optimised_away() {
+    // Nothing reads the bytes after the wipe: exactly the case a dead store pass would remove.
+    let secret = "import std.secret\nfn main() {\n    const s = secret.secretBytes([1, 2, 3, 4])\n    print(s.len())\n}\n";
+    let plain = "fn main() {\n    const s: [byte] = [1, 2, 3, 4]\n    print(s.len())\n}\n";
+    assert!(zero_byte_stores(secret) > 0, "the wipe is gone");
+    assert_eq!(zero_byte_stores(plain), 0, "the check cannot tell");
+}
+
+#[test]
+fn a_multiple_test_agrees_with_the_remainder() {
+    // Odd and even divisors, both signs of the dividend, and narrow and unsigned types.
+    let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
+    agree(src);
 }

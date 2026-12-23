@@ -1,5 +1,10 @@
 /// Names bound from a returned tuple take over its parts, so each can change and be dropped on its own.
 
+struct box_of {
+    big: [int; 64]
+    tag: string
+}
+
 fn make(x: int) -> ([int; 64], string, [string]) {
     var a: [int; 64] = [x; 64]
     a[1] = 2
@@ -18,4 +23,9 @@ fn main() {
     }
     const (_, only, _) = make(9)
     print(s, only)
+
+    var box_of { big, tag } = box_of { big: [7; 64], tag: "t#s" }
+    big[0] += 1
+    const moved = tag
+    print(big[0], big[63], moved)
 }

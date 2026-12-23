@@ -204,7 +204,105 @@ pub fn write(
         data,
         bss,
         imports,
+        None,
+        &[],
     )
+}
+
+/// What a DLL tells whoever loads it: its own name, and each function by name with its offset in the
+/// code. The entry point is the start of the code, called as `DllMain`.
+pub struct Dll {
+    pub name: String,
+    pub exports: Vec<(String, u64)>,
+}
+
+/// Builds an x86-64 DLL.
+pub fn write_dll(
+    asm: &Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    imports: &[(String, String)],
+    dll: &Dll,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        MACHINE_X86_64,
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        imports,
+        Some(dll),
+        &[],
+    )
+}
+
+/// The same for ARM64 code.
+pub fn write_a64_dll(
+    asm: &super::a64::Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    imports: &[(String, String)],
+    dll: &Dll,
+) -> Result<Vec<u8>, String> {
+    write_with(
+        MACHINE_ARM64,
+        asm.code.len(),
+        |a| asm.finish(a),
+        rodata,
+        data,
+        bss,
+        imports,
+        Some(dll),
+        &[],
+    )
+}
+
+/// The export table, placed at `rva`: the directory, the functions' addresses, the names' addresses and
+/// ordinals (sorted by name, as the loader searches them), then the strings.
+fn edata(rva: u32, text_rva: u32, dll: &Dll) -> Vec<u8> {
+    let mut list: Vec<&(String, u64)> = dll.exports.iter().collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let n = list.len() as u32;
+    let functions = 40;
+    let names = functions + 4 * n;
+    let ordinals = names + 4 * n;
+    let strings_at = ordinals + 2 * n;
+    let mut strings = Vec::new();
+    let mut name_rvas = Vec::new();
+    for text in std::iter::once(&dll.name).chain(list.iter().map(|e| &e.0)) {
+        name_rvas.push(rva + strings_at + strings.len() as u32);
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+    }
+    let mut w = W(Vec::new());
+    for word in [
+        0,
+        0,
+        0,
+        name_rvas[0],
+        1,
+        n,
+        n,
+        rva + functions,
+        rva + names,
+        rva + ordinals,
+    ] {
+        w.u32(word);
+    }
+    for (_, offset) in &list {
+        w.u32(text_rva + *offset as u32);
+    }
+    for r in &name_rvas[1..] {
+        w.u32(*r);
+    }
+    for k in 0..n {
+        w.u16(k as u16);
+    }
+    w.0.extend_from_slice(&strings);
+    w.0
 }
 
 /// The same for ARM64 code.
@@ -223,6 +321,8 @@ pub fn write_a64(
         data,
         bss,
         imports,
+        None,
+        &asm.rebases,
     )
 }
 
@@ -230,6 +330,7 @@ const MACHINE_X86_64: u16 = 0x8664;
 const MACHINE_ARM64: u16 = 0xAA64;
 
 /// `finish` turns the code into its final bytes once the addresses of the sections are known.
+#[allow(clippy::too_many_arguments)]
 fn write_with(
     machine: u16,
     code_len: usize,
@@ -238,6 +339,8 @@ fn write_with(
     data: &Blob,
     bss: usize,
     imports: &[(String, String)],
+    dll: Option<&Dll>,
+    rebases: &[u32],
 ) -> Result<Vec<u8>, String> {
     let text_rva = SECT_ALIGN;
     let ro_rva = align_up(text_rva + code_len as u64, SECT_ALIGN);
@@ -246,25 +349,34 @@ fn write_with(
     let id_rva = align_up(data_rva + data_mem.max(1), SECT_ALIGN);
     let (id, dir_at, dir_len) = idata(id_rva as u32, imports);
     // ARM64 images must be relocatable (the system moves them): the import section ends with a
-    // relocation table with nothing to fix, only the padding entries of one block. The code is position
-    // independent and the loader fills in the import table, so nothing needs a fix.
+    // relocation table. Our code is position independent and the loader fills in the import table, so only
+    // linked C data holds addresses to fix; without any there is one block of padding.
     let arm = machine == MACHINE_ARM64;
     let mut id = id;
     let mut reloc = (0u32, 0u32);
-    if arm {
+    // So must a DLL, which shares the address space with whatever loads it.
+    let moves = arm || dll.is_some();
+    if moves {
         while !id.len().is_multiple_of(4) {
             id.push(0);
         }
-        reloc = (id_rva as u32 + id.len() as u32, 12);
-        let mut b = W(Vec::new());
-        b.u32(text_rva as u32); // page
-        b.u32(12); // size of the block
-        b.u16(0); // IMAGE_REL_BASED_ABSOLUTE: padding
-        b.u16(0);
-        id.extend_from_slice(&b.0);
+        let blocks = relocation_blocks(text_rva as u32, data_rva as u32, rebases);
+        reloc = (id_rva as u32 + id.len() as u32, blocks.len() as u32);
+        id.extend_from_slice(&blocks);
+    }
+    let mut exports = (0u32, 0u32);
+    if let Some(dll) = dll {
+        while !id.len().is_multiple_of(4) {
+            id.push(0);
+        }
+        let rva = id_rva as u32 + id.len() as u32;
+        let table = edata(rva, text_rva as u32, dll);
+        exports = (rva, table.len() as u32);
+        id.extend_from_slice(&table);
     }
     let image_size = align_up(id_rva + id.len() as u64, SECT_ALIGN);
     let text = finish(SectAddrs {
+        front: (0, 0),
         text: IMAGE_BASE + text_rva,
         rodata: IMAGE_BASE + ro_rva,
         data: IMAGE_BASE + data_rva,
@@ -292,7 +404,11 @@ fn write_with(
     w.u32(0);
     w.u16(240); // size of the optional header
                 // Executable, can handle addresses above 2 GB; on x86-64 also no relocations.
-    w.u16(if arm { 0x0022 } else { 0x0023 });
+    w.u16(match (dll, arm) {
+        (Some(_), _) => 0x2022,
+        (None, true) => 0x0022,
+        (None, false) => 0x0023,
+    });
     // Optional header (PE32+).
     w.u16(0x20B);
     w.u8(14);
@@ -321,7 +437,7 @@ fn write_with(
     w.u32(0); // checksum
     w.u16(3); // console
               // Terminal server aware, no-execute compatible; ARM64 also asks to be moved (dynamic base).
-    w.u16(if arm { 0x8140 } else { 0x8100 });
+    w.u16(if moves { 0x8140 } else { 0x8100 });
     w.u64(0x10_0000); // stack reserve
     w.u64(0x1000);
     w.u64(0x10_0000); // heap reserve
@@ -330,11 +446,15 @@ fn write_with(
     w.u32(16); // data directories
     for i in 0..16 {
         match i {
+            0 => {
+                w.u32(exports.0);
+                w.u32(exports.1);
+            }
             1 => {
                 w.u32(id_rva as u32 + dir_at);
                 w.u32(dir_len);
             }
-            5 if arm => {
+            5 if moves => {
                 w.u32(reloc.0);
                 w.u32(reloc.1);
             }
@@ -410,6 +530,30 @@ fn write_with(
     w.0.extend_from_slice(&id);
     w.pad_to((id_raw + align_up(id.len() as u64, FILE_ALIGN)) as usize);
     Ok(w.0)
+}
+
+/// The base relocation blocks for 8-byte addresses at these offsets of `.data` (one block per 4 KiB page).
+fn relocation_blocks(text_rva: u32, data_rva: u32, rebases: &[u32]) -> Vec<u8> {
+    let mut at: Vec<u32> = rebases.iter().map(|&o| data_rva + o).collect();
+    at.sort_unstable();
+    let mut b = W(Vec::new());
+    if at.is_empty() {
+        b.u32(text_rva); // page
+        b.u32(12); // size of the block
+        b.u16(0); // IMAGE_REL_BASED_ABSOLUTE: padding
+        b.u16(0);
+    }
+    for page in at.chunk_by(|a, b| a & !0xFFF == b & !0xFFF) {
+        b.u32(page[0] & !0xFFF);
+        b.u32(8 + 2 * (page.len() as u32).next_multiple_of(2));
+        for &r in page {
+            b.u16(0xA000 | (r & 0xFFF) as u16); // IMAGE_REL_BASED_DIR64
+        }
+        if page.len() % 2 == 1 {
+            b.u16(0);
+        }
+    }
+    b.0
 }
 
 /// Where each import's address word is in `.idata`, for imports given as (library file, symbol) in the program's

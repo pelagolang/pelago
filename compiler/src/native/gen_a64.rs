@@ -14,15 +14,29 @@ const MAX_FLOAT_REGS: usize = 8;
 
 /// Compiles the module to an AArch64 Linux executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    // C objects and static libraries that the program names are read and resolved first: they may ask the
+    // loader for more library functions.
+    let linked = match crate::link::has_static(m) {
+        true => Some(crate::link::link(m, opts.target, super::Arch::Aarch64)?),
+        false => None,
+    };
+    let m = linked.as_ref().map_or(m, |(with, _)| with);
+    let linked = linked.as_ref().map(|(_, l)| l);
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.os = opts.target;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt_a64::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -30,12 +44,21 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &super::gen::used_files(m),
     );
     g.rt = Some(rt);
-    let (offs, bss) = super::place_module_data(&m.data, &mut g.data, opts.target == Os::Linux);
+    // Room for the linked constants and data goes in before the program's zeroed blocks are placed.
+    let mut place = linked.map(|l| crate::native::place::Placed::new(l, &mut g.ro, &mut g.data));
+    if let Some(l) = linked {
+        g.foreign_direct = l.entry.iter().map(|e| e.map(|_| g.a.new_label())).collect();
+    }
+    let (offs, mut bss) =
+        super::place_module_data(&super::used_data(m), &mut g.data, opts.target == Os::Linux);
     g.data_off = offs;
+    if let Some(p) = &mut place {
+        bss = p.zeroed(g.data.bytes.len(), bss);
+    }
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.
     let mut sets: Vec<Option<super::mir::RegSet>> = vec![None; m.funcs.len()];
@@ -56,7 +79,53 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             size: (g.a.here() - start) as u64,
         });
     }
-    match opts.target {
+    if let Some(name) = &opts.lib {
+        let mut exported = Vec::new();
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            exported.push((e.symbol.clone(), syms[body].offset));
+        }
+        if opts.target == Os::Windows {
+            let dll = super::pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
+        if opts.target == Os::MacOs {
+            let dylib = super::macho::Dylib {
+                name: name.clone(),
+                exports: exported,
+            };
+            return super::macho::write_a64_dylib(
+                &g.a,
+                &g.ro,
+                &g.data,
+                0,
+                &super::macos_imports(m),
+                &super::search_dirs(m, Os::MacOs, &opts.lib_path, true),
+                &dylib,
+            );
+        }
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        return elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
+    }
+    if let Some(p) = &mut place {
+        p.code(&mut g.a.code)?;
+        for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
+            if let (Some(l), Some(at)) = (l, at) {
+                g.a.bind_at(*l, at);
+            }
+        }
+        g.a.rebases = p.rebases();
+    }
+    let write = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_a64_dyn(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -78,16 +147,31 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             bss,
             opts.symbols.then_some(&syms[..]),
         ),
-        Os::Windows => super::pe::write_a64(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
+        Os::Windows => super::pe::write_a64(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => super::macho::write_a64(
             &g.a,
             &g.ro,
             &g.data,
-            0,
+            bss,
             &super::macos_imports(m),
             &super::search_dirs(m, Os::MacOs, &opts.lib_path, opts.beside),
         ),
-    }
+    };
+    let image = write(&g)?;
+    let Some(p) = place else {
+        return Ok(image);
+    };
+    // The addresses are known now: relocate the linked parts and write again, at the same size.
+    let addrs = g.a.seen.get();
+    p.apply(
+        addrs,
+        opts.target,
+        &g.foreign_slots,
+        &mut g.a.code,
+        &mut g.ro,
+        &mut g.data,
+    )?;
+    write(&g)
 }
 
 fn is_float(t: IrTy) -> bool {
@@ -128,6 +212,7 @@ pub(super) struct Gen<'m> {
     pub(super) funcs: Vec<Label>,
     pub(super) data_off: Vec<u32>,
     pub(super) foreign_slots: Vec<u32>,
+    pub(super) foreign_direct: Vec<Option<Label>>,
     pub(super) os: Os,
     pub(super) rt: Option<Runtime>,
     /// The tiered runtime (see `jit`): the function table's offset in `Sect::Data`, the entry of each
@@ -154,6 +239,7 @@ impl<'m> Gen<'m> {
             funcs,
             data_off: Vec::new(),
             foreign_slots: Vec::new(),
+            foreign_direct: Vec::new(),
             os: Os::Linux,
             rt: None,
             slots: None,
@@ -229,6 +315,7 @@ impl<'m> Gen<'m> {
             funcs: &self.funcs,
             data_off: &self.data_off,
             foreign_slots: &self.foreign_slots,
+            foreign_direct: &self.foreign_direct,
             stops,
             rt: self.rt.as_ref().expect("the runtime is emitted first"),
             slots: self.slots,
