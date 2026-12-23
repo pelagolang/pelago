@@ -167,6 +167,8 @@ fn optimize_passes(m: &mut Module, opts: Options) {
     check_module(m, "the pipeline");
 }
 
+pub use inline::set_profile;
+
 /// The passes that work inside one function, repeated until nothing changes (at most a few rounds).
 pub fn optimize_func(f: &mut Func) {
     passes(f, true);
@@ -326,6 +328,7 @@ impl Op {
             | Op::Cmp(_, a, b)
             | Op::VBin(_, a, b)
             | Op::PtrAdd(a, b)
+            | Op::ScanSet(a, b)
             | Op::Print(a, b)
             | Op::Realloc(a, b)
             | Op::CtxSwitch(a, b)
@@ -380,6 +383,7 @@ impl Op {
             | Op::Cmp(_, a, b)
             | Op::VBin(_, a, b)
             | Op::PtrAdd(a, b)
+            | Op::ScanSet(a, b)
             | Op::Print(a, b)
             | Op::Realloc(a, b)
             | Op::CtxSwitch(a, b)
@@ -436,6 +440,7 @@ impl Op {
             | Op::Neg(_)
             | Op::FUn(..)
             | Op::Scan(..)
+            | Op::ScanSet(..)
             | Op::Not(_)
             | Op::VUn(..)
             | Op::VBin(..)
