@@ -121,16 +121,21 @@ pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
     if starts_threads(m) {
         return Err("a library cannot start threads yet".to_string());
     }
+    if crate::link::has_static(m) {
+        return Err("a library cannot link C objects or static libraries yet".to_string());
+    }
     Ok(())
 }
 
 /// Whether the module calls a foreign function.
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
     use crate::ir::Op;
-    m.funcs
-        .iter()
-        .flat_map(|f| &f.insts)
-        .any(|i| matches!(&i.op, Op::CallForeign(..)))
+    // A function that is linked into the program asks nothing of the system's loader.
+    m.foreign.iter().any(|f| !crate::link::is_static(f))
+        && m.funcs
+            .iter()
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(&i.op, Op::CallForeign(..)))
 }
 
 /// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
@@ -171,6 +176,7 @@ pub fn search_dirs(
     let libs: Vec<String> = m
         .foreign
         .iter()
+        .filter(|g| !crate::link::is_static(g))
         .map(|g| library_file(g.lib.as_deref(), os))
         .collect();
     let own = libs.iter().any(|l| match os {
@@ -205,7 +211,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = m
         .foreign
         .iter()
-        .filter(|g| !is_indirect(g))
+        .filter(|g| !is_indirect(g) && !crate::link::is_static(g))
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
@@ -297,17 +303,15 @@ pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
         Os::Windows => pe::foreign_slots(&list),
         _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
     };
-    // One entry per foreign function (an `@indirect` one has no import), then the extra imports.
+    // One per foreign function of the module (unused for one that is `@indirect` or linked in), then the
+    // extra imports.
     let mut rest = slots.into_iter();
     let mut out: Vec<u32> = m
         .foreign
         .iter()
-        .map(|g| {
-            if is_indirect(g) {
-                0
-            } else {
-                rest.next().unwrap_or(0)
-            }
+        .map(|g| match is_indirect(g) || crate::link::is_static(g) {
+            true => 0,
+            false => rest.next().expect("one slot per import"),
         })
         .collect();
     out.extend(rest);
@@ -432,6 +436,7 @@ pub mod a64_emit;
 pub mod a64_mir;
 pub mod a64_select;
 pub mod clobber;
+pub mod confine;
 pub mod elf;
 pub mod exec;
 pub mod gen;
@@ -459,6 +464,7 @@ pub mod outcome;
 #[cfg(target_os = "linux")]
 pub mod outcome_fork;
 pub mod pe;
+pub mod place;
 pub mod ralloc;
 pub mod regs;
 pub mod rt;
@@ -476,6 +482,23 @@ mod ralloc_tests;
 mod tests;
 #[cfg(test)]
 mod x86_golden;
+
+/// The module's data blocks with those no function takes the address of emptied: pruning removes functions after their
+/// strings were added. The numbers of the blocks stay. Only for a whole program; the JIT adds functions later.
+pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
+    let mut used = vec![false; m.data.len()];
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for &i in &b.insts {
+                if let crate::ir::Op::DataAddr(d) = f.insts[i].op {
+                    used[d as usize] = true;
+                }
+            }
+        }
+    }
+    let keep = |(b, &u): (&Vec<u8>, &bool)| if u { b.clone() } else { Vec::new() };
+    m.data.iter().zip(&used).map(keep).collect()
+}
 
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the

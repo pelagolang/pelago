@@ -78,6 +78,8 @@ pub(crate) enum GlueKind {
     Cmp,
     Hash,
     Show,
+    /// Like `Show`, in the form `#(x:?)` asks for.
+    Debug,
     /// The function in an object's table that drops it: takes the object's address.
     ObjDrop,
     /// The function in an object's table that copies it: the object's address, then where to put the copy.

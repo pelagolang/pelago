@@ -283,6 +283,8 @@ pub struct FmtSpec {
     pub precision: Option<u32>,
     /// 2, 8 or 16, and whether the digits are upper case.
     pub radix: Option<(u32, bool)>,
+    /// `?`: the value as the programmer sees it.
+    pub debug: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,6 +309,7 @@ impl FmtSpec {
             width: 0,
             precision: None,
             radix: None,
+            debug: false,
         };
         let align = |c| match c {
             '<' => Some(Align::Left),
@@ -346,6 +349,10 @@ impl FmtSpec {
         if let Some(r) = rest.strip_prefix('.') {
             rest = r;
             s.precision = Some(number(&mut rest)??);
+        }
+        if let Some(r) = rest.strip_suffix('?') {
+            s.debug = true;
+            rest = r;
         }
         s.radix = match rest {
             "" => None,

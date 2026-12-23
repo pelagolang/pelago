@@ -313,7 +313,7 @@ impl<'a> Lowerer<'a> {
                     sp,
                 )
             }
-            "rtShowTo" | "rtShowItemTo" => {
+            "rtShowTo" | "rtShowItemTo" | "rtDebugItemTo" => {
                 let Some(t) = self.intr_type(def, map) else {
                     return self.unsupported(sp, "`rtShowTo` of an unknown type");
                 };
@@ -321,7 +321,11 @@ impl<'a> Lowerer<'a> {
                 else {
                     return Res::Never;
                 };
-                if self.show_at(p, t, out, name == "rtShowItemTo") {
+                let outer = self.f.debug;
+                self.f.debug = name == "rtDebugItemTo";
+                let ok = self.show_at(p, t, out, name != "rtShowTo");
+                self.f.debug = outer;
+                if ok {
                     Res::Unit
                 } else {
                     Res::Never

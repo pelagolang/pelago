@@ -17,6 +17,8 @@
 /// chunks'). Where the target keeps neither (the interpreter) it gives 0 and both functions return 0 and change
 /// nothing.
 ///
+/// `trim_stack` works on every target; where its range starts differs, see there.
+///
 /// The words of the runtime state used here (offsets from `rtOsState`, see `native/rt.rs`): 0 the region base, 8 its size,
 /// 16 the next unused span, 120 the one freed large block kept for reuse, 144 the base of the start stack, 176 and 184 the
 /// allocator lock. In the region: the class table (`TRIM_CLASSES` entries of 32 bytes: free list, bump position, bump limit,
@@ -289,21 +291,56 @@ fn trim_spans(s: int, base: int) -> int {
     total
 }
 
+/// Where the trim may start, and how much room it leaves below the running function. A range given back must not hold a
+/// guard: on Windows giving pages back clears the `PAGE_GUARD` flag, and on macOS it maps fresh pages over the range, so
+/// both start above theirs. Linux keeps the protection of an advised page, so the whole range below is fine.
+meta if target.os == linux {
+    fn trim_stack_from(s: int) -> int = trim_ld(s +% 144)
+
+    const TRIM_MARGIN: int = 8192
+    const TRIM_PAGE: int = 4096
+}
+
+meta if target.os == macos {
+    /// The lowest MiB of the stack is inaccessible (`GUARD` in `native/rt_a64.rs`).
+    fn trim_stack_from(s: int) -> int = trim_ld(s +% 144) +% 1048576
+
+    const TRIM_MARGIN: int = 65536
+    const TRIM_PAGE: int = 16384
+}
+
+meta if target.os == windows {
+    meta if target.arch == aarch64 {
+        /// The whole stack is committed; the guard page is 256 KiB above its base.
+        fn trim_stack_from(s: int) -> int = trim_ld(s +% 144) +% 262144 +% 4096
+    }
+
+    meta if target.arch == x86_64 {
+        /// The stack is committed as it grows: word 152 is the lowest committed address, and the guard page is 64 KiB
+        /// above it (`GUARD_WIN` in `native/rt.rs`).
+        fn trim_stack_from(s: int) -> int = trim_ld(s +% 152) +% 65536 +% 4096
+    }
+
+    /// A call into the system needs room of its own below the function.
+    const TRIM_MARGIN: int = 65536
+    const TRIM_PAGE: int = 4096
+}
+
 //~ Gives back the pages of this stack that lie below the running function (a deep call that has returned leaves them behind).
 //~ Returns the bytes of address space it advised: most of them were never touched. 0 on a stack that is not the start stack.
 pub fn trim_stack() -> int {
     const v = rtOsState()
     if v == 0 { return 0 }
-    if (v & 15) != 1 { return 0 }
     const s = v & -16
     const base = trim_ld(s +% 144)
     if base == 0 { return 0 }
     var here = 0
     const sp = rtAddrInt(rtAddrOf(here))
     if sp < base || sp -% base > TRIM_STACK { return 0 }
-    /// Eight KiB of margin: this function's own frame, the call below it and anything a signal pushes.
-    const top = (sp -% 8192) & -4096
-    if top <= base { return 0 }
-    if rtOsDiscard(rtIntAddr(base), top -% base) != 0 { return 0 }
-    top -% base
+    /// The margin covers this function's own frame, the calls below it and anything a signal pushes.
+    const top = (sp -% TRIM_MARGIN) & -TRIM_PAGE
+    const from = trim_stack_from(s)
+    if top <= from { return 0 }
+    if rtOsDiscard(rtIntAddr(from), top -% from) != 0 { return 0 }
+    top -% from
 }

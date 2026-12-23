@@ -46,6 +46,10 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
 /// Unlike `core`, the package is added only when a program imports `std.<module>`.
 pub const STD_MODULES: &[(&str, &str)] = &[
     ("big", include_str!("../std/big.pel")),
+    ("compress", include_str!("../std/compress/compress.pel")),
+    ("compress.gzip", include_str!("../std/compress/gzip.pel")),
+    ("compress.zlib", include_str!("../std/compress/zlib.pel")),
+    ("compress.flate", include_str!("../std/compress/flate.pel")),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
@@ -100,6 +104,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("ffi", include_str!("../std/ffi.pel")),
     ("ffi.library", include_str!("../std/ffi/library.pel")),
     ("net.ip", include_str!("../std/net/ip.pel")),
+    ("net.sys", include_str!("../std/net/sys.pel")),
+    ("net.dns", include_str!("../std/net/dns.pel")),
+    ("net.tcp", include_str!("../std/net/tcp.pel")),
+    ("net.udp", include_str!("../std/net/udp.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
@@ -149,6 +157,17 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         &["chacha", "aead", "aes"],
     ),
     (
+        "compress",
+        "Compression",
+        "DEFLATE, gzip and zlib decompression",
+        &[
+            "compress",
+            "compress.flate",
+            "compress.gzip",
+            "compress.zlib",
+        ],
+    ),
+    (
         "collections",
         "Collections",
         "queues with two ends, priority queues, sorted maps and sets",
@@ -192,7 +211,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "JSON and regular expressions",
         &["json", "regex", "regexunicode"],
     ),
-    ("net", "Networking", "addresses and sockets", &["net.ip"]),
+    (
+        "net",
+        "Networking",
+        "addresses, sockets, host names",
+        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys"],
+    ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
 

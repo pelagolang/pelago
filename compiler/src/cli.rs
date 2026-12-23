@@ -243,6 +243,8 @@ pub fn ir_or_run(
     if sandboxed {
         // `meta` code runs while compiling, so it is held to the same rules.
         crate::ir::restrict_compile_time(sandbox_memory);
+        // The operating system holds the child to the same, should the interpreter fail to.
+        confine(crate::native::confine::Stage::Compile);
     }
     let run = cmd == "run";
     let build = cmd == "build";
@@ -463,6 +465,13 @@ pub fn ir_or_run(
                 live_output: true,
             }),
         };
+        if sandboxed {
+            confine(crate::native::confine::Stage::Run);
+            if let Ok(file) = std::env::var("PELAGO_SANDBOX_PROBE") {
+                println!("{}", crate::native::confine::probe(&file));
+                std::process::exit(0);
+            }
+        }
         let out = crate::ir::run_os(&module, "main", &[], env);
         // A sandboxed run has written its output already.
         if !sandboxed {
@@ -538,6 +547,13 @@ fn c_header(exports: &[crate::ir::Export], types: &[String], name: &str) -> Stri
     )
 }
 
+/// Applies the system's filter to a sandboxed child, and says when there is none to apply.
+fn confine(stage: crate::native::confine::Stage) {
+    if !crate::native::confine::apply(stage) {
+        eprintln!("note: this system gives the sandbox no filter of its own");
+    }
+}
+
 /// The directories of `--lib-path=<dir>`, made absolute. A directory that is not there stops the command.
 fn lib_path(flags: &[&str]) -> Vec<String> {
     flags
@@ -607,6 +623,11 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
     }
 }
 
+/// Tells the user that a run that asked for a tier is built ahead of time instead, and why.
+fn jit_handed_back(why: &str) {
+    eprintln!("note: the JIT cannot run this program ({why}); building it ahead of time instead");
+}
+
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
 #[allow(clippy::too_many_arguments)]
 fn native_build(
@@ -646,6 +667,22 @@ fn native_build(
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
     }
+    // `@link` names that are object files or static libraries are found now and linked in.
+    let base = std::path::Path::new(path);
+    let base = if base.is_dir() {
+        base
+    } else {
+        base.parent().unwrap_or(base)
+    };
+    let mut with_static = module.clone();
+    let linking =
+        crate::link::locate(&mut with_static, os, &lib_path(flags), base).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+    let module = &with_static;
+    // The cache key does not cover the linked files, so such a build is not kept.
+    let cached = cached.filter(|_| !linking);
     let mut opts = crate::native::gen::Options {
         leak_check: flags.contains(&"--leak-check"),
         target: os,
@@ -671,6 +708,14 @@ fn native_build(
     let mac_engine = cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && tier_flag
         && !flags.contains(&"--outcome");
+    // A tier was asked for and the engine cannot take this program: say so before building it.
+    if tier_flag && !build {
+        if crate::native::uses_foreign(module) {
+            jit_handed_back("it calls foreign functions");
+        } else if crate::native::uses_process(module) {
+            jit_handed_back("it uses files, the arguments or other parts of the process");
+        }
+    }
     let in_process = (cfg!(target_os = "linux") || (cfg!(windows) && tier_flag) || mac_engine)
         && !build
         && out_name.is_none()
@@ -704,50 +749,65 @@ fn native_build(
     {
         let base = opts.base.unwrap_or(0);
         let jopts = crate::native::jit::JitOptions {
-            limit: 0,
+            limit: usize::MAX,
             tiered: flags.contains(&"--tier=auto"),
         };
-        let jit = match crate::native::jit::Jit::start(module, base, jopts) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("cannot start the tiered runtime: {e}");
-                std::process::exit(1);
-            }
-        };
-        timer.lap("native code generation (tier 1)");
-        timer.report();
-        #[cfg(target_os = "linux")]
-        if flags.contains(&"--outcome") {
-            let limits = outcome_limits(flags);
-            let entry = jit.entry;
-            match crate::native::outcome::run_entry_with(entry, &limits, move || jit.watch()) {
-                Ok(o) => {
-                    println!("{}", o.to_json());
-                    std::process::exit(0);
+        // What the engine cannot compile, or a bug in it, must not stop a program that builds: it is
+        // built and run the ordinary way instead.
+        let started =
+            std::panic::catch_unwind(|| crate::native::jit::Jit::start(module, base, jopts));
+        match started {
+            Ok(Ok(mut jit)) => {
+                // For tests: all the optimised code at once, before anything runs (the thread gets there
+                // only when a program runs long enough).
+                if std::env::var_os("PELAGO_TIER_EAGER").is_some() {
+                    if let Err(e) = jit.force_tier2() {
+                        eprintln!("eager: {e}");
+                        std::process::exit(99);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("cannot run the program: {e}");
-                    std::process::exit(2);
+                timer.lap("native code generation (tier 1)");
+                timer.report();
+                #[cfg(target_os = "linux")]
+                if flags.contains(&"--outcome") {
+                    let limits = outcome_limits(flags);
+                    let entry = jit.entry;
+                    match crate::native::outcome::run_entry_with(entry, &limits, move || {
+                        jit.watch()
+                    }) {
+                        Ok(o) => {
+                            println!("{}", o.to_json());
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            eprintln!("cannot run the program: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let entry = jit.entry;
+                jit.watch();
+                // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
+                #[cfg(not(target_os = "macos"))]
+                unsafe {
+                    let main: extern "C" fn() -> ! = std::mem::transmute(entry);
+                    main()
+                }
+                // On macOS the start code is called as `dyld` calls it: the argument count and the argument
+                // pointers (none, with no environment), and it writes the count in the word before them.
+                // SAFETY: as above; the block lives as long as the program, which never returns here.
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    let mut block = [0u64; 3];
+                    let main: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
+                    main(0, block.as_mut_ptr().add(1))
                 }
             }
+            Ok(Err(e)) => jit_handed_back(&e),
+            Err(_) => jit_handed_back("it failed while compiling"),
         }
-        let entry = jit.entry;
-        jit.watch();
-        // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
-        #[cfg(not(target_os = "macos"))]
-        unsafe {
-            let main: extern "C" fn() -> ! = std::mem::transmute(entry);
-            main()
-        }
-        // On macOS the start code is called as `dyld` calls it: the argument count and the argument
-        // pointers (none, with no environment), and it writes the count in the word before them.
-        // SAFETY: as above; the block lives as long as the program, which never returns here.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            let mut block = [0u64; 3];
-            let main: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
-            main(0, block.as_mut_ptr().add(1))
-        }
+        crate::native::load::release(base);
+        opts.base = None;
     }
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut image = match compile(module, "main", &opts) {

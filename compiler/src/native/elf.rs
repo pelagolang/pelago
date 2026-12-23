@@ -26,6 +26,8 @@ const TEXT_OFF: u64 = 0x100;
 #[derive(Default)]
 pub struct Blob {
     pub bytes: Vec<u8>,
+    /// How many of the first bytes are the runtime's state, which starts as zeros and needs no room in the file.
+    pub front: usize,
 }
 
 impl Blob {
@@ -545,6 +547,20 @@ fn write_with(
         TEXT_OFF
     };
     // The loader's read-only tables follow the constants, inside the first segment.
+    // Neither the runtime's state in front of the data nor zeros at its end need bytes in the file: the loader's zeroed
+    // memory after the rest holds them.
+    let front = data.front.next_multiple_of(16).min(data.bytes.len());
+    assert!(
+        data.bytes[..front].iter().all(|&b| b == 0),
+        "the state starts as zeros"
+    );
+    let rest = &data.bytes[front..];
+    let kept = rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let mut bss = bss + (rest.len() - kept);
+    let data = &Blob {
+        bytes: rest[..kept].to_vec(),
+        front: 0,
+    };
     let ro_len = rodata.bytes.len();
     let shared_at = shared.map(|s| (s, base + text_off));
     let dyn_ro_at = align_up(ro_len as u64, 8);
@@ -555,6 +571,10 @@ fn write_with(
     });
     let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
     let lay = layout_at(arch, base, text_off, code_len, ro_total, data.bytes.len());
+    let state = (lay.data + (data.bytes.len() + bss) as u64).next_multiple_of(16);
+    if front > 0 {
+        bss = (state + front as u64 - lay.data) as usize - data.bytes.len();
+    }
     // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
     let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
     let built = dynamic.map(|d| dyn_blobs(arch, d, shared_at, lay.rodata + dyn_ro_at, rw_at));
@@ -564,6 +584,7 @@ fn write_with(
         rodata: lay.rodata,
         data: lay.data,
         idata: got,
+        front: (front as u32, state),
     })?;
     let ro_off = lay.rodata - base;
     let seg1_size = ro_off + ro_total as u64;

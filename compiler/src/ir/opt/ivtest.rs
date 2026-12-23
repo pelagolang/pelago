@@ -31,8 +31,13 @@ fn once(f: &mut Func) -> bool {
     let dom = Dom::new(f);
     let defs = f.defs();
     let uses = f.use_counts();
+    // The value as the signed test sees it: a folded constant may be held as its bit pattern (-1 as
+    // 2^64 - 1), which would read as a counter that starts past its limit.
     let int_of = |v: Value| match defs[v.0 as usize].map(|d| &f.insts[d].op) {
-        Some(Op::Const(_, Const::Int(n))) => Some(*n),
+        Some(Op::Const(IrTy::Int(bits), Const::Int(n))) => {
+            let unused = 128 - u32::from(*bits);
+            Some((*n << unused) >> unused)
+        }
         _ => None,
     };
     let sum = |v: Value| match defs[v.0 as usize].map(|d| &f.insts[d].op) {

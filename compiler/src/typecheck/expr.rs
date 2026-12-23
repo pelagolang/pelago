@@ -220,6 +220,23 @@ impl<'p> Checker<'p> {
     }
 
     fn check_format(&mut self, t: Ty, spec: FmtSpec) {
+        if spec.debug && (spec.plus || spec.zero || spec.precision.is_some()) {
+            self.err(spec.span, "`?` takes only a fill, an alignment and a width");
+            return;
+        }
+        if spec.debug {
+            if let Some(i) = self.core_iface("debug") {
+                if !self.provides(t, i) {
+                    let s = self.show(t);
+                    self.err(
+                        spec.span,
+                        format!(
+                            "`?` needs `debug`, which `{s}` does not provide; add `@derive(debug)`"
+                        ),
+                    );
+                }
+            }
+        }
         let t = self.tt.shallow(t);
         let (int, float, text, open) = match self.tt.kind(t) {
             TyKind::Int(_) => (true, false, false, false),

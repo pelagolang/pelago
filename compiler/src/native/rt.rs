@@ -642,6 +642,7 @@ pub fn emit_for(
     let free_used = uses.free || uses.realloc;
     let state_at = data.add_zero(STATE_SIZE, 16);
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
+    data.front = STATE_SIZE;
     let library = uses.library.then(|| (a.new_label(), a.new_label()));
     let mut os_calls = [(); 30].map(|_| a.new_label());
     // The library's lock is called like the system calls.

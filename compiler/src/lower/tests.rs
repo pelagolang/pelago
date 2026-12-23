@@ -489,9 +489,22 @@ fn run_main(src: &str) -> Outcome {
     run_full(&l.module, "main", &[])
 }
 
+/// The one thing of the host's environment the test programs need: where temporary files go. Without it
+/// `env.tempDir()` falls back to `C:\\Windows\\Temp` on Windows, where a test may not list what it made.
+fn host_temp() -> crate::ir::OsEnv {
+    let env = std::env::vars()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("TEMP"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    crate::ir::OsEnv {
+        env,
+        ..Default::default()
+    }
+}
+
 fn output_of(src: &str) -> String {
     let l = lowered(src);
-    let o = run_full(&l.module, "main", &[]);
+    let o = crate::ir::run_os(&l.module, "main", &[], host_temp());
     assert_eq!(o.result.clone().map(|_| ()), Ok(()), "{src}");
     assert_eq!(o.leaked, 0, "leaked memory in {src}");
     // Differential test: the optimised program must do exactly the same.
@@ -503,7 +516,7 @@ fn output_of(src: &str) -> String {
         v.is_empty(),
         "the optimised IR does not verify: {v:?} in {src}"
     );
-    let p = run_full(&m, "main", &[]);
+    let p = crate::ir::run_os(&m, "main", &[], host_temp());
     assert_eq!(
         p.result, o.result,
         "result changed by the optimiser in {src}"
@@ -600,7 +613,11 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             gen::REG_LIMIT.with(|l| l.set(usize::MAX));
             let r = exec::run_image(os, &image).unwrap();
             let how = format!("{what}, {os:?}, {limit} registers");
-            assert_eq!(r.out, want, "native output ({how}) differs in {src}");
+            assert_eq!(
+                r.out, want,
+                "native output ({how}) differs, status {}, stderr {:?}, in {src}",
+                r.code, r.err
+            );
             assert_eq!(
                 (r.err.as_str(), r.code),
                 ("", 0),
@@ -4485,6 +4502,18 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+/// The tiered runtime optimises IR whose locals are already values. A counter that starts below zero
+/// then reaches the loop-test rewrite as a folded constant, which it once read as a huge number.
+#[test]
+fn optimising_promoted_ir_keeps_a_loop_that_starts_below_zero() {
+    let src = "fn kernel(xs: [int], a: int, n: int) -> int {\n var acc = 0\n var j = 0\n var i = a\n while i + 3 <= xs.len() {\n if i % 3 == 0 { acc += xs[j - 1] }\n }\n while i < n {\n j += 1\n acc += 0\n i += 1\n }\n print(acc, j)\n acc\n}\nfn main() {\n var xs: [int] = []\n print(kernel(xs, -1, 0))\n}\n";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::baseline(&mut m);
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert_eq!(run_full(&m, "main", &[]).output, "0 1\n0\n");
+}
+
 // ---- Constant time -----------------------------------------------------------------------------------------
 
 /// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
@@ -4621,4 +4650,65 @@ fn a_loop_over_two_arrays_that_stores_is_vectorised() {
         )
     });
     assert!(casts, "no overlap test, so the copy stayed scalar");
+}
+
+#[test]
+fn a_loop_reading_neighbouring_elements_is_vectorised() {
+    let src = "fn main() {\n var xs: list<int> = []\n for i in 0..1003 { xs.push!(i * i % 997) }\n var t = 0\n var u = 0\n for r in 0..3 { for i in 0..xs.len() - 1 { t +%= xs[i + 1] -% xs[i] }\n for i in 1..xs.len() { u +%= xs[i - 1] & (r + 5) } }\n print(t, u) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
+
+#[test]
+fn str_find_agrees_with_looking_at_every_position() {
+    // Lengths around the eight bytes looked at together, bytes next to the wanted one (which the
+    // word test may also mark), high bytes, and parts longer than the text.
+    let src = r#"fn slow(text: str, part: str) -> int {
+    const t = text.bytes().toList()
+    const p = part.bytes().toList()
+    if p.len() == 0 { return 0 }
+    var i = 0
+    while i + p.len() <= t.len() {
+        var k = 0
+        while k < p.len() && t[i + k] == p[k] { k += 1 }
+        if k == p.len() { return i }
+        i += 1
+    }
+    -1
+}
+fn main() {
+    const parts = ["", "a", "b", "`a", "ab", "é", "aaaaaaaaab", "zzz"]
+    var text = ""
+    var checked = 0
+    var wrong = 0
+    for round in 0..40 {
+        for part in parts {
+            if (text.find(part) ?? -1) != slow(text, part) { wrong += 1 }
+            checked += 1
+        }
+        text.pushStr!(round % 7 == 3 ? "b" : round % 11 == 5 ? "é" : "`a")
+    }
+    print(checked, wrong)
+}
+"#;
+    assert_eq!(output_of(src), "320 0\n");
+    agree(src);
+}
+
+#[test]
+fn a_condvar_nobody_can_signal_is_a_deadlock() {
+    let src = "fn main() {\n    const cv = condvar()\n    cv.wait(cv.ticket())\n}\n";
+    assert_eq!(run_main(src).result.map(|_| ()), Err("panic".to_string()));
+}
+
+#[test]
+fn a_multiple_test_agrees_with_the_remainder() {
+    // Odd and even divisors, both signs of the dividend, and narrow and unsigned types.
+    let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
+    agree(src);
 }

@@ -1,0 +1,311 @@
+//! Small routines of our own that a C object may call (so that it needs no C library for them), and the
+//! stub that reaches a library function. The bytes are what the assembler gives for the listings above each.
+
+use super::How;
+use crate::native::{Arch, Os};
+
+// x86-64, System V:
+//       mov rax, rdi
+//       mov rcx, rdx
+//       rep movsb
+//       ret
+const SYSV_MEMCPY: &[u8] = &[0x48, 0x89, 0xF8, 0x48, 0x89, 0xD1, 0xF3, 0xA4, 0xC3];
+
+// x86-64, System V:
+//       mov r8, rdi
+//       mov eax, esi
+//       mov rcx, rdx
+//       rep stosb
+//       mov rax, r8
+//       ret
+const SYSV_MEMSET: &[u8] = &[
+    0x49, 0x89, 0xF8, 0x89, 0xF0, 0x48, 0x89, 0xD1, 0xF3, 0xAA, 0x4C, 0x89, 0xC0, 0xC3,
+];
+
+// x86-64, System V:
+//       mov rax, rdi
+//       mov rcx, rdx
+//       mov r8, rdi
+//       sub r8, rsi
+//       cmp r8, rdx
+//       jae 1f
+//       lea rsi, [rsi+rcx-1]
+//       lea rdi, [rdi+rcx-1]
+//       std
+//       rep movsb
+//       cld
+//       ret
+//     1:
+//       rep movsb
+//       ret
+const SYSV_MEMMOVE: &[u8] = &[
+    0x48, 0x89, 0xF8, 0x48, 0x89, 0xD1, 0x49, 0x89, 0xF8, 0x49, 0x29, 0xF0, 0x49, 0x39, 0xD0, 0x73,
+    0x0F, 0x48, 0x8D, 0x74, 0x0E, 0xFF, 0x48, 0x8D, 0x7C, 0x0F, 0xFF, 0xFD, 0xF3, 0xA4, 0xFC, 0xC3,
+    0xF3, 0xA4, 0xC3,
+];
+
+// x86-64, System V:
+//       xor eax, eax
+//       xor ecx, ecx
+//     1:
+//       cmp rcx, rdx
+//       je 2f
+//       movzx eax, byte ptr [rdi+rcx]
+//       movzx r8d, byte ptr [rsi+rcx]
+//       inc rcx
+//       sub eax, r8d
+//       je 1b
+//     2:
+//       ret
+const SYSV_MEMCMP: &[u8] = &[
+    0x31, 0xC0, 0x31, 0xC9, 0x48, 0x39, 0xD1, 0x74, 0x11, 0x0F, 0xB6, 0x04, 0x0F, 0x44, 0x0F, 0xB6,
+    0x04, 0x0E, 0x48, 0xFF, 0xC1, 0x44, 0x29, 0xC0, 0x74, 0xEA, 0xC3,
+];
+
+// x86-64, Windows:
+//       push rsi
+//       push rdi
+//       mov rax, rcx
+//       mov rdi, rcx
+//       mov rsi, rdx
+//       mov rcx, r8
+//       rep movsb
+//       pop rdi
+//       pop rsi
+//       ret
+const WIN_MEMCPY: &[u8] = &[
+    0x56, 0x57, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC1, 0xF3, 0xA4,
+    0x5F, 0x5E, 0xC3,
+];
+
+// x86-64, Windows:
+//       push rdi
+//       mov r9, rcx
+//       mov rdi, rcx
+//       mov eax, edx
+//       mov rcx, r8
+//       rep stosb
+//       mov rax, r9
+//       pop rdi
+//       ret
+const WIN_MEMSET: &[u8] = &[
+    0x57, 0x49, 0x89, 0xC9, 0x48, 0x89, 0xCF, 0x89, 0xD0, 0x4C, 0x89, 0xC1, 0xF3, 0xAA, 0x4C, 0x89,
+    0xC8, 0x5F, 0xC3,
+];
+
+// x86-64, Windows:
+//       push rsi
+//       push rdi
+//       mov rax, rcx
+//       mov rdi, rcx
+//       mov rsi, rdx
+//       mov rcx, r8
+//       mov r9, rax
+//       sub r9, rdx
+//       cmp r9, r8
+//       jae 1f
+//       lea rsi, [rsi+rcx-1]
+//       lea rdi, [rdi+rcx-1]
+//       std
+//       rep movsb
+//       cld
+//       jmp 2f
+//     1:
+//       rep movsb
+//     2:
+//       pop rdi
+//       pop rsi
+//       ret
+const WIN_MEMMOVE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x89, 0xC8, 0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC1, 0x49, 0x89,
+    0xC1, 0x49, 0x29, 0xD1, 0x4D, 0x39, 0xC1, 0x73, 0x10, 0x48, 0x8D, 0x74, 0x0E, 0xFF, 0x48, 0x8D,
+    0x7C, 0x0F, 0xFF, 0xFD, 0xF3, 0xA4, 0xFC, 0xEB, 0x02, 0xF3, 0xA4, 0x5F, 0x5E, 0xC3,
+];
+
+// x86-64, Windows:
+//       xor eax, eax
+//       xor r9d, r9d
+//     1:
+//       cmp r9, r8
+//       je 2f
+//       movzx eax, byte ptr [rcx+r9]
+//       movzx r10d, byte ptr [rdx+r9]
+//       inc r9
+//       sub eax, r10d
+//       je 1b
+//     2:
+//       ret
+const WIN_MEMCMP: &[u8] = &[
+    0x31, 0xC0, 0x45, 0x31, 0xC9, 0x4D, 0x39, 0xC1, 0x74, 0x12, 0x42, 0x0F, 0xB6, 0x04, 0x09, 0x46,
+    0x0F, 0xB6, 0x14, 0x0A, 0x49, 0xFF, 0xC1, 0x44, 0x29, 0xD0, 0x74, 0xE9, 0xC3,
+];
+
+// x86-64, Windows:
+//       push rcx
+//       push rax
+//       lea rcx, [rsp+24]
+//     1:
+//       cmp rax, 0x1000
+//       jb 2f
+//       sub rcx, 0x1000
+//       test [rcx], rcx
+//       sub rax, 0x1000
+//       jmp 1b
+//     2:
+//       sub rcx, rax
+//       test [rcx], rcx
+//       pop rax
+//       pop rcx
+//       ret
+const WIN_CHKSTK: &[u8] = &[
+    0x51, 0x50, 0x48, 0x8D, 0x4C, 0x24, 0x18, 0x48, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x72, 0x12, 0x48,
+    0x81, 0xE9, 0x00, 0x10, 0x00, 0x00, 0x48, 0x85, 0x09, 0x48, 0x2D, 0x00, 0x10, 0x00, 0x00, 0xEB,
+    0xE6, 0x48, 0x29, 0xC1, 0x48, 0x85, 0x09, 0x58, 0x59, 0xC3,
+];
+
+// AArch64, every system:
+//       mov x3, x0
+//       cbz x2, 2f
+//     1:
+//       ldrb w4, [x1], #1
+//       strb w4, [x3], #1
+//       subs x2, x2, #1
+//       b.ne 1b
+//     2:
+//       ret
+const A64_MEMCPY: &[u8] = &[
+    0xE3, 0x03, 0x00, 0xAA, 0xA2, 0x00, 0x00, 0xB4, 0x24, 0x14, 0x40, 0x38, 0x64, 0x14, 0x00, 0x38,
+    0x42, 0x04, 0x00, 0xF1, 0xA1, 0xFF, 0xFF, 0x54, 0xC0, 0x03, 0x5F, 0xD6,
+];
+
+// AArch64, every system:
+//       mov x3, x0
+//       cbz x2, 2f
+//     1:
+//       strb w1, [x3], #1
+//       subs x2, x2, #1
+//       b.ne 1b
+//     2:
+//       ret
+const A64_MEMSET: &[u8] = &[
+    0xE3, 0x03, 0x00, 0xAA, 0x82, 0x00, 0x00, 0xB4, 0x61, 0x14, 0x00, 0x38, 0x42, 0x04, 0x00, 0xF1,
+    0xC1, 0xFF, 0xFF, 0x54, 0xC0, 0x03, 0x5F, 0xD6,
+];
+
+// AArch64, every system:
+//       cbz x2, 3f
+//       sub x3, x0, x1
+//       cmp x3, x2
+//       b.hs 4f
+//     1:
+//       sub x2, x2, #1
+//       ldrb w4, [x1, x2]
+//       strb w4, [x0, x2]
+//       cbnz x2, 1b
+//     3:
+//       ret
+//     4:
+//       mov x3, x0
+//     2:
+//       ldrb w4, [x1], #1
+//       strb w4, [x3], #1
+//       subs x2, x2, #1
+//       b.ne 2b
+//       ret
+const A64_MEMMOVE: &[u8] = &[
+    0x02, 0x01, 0x00, 0xB4, 0x03, 0x00, 0x01, 0xCB, 0x7F, 0x00, 0x02, 0xEB, 0xC2, 0x00, 0x00, 0x54,
+    0x42, 0x04, 0x00, 0xD1, 0x24, 0x68, 0x62, 0x38, 0x04, 0x68, 0x22, 0x38, 0xA2, 0xFF, 0xFF, 0xB5,
+    0xC0, 0x03, 0x5F, 0xD6, 0xE3, 0x03, 0x00, 0xAA, 0x24, 0x14, 0x40, 0x38, 0x64, 0x14, 0x00, 0x38,
+    0x42, 0x04, 0x00, 0xF1, 0xA1, 0xFF, 0xFF, 0x54, 0xC0, 0x03, 0x5F, 0xD6,
+];
+
+// AArch64, every system:
+//       mov w3, #0
+//     1:
+//       cbz x2, 2f
+//       ldrb w3, [x0], #1
+//       ldrb w4, [x1], #1
+//       sub x2, x2, #1
+//       subs w3, w3, w4
+//       b.eq 1b
+//     2:
+//       mov w0, w3
+//       ret
+const A64_MEMCMP: &[u8] = &[
+    0x03, 0x00, 0x80, 0x52, 0xC2, 0x00, 0x00, 0xB4, 0x03, 0x14, 0x40, 0x38, 0x24, 0x14, 0x40, 0x38,
+    0x42, 0x04, 0x00, 0xD1, 0x63, 0x00, 0x04, 0x6B, 0x60, 0xFF, 0xFF, 0x54, 0xE0, 0x03, 0x03, 0x2A,
+    0xC0, 0x03, 0x5F, 0xD6,
+];
+
+// AArch64, every system:
+//       lsl x16, x15, #4
+//       mov x17, sp
+//     1:
+//       cmp x16, #4096
+//       b.ls 2f
+//       sub x17, x17, #4096
+//       ldr xzr, [x17]
+//       sub x16, x16, #4096
+//       b 1b
+//     2:
+//       sub x17, x17, x16
+//       ldr xzr, [x17]
+//       ret
+const A64_CHKSTK: &[u8] = &[
+    0xF0, 0xED, 0x7C, 0xD3, 0xF1, 0x03, 0x00, 0x91, 0x1F, 0x06, 0x40, 0xF1, 0xA9, 0x00, 0x00, 0x54,
+    0x31, 0x06, 0x40, 0xD1, 0x3F, 0x02, 0x40, 0xF9, 0x10, 0x06, 0x40, 0xD1, 0xFB, 0xFF, 0xFF, 0x17,
+    0x31, 0x02, 0x10, 0xCB, 0x3F, 0x02, 0x40, 0xF9, 0xC0, 0x03, 0x5F, 0xD6,
+];
+
+/// The routine a symbol names.
+pub fn name(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "memcpy" => "memcpy",
+        "memset" => "memset",
+        "memmove" => "memmove",
+        "memcmp" => "memcmp",
+        // MSVC and MinGW spell the stack probe differently.
+        "__chkstk" | "___chkstk_ms" => "__chkstk",
+        _ => return None,
+    })
+}
+
+pub fn code(name: &str, os: Os, arch: Arch) -> Option<&'static [u8]> {
+    Some(match (arch, os, name) {
+        (Arch::Aarch64, _, "memcpy") => A64_MEMCPY,
+        (Arch::Aarch64, _, "memset") => A64_MEMSET,
+        (Arch::Aarch64, _, "memmove") => A64_MEMMOVE,
+        (Arch::Aarch64, _, "memcmp") => A64_MEMCMP,
+        (Arch::Aarch64, Os::Windows, "__chkstk") => A64_CHKSTK,
+        (Arch::X86_64, Os::Windows, "memcpy") => WIN_MEMCPY,
+        (Arch::X86_64, Os::Windows, "memset") => WIN_MEMSET,
+        (Arch::X86_64, Os::Windows, "memmove") => WIN_MEMMOVE,
+        (Arch::X86_64, Os::Windows, "memcmp") => WIN_MEMCMP,
+        (Arch::X86_64, Os::Windows, "__chkstk") => WIN_CHKSTK,
+        (Arch::X86_64, _, "memcpy") => SYSV_MEMCPY,
+        (Arch::X86_64, _, "memset") => SYSV_MEMSET,
+        (Arch::X86_64, _, "memmove") => SYSV_MEMMOVE,
+        (Arch::X86_64, _, "memcmp") => SYSV_MEMCMP,
+        _ => return None,
+    })
+}
+
+/// (code, relocation, (offset, addend), a second relocation)
+type Stub = (&'static [u8], How, (u64, i64), Option<(u64, How)>);
+
+/// A jump through the loader's word for a library function.
+pub fn stub(arch: Arch) -> Stub {
+    match arch {
+        // jmp [rip + word]
+        Arch::X86_64 => (&[0xFF, 0x25, 0, 0, 0, 0], How::Rel32, (2, -4), None),
+        // adrp x16, word; ldr x16, [x16, #:lo12:word]; br x16
+        Arch::Aarch64 => (
+            &[
+                0x10, 0, 0, 0x90, 0x10, 0x02, 0x40, 0xF9, 0x00, 0x02, 0x1F, 0xD6,
+            ],
+            How::Page21,
+            (0, 0),
+            Some((4, How::Lo12 { scale: 3 })),
+        ),
+    }
+}

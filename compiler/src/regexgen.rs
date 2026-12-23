@@ -1404,17 +1404,33 @@ fn automata_source(a: &Automata) -> String {
         ),
         None => (String::new(), String::new()),
     };
+    let (scans, search) = match &a.window {
+        Some(w) => (
+            String::new(),
+            SEARCH_WINDOW
+                .replace("@SHIFT@", &packed(w.shift.iter().copied()))
+                .replace("@LENGTH@", &w.length.to_string())
+                .replace("@ANCHORED@", &dfa(&w.anchored))
+                .replace("@ASTART@", &start(&w.anchored)),
+        ),
+        None => (
+            SCANS
+                .replace("@SKIPTABLE@", &skip_table)
+                .replace("@SKIP@", &skip)
+                .replace("@FWD@", &dfa(&a.forward))
+                .replace("@BWD@", &dfa(&a.backward))
+                .replace("@FSTART@", &start(&a.forward))
+                .replace("@BSTART@", &start(&a.backward)),
+            SEARCH_AUTOMATA.to_string(),
+        ),
+    };
     AUTOMATA
-        .replace("@SKIPTABLE@", &skip_table)
-        .replace("@SKIP@", &skip)
+        .replace("@SCANS@", &scans)
         .replace("@CAPTURES@", &captures)
+        .replace("@SEARCH@", &search)
         .replace("@CLASSOF@", &packed(a.class_of.iter().map(|&c| c as u32)))
         .replace("@WIDTH@", &a.width.to_string())
         .replace("@EOT@", &(a.width - 1).to_string())
-        .replace("@FWD@", &dfa(&a.forward))
-        .replace("@BWD@", &dfa(&a.backward))
-        .replace("@FSTART@", &start(&a.forward))
-        .replace("@BSTART@", &start(&a.backward))
 }
 
 pub fn expand(src: &str, file: &File) -> Expansion {
@@ -1745,6 +1761,112 @@ fn @N@Behind(b: int, edge: int, newline: int, word: int, other: int) -> int {
     @N@IsWord(b) ? word : other
 }
 
+@SCANS@@CAPTURES@
+@SEARCH@"##;
+
+/// The search of a pattern without a window filter: the end of the match, then its start.
+const SEARCH_AUTOMATA: &str = r##"
+pub fn @N@Find(text: str) -> @N@? {
+    const end = @N@End(text, 0)
+    if end < 0 { return none }
+    @N@Of(text, @N@Groups(text, @N@Start(text, 0, end), end))
+}
+
+pub fn @N@FindAll(text: str) -> [@N@] {
+    var out: [@N@] = []
+    var from = 0
+    while from < text.len() {
+        const end = @N@End(text, from)
+        if end < 0 { break }
+        out.push!(@N@Of(text, @N@Groups(text, @N@Start(text, from, end), end)))
+        from = end
+    }
+    out
+}
+
+pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
+"##;
+
+/// The search of a pattern with a window filter: the filter proposes a start, the anchored automaton confirms it.
+const SEARCH_WINDOW: &str = r##"
+/// The first place at or after `from` where a match may start (`-1` when there is none).
+fn @N@Candidate(text: str, from: int) -> int {
+    const shift: str = @SHIFT@
+    const n = text.len()
+    var last = from + @LENGTH@ - 1
+    while last < n {
+        const hash = ((text.byteAt(last - 3) to int) % 8) * 512 + ((text.byteAt(last - 2) to int) % 8) * 64 +
+            ((text.byteAt(last - 1) to int) % 8) * 8 + (text.byteAt(last) to int) % 8
+        const move = shift.byteAt(hash) to int
+        if move == 0 { return last - @LENGTH@ + 1 }
+        last += move
+    }
+    -1
+}
+
+/// Where the match that starts at `start` ends (`-1` when none does).
+fn @N@EndAt(text: str, start: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @ANCHORED@
+    const n = text.len()
+    const behind = start > 0 ? text.byteAt(start - 1) to int : -1
+    var state: int = @ASTART@
+    var last = -1
+    var pos = start
+    while state != 0 {
+        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { last = pos }
+        state = entry / 2
+        pos += 1
+    }
+    last
+}
+
+pub fn @N@Find(text: str) -> @N@? {
+    var from = 0
+    while true {
+        const start = @N@Candidate(text, from)
+        if start < 0 { break }
+        const end = @N@EndAt(text, start)
+        if end >= 0 { return @N@Of(text, @N@Groups(text, start, end)) }
+        from = start + 1
+    }
+    none
+}
+
+pub fn @N@FindAll(text: str) -> [@N@] {
+    var out: [@N@] = []
+    var from = 0
+    while true {
+        const start = @N@Candidate(text, from)
+        if start < 0 { break }
+        const end = @N@EndAt(text, start)
+        if end >= 0 {
+            out.push!(@N@Of(text, @N@Groups(text, start, end)))
+            from = end
+        } else {
+            from = start + 1
+        }
+    }
+    out
+}
+
+pub fn @N@IsMatch(text: str) -> bool {
+    var from = 0
+    while true {
+        const start = @N@Candidate(text, from)
+        if start < 0 { break }
+        if @N@EndAt(text, start) >= 0 { return true }
+        from = start + 1
+    }
+    false
+}
+"##;
+
+/// The two scans of the unfiltered search.
+const SCANS: &str = r##"
 /// Where the first match at or after `from` ends (`-1` when there is none).
 fn @N@End(text: str, from: int) -> int {
     const classOf: str = @CLASSOF@
@@ -1783,26 +1905,6 @@ fn @N@Start(text: str, from: int, end: int) -> int {
     }
     first
 }
-@CAPTURES@
-pub fn @N@Find(text: str) -> @N@? {
-    const end = @N@End(text, 0)
-    if end < 0 { return none }
-    @N@Of(text, @N@Groups(text, @N@Start(text, 0, end), end))
-}
-
-pub fn @N@FindAll(text: str) -> [@N@] {
-    var out: [@N@] = []
-    var from = 0
-    while from < text.len() {
-        const end = @N@End(text, from)
-        if end < 0 { break }
-        out.push!(@N@Of(text, @N@Groups(text, @N@Start(text, from, end), end)))
-        from = end
-    }
-    out
-}
-
-pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
 "##;
 
 /// Passes over the bytes that keep the scan in its start state.

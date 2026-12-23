@@ -76,6 +76,8 @@ pub struct SectAddrs {
     pub rodata: u64,
     pub data: u64,
     pub idata: u64,
+    /// Bytes at the start of the data blob that sit somewhere else, and where: the runtime's state, all zeros.
+    pub front: (u32, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -241,6 +243,10 @@ pub struct Asm {
     last_bound: usize,
     /// Labels that name code outside this assembler, at an absolute address (see [`Asm::chunk_after`]).
     externs: std::collections::HashMap<u32, u64>,
+    /// The addresses the last [`Asm::finish`] was given: linked C code is relocated against them.
+    pub seen: std::cell::Cell<SectAddrs>,
+    /// Offsets in the data blob of words that hold absolute addresses, for an image that the system moves.
+    pub rebases: Vec<u32>,
 }
 
 /// Where the place `p` is after the moves of [`Asm::shorten`].
@@ -290,6 +296,12 @@ impl Asm {
     /// Makes `l` name the code at an absolute address, for a label this assembler never binds.
     pub fn bind_extern(&mut self, l: Label, addr: u64) {
         self.externs.insert(l.0, addr);
+    }
+
+    /// Binds the label to an offset in the code, for code that was appended as bytes.
+    pub fn bind_at(&mut self, l: Label, offset: usize) {
+        debug_assert!(self.labels[l.0 as usize].is_none(), "label bound twice");
+        self.labels[l.0 as usize] = Some(offset);
     }
 
     pub fn new_label(&mut self) -> Label {
@@ -1213,11 +1225,13 @@ impl Asm {
     /// Resolves every reference. `text`, `rodata` and `data` are the virtual addresses the sections
     /// will have; the code itself starts at `text`.
     pub fn finish(&self, addrs: SectAddrs) -> Result<Vec<u8>, String> {
+        self.seen.set(addrs);
         let SectAddrs {
             text,
             rodata,
             data,
             idata,
+            front: addrs_front,
         } = addrs;
         let mut out = self.code.clone();
         for f in &self.fixups {
@@ -1238,7 +1252,13 @@ impl Asm {
                         Sect::Data => data,
                         Sect::Idata => idata,
                     };
-                    base as i64 + off as i64
+                    match s {
+                        Sect::Data if off < addrs_front.0 => {
+                            (addrs_front.1 + u64::from(off)) as i64
+                        }
+                        Sect::Data => base as i64 + i64::from(off - addrs_front.0),
+                        _ => base as i64 + off as i64,
+                    }
                 }
             };
             let rel = target - end;
