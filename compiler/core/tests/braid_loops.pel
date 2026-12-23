@@ -1,0 +1,25 @@
+/// Loops over `pairIter`, `evens` and `odds` see the braid as it was when the loop started.
+
+fn main() {
+    var b: (int, int; 7) = (1, 10, 2, 20, 3, 30, 4)
+    for (a, c) of b.pairIter() {
+        b.setFirst!(2, b.first(2) + a)
+        print(a, c)
+    }
+    for v of b.evens() {
+        b.setFirst!(0, v)
+        print(v)
+    }
+    for v of b.odds() { print(v) }
+    var total = 0
+    for v of b.evens().map(x ~> x * 2).filter(x ~> x > 4) { total += v }
+    print(total, b)
+
+    /// Slots of different sizes, and a type that owns memory.
+    const m: (uint8, int; 5) = (1, 100, 2, 200, 3)
+    for (a, c) of m.pairIter() { print(a, c) }
+    for v of m.evens() { print(v) }
+    for v of m.odds() { print(v) }
+    const s: (string, int; 3) = ("x", 1, "y")
+    for v of s.evens() { print(v) }
+}

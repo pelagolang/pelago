@@ -108,8 +108,23 @@ impl<'a> Lowerer<'a> {
         if es.is_empty() {
             return self.unsupported(e.span, "a braid without items");
         }
+        // Plain slots whose items make whole cycles repeat byte for byte: write the first round, then double the
+        // filled part with block copies, so the code does not grow with the length of the braid.
+        let k = es.len();
+        let cycle = match self.kind(t) {
+            TyKind::AltTuple(ts, _) => ts.len().max(1),
+            _ => 1,
+        };
+        let doubles = k.is_multiple_of(cycle)
+            && fs.len() > 2 * k
+            && !fs.iter().take(k).any(|f| self.needs_drop(f.ty))
+            // The slots must sit at the same places in every round.
+            && (k..fs.len()).all(|i| fs[i].off - fs[i - k].off == fs[k].off - fs[0].off);
         // Each item is computed once; later rounds copy the finished slot.
         for (i, f) in fs.iter().enumerate() {
+            if doubles && i == k {
+                break;
+            }
             let p = self.at(dst, f.off);
             if i < es.len() {
                 if let Res::Never = self.into(&es[i], p, f.ty) {
@@ -118,6 +133,20 @@ impl<'a> Lowerer<'a> {
             } else {
                 let src = self.at(dst, fs[i - es.len()].off);
                 self.clone_into(src, p, f.ty);
+            }
+        }
+        if doubles {
+            let mut filled = k;
+            while filled < fs.len() {
+                let more = filled.min(fs.len() - filled);
+                let last = fs[more - 1];
+                let bytes = last.off + self.layout(last.ty).size;
+                if bytes > 0 {
+                    let p = self.at(dst, fs[filled].off);
+                    let n = self.i64c(bytes as i64);
+                    self.emit(Op::MemCopy(p, dst, n), None, e.span);
+                }
+                filled += more;
             }
         }
         Res::Unit

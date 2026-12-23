@@ -1840,3 +1840,34 @@ fn yield_needs_a_function_that_returns_iter() {
         "{found:?}"
     );
 }
+
+#[test]
+fn type_arguments_on_a_constructor_are_kept() {
+    let s = "struct s<T> {\n    v: T\n    init(sink v: T) { self.v = v }\n}\n";
+    flagged(
+        &format!("{s}fn main() {{\n    var a = s<list<int>>([])\n    a.v.push!(\"x\")\n}}\n"),
+        "`int` is expected",
+    );
+    flagged(
+        &format!("{s}fn main() {{ const a = s<int, int>(1) }}\n"),
+        "takes 1 type argument",
+    );
+    flagged(
+        "fn main() {\n    var b = box<list<int>>([])\n    b.push!(\"x\")\n}\n",
+        "`int` is expected",
+    );
+    clean(&format!("{s}fn main() {{\n    var a = s<list<any show>>([])\n    a.v.push!(\"x\")\n    a.v.push!(1)\n}}\n"));
+}
+
+#[test]
+fn the_debug_format_needs_debug() {
+    flagged(
+        "struct s { n: int }\nfn main() { print(\"#(s { n: 1 }.n:?) #([1]:?)\")\n    const v = s { n: 1 }\n    print(\"#(v:?)\") }\n",
+        "add `@derive(debug)`",
+    );
+    flagged(
+        "fn main() { print(\"#(1.5:.2?)\") }\n",
+        "`?` takes only a fill",
+    );
+    clean("@derive(debug)\nstruct s { n: int }\nfn main() { print(\"#(s { n: 1 }.n:?) #([1]:>5?)\") }\n");
+}

@@ -14,11 +14,17 @@ pub struct zip_error {
 }
 
 //~ The pair number for `p`, counting from the end when negative; stops when there is no such pair.
+@inline_always
 pub fn rtPairAt(p: int, pairs: int) -> int {
     var at = p
     if at < 0 { at += pairs }
-    if at < 0 || at >= pairs { panic("pair #p out of range: #pairs pairs") }
+    if at < 0 || at >= pairs { rtPairFail(p, pairs) }
     return at
+}
+
+//~ The failing path of `rtPairAt`, kept apart so that the check itself is small enough to inline.
+fn rtPairFail(p: int, pairs: int) {
+    panic("pair #p out of range: #pairs pairs")
 }
 
 //~ A read-only view of one strand of a braid: every other slot, seen in place, without copying the braid.
@@ -43,6 +49,7 @@ impl<T> strand<T> {
     //~ The slots in order, as copies.
     fn iter(self) -> iter<T> {
         var out: list<T> = []
+        out.reserve!(self.count)
         var i = 0
         while i < self.count {
             out.push!(rtClone<T>(rtOffset(self.addr, i * self.stride)))
@@ -185,6 +192,7 @@ impl<A, B, meta N: int> (A, B; N) {
     //~ Every full pair, both slots typed: `for a, b of x.pairIter()`. The tail is not visited; read it with `tail()`.
     fn pairIter(self) -> iter<(A, B)> {
         var out: list<(A, B)> = []
+        out.reserve!(N / 2)
         const stride = rtSizeOf<(A, B)>()
         var i = 0
         while i < N / 2 {
@@ -209,6 +217,7 @@ impl<A, B, meta N: int> (A, B; N) {
     //~ The slots of type A, in order (copies).
     fn evens(self) -> iter<A> {
         var out: list<A> = []
+        out.reserve!((N + 1) / 2)
         const stride = rtSizeOf<(A, B)>()
         var i = 0
         while i < (N + 1) / 2 {
@@ -221,6 +230,7 @@ impl<A, B, meta N: int> (A, B; N) {
     //~ The slots of type B, in order (copies).
     fn odds(self) -> iter<B> {
         var out: list<B> = []
+        out.reserve!(N / 2)
         const stride = rtSizeOf<(A, B)>()
         var i = 0
         while i < N / 2 {
@@ -238,23 +248,22 @@ impl<A, B, meta N: int> (A, B; N) {
         const stride = rtSizeOf<(A, B)>()
         const sa = rtSizeOf<A>()
         const sb = rtSizeOf<B>()
-        const abuf = rtAlloc(((N + 1) / 2) * sa + 8)
-        const bbuf = rtAlloc((N / 2) * sb + 8)
+        /// One buffer in the shape of the result, so the two arrays are read out of it once.
+        const buf = rtAlloc(rtSizeOf<([A; (N + 1) / 2], [B; N / 2])>() + 8)
+        const ys = rtSlotOff<([A; (N + 1) / 2], [B; N / 2])>(1)
         var i = 0
         while i < (N + 1) / 2 {
-            rtCloneTo<A>(rtOffset(rtAddrOf(self), i * stride), rtOffset(abuf, i * sa))
+            rtCloneTo<A>(rtOffset(rtAddrOf(self), i * stride), rtOffset(buf, i * sa))
             i += 1
         }
         i = 0
         while i < N / 2 {
-            rtCloneTo<B>(rtOffset(rtAddrOf(self), i * stride + rtSlotOff<(A, B)>(1)), rtOffset(bbuf, i * sb))
+            rtCloneTo<B>(rtOffset(rtAddrOf(self), i * stride + rtSlotOff<(A, B)>(1)), rtOffset(buf, ys + i * sb))
             i += 1
         }
-        const xs = rtRead<[A; (N + 1) / 2]>(abuf)
-        const ys = rtRead<[B; N / 2]>(bbuf)
-        rtFree(abuf)
-        rtFree(bbuf)
-        return (xs, ys)
+        const out = rtRead<([A; (N + 1) / 2], [B; N / 2])>(buf)
+        rtFree(buf)
+        return out
     }
 
     //~ The long spelling of `split`.
