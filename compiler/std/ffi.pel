@@ -91,6 +91,46 @@ pub unsafe fn fromC(p: ptr) -> string {
     out
 }
 
+//~ C's `NULL`, for an argument that takes "no pointer".
+pub fn nullPtr() -> ptr = rtNull()
+
+//~ Whether a pointer is C's `NULL`: check what a foreign function gives back before reading through it.
+pub fn isNull(p: ptr) -> bool = rtIsNull(p)
+
+//~ The address `bytes` past `p` (or before it, when negative). Nothing checks that it is inside a block.
+pub unsafe fn offset(p: ptr, bytes: int) -> ptr = rtOffset(p, bytes)
+
+//~ The address of the first element of a list or a slice, for a C function that reads an array. It is valid
+//~ while the list lives and does not grow; C gets its length from you (`xs.len()`).
+pub unsafe fn data<T>(xs: slice<T>) -> ptr = rtLoadPtr(rtAddrOf(xs))
+
+//~ `data` for a C function that writes the elements. C must stay inside `xs.len()` elements.
+pub unsafe fn dataMut<T>(inout xs: slice<T>) -> ptr = rtLoadPtr(rtAddrOf(xs))
+
+//~ A zeroed block of memory for C to fill or read, freed when the value goes out of scope.
+pub struct buffer {
+    data: ptr
+    size: int
+
+    init(size: int) {
+        if size < 0 { panic("ffi.buffer: negative size") }
+        self.data = rtRealloc(rtNull(), if size == 0 { 1 } else { size })
+        self.size = size
+    }
+
+    deinit {
+        rtFree(self.data)
+    }
+}
+
+impl buffer {
+    //~ The address of the first byte, for a `ptr` parameter. Pass it only while this value is alive.
+    pub fn ptr(self) -> ptr = self.data
+
+    //~ The size in bytes.
+    pub fn len(self) -> int = self.size
+}
+
 //~ The size of a `T` in bytes (for a `@c struct`, what C's `sizeof` says).
 pub fn sizeOf<T>() -> int = rtSizeOf<T>()
 

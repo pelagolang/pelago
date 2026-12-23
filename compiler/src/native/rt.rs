@@ -31,6 +31,7 @@
 use super::elf::Blob;
 use super::x86::*;
 use super::{CThreads, Os, Uses};
+use crate::ir::OsKind;
 
 pub const STATE_SIZE: usize = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
@@ -595,9 +596,13 @@ pub struct Runtime {
     /// `rtCtxSwitch(save = rdi, to = rsi)`: saves the callee-saved registers on this stack, stores the
     /// stack pointer at `save`, and continues the context `to`.
     pub ctx_switch: Label,
+    /// In a shared library, what an exported function calls on the way in and on the way out. The first
+    /// takes the library's lock (one thread at a time runs Pelago code; the same thread may come in again),
+    /// the second writes out what was printed and releases it. They keep only the callee-saved registers.
+    pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 28],
+    pub os: [Label; 30],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -638,6 +643,13 @@ pub fn emit_for(
     let state_at = data.add_zero(STATE_SIZE, 16);
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
     data.front = STATE_SIZE;
+    let library = uses.library.then(|| (a.new_label(), a.new_label()));
+    let mut os_calls = [(); 30].map(|_| a.new_label());
+    // The library's lock is called like the system calls.
+    if let Some((enter, leave)) = library {
+        os_calls[os_index(OsKind::LibraryEnter)] = enter;
+        os_calls[os_index(OsKind::LibraryLeave)] = leave;
+    }
     let rt = Runtime {
         write_fd: a.new_label(),
         print: a.new_label(),
@@ -654,7 +666,8 @@ pub fn emit_for(
         write_u64: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 28].map(|_| a.new_label()),
+        library,
+        os: os_calls,
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -691,7 +704,29 @@ pub fn emit_for(
     };
 
     // ---- _start ------------------------------------------------------------------------------------
-    if uses.os && !win {
+    if uses.library {
+        // The loader calls this like `main(argc, argv, envp)` when the library is loaded, on its own
+        // stack, and it returns. The start block is what lies around `argv`.
+        // Windows calls `DllMain(module, reason, reserved)`, also when a thread comes or goes: only the
+        // loading (reason 1) sets up.
+        let attach = a.new_label();
+        if win {
+            a.alu_ri(Alu::Cmp, RDX, 1, 4);
+            a.jcc(Cc::E, attach);
+            a.mov_ri(RAX, 1);
+            a.ret();
+        }
+        a.bind(attach);
+        for r in [RBP, RBX, RDI, RSI, R12, R13, R14, R15] {
+            a.push(r);
+        }
+        a.alu_ri(Alu::Sub, RSP, 8, 8);
+        if uses.os && !win {
+            a.lea(RAX, mem(RSI, -8));
+            state(a, RCX, 168);
+            a.store(mem(RCX, 0), RAX, 8);
+        }
+    } else if uses.os && !win {
         // The kernel's start block: argument count, arguments, environment (offset 168 of the state).
         state(a, RCX, 168);
         a.store(mem(RCX, 0), RSP, 8);
@@ -700,7 +735,9 @@ pub fn emit_for(
     // A big stack of our own, taken lazily, so deep recursion works like it does in the
     // interpreter; if the mapping fails, the stack the system gave us stays.
     let keep = a.new_label();
-    if win {
+    if uses.library {
+        // The host's stack stays.
+    } else if win {
         // Reserve the whole stack, commit its top. If either fails, the system stack stays (and no
         // guard is set up: the base stays 0).
         a.alu_rr(Alu::Xor, RCX, RCX, 4);
@@ -809,9 +846,11 @@ pub fn emit_for(
         a.mov_ri(RCX, 65001); // CP_UTF8
         win_call(a, IMP_SET_OUTPUT_CP, |_| {});
     }
-    // Guard against running off the stack, and report stray addresses as stops.
+    // Guard against running off the stack, and report stray addresses as stops. A library leaves the
+    // host's signal handlers alone.
     let noguard = a.new_label();
-    if win {
+    if uses.library {
+    } else if win {
         state(a, RAX, 152);
         a.load(RCX, mem(RAX, 0), 8);
         a.test_rr(RCX, RCX, 8);
@@ -873,7 +912,18 @@ pub fn emit_for(
         a.alu_ri(Alu::Add, RSP, 64, 8);
         a.bind(nosig);
     }
-    a.call(main);
+    if uses.library {
+        a.alu_ri(Alu::Add, RSP, 8, 8);
+        for r in [R15, R14, R13, R12, RSI, RDI, RBX, RBP] {
+            a.pop(r);
+        }
+        if win {
+            a.mov_ri(RAX, 1);
+        }
+        a.ret();
+    } else {
+        a.call(main);
+    }
     let clean = a.new_label();
     if leak_check {
         if mt {
@@ -944,6 +994,55 @@ pub fn emit_for(
     }
     a.ud2();
 
+    if let Some((enter, leave)) = rt.library {
+        // The owner (the thread pointer, 0 when free) and how deep it is.
+        let words = data.add_zero(16, 8);
+        let (retry, inside, held, done) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        // `mov rax, fs:[0]`, or on Windows the thread's id, `mov rax, gs:[0x48]`.
+        let thread_pointer = if win {
+            [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0]
+        } else {
+            [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]
+        };
+        a.bind(enter);
+        a.bytes(&thread_pointer);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.alu_rm(Alu::Cmp, RAX, mem(RCX, 0), 8);
+        a.jcc(Cc::E, inside);
+        a.bind(retry);
+        a.bytes(&thread_pointer);
+        a.mov_rr(R10, RAX, 8);
+        a.alu_rr(Alu::Xor, RAX, RAX, 4);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.lock_cmpxchg(mem(RCX, 0), R10);
+        a.jcc(Cc::E, inside);
+        if win {
+            a.alu_rr(Alu::Xor, RCX, RCX, 4);
+            win_call(a, IMP_SLEEP, |_| {});
+        } else {
+            a.mov_ri(RAX, 24); // sched_yield
+            a.syscall();
+        }
+        a.jmp(retry);
+        a.bind(inside);
+        a.alu_mi(Alu::Add, mem(RCX, 8), 1, 8);
+        a.ret();
+
+        a.bind(leave);
+        a.lea_sect(RCX, Sect::Data, words);
+        a.alu_mi(Alu::Sub, mem(RCX, 8), 1, 8);
+        a.jcc(Cc::Ne, held);
+        if uses.print {
+            a.call(flush);
+        }
+        a.lea_sect(RCX, Sect::Data, words);
+        a.store_imm(mem(RCX, 0), 0, 8);
+        a.jmp(done);
+        a.bind(held);
+        a.bind(done);
+        a.ret();
+    }
     if uses.print {
         // ---- rtFlush ----------------------------------------------------------------------------------
         // Writes what the output buffer holds. Falls through nowhere: it ends in `rtWrite` or a `ret`.
@@ -4032,4 +4131,9 @@ fn emit_os(
     a.jmp(other);
     a.bind(ok);
     a.ret();
+}
+
+/// Where a system call's routine is among [`Runtime::os`].
+fn os_index(kind: OsKind) -> usize {
+    OsKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)
 }

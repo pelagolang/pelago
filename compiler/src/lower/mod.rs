@@ -23,6 +23,7 @@ mod cmp;
 mod coll;
 mod consume;
 mod ctl;
+mod export;
 mod expr;
 mod foreign;
 mod func;
@@ -284,6 +285,8 @@ fn lower_inner(
     for d in roots {
         lw.request_fn(d, &HashMap::new());
     }
+    lw.run_jobs();
+    lw.exports();
     lw.run_jobs();
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
