@@ -18,6 +18,7 @@ mod byvalue;
 mod cache;
 mod cfg;
 mod constdata;
+mod consttable;
 mod cse;
 mod dce;
 mod demand;
@@ -71,11 +72,17 @@ use super::*;
 pub struct Options {
     /// 0: nothing. 1: the passes inside functions. 2: also inlining.
     pub level: u8,
+    /// Passes may put new bytes in the module's static data. The tiered runtime says no: the code
+    /// of both its tiers reads the one copy, made before this runs.
+    pub new_data: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { level: 2 }
+        Options {
+            level: 2,
+            new_data: true,
+        }
     }
 }
 
@@ -113,6 +120,11 @@ fn optimize_passes(m: &mut Module, opts: Options) {
         if devirt::run(m) {
             inline::run(m);
             for i in 0..m.funcs.len() {
+                passes(&mut m.funcs[i], true);
+            }
+        }
+        if opts.new_data {
+            for i in consttable::run(m) {
                 passes(&mut m.funcs[i], true);
             }
         }

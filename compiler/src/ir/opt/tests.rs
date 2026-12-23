@@ -386,7 +386,13 @@ fn division_main(ty: IrTy, op: BinOp, c: i128, xs: &[i128]) -> Module {
 fn same_answer(m: &Module) -> Module {
     let before = run_full(m, "main", &[]);
     let mut o = m.clone();
-    optimize(&mut o, Options { level: 1 });
+    optimize(
+        &mut o,
+        Options {
+            level: 1,
+            ..Default::default()
+        },
+    );
     assert!(verify_module(&o).is_empty(), "{}", print_module(&o));
     let after = run_full(&o, "main", &[]);
     assert_eq!(before.result, after.result);
@@ -565,7 +571,13 @@ fn division_by_other_constants_becomes_a_high_multiply() {
 /// `same_answer` for modules whose divisor may be zero: only the shape is checked then.
 fn same_answer_or_stop(m: &Module) -> Module {
     let mut o = m.clone();
-    optimize(&mut o, Options { level: 1 });
+    optimize(
+        &mut o,
+        Options {
+            level: 1,
+            ..Default::default()
+        },
+    );
     assert!(verify_module(&o).is_empty(), "{}", print_module(&o));
     o
 }
