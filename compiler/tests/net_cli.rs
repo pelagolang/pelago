@@ -67,8 +67,8 @@ fn datagrams() -> void ! io_error {
     var b = udp.bind(anyPort())?
     a.sendTo!("ping".bytes().toList(), b.local()?)?
     var buf: [byte; 64] = [0; 64]
-    const (n, from) = b.receiveFrom!(buf[..]!)?
-    print(n, from == a.local()?)
+    const got = b.receiveFrom!(buf[..]!)?
+    print(got.len, got.from == a.local()?)
     b.deadline!(time.deadline(time.millis(50))?)
     switch b.receiveFrom!(buf[..]!) {
         case ok(_): print("unexpected")
@@ -126,9 +126,10 @@ fn extras() -> void ! io_error {
 /// A DNS server that knows one name: `box.test` is 10.1.2.3 and ::2; everything else does not exist.
 fn nameServer(sink socket: udp.socket) -> void ! io_error {
     var s = socket
-    for _ of 0..3 {
+    for _ of 0..4 {
         var buf: [byte; 512] = [0; 512]
-        const (n, from) = s.receiveFrom!(buf[..]!)?
+        const packet = s.receiveFrom!(buf[..]!)?
+        const n = packet.len
         var out: [byte] = []
         for i of 0..n { out.push!(buf[i]) }
         const known = buf[13] == 98
@@ -147,8 +148,64 @@ fn nameServer(sink socket: udp.socket) -> void ! io_error {
                 for i of 0..16 { out.push!((i == 15 ? 2 : 0).wrapToByte()) }
             }
         }
-        s.sendTo!(out, from)?
+        /// Another id first, then a record that runs past the end: neither is taken for the answer.
+        if known {
+            var other: [byte] = []
+            for b of out { other.push!(b) }
+            other[0] = other[0] ^ 1
+            s.sendTo!(other, packet.from)?
+        }
+        s.sendTo!(out, packet.from)?
     }
+}
+
+/// Replies that are no DNS at all, or cut off in the middle of a record.
+fn badServer(sink socket: udp.socket) -> void ! io_error {
+    var s = socket
+    for _ of 0..2 {
+        var buf: [byte; 512] = [0; 512]
+        const packet = s.receiveFrom!(buf[..]!)?
+        const n = packet.len
+        var out: [byte] = []
+        for i of 0..n { out.push!(buf[i]) }
+        s.sendTo!(out[..3], packet.from)?
+        out[2] = 129
+        out[3] = 128
+        out[7] = 9
+        /// A name that points at itself, and then nothing.
+        out.push!(192.wrapToByte())
+        out.push!(n.wrapToByte())
+        s.sendTo!(out, packet.from)?
+    }
+}
+
+fn hostile() -> void ! io_error {
+    const socket = udp.bind(anyPort())?
+    const at = socket.local()?
+    const task = spawn([sink socket] () ~> badServer(socket!!).isOk())
+    switch dns.lookupAt("box.test", at) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.notFound)
+    }
+    print(task.join!!())
+}
+
+/// A connected pair, a datagram longer than the buffer, and the broadcast switch.
+fn connected() -> void ! io_error {
+    var a = udp.bind(anyPort())?
+    var b = udp.bind(anyPort())?
+    a.connect!(b.local()?)?
+    b.connect!(a.local()?)?
+    a.send!("hello".bytes().toList())?
+    var small: [byte; 2] = [0; 2]
+    const cut = b.receive!(small[..]!)?
+    print(cut.len, cut.truncated, small[0])
+    b.send!("ok".bytes().toList())?
+    var buf: [byte; 16] = [0; 16]
+    const got = a.receive!(buf[..]!)?
+    print(got.len, got.truncated)
+    a.broadcast!(true)?
+    print(true)
 }
 
 fn names() -> void ! io_error {
@@ -212,6 +269,8 @@ fn all() -> void ! io_error {
     extras()?
     names()?
     halves()?
+    hostile()?
+    connected()?
 }
 
 fn main() {
@@ -223,7 +282,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ntrue\ntrue\n2 true 104\n2 false\ntrue\ndone\n";
 
 /// 500 round trips while 200 other tasks wait for their sockets: each wait must not slow the others down.
 const MANY_WAITERS: &str = r#"
