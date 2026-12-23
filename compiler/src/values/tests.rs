@@ -739,17 +739,42 @@ fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
 }
 
 #[test]
-fn a_program_with_workers_cannot_change_a_shared_module_variable() {
-    clean("var names: [string] = []\nfn t() { names.push!(\"a\") }");
-    clean("var n = 0\nfn t() { workers(4)\n n += 1 }");
+fn a_program_with_workers_has_no_module_var() {
+    clean("var n = 0\nvar names: [string] = []\nfn t() { n += 1\n names.push!(\"a\") }");
+    clean("const n = atomic(0)\nfn t() { workers(4)\n var local = n.add(1)\n local += 1 }");
     flagged(
-        "var names: [string] = []\nfn t() { workers(4)\n names.push!(\"a\") }",
-        "shared by every thread",
+        "var n = 0\nfn t() { workers(4) }",
+        "the program calls `workers`",
     );
     flagged(
         "var text = \"\"\nfn t() { workers(4) }\nfn u() { text = \"a\" }",
-        "shared by every thread",
+        "the program calls `workers`",
     );
+}
+
+#[test]
+fn a_dependency_has_no_module_var_and_cannot_call_workers() {
+    let found = |app: &str, lib: &str| {
+        let mut program = Program::with_core();
+        let dep = program.add_package("lib", &[("lib", lib)]);
+        let root = program.add_package("app", &[("main", app)]);
+        program.packages[dep.0 as usize].dependency = true;
+        program.packages[root.0 as usize]
+            .imports
+            .insert("lib".into(), dep);
+        let res = resolve(&program);
+        let typed = typecheck(&program, &res);
+        let out: Vec<String> = super::check(&program, &res, &typed)
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        out.join("\n")
+    };
+    let app = "fn main() {}";
+    assert!(found(app, "var n = 0").contains("in a dependency"));
+    assert!(found(app, "pub fn f() { workers(4) }").contains("only the program itself"));
+    assert!(found(app, "pub const N = 1").is_empty());
+    assert!(found("fn main() { workers(4) }", "pub const N = 1").is_empty());
 }
 
 #[test]

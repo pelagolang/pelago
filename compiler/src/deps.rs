@@ -228,6 +228,7 @@ impl Program {
                         .map(|(p, s)| (p.as_str(), s.as_str()))
                         .collect();
                     let id = self.add_package(&target, &refs);
+                    self.packages[id.0 as usize].dependency = !target.starts_with("member:");
                     shared.insert(same, id);
                     id
                 }
