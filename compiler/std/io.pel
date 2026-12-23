@@ -609,13 +609,25 @@ pub fn stdinIsTerminal() -> bool = stdinFile.isTerminal()
 
 //~ The next line of standard input without its line ending, `none` at the end of the input, or the error
 //~ that stopped the read.
-pub fn readLine() -> string? ! io_error = stdinFile.readLine!()
+pub fn readLine() -> string? ! io_error {
+    rtStdinLock()
+    defer rtStdinUnlock()
+    stdinFile.readLine!()
+}
 
 //~ Everything left on standard input, as text (checked to be UTF-8).
-pub fn readAll() -> string ! io_error = stdinFile.readAll!()
+pub fn readAll() -> string ! io_error {
+    rtStdinLock()
+    defer rtStdinUnlock()
+    stdinFile.readAll!()
+}
 
 //~ Everything left on standard input, as bytes.
-pub fn readBytes() -> [byte] ! io_error = stdinFile.readBytes!()
+pub fn readBytes() -> [byte] ! io_error {
+    rtStdinLock()
+    defer rtStdinUnlock()
+    stdinFile.readBytes!()
+}
 
 //~ The line ending text files usually have on the target system (`\r\n` on Windows). Nothing adds it for you:
 //~ writes are never translated, and `readLine` removes either ending.
@@ -753,7 +765,11 @@ impl seeker for cursor {
 pub struct stdin_handle { unused: int }
 
 impl reader for stdin_handle {
-    fn read(inout self, buf!: [byte..]) -> int ! io_error = stdinFile.read!(buf!)
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        rtStdinLock()
+        defer rtStdinUnlock()
+        stdinFile.read!(buf!)
+    }
 }
 
 impl stdin_handle {
