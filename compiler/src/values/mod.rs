@@ -194,6 +194,9 @@ struct Walker<'a> {
     closures: Vec<ClosureFrame>,
     /// The open `scope` handles, with the variables their tasks have captured to change or consume.
     task_scopes: Vec<(DefId, Vec<DefId>)>,
+    /// Variables a task of a `scope` took with `sink`. Declaring one again (the next round of a loop)
+    /// makes a new value, which another task may take.
+    sunk_into_task: HashSet<DefId>,
     pending_label: Option<String>,
     /// Variables introduced in each open block, to check `linear` values at its end.
     scopes: Vec<Vec<DefId>>,
@@ -224,6 +227,7 @@ impl<'a> Walker<'a> {
             loops: Vec::new(),
             closures: Vec::new(),
             task_scopes: Vec::new(),
+            sunk_into_task: HashSet::new(),
             pending_label: None,
             scopes: Vec::new(),
             defers: 0,
@@ -917,6 +921,11 @@ impl<'a> Walker<'a> {
             (Some(Mode::Inout), _) => Bind::ViewInout,
             _ => default,
         };
+        if self.sunk_into_task.remove(&d) {
+            for (_, taken) in &mut self.task_scopes {
+                taken.retain(|t| *t != d);
+            }
+        }
         self.binds.insert(d, b);
         self.depths.insert(d, self.scopes.len());
         self.state.moved.remove(&d);
@@ -2211,6 +2220,9 @@ impl<'a> Walker<'a> {
                     );
                 } else {
                     self.task_scopes[idx].1.push(d);
+                    if cap.mode == Some(Mode::Sink) {
+                        self.sunk_into_task.insert(d);
+                    }
                 }
             }
         }
