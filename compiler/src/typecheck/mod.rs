@@ -113,6 +113,9 @@ pub struct Typed {
     pub implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Expressions the code gives away by name: `sink x` and the receiver of `!!`.
     pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
+    /// Results at the end of an `if`, `switch` and the like that ends a `void ! E` function: an error
+    /// there leaves the function, as if the branch ended in `?`.
+    pub passed_errors: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
     /// lowering then copies where it could have moved.
     pub moved_names: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
@@ -454,6 +457,7 @@ pub(crate) struct Checker<'p> {
     formats: Vec<(ModuleId, Ty, FmtSpec)>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
+    passed_errors: std::collections::HashSet<(ModuleId, u32, u32)>,
     given: std::collections::HashSet<(ModuleId, u32, u32)>,
     implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
@@ -560,6 +564,7 @@ impl<'p> Checker<'p> {
             pending_sinks: Vec::new(),
             implicit_moves: Default::default(),
             given: Default::default(),
+            passed_errors: Default::default(),
             calls: Vec::new(),
             member_uses: HashMap::new(),
             owning_cache: None,
@@ -715,6 +720,7 @@ impl<'p> Checker<'p> {
             hooked,
             implicit_moves,
             given: self.given,
+            passed_errors: self.passed_errors,
             moved_names: Default::default(),
             linear,
             async_fns: {
@@ -2240,6 +2246,11 @@ impl<'p> Checker<'p> {
             self.coerce_at(found, t, span, "this function's value");
         } else if void_ok {
             // Falling off the end is `ok`; a tail value must still be a `void ! E`.
+            match &f.body {
+                FnBody::Block(b) => self.pass_tail_errors_in(b, sig.ret, false),
+                FnBody::Expr(e) => self.pass_tail_errors(e, sig.ret, false),
+                FnBody::None => {}
+            }
             if !matches!(self.tt.kind_of(found), TyKind::Void | TyKind::Never) {
                 self.coerce_at(found, sig.ret, span, "this function's value");
             }
@@ -2248,6 +2259,58 @@ impl<'p> Checker<'p> {
         self.unsafe_depth = saved_unsafe;
         self.fn_ctx.pop();
         self.end_unit(st);
+    }
+
+    /// A branch at the end of a `void ! E` function is not thrown away when it gives a result: its
+    /// error is the function's. `branch` says that an `if` or the like lies between.
+    fn pass_tail_errors(&mut self, e: &'p Expr, ret: Ty, branch: bool) {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.pass_tail_errors(inner, ret, branch),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.pass_tail_errors_in(b, ret, branch),
+            ExprKind::Scope { body, .. } => self.pass_tail_errors_in(body, ret, true),
+            ExprKind::If(i) | ExprKind::Unless(i) => {
+                self.pass_tail_errors_in(&i.then, ret, true);
+                if let Some(el) = &i.else_ {
+                    self.pass_tail_errors(el, ret, true);
+                }
+            }
+            ExprKind::Switch(s) => {
+                for arm in &s.arms {
+                    self.pass_tail_errors_in(&arm.body, ret, true);
+                }
+            }
+            ExprKind::Select(arms) => {
+                for arm in arms {
+                    self.pass_tail_errors_in(&arm.body, ret, true);
+                }
+            }
+            ExprKind::Ternary { then, else_, .. } => {
+                self.pass_tail_errors(then, ret, true);
+                self.pass_tail_errors(else_, ret, true);
+            }
+            _ if branch => {
+                let key = (self.file, e.span.start, e.span.end);
+                let found = self
+                    .expr_tys
+                    .iter()
+                    .rev()
+                    .find(|x| (x.0, x.1, x.2) == key)
+                    .map(|x| x.3);
+                if let Some(t) = found {
+                    if matches!(self.tt.kind_of(t), TyKind::Result(..)) {
+                        self.coerce_at(t, ret, e.span, "the end of this branch");
+                        self.passed_errors.insert(key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pass_tail_errors_in(&mut self, b: &'p Block, ret: Ty, branch: bool) {
+        if let Some(t) = &b.tail {
+            self.pass_tail_errors(t, ret, branch);
+        }
     }
 
     fn check_test(&mut self, file: ModuleId, scope: usize, body: &'p Block) {
