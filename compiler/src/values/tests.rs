@@ -723,3 +723,17 @@ fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
         "gone when its block ends",
     );
 }
+
+#[test]
+fn a_program_with_workers_cannot_change_a_shared_module_variable() {
+    clean("var names: [string] = []\nfn t() { names.push!(\"a\") }");
+    clean("var n = 0\nfn t() { workers(4)\n n += 1 }");
+    flagged(
+        "var names: [string] = []\nfn t() { workers(4)\n names.push!(\"a\") }",
+        "shared by every thread",
+    );
+    flagged(
+        "var text = \"\"\nfn t() { workers(4) }\nfn u() { text = \"a\" }",
+        "shared by every thread",
+    );
+}

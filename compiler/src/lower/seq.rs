@@ -1064,6 +1064,18 @@ impl<'a> Lowerer<'a> {
             Some(_) => h,
             None => self.load_at(h, 0, IrTy::Ptr),
         };
+        // Text is UTF-8, and a slice of it must be too: neither end may fall inside a character.
+        // The start and the end of the text are never inside a character, so those cuts need no check.
+        if matches!(self.kind(bt), TyKind::String | TyKind::Str) {
+            let zero = |x: &Expr| matches!(x.kind, ExprKind::Int) && self.src_text(x.span) == "0";
+            let checks_start = start.as_deref().is_some_and(|x| !zero(x));
+            if checks_start {
+                self.cut_check(data, len, lo, e.span);
+            }
+            if end.is_some() {
+                self.cut_check(data, len, hi, e.span);
+            }
+        }
         let sz = self.i64c(esize);
         let off = self
             .emit(Op::Bin(BinOp::Mul, lo, sz), Some(IrTy::I64), e.span)
@@ -1082,6 +1094,43 @@ impl<'a> Lowerer<'a> {
             self.store_at(dst, 16, z);
         }
         Res::Unit
+    }
+
+    /// Stops when the byte at `at` of the text continues a character (10xxxxxx), so a slice would cut it.
+    /// Written out here and not as a library call: two tests per cut, with the stop out of the way.
+    fn cut_check(&mut self, data: Value, len: Value, at: Value, span: Span) {
+        let Some(inside) = self.emit(Op::Cmp(CmpOp::ULt, at, len), Some(IrTy::Bool), span) else {
+            return;
+        };
+        let look = self.new_block(&[]);
+        let done = self.new_block(&[]);
+        self.branch(inside, look, done);
+        self.start(look);
+        let p = self
+            .emit(Op::PtrAdd(data, at), Some(IrTy::Ptr), span)
+            .unwrap_or(data);
+        let byte = self.load_at(p, 0, IrTy::I8);
+        let wide = self
+            .emit(
+                Op::Cast(CastKind::ZExt, byte, IrTy::I64),
+                Some(IrTy::I64),
+                span,
+            )
+            .unwrap_or(byte);
+        let mask = self.i64c(192);
+        let top = self
+            .emit(Op::Bin(BinOp::And, wide, mask), Some(IrTy::I64), span)
+            .unwrap_or(wide);
+        let continuation = self.i64c(128);
+        if let Some(bad) = self.emit(
+            Op::Cmp(CmpOp::Eq, top, continuation),
+            Some(IrTy::Bool),
+            span,
+        ) {
+            self.stop_if(bad, "slice splits a character");
+        }
+        self.jump(done, Vec::new());
+        self.start(done);
     }
 
     /// `for i of r` where `r` is a range kept in a variable (or any range value): read its ends and flags.

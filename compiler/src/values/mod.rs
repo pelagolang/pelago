@@ -33,11 +33,18 @@ use crate::types::{Ty, TyKind};
 use crate::visit::{self, Visitor};
 use std::collections::{HashMap, HashSet};
 
+mod shared;
 #[cfg(test)]
 mod tests;
 
 /// Checks moves, exclusive access and `const` depth in every module.
 pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
+    let mut found = check_modules(program, res, typed);
+    found.extend(shared::check(program, res, typed));
+    found
+}
+
+fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
     let module = |i: usize| {
         let m = &program.modules[i];
         let mut w = Walker::new(program, res, typed, m.id);
