@@ -109,6 +109,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("mlkem", include_str!("../std/mlkem.pel")),
     ("der", include_str!("../std/der.pel")),
     ("x509", include_str!("../std/x509.pel")),
+    ("tls", include_str!("../std/tls.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
     ("x25519", include_str!("../std/x25519.pel")),
     ("ed25519", include_str!("../std/ed25519.pel")),
@@ -181,6 +182,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "Certificates",
         "X.509 certificates and the DER they are written in",
         &["x509", "der"],
+    ),
+    (
+        "tls",
+        "TLS",
+        "encrypted connections, client and server",
+        &["tls"],
     ),
     (
         "ciphers",

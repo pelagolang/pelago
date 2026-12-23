@@ -349,6 +349,18 @@ fn x509_chains_are_judged_as_expected() {
 }
 
 #[test]
+fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
+    // Public-key work is beyond the interpreter's step limit, so this runs as machine code.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn the_system_root_certificates_load() {
     let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
     let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
