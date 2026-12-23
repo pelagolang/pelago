@@ -90,6 +90,7 @@ pub(crate) fn memo(f: &mut Func, context: &[u8], passes: impl FnOnce(&mut Func))
     });
     if let Some(mut made) = found {
         made.vars = std::mem::take(&mut f.vars);
+        made.c_abi = f.c_abi.take();
         *f = made;
         return;
     }

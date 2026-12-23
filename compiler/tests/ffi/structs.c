@@ -78,3 +78,8 @@ API int32_t count_if(bool (*pred)(int32_t), int32_t n) {
 API void each(void (*f)(void *, int32_t), void *ud, int32_t n) {
     for (int32_t i = 1; i <= n; i++) f(ud, i);
 }
+/* More arguments than any target passes in registers. */
+API double many(double (*f)(int64_t, double, int64_t, double, int64_t, int64_t, int64_t, int64_t, int64_t,
+                            double, double, double, double, double, double, double, double, double)) {
+    return f(1, 0.5, 2, 0.25, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+}
