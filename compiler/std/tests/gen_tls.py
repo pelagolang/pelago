@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Writes tests/system/tls.pel and tls.out.
+
+Usage: python3 -I gen_tls.py rfc8448.txt   (the text of RFC 8448; needs the `cryptography` package)
+
+The first part checks the key schedule and record protection against the RFC's simple 1-RTT trace. The second runs a
+client and a server engine against each other in memory, well formed and broken.
+"""
+import datetime as dt
+import pathlib
+import re
+import sys
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+
+def trace(path):
+    lines = [l for l in open(path).read().splitlines()
+             if not re.match(r"(Thomson .*\[Page \d+\]|RFC 8448 .*2019|\f)", l)]
+    start = next(i for i, l in enumerate(lines) if l.startswith("3.  Simple 1-RTT"))
+    end = next(i for i, l in enumerate(lines) if l.startswith("4.  Resumed 0-RTT"))
+    out, head, field = {}, None, None
+    for l in lines[start:end]:
+        h = re.match(r"   \{(\w+)\}  (.*)", l)
+        f = re.match(r"      (\S.*?) \((\d+) octets\):(.*)", l)
+        if h:
+            head, field = (h[1], h[2].rstrip(":")), None
+            while head in out:
+                head = (head[0], head[1] + "+")
+            out[head] = {}
+        elif f and head:
+            field = f[1]
+            out[head][field] = f[3].replace(" ", "")
+        elif field and re.match(r"         ([0-9a-f]{2} ?)+$", l):
+            out[head][field] += l.replace(" ", "")
+        elif l.strip():
+            field = None
+            if head and not l.startswith("      "):
+                head = None
+    return out
+
+
+def certificates():
+    start = dt.datetime(2025, 1, 1)
+    end = dt.datetime(2035, 1, 1)
+
+    def name(n):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, n)])
+
+    ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([1] * 32))
+    key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([2] * 32))
+
+    def build(subject, public, ca):
+        b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("test ca"))
+             .public_key(public).serial_number(7 if ca else 8).not_valid_before(start).not_valid_after(end)
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+        if not ca:
+            b = (b.add_extension(x509.SubjectAlternativeName([x509.DNSName("pelago.test")]), False)
+                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
+        return b.sign(ca_key, None)
+
+    pem = serialization.Encoding.PEM
+    ca = build("test ca", ca_key.public_key(), True).public_bytes(pem).decode()
+    leaf = build("pelago.test", key.public_key(), False).public_bytes(pem).decode()
+    private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    return ca, leaf, private
+
+
+def lit(text):
+    return '"' + text.replace("\n", "\\n") + '"'
+
+
+def main():
+    t = trace(sys.argv[1])
+
+    def get(who, title, field):
+        return t[(who, title)][field]
+
+    ch = get("client", "construct a ClientHello handshake message", "ClientHello")
+    sh = get("server", "construct a ServerHello handshake message", "ServerHello")
+    shared = get("server", 'extract secret "handshake"', "IKM")
+    early = get("server", 'extract secret "early"', "secret")
+    handshake = get("server", 'extract secret "handshake"', "secret")
+    chs = get("server", 'derive secret "tls13 c hs traffic"', "expanded")
+    shs = get("server", 'derive secret "tls13 s hs traffic"', "expanded")
+    master = get("server", 'extract secret "master"', "secret")
+    keys = t[("server", "derive write traffic keys for handshake data")]
+    flight = t[("server", "send handshake record+")]
+    ca, leaf, private = certificates()
+
+    out = f'''/// Written by `gen_tls.py`; do not edit.
+import std.aes
+import std.hash
+import std.tls
+import std.time
+import std.x509
+
+fn un(text: str) -> [byte] = hash.fromHex(text) ?? []
+
+fn check(what: str, got: [byte], want: str) {{
+    if got == un(want) {{ print("ok #what") }} else {{ print("WRONG #what: #(hash.hex(got))") }}
+}}
+
+fn schedule() {{
+    var zero: [byte] = []
+    for i of 0..32 {{ zero.push!(0) }}
+    const early = tls.extract(32, zero, zero)
+    check("early secret", early, "{early}")
+    const empty = tls.digest(32, [])
+    const handshake = tls.extract(32, tls.deriveSecret(32, early, "derived", empty), un("{shared}"))
+    check("handshake secret", handshake, "{handshake}")
+    var hellos = un("{ch}")
+    for b of un("{sh}") {{ hellos.push!(b) }}
+    const th = tls.digest(32, hellos)
+    const client = tls.deriveSecret(32, handshake, "c hs traffic", th)
+    check("client handshake traffic", client, "{chs}")
+    const server = tls.deriveSecret(32, handshake, "s hs traffic", th)
+    check("server handshake traffic", server, "{shs}")
+    check("master secret", tls.extract(32, tls.deriveSecret(32, handshake, "derived", empty), zero), "{master}")
+    const key = tls.expandLabel(32, server, "key", [], 16)
+    check("record key", key, "{keys["key expanded"]}")
+    const iv = tls.expandLabel(32, server, "iv", [], 12)
+    check("record iv", iv, "{keys["iv expanded"]}")
+    var header = un("{flight["complete record"][:10]}")
+    if aes.open(key, iv, un("{flight["complete record"][10:]}"), header) is some(plain) {{
+        var inner = un("{flight["payload"]}")
+        inner.push!(22)
+        print(plain == inner ? "ok server flight opens" : "WRONG server flight")
+    }} else {{
+        print("WRONG server flight does not open")
+    }}
+}}
+
+const caPem = {lit(ca)}
+const leafPem = {lit(leaf)}
+const keyPem = {lit(private)}
+
+fn entropy(n: int) -> [byte] {{
+    var out: [byte] = []
+    for i of 0..32 {{ out.push!(n.wrapToByte()) }}
+    out
+}}
+
+enum fault_kind {{
+    none_
+    //~ One byte of the server's flight is changed.
+    flipServer
+    //~ One byte of the client's last flight is changed.
+    flipClient
+    //~ The bytes arrive one at a time.
+    slow
+}}
+
+fn describe(e: tls.tls_error) -> string = "#(e.message) [#(e.alert)]"
+
+fn give(inout to: tls.engine, bytes: [byte], slow: bool) -> void ! tls.tls_error {{
+    if slow {{
+        for b of bytes {{ to.received!([b])? }}
+    }} else {{
+        to.received!(bytes)?
+    }}
+}}
+
+fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: fault_kind, where: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(trust)?
+    var c = tls.engine.client(
+        name,
+        tls.client_config {{ roots: copy roots, alpn: copy alpn }},
+        entropy(3),
+        time.fromUnix(at),
+    )?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config {{ identity: id, alpn: ["h2", "http/1.1"] }},
+        entropy(4),
+        time.fromUnix(at),
+    )?
+    const slow = broken == fault_kind.slow
+    const hello = c.takeOutgoing!()
+    switch give(s!, hello, slow) {{
+        case ok(_): {{}}
+        case err(e): {{
+            print("#label: server: #(describe(e))")
+            return ok(0)
+        }}
+    }}
+    var flight = s.takeOutgoing!()
+    if broken == fault_kind.flipServer {{
+        const i = where < 0 ? flight.len() + where : where
+        flight[i] = flight[i] ^ 1
+    }}
+    switch give(c!, flight, slow) {{
+        case ok(_): {{}}
+        case err(e): {{
+            print("#label: client: #(describe(e))")
+            /// The server must understand the alert that comes back.
+            const alert = c.takeOutgoing!()
+            switch give(s!, alert, false) {{
+                case ok(_): print("#label: server saw nothing wrong")
+                case err(x): print("#label: server: #(describe(x))")
+            }}
+            return ok(0)
+        }}
+    }}
+    var last = c.takeOutgoing!()
+    if broken == fault_kind.flipClient {{
+        const i = where < 0 ? last.len() + where : where
+        last[i] = last[i] ^ 1
+    }}
+    switch give(s!, last, slow) {{
+        case ok(_): {{}}
+        case err(e): {{
+            print("#label: server: #(describe(e))")
+            return ok(0)
+        }}
+    }}
+    if !c.established() || !s.established() {{
+        print("#label: not finished")
+        return ok(0)
+    }}
+    var long: [byte] = []
+    for i of 0..40000 {{ long.push!((i % 251).wrapToByte()) }}
+    c.write!(long)?
+    const sent = c.takeOutgoing!()
+    give(s!, sent, false)?
+    var got: [byte; 50000] = [0; 50000]
+    const n = s.read!(got[..]!)
+    var same = n == long.len()
+    for i of 0..n {{ if got[i] != long[i] {{ same = false }} }}
+    s.write!("pong".bytes().toList())?
+    s.close!()
+    const back = s.takeOutgoing!()
+    give(c!, back, slow)?
+    var answer: [byte; 16] = [0; 16]
+    const m = c.read!(answer[..]!)
+    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())'")
+    ok(0)
+}}
+
+fn garbage(label: str, bytes: str) -> void ! error {{
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [] }}, entropy(4), time.fromUnix(1800000000))?
+    switch s.received!(un(bytes)) {{
+        case ok(_): print("#label: accepted or waiting")
+        case err(e): print("#label: #(describe(e))")
+    }}
+}}
+
+fn main() -> void ! error {{
+    schedule()
+    const now = 1800000000
+    const none_ = fault_kind.none_
+    talk("plain", "pelago.test", caPem, [], now, none_, 0)?
+    talk("alpn", "pelago.test", caPem, ["spdy", "http/1.1"], now, none_, 0)?
+    talk("byte by byte", "pelago.test", caPem, ["h2"], now, fault_kind.slow, 0)?
+    talk("no common protocol", "pelago.test", caPem, ["spdy"], now, none_, 0)?
+    talk("wrong name", "other.test", caPem, [], now, none_, 0)?
+    talk("expired", "pelago.test", caPem, [], 2100000000, none_, 0)?
+    talk("unknown issuer", "pelago.test", leafPem.len() > 0 ? otherPem : caPem, [], now, none_, 0)?
+    talk("changed server hello", "pelago.test", caPem, [], now, fault_kind.flipServer, 50)?
+    talk("changed server flight", "pelago.test", caPem, [], now, fault_kind.flipServer, -1)?
+    talk("changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1)?
+    garbage("http", "474554202f20485454502f312e300d0a0d0a")?
+    garbage("huge record", "160303ffff")?
+    garbage("empty handshake", "1603030000")?
+    garbage("short hello", "16030300050100000100")?
+    garbage("huge message", "160303000401ffffff")?
+    garbage("data first", "1703030001aa")?
+    garbage("finished first", "1603030004140000 00".replace(" ", ""))?
+}}
+'''
+    other = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([9] * 32))
+    o = (x509.CertificateBuilder()
+         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "other ca")]))
+         .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "other ca")]))
+         .public_key(other.public_key()).serial_number(9)
+         .not_valid_before(dt.datetime(2025, 1, 1)).not_valid_after(dt.datetime(2035, 1, 1))
+         .add_extension(x509.BasicConstraints(ca=True, path_length=None), True).sign(other, None))
+    out = out.replace("const keyPem", "const otherPem = " + lit(o.public_bytes(serialization.Encoding.PEM).decode())
+                      + "\nconst keyPem").replace("leafPem.len() > 0 ? otherPem : caPem", "otherPem")
+    here = pathlib.Path(__file__).parent / "system"
+    (here / "tls.pel").write_text(out)
+    sockets = f'''/// Written by `gen_tls.py`; do not edit.
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.tls
+import std.x509
+
+const caPem = {lit(ca)}
+const leafPem = {lit(leaf)}
+const keyPem = {lit(private)}
+
+/// Over a real socket: waiting, the idle check the connection pool needs, and the closing message.
+fn answer(sink socket: tcp.stream) -> void ! error {{
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.serve(socket!!, tls.server_config {{ identity: id, alpn: [] }})?
+    var word: [byte; 4] = [0; 4]
+    io.readExact(s!, word[..]!)?
+    io.writeText(s!, "pong")?
+    s.finish!()?
+}}
+
+fn sockets() -> void ! error {{
+    var listener = tcp.listen(ip.endpoint {{ address: ip.localhost(), port: 0 }})?
+    const at = listener.local()?
+    scope sc {{
+        sc.spawn([at] () ~> {{
+            switch call(at) {{
+                case ok(_): {{}}
+                case err(e): print("WRONG socket client: #e")
+            }}
+        }})
+        switch listener.accept!() {{
+            case ok(socket): {{
+                switch answer(socket!!) {{
+                    case ok(_): {{}}
+                    case err(e): print("WRONG socket server: #e")
+                }}
+            }}
+            case err(e): print("WRONG accept: #e")
+        }}
+    }}
+}}
+
+fn call(at: ip.endpoint) -> void ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var socket = tcp.connect(at)?
+    var c = tls.clientWith(socket!!, "pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }})?
+    print("idle after the handshake: #(c.isIdle!())")
+    io.writeText(c!, "ping")?
+    c.readable!()?
+    print("idle with an answer waiting: #(c.isIdle!())")
+    const got = io.readToEnd(c!)?
+    print("answer: #(got.len()) bytes")
+    print("idle after the close: #(c.isIdle!())")
+}}
+
+fn main() -> void ! error {{
+    sockets()?
+}}
+'''
+    (here / "tls_socket.pel").write_text(sockets)
+
+
+main()
