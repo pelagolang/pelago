@@ -341,6 +341,18 @@ fn what_the_fuzzer_found_stays_fixed() {
         "fn f(xs: [int], a: int, b: int, n: int) {\n    var j = 0\n    for i in a..=n { j += 0 }\n    \
          var q = 0\n    for i in a..b {\n        q += 2\n        j += xs[a - 1]\n    }\n    print(j, q)\n}\n\n\
          fn main() {\n    var xs: [int] = [1, 2, 3]\n    f(xs, -1, 41, 100)\n}\n",
+        // A lookup `m[k]` moved `k` out of its variable and freed it.
+        "fn f() {\n    var m: map<string, int> = {:}\n    var names: [string] = []\n    \
+         for i in 0..8 {\n        const name = \"x-header-#i\"\n        const old = m.insert!(copy name, i)\n        \
+         names.push!(sink name)\n    }\n    var total = 0\n    for n of names { total += m[n] }\n    \
+         const k = \"x-header-\" + \"3\"\n    print(total, m[k], m[k], k)\n}\n\nfn main() { f() }\n",
+        // A name taken from a destructured struct was still owned by the struct.
+        "struct box1 {\n    a: [int]\n    b: int\n    fn out(sink self) -> [int] {\n        \
+         const box1 { a, b } = self\n        a\n    }\n}\n\nstruct pair {\n    x: [int]\n    y: [int]\n}\n\n\
+         fn main() {\n    var keep: [[int]] = []\n    for i in 0..3 {\n        \
+         const pair { x, y } = pair { x: [i], y: [i] }\n        keep.push!(sink y)\n        \
+         const (p, (q, r)) = ([i], ([i], [i]))\n        keep.push!(sink q)\n        \
+         print(box1 { a: [i], b: 0 }.out!!())\n    }\n    print(keep)\n}\n",
     ];
     for (i, src) in found.iter().enumerate() {
         let failure = compare(&format!("program {i}"), src, &dir, false);
