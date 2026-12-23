@@ -1,0 +1,43 @@
+/// Workers go to sleep and are woken over and over: bursts of tasks with pauses between them, and pairs that pass a
+/// value back and forth. A lost wake-up leaves a task waiting for good.
+import std.time
+
+fn spin(n: int) -> int {
+    var x = n
+    for i in 0..n * 20 { x = (x *% 31 +% i) % 1000003 }
+    x
+}
+
+fn main() {
+    const w = workers(4)
+    var done = 0
+    for round in 0..60 {
+        var ts: [task<int>] = []
+        for k in 0..1 + round % 7 {
+            const n = k * 37 % 300
+            ts.push!(spawn(() ~> {
+                const x = spin(n)
+                1
+            }))
+        }
+        while ts.len() > 0 { done += ts.remove!(ts.len() - 1).join!!() }
+        if round % 9 == 0 { time.sleep(time.millis(1)) }
+    }
+    const (tx, rx) = chan<int>(1)
+    const (bx, by) = chan<int>(1)
+    const echo = spawn([sink rx, sink bx] () ~> {
+        for i in 0..2000 {
+            const v = rx.recv() ?? 0
+            const x = spin(v % 97)
+            bx.send(v)
+        }
+        0
+    })
+    var sum = 0
+    for i in 0..2000 {
+        tx.send(i)
+        sum += by.recv() ?? 0
+    }
+    echo.join!!()
+    print(done, sum)
+}
