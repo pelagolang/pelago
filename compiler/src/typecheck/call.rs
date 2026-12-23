@@ -318,7 +318,8 @@ impl<'p> Checker<'p> {
                 if let Some(c) = crate::typeconst::lookup(&tyname, &field) {
                     self.record(base, self.tt.unknown);
                     return match c {
-                        crate::typeconst::TypeConst::Int(_) => {
+                        crate::typeconst::TypeConst::Int(_)
+                        | crate::typeconst::TypeConst::Wide { .. } => {
                             self.builtin_type(&tyname, &[], name.span)
                         }
                         crate::typeconst::TypeConst::Bits(_) => self.tt.int,
