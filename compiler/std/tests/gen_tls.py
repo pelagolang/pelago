@@ -383,3 +383,57 @@ fn main() -> void ! error {{
 
 
 main()
+
+
+def windows():
+    """A P-256 chain for Windows' own checker, which does not know Ed25519."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    start, end = dt.datetime(2025, 1, 1), dt.datetime(2035, 1, 1)
+
+    def name(n):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, n)])
+
+    ca_key = ec.derive_private_key(0x1111, ec.SECP256R1())
+    key = ec.derive_private_key(0x2222, ec.SECP256R1())
+    pem = serialization.Encoding.PEM
+
+    def build(subject, public, ca):
+        b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("pelago windows test ca"))
+             .public_key(public).serial_number(0x50e1 if ca else 0x50e2).not_valid_before(start).not_valid_after(end)
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+        if not ca:
+            b = (b.add_extension(x509.SubjectAlternativeName([x509.DNSName("pelago.test")]), False)
+                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
+        return b.sign(ca_key, hashes.SHA256()).public_bytes(pem).decode()
+
+    ca = build("pelago windows test ca", ca_key.public_key(), True)
+    leaf = build("pelago.test", key.public_key(), False)
+    here = pathlib.Path(__file__).parent / "system"
+    (here / "x509_windows_ca.pem").write_text(ca)
+    (here / "x509_windows.pel").write_text(f'''/// Written by `gen_tls.py`; do not edit.
+import std.time
+import std.x509
+
+fn judge(label: str, chain: [x509.certificate], roots: x509.roots, name: str) {{
+    switch x509.verify(chain, roots, name, time.fromUnix(1800000000), x509.usage.server) {{
+        case ok(_): print("#label: ok")
+        case err(e): print("#label: #(e.message)")
+    }}
+}}
+
+fn main() -> void ! error {{
+    const leaf = x509.parsePem({lit(leaf)})?
+    var chain = copy leaf
+    for c of x509.parsePem({lit(ca)})? {{ chain.push!(copy c) }}
+    const system = x509.roots.system()?
+    judge("system roots", chain, system, "pelago.test")
+    judge("wrong name", chain, system, "other.test")
+    var added = x509.roots.system()?
+    added.addPem!({lit(ca)})?
+    judge("added root", chain, added, "pelago.test")
+}}
+''')
+
+
+windows()
