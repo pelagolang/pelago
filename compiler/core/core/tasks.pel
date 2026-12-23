@@ -2055,13 +2055,14 @@ impl clone for condvar {
     }
 }
 
-//~ A module-level `const` or `var` holding a lock or the like is made once, by whichever thread reaches it
-//~ first: `rtGlobalClaim` says whether this one is to make it, waiting while another does. The word is
+//~ A module-level value is made once, by whichever thread reaches it first: `rtGlobalClaim` says whether this one is to make it, waiting while another does. The word is
 //~ 0 (not made), 1 (being made) or 2 (made).
 pub fn rtGlobalClaim(state: ptr) -> bool {
     while true {
         const s = rtAtomicAdd(state, 0)
         if s == 2 { return false }
+        /// With one thread nothing else can be making it: its own initialiser reads it.
+        if s == 1 && rtWorkers == 1 { return false }
         if s == 0 && rtAtomicCas(state, 0, 1) == 0 { return true }
     }
     false
