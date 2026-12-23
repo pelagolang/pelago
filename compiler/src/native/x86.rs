@@ -1014,6 +1014,14 @@ impl Asm {
         self.sse(None, false, &[0x0F, 0x10], dst.0, Rm::Mem(m));
     }
 
+    pub fn fld_tbyte(&mut self, m: Mem) {
+        self.sse(None, false, &[0xDB], 5, Rm::Mem(m));
+    }
+
+    pub fn fstp_tbyte(&mut self, m: Mem) {
+        self.sse(None, false, &[0xDB], 7, Rm::Mem(m));
+    }
+
     pub fn movups_store(&mut self, m: Mem, src: Xmm) {
         self.sse(None, false, &[0x0F, 0x11], src.0, Rm::Mem(m));
     }

@@ -54,3 +54,7 @@ typedef __float128 f128;
 #endif
 API f128 twice128(f128 x) { return x + x; }
 #endif
+
+API long double third(long double x) { return x / 3; }
+API long double sum_long(int32_t a, long double x, long double y) { return a + x + y; }
+API long double apply_long(long double (*f)(long double), long double x) { return f(x) + 1; }

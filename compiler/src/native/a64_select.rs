@@ -428,7 +428,9 @@ impl<'m> Sel<'m> {
                         self.emit(MInst::new(op::LOAD, vec![Operand::def(r), m, width]));
                     }
                 }
-                AbiLoc::Dest | AbiLoc::Target => unreachable!("not where a parameter is"),
+                AbiLoc::X87 | AbiLoc::Dest | AbiLoc::Target => {
+                    unreachable!("not where a parameter is")
+                }
             }
         }
         self.copies(copies);
@@ -1399,6 +1401,7 @@ impl<'m> Sel<'m> {
                         self.emit(MInst::new(op::STORE, vec![m, s, width]));
                     }
                 }
+                AbiLoc::X87 => unreachable!("an x86-64 register"),
                 AbiLoc::Dest => ret_addr = Some(*a),
                 AbiLoc::Target => {
                     indirect = true;

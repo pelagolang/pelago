@@ -84,6 +84,7 @@ impl<'a> Lowerer<'a> {
             TyKind::Adt(d, _) if size == 16 && self.typed.c_vectors.contains(&d) => {
                 abi::Class::Vector
             }
+            TyKind::Adt(d, _) if self.typed.c_long_doubles.contains(&d) => abi::Class::LongDouble,
             _ => abi::Class::Struct,
         };
         let mut leaves = Vec::new();

@@ -190,7 +190,11 @@ pub mod op {
     pub const CALLGOT: u16 = B + 64;
     /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `rax` and `xmm13` to `xmm15`.
     pub const SCAN: u16 = B + 65;
-    pub const COUNT: u16 = B + 66;
+    /// Push an 80-bit float from memory on the x87 stack, `[Mem]`: how C takes a `long double` result.
+    pub const FLDT: u16 = B + 66;
+    /// Pop it into memory, `[Mem]`.
+    pub const FSTPT: u16 = B + 67;
+    pub const COUNT: u16 = B + 68;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.
@@ -320,7 +324,7 @@ impl Target for X86 {
     }
 
     fn op_name(&self, o: u16) -> &'static str {
-        const NAMES: [&str; 66] = [
+        const NAMES: [&str; 68] = [
             "add",
             "sub",
             "and",
@@ -387,6 +391,8 @@ impl Target for X86 {
             "fbits",
             "callgot",
             "scan",
+            "fldt",
+            "fstpt",
         ];
         NAMES
             .get(o.wrapping_sub(op::ADD) as usize)

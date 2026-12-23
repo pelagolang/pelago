@@ -169,6 +169,9 @@ impl Lowerer<'_> {
             if !self.typed.c_structs.contains(&d) {
                 return None;
             }
+            if self.typed.c_long_doubles.contains(&d) {
+                return Some("long double".to_string());
+            }
             let name = self.res.def(d).name.clone();
             let fields = self.typed.adts.get(&d)?.fields.clone();
             let mut body = String::new();

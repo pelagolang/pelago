@@ -106,6 +106,8 @@ pub struct Typed {
     pub c_structs: std::collections::HashSet<DefId>,
     /// The `@vector` structs among them: C takes each as one vector.
     pub c_vectors: std::collections::HashSet<DefId>,
+    /// `std.ffi`'s x87 `long double` (`@longdouble`), 16 bytes that C takes as one number.
+    pub c_long_doubles: std::collections::HashSet<DefId>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -435,6 +437,7 @@ pub(crate) struct Checker<'p> {
     /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
     foreign_fns: std::collections::HashSet<DefId>,
     /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
+    c_long_doubles: std::collections::HashSet<DefId>,
     c_vectors: std::collections::HashSet<DefId>,
     c_structs: std::collections::HashSet<DefId>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
@@ -549,6 +552,7 @@ impl<'p> Checker<'p> {
             foreign_fns: std::collections::HashSet::new(),
             c_structs: std::collections::HashSet::new(),
             c_vectors: std::collections::HashSet::new(),
+            c_long_doubles: std::collections::HashSet::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
@@ -750,6 +754,7 @@ impl<'p> Checker<'p> {
             types: self.tt,
             c_structs: self.c_structs,
             c_vectors: self.c_vectors,
+            c_long_doubles: self.c_long_doubles,
             diagnostics,
         }
     }
@@ -1074,6 +1079,14 @@ impl<'p> Checker<'p> {
                         self.err(a.name.span, "`@vector` goes on a `struct`");
                     }
                 }
+                if item
+                    .attrs
+                    .iter()
+                    .any(|a| self.text_in(file, &a.name) == "longdouble")
+                {
+                    self.c_structs.insert(def);
+                    self.c_long_doubles.insert(def);
+                }
                 if item.mods.is_linear {
                     self.linear.insert(def);
                 }
@@ -1380,7 +1393,9 @@ impl<'p> Checker<'p> {
             // Inside a struct C would lay these out by rules of their own.
             TyKind::Int(k) if k.bits() > 64 => false,
             TyKind::Float(FloatKind::F128) => false,
-            TyKind::Adt(d, _) if self.c_vectors.contains(d) => false,
+            TyKind::Adt(d, _) if self.c_vectors.contains(d) || self.c_long_doubles.contains(d) => {
+                false
+            }
             _ => self.ffi_type_ok(t, false),
         }
     }

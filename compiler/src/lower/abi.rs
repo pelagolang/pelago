@@ -30,6 +30,8 @@ pub(crate) enum Class {
     Struct,
     /// `__int128` and `unsigned __int128`.
     Int128,
+    /// The x87 80-bit `long double` of System V x86-64, in 16 bytes.
+    LongDouble,
     /// A 16-byte vector (`__m128`, `float32x4_t`) or `__float128`, which travels the same way.
     Vector,
 }
@@ -176,6 +178,9 @@ fn return_place(cc: Cc, r: &StructDesc, st: &mut State) -> RetPlace {
     if r.class == Class::Vector || (r.class == Class::Int128 && cc == Cc::Win64) {
         return RetPlace::Regs(vec![(AbiLoc::Float(0), 0, IrTy::V2I64)]);
     }
+    if r.class == Class::LongDouble {
+        return RetPlace::Regs(vec![(AbiLoc::X87, 0, IrTy::V2I64)]);
+    }
     match cc {
         Cc::SysV => {
             if r.size > 16 {
@@ -247,6 +252,12 @@ fn sysv(st: &mut State, out: &mut Vec<Placed>, arg: usize, a: &ArgKind) {
                 for (off, loc) in st.stack_pair() {
                     push(Part::Load(off, IrTy::I64), loc);
                 }
+            }
+        }
+        ArgKind::Struct(s) if s.class == Class::LongDouble => {
+            // Always on the stack.
+            for (off, loc) in st.stack_pair() {
+                push(Part::Load(off, IrTy::I64), loc);
             }
         }
         ArgKind::Struct(s) if s.class == Class::Int128 && st.int + 2 > 6 => {
@@ -588,5 +599,16 @@ mod tests {
         args.insert(8, i(8));
         assert_eq!(&locs(Cc::SysV, &args)[8..], [Int(0), at(0, 8), at(8, 8)]);
         assert_eq!(locs(Cc::Win64, &[v]), [Int(0)]);
+    }
+
+    #[test]
+    fn an_x87_long_double_is_passed_on_the_stack_and_returned_in_st0() {
+        let x = wide(Class::LongDouble);
+        assert_eq!(
+            locs(Cc::SysV, &[i(8), x, i(8)]),
+            [Int(0), at(0, 8), at(8, 8), Int(1)]
+        );
+        let (_, ret) = plan(Cc::SysV, &[], 0, false, Some(&struct_of(Class::LongDouble)));
+        assert_eq!(ret, RetPlace::Regs(vec![(AbiLoc::X87, 0, IrTy::V2I64)]));
     }
 }

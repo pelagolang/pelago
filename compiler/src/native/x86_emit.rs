@@ -765,6 +765,14 @@ impl Em<'_, '_> {
                 let m = self.mem(&ops[0]);
                 self.env.a.movups_store(m, xr(phys(&ops[1])));
             }
+            op::FLDT => {
+                let m = self.mem(&ops[0]);
+                self.env.a.fld_tbyte(m);
+            }
+            op::FSTPT => {
+                let m = self.mem(&ops[0]);
+                self.env.a.fstp_tbyte(m);
+            }
             op::FBITS => {
                 let (d, sx) = (gpr(phys(&ops[0])), xr(phys(&ops[1])));
                 self.env.a.movq_from_xmm(d, sx, imm(&ops[2]) == 1);

@@ -544,6 +544,34 @@ fn main() {
 
 const RARE_OUT: &str = "-170141183460469231731687303715884105000\n67254321\n4723\n36893488147419103257\n-36893488147419103239\n73786976294838206478\n44011\n352.5\n11021\n802\n21\n42\n";
 
+/// `long double`, whatever it is on the target.
+const LONG: &str = r#"
+import std.ffi
+
+@link("LIB")
+ext "C" fn third(x: ffi.clongdouble) -> ffi.clongdouble
+@link("LIB")
+ext "C" fn sum_long(a: int32, x: ffi.clongdouble, y: ffi.clongdouble) -> ffi.clongdouble
+@link("LIB")
+ext "C" fn apply_long(f: fn(ffi.clongdouble) -> ffi.clongdouble, x: ffi.clongdouble) -> ffi.clongdouble
+
+fn doubled(x: ffi.clongdouble) -> ffi.clongdouble = ffi.toLongDouble(ffi.fromLongDouble(x) * 2.0)
+
+fn show(x: ffi.clongdouble) {
+    print(ffi.fromLongDouble(x).toFloat())
+}
+
+fn main() {
+    const x = ffi.toLongDouble(7.5)
+    show(unsafe { third(x) })
+    show(unsafe { sum_long(1, x, ffi.toLongDouble(-0.25)) })
+    show(unsafe { apply_long(doubled, x) })
+    show(unsafe { third(ffi.toLongDouble(0.0)) })
+}
+"#;
+
+const LONG_OUT: &str = "2.5\n8.25\n16\n0\n";
+
 /// `float128` as C's `__float128`, which only Linux has.
 const QUAD: &str = r#"
 @link("LIB")
@@ -593,6 +621,7 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
     run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
     run_against(dir, link, flags, runner, RARE, RARE_OUT);
+    run_against(dir, link, flags, runner, LONG, LONG_OUT);
     if cfg!(target_os = "linux") {
         run_against(dir, link, flags, runner, QUAD, "2.5\n");
     }
