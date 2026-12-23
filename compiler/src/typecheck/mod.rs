@@ -130,7 +130,7 @@ pub struct Typed {
     pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
     /// lowering then copies where it could have moved.
-    pub moved_names: std::cell::RefCell<std::collections::HashSet<(ModuleId, u32, u32)>>,
+    pub moved_names: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.

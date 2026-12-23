@@ -1,0 +1,86 @@
+/// Reading DER, the strict binary form of ASN.1 that certificates and keys use.
+///
+/// ```
+/// import std.der
+///
+/// fn main() {
+///     const data: [byte] = [0x30, 3, 2, 1, 5]                     /// SEQUENCE { INTEGER 5 }
+///     if der.read(data, 0, data.len()) is some(seq) {
+///         if der.read(data, seq.body, seq.end) is some(n) { print(n.tag, der.smallInt(data, n) ?? -1) }   /// 2 5
+///     }
+/// }
+/// ```
+///
+/// A `part` is three offsets into the bytes, so reading copies nothing. Only what DER allows is accepted:
+/// definite lengths in their shortest form, and tags of one byte.
+
+pub const boolean = 0x01
+pub const integer = 0x02
+pub const bitString = 0x03
+pub const octetString = 0x04
+pub const null = 0x05
+pub const objectId = 0x06
+pub const utcTime = 0x17
+pub const generalizedTime = 0x18
+pub const sequence = 0x30
+pub const set = 0x31
+
+//~ One element: its tag byte, where its header starts, where its contents start, and where it ends.
+pub struct part {
+    pub tag: int
+    pub at: int
+    pub body: int
+    pub end: int
+}
+
+//~ The element that starts at `at` and lies wholly before `limit`; `none` when there is no well-formed one.
+pub fn read(data: [byte..], at: int, limit: int) -> part? {
+    if at < 0 || limit > data.len() || at + 2 > limit { return none }
+    const tag = data[at] to int
+    if tag & 31 == 31 { return none }
+    var length = data[at + 1] to int
+    var body = at + 2
+    if length >= 128 {
+        const count = length - 128
+        if count < 1 || count > 3 || body + count > limit || data[body] == 0 { return none }
+        length = 0
+        for i of 0..count { length = (length << 8) | (data[body + i] to int) }
+        if length < 128 { return none }
+        body += count
+    }
+    if length > limit - body { return none }
+    part { tag: tag, at: at, body: body, end: body + length }
+}
+
+//~ A copy of the bytes from `from` to `to`.
+pub fn slice(data: [byte..], from: int, to: int) -> [byte] {
+    var out: [byte] = []
+    out.reserve!(to - from)
+    for i of from..to { out.push!(data[i]) }
+    out
+}
+
+//~ The contents of an element.
+pub fn contents(data: [byte..], p: part) -> [byte] = slice(data, p.body, p.end)
+
+//~ An INTEGER from 0 to 2^31; `none` for anything else.
+pub fn smallInt(data: [byte..], p: part) -> int? {
+    const n = p.end - p.body
+    if p.tag != integer || n < 1 || n > 4 || data[p.body] >= 128 { return none }
+    if n > 1 && data[p.body] == 0 && data[p.body + 1] < 128 { return none }
+    var v = 0
+    for i of p.body..p.end { v = (v << 8) | (data[i] to int) }
+    v
+}
+
+//~ The magnitude of a non-negative INTEGER, without the leading zero byte that keeps its sign; `none` for a
+//~ negative one or a longer form than needed.
+pub fn unsigned(data: [byte..], p: part) -> [byte]? {
+    if p.tag != integer || p.end == p.body || data[p.body] >= 128 { return none }
+    var from = p.body
+    if data[from] == 0 && p.end - from > 1 {
+        if data[from + 1] < 128 { return none }
+        from += 1
+    }
+    slice(data, from, p.end)
+}
