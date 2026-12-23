@@ -36,8 +36,10 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 12] = [
+const KNOWN_ATTRS: [&str; 14] = [
     "c",
+    "packed",
+    "align",
     "link",
     "symbol",
     "indirect",

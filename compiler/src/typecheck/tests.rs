@@ -1895,3 +1895,25 @@ fn the_debug_format_needs_debug() {
     );
     clean("@derive(debug)\nstruct s { n: int }\nfn main() { print(\"#(s { n: 1 }.n:?) #([1]:>5?)\") }\n");
 }
+
+#[test]
+fn packed_and_aligned_c_structs() {
+    let packed = "@c @packed\nstruct p { a: uint8, b: uint64 }\n";
+    let by_value = "does not cross by value";
+    clean(&format!("{packed}ext \"C\" fn f(x!: p)"));
+    clean(&format!(
+        "{packed}@c struct w {{ x: p }}\next \"C\" fn f(x!: w)"
+    ));
+    flagged(&format!("{packed}ext \"C\" fn f(x: p)"), by_value);
+    flagged(&format!("{packed}ext \"C\" fn f() -> p"), by_value);
+    flagged(
+        &format!("{packed}@c struct w {{ x: p }}\next \"C\" fn f(x: w)"),
+        by_value,
+    );
+    flagged(
+        "@packed\nstruct s { a: uint8 }",
+        "`@packed` goes on a `@c struct`",
+    );
+    flagged("@c @align(3)\nstruct s { a: uint8 }", "`@align` takes");
+    flagged("@c @align\nstruct s { a: uint8 }", "`@align` takes");
+}

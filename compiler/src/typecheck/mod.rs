@@ -38,6 +38,8 @@ use std::collections::HashMap;
 
 const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
 
+const ODD_BY_VALUE: &str = "a `@packed` or `@align` struct does not cross by value: take it with `inout`, which gives C its address";
+
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
@@ -95,6 +97,15 @@ pub struct CallTarget {
     pub subst: Vec<(DefId, Ty)>,
 }
 
+/// How `@packed` and `@align(n)` change the layout of a `@c struct`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CLayout {
+    /// No padding between the fields, and alignment 1.
+    pub packed: bool,
+    /// The least alignment, or 0.
+    pub align: u32,
+}
+
 /// The result of checking a program.
 pub struct Typed {
     /// The type of each expression, keyed by file and span.
@@ -104,6 +115,8 @@ pub struct Typed {
     pub types: TypeTable,
     /// The structs written `@c struct`.
     pub c_structs: std::collections::HashSet<DefId>,
+    /// Those of them also written `@packed` or `@align(n)`.
+    pub c_layouts: HashMap<DefId, CLayout>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -434,6 +447,7 @@ pub(crate) struct Checker<'p> {
     foreign_fns: std::collections::HashSet<DefId>,
     /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
     c_structs: std::collections::HashSet<DefId>,
+    c_layouts: HashMap<DefId, CLayout>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
@@ -545,6 +559,7 @@ impl<'p> Checker<'p> {
             unsafe_fns: std::collections::HashSet::new(),
             foreign_fns: std::collections::HashSet::new(),
             c_structs: std::collections::HashSet::new(),
+            c_layouts: HashMap::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
@@ -745,6 +760,7 @@ impl<'p> Checker<'p> {
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
             types: self.tt,
             c_structs: self.c_structs,
+            c_layouts: self.c_layouts,
             diagnostics,
         }
     }
@@ -1056,6 +1072,7 @@ impl<'p> Checker<'p> {
                         self.err(a.name.span, "`@c` goes on a `struct`");
                     }
                 }
+                self.register_c_layout(file, def, &item.attrs);
                 if item.mods.is_linear {
                     self.linear.insert(def);
                 }
@@ -1317,6 +1334,66 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// `@packed` and `@align(n)`, which change how a `@c struct` is laid out.
+    fn register_c_layout(&mut self, file: ModuleId, def: DefId, attrs: &[Attr]) {
+        let mut layout = CLayout::default();
+        for a in attrs {
+            let name = self.text_in(file, &a.name).to_string();
+            if name != "packed" && name != "align" {
+                continue;
+            }
+            self.file = file;
+            if !self.c_structs.contains(&def) {
+                self.err(a.name.span, format!("`@{name}` goes on a `@c struct`"));
+                continue;
+            }
+            if name == "packed" {
+                if !a.args.is_empty() {
+                    self.err(a.name.span, "`@packed` takes no argument");
+                }
+                layout.packed = true;
+                continue;
+            }
+            let n = match a.args.as_slice() {
+                [e] if matches!(e.kind, ExprKind::Int) => {
+                    let src = &self.program.module(file).src;
+                    src[e.span.start as usize..e.span.end as usize]
+                        .parse::<u32>()
+                        .ok()
+                }
+                _ => None,
+            };
+            match n {
+                Some(n @ (1 | 2 | 4 | 8 | 16)) => layout.align = n,
+                _ => self.err(a.name.span, "`@align` takes 1, 2, 4, 8 or 16"),
+            }
+        }
+        if layout != CLayout::default() {
+            self.c_layouts.insert(def, layout);
+        }
+    }
+
+    /// Whether a struct has, or holds, a `@packed` or `@align` layout. C's conventions for passing those by
+    /// value differ between targets and are not built, so they cross by address only.
+    fn odd_layout(&mut self, t: Ty) -> bool {
+        self.odd_within(t, 0)
+    }
+
+    fn odd_within(&mut self, t: Ty, depth: u32) -> bool {
+        match self.tt.kind_of(t).clone() {
+            TyKind::Array(e, _) => self.odd_within(e, depth),
+            // (The depth limit is for a struct that holds itself, which is refused elsewhere.)
+            TyKind::Adt(d, args) if depth < 32 && self.c_structs.contains(&d) => {
+                self.c_layouts.contains_key(&d)
+                    || self
+                        .collect_fields(d, &args)
+                        .into_iter()
+                        .any(|(_, t)| self.odd_within(t, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// What a `@c struct` may hold: numbers, `bool`, `char`, `ptr`, other `@c struct`s and fixed arrays of
     /// these. It has no type parameters and nothing to run when it goes away.
     fn check_c_structs(&mut self, adts: &HashMap<DefId, AdtInfo>) {
@@ -1353,18 +1430,19 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn c_field_ok(&self, t: Ty) -> bool {
+    fn c_field_ok(&mut self, t: Ty) -> bool {
         match self.tt.kind_of(t) {
             TyKind::Array(e, _) => self.c_field_ok(*e),
+            TyKind::Adt(d, _) => self.c_structs.contains(d),
             _ => self.ffi_type_ok(t, false),
         }
     }
 
     /// A type C can take or give: sized integers, `float32`/`float64`, `bool`, `char`, `ptr`, a `@c struct`,
     /// and no value.
-    fn ffi_type_ok(&self, t: Ty, result: bool) -> bool {
+    fn ffi_type_ok(&mut self, t: Ty, result: bool) -> bool {
         match self.tt.kind_of(t) {
-            TyKind::Adt(d, _) => self.c_structs.contains(d),
+            TyKind::Adt(d, _) => self.c_structs.contains(d) && !self.odd_layout(t),
             TyKind::Int(k) => k.bits() <= 64,
             TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
             TyKind::Bool | TyKind::Char | TyKind::Ptr | TyKind::CFn(..) => true,
@@ -1405,8 +1483,16 @@ impl<'p> Checker<'p> {
                         "a callback takes numbers, `bool`s, `char`s, `ptr`s or `@c struct`s by value and gives one of these or nothing",
                     );
                 }
-            } else if !self.ffi_type_ok(sp.ty, false) {
-                self.err(at, what);
+            } else if !self.ffi_type_ok(sp.ty, false)
+                && !(p.mode == Some(Mode::Inout)
+                    && self.c_field_ok(sp.ty)
+                    && self.odd_layout(sp.ty))
+            {
+                if self.odd_layout(sp.ty) {
+                    self.err(at, ODD_BY_VALUE);
+                } else {
+                    self.err(at, what);
+                }
             } else if variadic
                 && p.mode != Some(Mode::Inout)
                 && matches!(self.tt.kind_of(sp.ty), TyKind::Adt(..))
@@ -1416,7 +1502,8 @@ impl<'p> Checker<'p> {
         }
         if let Some(t) = &f.ret {
             if !self.ffi_type_ok(ret, true) {
-                self.err(t.span, what);
+                let odd = self.odd_layout(ret);
+                self.err(t.span, if odd { ODD_BY_VALUE } else { what });
             }
         }
     }
