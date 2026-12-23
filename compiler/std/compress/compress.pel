@@ -81,12 +81,19 @@ pub fn decompressWith<D: coder>(
     maxOutput: int,
 ) -> [byte] ! compress_error {
     var out: [byte] = []
-    var room = zeros(32768)
     var at = 0
     var members = 0
     while true {
+        /// The decoder writes straight into the end of `out`, so the output is not copied a second time. The room
+        /// is left as it comes: what the decoder did not write is cut off again below. One byte past the limit is
+        /// enough to see that a stream goes over it.
+        const len = out.len()
+        const room = min(131071, max(maxOutput - len, 0)) + 1
+        const h = rtAddrOf(out)
+        rtGrow(h, 1, len + room)
+        rtHdrSetLen(h, len + room)
         var p = progress { consumed: 0, produced: 0, status: status.needInput }
-        switch d.feed!(data[at..], room[..]!) {
+        switch d.feed!(data[at..], out[len..]!) {
             case ok(x): p = x
             case err(e):
                 if members > 0 && e.kind == compress_kind.badHeader {
@@ -94,11 +101,11 @@ pub fn decompressWith<D: coder>(
                 }
                 return err(copy e)
         }
+        rtHdrSetLen(h, len + p.produced)
         at += p.consumed
-        if p.produced > maxOutput - out.len() {
+        if p.produced > maxOutput - len {
             return err(fail(compress_kind.tooLarge, "the output is over the limit", at))
         }
-        append(out!, room[..p.produced])
         if p.status == status.done {
             if at == data.len() { break }
             if !d.nextMember!() {

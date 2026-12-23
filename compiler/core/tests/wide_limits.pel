@@ -1,0 +1,14 @@
+/// `MIN`, `MAX` and `BITS` of the wide integers.
+const top: uint128 = uint128.MAX
+
+fn main() {
+    print(int128.MIN)
+    print(int128.MAX)
+    print(top)
+    print(uint128.MIN, int128.BITS, uint256.BITS)
+    print(int256.MIN)
+    print(int256.MAX)
+    print(uint256.MAX)
+    const big = int128.MAX
+    print(big > 0, int128.MIN < 0, big - 1 < int128.MAX)
+}

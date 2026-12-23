@@ -1296,3 +1296,26 @@ fn a_profile_guides_a_build() {
     assert!(err.contains("not a profile"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every thread and every use of a module `const` lock or atomic sees the same one.
+#[test]
+fn a_module_const_lock_is_one_value() {
+    let src = "struct stats { hits: atomic; log: lock<list<int>> }\nconst all = stats { hits: atomic(0), log: lock<list<int>>([]) }\nconst names = lock<list<string>>([])\nfn add() {\n    all.hits.add(2)\n    all.log.with(x ~> { x.push!(1) })\n    names.with(x ~> { x.push!(\"a\" + \"b\") })\n}\nfn main() {\n    workers(4)\n    scope s {\n        for k in 0..8 {\n            s.spawn(() ~> { for i in 0..500 { add() } })\n        }\n    }\n    print(all.hits.load(), all.log.with(x ~> x.len()), names.with(x ~> x.len()))\n}\n";
+    for flags in args_modes() {
+        let (out, err, code) = run_with(flags, src, &[], "");
+        assert_eq!(out, "8000 4000 4000\n", "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
+
+/// Threads changing the environment and reading standard input at once do not tear either.
+#[test]
+fn the_environment_and_stdin_hold_up_to_threads() {
+    let src = "import std.env\nimport std.io\n\nfn churn(k: int) {\n    for i in 0..600 {\n        const r = env.set(\"V#(k)_#(i % 40)\", \"value #(i)\")\n        const x = env.get(\"V#(k)_1\") ?? \"\"\n        if i % 500 == 0 { const n = env.vars().len() }\n    }\n}\n\nfn main() {\n    workers(4)\n    scope s {\n        for k in 0..4 {\n            s.spawn(() ~> churn(k))\n        }\n        for k in 0..3 {\n            s.spawn(() ~> {\n                while io.readLine() is ok(some(line)) {\n                    if line.len() != 20 { print(\"torn\", line.len()) }\n                }\n            })\n        }\n    }\n    print(env.get(\"V0_1\") ?? \"?\")\n}\n";
+    let input = "abcdefghij0123456789\n".repeat(5000);
+    for flags in args_modes() {
+        let (out, err, code) = run_with(flags, src, &[], &input);
+        assert_eq!(out, "value 561\n", "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
