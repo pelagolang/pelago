@@ -1062,7 +1062,8 @@ struct waiter {
     tag: int
     fd: int
     forWrite: bool
-    wake: sender<int>
+    /// How the leader tells the task; `none` once the place is free, so that the channel goes with the wait.
+    wake: sender<int>?
 }
 
 const woken = 1
@@ -1131,14 +1132,27 @@ pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
     watch(tag, deadline)
 }
 
+/// Gives a place back (the table is locked).
+fn free(inout w: waiters, at: int) {
+    w.slots[at].tag = 0
+    w.slots[at].wake = none
+    w.free.push!(at)
+}
+
+/// Tells the task in a place something (the table is locked).
+fn tell(inout w: waiters, at: int, what: int) {
+    if w.slots[at].wake is some(tx) {
+        const _ = tx.send(what)
+    }
+}
+
 /// Frees the place of a wait; false when it is free already.
 fn remove(tag: int) -> bool {
     var found = false
     waiting.with([inout found] (inout w) ~> {
         const at = tag & 4294967295
         if at < w.slots.len() && w.slots[at].tag == tag {
-            w.slots[at].tag = 0
-            w.free.push!(at)
+            free(w!, at)
             found = true
         }
     })
@@ -1200,14 +1214,13 @@ fn watch(own: int, deadline: int) -> int {
             for k of 0..tags.len() {
                 const at = tags[k] & 4294967295
                 /// News of a wait that has ended is dropped.
-                if w.slots[at].tag != tags[k] { continue }
+                if at >= w.slots.len() || w.slots[at].tag != tags[k] { continue }
                 if tags[k] == own {
                     done = true
                 } else {
-                    const _ = w.slots[at].wake.send(woken)
+                    tell(w!, at, woken)
                 }
-                w.slots[at].tag = 0
-                w.free.push!(at)
+                free(w!, at)
             }
         })
         if !done && cancelled() {
@@ -1228,9 +1241,12 @@ fn watch(own: int, deadline: int) -> int {
         var i = 0
         while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
         if i == w.slots.len() {
+            /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
             w.led = false
+            w.slots = []
+            w.free = []
         } else {
-            const _ = w.slots[i].wake.send(lead)
+            tell(w!, i, lead)
         }
     })
     result

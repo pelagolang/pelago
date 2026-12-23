@@ -14,7 +14,7 @@ fn main() {
     print(y.pow(2.5))
 
     const s: float16 = 2.0
-    print(s.exp(), s.ln(), s.sin(), s.pow(0.5), s.mulAdd(3.0, 0.5))
+    print(s.exp(), s.ln(), s.sin(), s.pow(0.5), s.fma(3.0, 0.5))
 
     /// The special cases.
     const zero: float128 = 0.0
@@ -28,7 +28,7 @@ fn main() {
     const far: float256 = 100000000000000000000000000000000000000.0
     print(far.sin())
 
-    /// `mulAdd` rounds once: the product `1 + 2^-59 + 2^-120` loses its tail when rounded by itself.
+    /// `fma` rounds once: the product `1 + 2^-59 + 2^-120` loses its tail when rounded by itself.
     var tiny: float128 = 1.0
     var i = 0
     while i < 60 {
@@ -36,5 +36,5 @@ fn main() {
         i += 1
     }
     const a = 1.0 + tiny
-    print(a.mulAdd(a, -1.0), a * a - 1.0)
+    print(a.fma(a, -1.0), a * a - 1.0)
 }

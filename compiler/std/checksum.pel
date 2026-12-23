@@ -1,5 +1,5 @@
-/// Checksums for catching accidents, **not attackers**: CRC (any width that is a whole number of bytes, from 8 to 64
-/// bits, by the usual parameters) and Adler-32. They are `hasher`s like the cryptographic ones, but anyone can make
+/// Checksums for catching accidents, **not attackers**: CRC (any width from 1 to 64 bits, by the usual
+/// parameters), Fletcher (16, 32 and 64 bit) and Adler-32. They are `hasher`s like the cryptographic ones, but anyone can make
 /// data with a chosen checksum, so never use them to check that data was not tampered with.
 ///
 /// ```
@@ -19,8 +19,8 @@
 /// `crc.crc32c()` (Castagnoli: iSCSI, ext4, SSE4.2), `crc.crc64xz()` (xz), `crc.crc64ecma()` (ECMA-182), `crc.crc16arc()`,
 /// `crc.crc16ccitt()` (CCITT-FALSE), `crc.crc16xmodem()`, `crc.crc8()`. The digest is the checksum in big-endian
 /// bytes; `value()` is the number. Table-driven (eight bytes at a time for reflected CRCs): fine because nothing here is secret.
-/// Checked against Python's `zlib` and an independent bit-by-bit implementation (`gen_crypto.py`). Not yet here:
-/// Fletcher, CRC widths that are not whole bytes (CRC-5, CRC-12, CRC-24 ...).
+/// Checked against Python's `zlib` and an independent bit-by-bit implementation (`gen_crypto.py`). A digest of
+/// a width that is not a whole number of bytes takes the next whole number, the spare high bits zero.
 
 import std.hash
 import { hasher } = std.hash
@@ -36,13 +36,16 @@ pub struct crc {
     table: [uint64]
     reg: uint64
 
-    //~ A CRC from the standard parameters: `width` (8, 16, 24, 32, 40, 48, 56 or 64), generator `poly` (normal form,
+    //~ A CRC from the standard parameters: `width` (1 to 64), generator `poly` (normal form,
     //~ top bit left out), register `start`, `reflect` (input and output bit-reversed together) and `finalXor`.
     fn custom(width: int, poly: uint64, start: uint64, reflect: bool, finalXor: uint64) -> crc {
-        assert(width >= 8 && width <= 64 && width % 8 == 0)
+        assert(width >= 1 && width <= 64)
         var t: [uint64] = []
-        const top: uint64 = (1 to uint64) << (width - 1)
-        const mask = widthMask(width)
+        /// An unreflected CRC narrower than a byte is worked out as one of 8 bits, moved up to the top.
+        const wide = reflect || width >= 8 ? width : 8
+        const lift = wide - width
+        const top: uint64 = (1 to uint64) << (wide - 1)
+        const mask = widthMask(wide)
         for i of 0..256 {
             var c: uint64 = 0
             if reflect {
@@ -50,12 +53,12 @@ pub struct crc {
                 const rp = reverseBits(poly, width)
                 for k of 0..8 { c = (c & 1) == 1 ? (c >> 1) ^ rp : c >> 1 }
             } else {
-                c = (i to uint64) << (width - 8)
-                for k of 0..8 { c = (c & top) != 0 ? ((c << 1) ^ poly) & mask : (c << 1) & mask }
+                c = (i to uint64) << (wide - 8)
+                for k of 0..8 { c = (c & top) != 0 ? ((c << 1) ^ (poly << lift)) & mask : (c << 1) & mask }
             }
             t.push!(c)
         }
-        const first = reflect ? reverseBits(start, width) : start
+        const first = reflect ? reverseBits(start, width) : start << lift
         crc { width: width, poly: poly, start: start, reflect: reflect, finalXor: finalXor, table: t, reg: first }
     }
     //~ CRC-32 (IEEE 802.3, zip, PNG, gzip). Check value of "123456789": `cbf43926`.
@@ -125,8 +128,9 @@ impl crc {
                 r = self.table[rtCast<uint64, int>((r ^ (data[i] to uint64)) & 255)] ^ (r >> 8)
             }
         } else {
-            const shift = self.width - 8
-            const mask = widthMask(self.width)
+            const wide = self.width >= 8 ? self.width : 8
+            const shift = wide - 8
+            const mask = widthMask(wide)
             for b of data {
                 const idx = rtCast<uint64, int>(((r >> shift) ^ (b to uint64)) & 255)
                 r = (self.table[idx] ^ (r << 8)) & mask
@@ -141,11 +145,13 @@ impl hasher for crc {
     fn finish(self) -> [byte] {
         const v = self.value()
         var out: [byte] = []
-        for i of 0..(self.width / 8) { out.push!(rtCast<uint64, int>(v >> (8 * (self.width / 8 - 1 - i))).wrapToByte()) }
+        const n = (self.width + 7) / 8
+        for i of 0..n { out.push!(rtCast<uint64, int>(v >> (8 * (n - 1 - i))).wrapToByte()) }
         out
     }
     fn reset(inout self) {
-        self.reg = self.reflect ? reverseBits(self.start, self.width) : self.start
+        const lift = self.width >= 8 ? 0 : 8 - self.width
+        self.reg = self.reflect ? reverseBits(self.start, self.width) : self.start << lift
     }
     fn fresh(self) -> crc = crc.custom(
         self.width,
@@ -154,7 +160,7 @@ impl hasher for crc {
         self.reflect,
         self.finalXor,
     )
-    fn outputSize(self) -> int = self.width / 8
+    fn outputSize(self) -> int = (self.width + 7) / 8
     fn blockSize(self) -> int = 1
 }
 
@@ -168,7 +174,10 @@ impl crc {
     }
 
     //~ The checksum as a number.
-    fn value(self) -> uint64 = (self.reg ^ self.finalXor) & widthMask(self.width)
+    fn value(self) -> uint64 {
+        const lift = self.reflect || self.width >= 8 ? 0 : 8 - self.width
+        ((self.reg >> lift) ^ self.finalXor) & widthMask(self.width)
+    }
 }
 
 /// Adler-32 (zlib): two sums modulo 65521; faster than CRC-32 and weaker.
@@ -227,4 +236,71 @@ impl hasher for adler32 {
 impl adler32 {
     //~ The checksum as a number.
     fn value(self) -> int = (self.b << 16) | self.a
+}
+
+/// Fletcher's checksum: two running sums over words of 1, 2 or 4 bytes (little-endian), each kept modulo
+/// `2^k - 1`. The last word is filled with zeros. It catches reordering, which a plain sum does not.
+pub struct fletcher {
+    /// Bytes in a word: half the width of each sum.
+    size: int
+    a: uint64
+    b: uint64
+    part: uint64
+    have: int
+
+    //~ Fletcher-16. Check value of "abcde": `c8f0`.
+    fn f16() -> fletcher = fletcher { size: 1, a: 0, b: 0, part: 0, have: 0 }
+    //~ Fletcher-32. Check value of "abcde": `f04fc729`.
+    fn f32() -> fletcher = fletcher { size: 2, a: 0, b: 0, part: 0, have: 0 }
+    //~ Fletcher-64. Check value of "abcde": `c8c6c527646362c6`.
+    fn f64() -> fletcher = fletcher { size: 4, a: 0, b: 0, part: 0, have: 0 }
+}
+
+impl fletcher {
+        //~ The same as `update!` for a part of a list.
+    pub fn feed(inout self, data: [byte..]) {
+        const m = widthMask(8 * self.size)
+        for x of data {
+            self.part = self.part | ((x to uint64) << (8 * self.have))
+            self.have += 1
+            if self.have == self.size {
+                self.a = (self.a + self.part) % m
+                self.b = (self.b + self.a) % m
+                self.part = 0
+                self.have = 0
+            }
+        }
+    }
+
+    //~ The checksum as a number.
+    fn value(self) -> uint64 {
+        const m = widthMask(8 * self.size)
+        var a = self.a
+        var b = self.b
+        if self.have > 0 {
+            a = (a + self.part) % m
+            b = (b + a) % m
+        }
+        (b << (8 * self.size)) | a
+    }
+}
+
+impl hasher for fletcher {
+    fn update(inout self, data: [byte]) { self.feed!(data[..]) }
+    fn finish(self) -> [byte] {
+        const v = self.value()
+        const n = 2 * self.size
+        var out: [byte] = []
+        for i of 0..n { out.push!(rtCast<uint64, int>(v >> (8 * (n - 1 - i))).wrapToByte()) }
+        out
+    }
+    fn reset(inout self) {
+        self.a = 0
+        self.b = 0
+        self.part = 0
+        self.have = 0
+    }
+    fn fresh(self) -> fletcher = fletcher { size: self.size, a: 0, b: 0, part: 0, have: 0 }
+    fn outputSize(self) -> int = 2 * self.size
+    fn blockSize(self) -> int = 1
 }
