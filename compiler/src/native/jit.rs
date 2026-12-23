@@ -247,6 +247,7 @@ impl Shared {
             .label_offset(g.funcs[fi])
             .ok_or("the function was not emitted")? as u64;
         let addrs = SectAddrs {
+            front: (0, 0),
             text: self.cursor,
             rodata: self.ro_at,
             data: self.data_at,
@@ -384,6 +385,7 @@ impl Jit {
         #[cfg(windows)]
         fill_imports(idata_at)?;
         let addrs = SectAddrs {
+            front: (0, 0),
             text: code_at,
             rodata: ro_at,
             data: data_at,

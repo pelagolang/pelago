@@ -93,6 +93,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if !matches!(opts.target, Os::Linux | Os::Windows) && super::uses_foreign(m) {
         return Err(super::FOREIGN_REFUSED.to_string());
     }
+    // C objects and static libraries that the program names are read and resolved first: they may ask the
+    // loader for more library functions.
+    let linked = match crate::link::has_static(m) {
+        true => Some(crate::link::link(m, opts.target, super::Arch::X86_64)?),
+        false => None,
+    };
+    let m = linked.as_ref().map_or(m, |(with, _)| with);
+    let linked = linked.as_ref().map(|(_, l)| l);
     let main_fn = m
         .funcs
         .iter()
@@ -113,7 +121,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         &used_files(m),
     );
     g.rt = Some(rt);
-    let bss = g.place_data(opts.target == Os::Linux);
+    // Room for the linked constants and data goes in before the program's zeroed blocks are placed.
+    let mut place = linked.map(|l| crate::native::place::Placed::new(l, &mut g.ro, &mut g.data));
+    if let Some(l) = linked {
+        g.foreign_direct = l.entry.iter().map(|e| e.map(|_| g.a.new_label())).collect();
+    }
+    let mut bss = g.place_data(opts.target == Os::Linux);
+    if let Some(p) = &mut place {
+        bss = p.zeroed(g.data.bytes.len(), bss);
+    }
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.
     let mut sets: Vec<Option<super::mir::RegSet>> = vec![None; m.funcs.len()];
@@ -152,7 +168,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
-    match opts.target {
+    if let Some(p) = &mut place {
+        p.code(&mut g.a.code)?;
+        for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
+            if let (Some(l), Some(at)) = (l, at) {
+                g.a.bind_at(*l, at);
+            }
+        }
+        g.a.rebases = p.rebases();
+    }
+    let write = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -174,9 +199,24 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             bss,
             opts.symbols.then_some(&syms[..]),
         ),
-        Os::Windows => pe::write(&g.a, &g.ro, &g.data, 0, &super::windows_imports(m)),
+        Os::Windows => pe::write(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
-    }
+    };
+    let image = write(&g)?;
+    let Some(p) = place else {
+        return Ok(image);
+    };
+    // The addresses are known now: relocate the linked parts and write again, at the same size.
+    let addrs = g.a.seen.get();
+    p.apply(
+        addrs,
+        opts.target,
+        &g.foreign_slots,
+        &mut g.a.code,
+        &mut g.ro,
+        &mut g.data,
+    )?;
+    write(&g)
 }
 
 pub(super) struct Gen<'m> {
@@ -195,6 +235,7 @@ pub(super) struct Gen<'m> {
     pub(super) slot_map: Vec<u32>,
     pub(super) counter: Option<u32>,
     pub(super) foreign_slots: Vec<u32>,
+    pub(super) foreign_direct: Vec<Option<Label>>,
     pub(super) win: bool,
     stop_div0: Label,
     stop_shift: Label,
@@ -225,6 +266,7 @@ impl<'m> Gen<'m> {
             funcs,
             data_off: Vec::new(),
             foreign_slots: Vec::new(),
+            foreign_direct: Vec::new(),
             win: false,
             rt: None,
             slots: None,
@@ -286,7 +328,8 @@ impl<'m> Gen<'m> {
 
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
     pub(super) fn place_data(&mut self, bss: bool) -> usize {
-        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
+        let (offs, zeroed) =
+            super::place_module_data(&super::used_data(self.m), &mut self.data, bss);
         self.data_off = offs;
         zeroed
     }
@@ -384,6 +427,7 @@ impl<'m> Gen<'m> {
             funcs: &self.funcs,
             data_off: &self.data_off,
             foreign_slots: &self.foreign_slots,
+            foreign_direct: &self.foreign_direct,
             stops: [
                 self.stop_div0,
                 self.stop_shift,

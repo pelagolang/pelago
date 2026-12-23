@@ -506,6 +506,29 @@ fn boxes_of_several_sizes_are_freed_and_reused() {
     }
 }
 
+/// The runtime's state is all zeros and takes no room in the file: no long run of them is left in an executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn zeroed_runtime_state_takes_no_room_in_the_file() {
+    let dir = std::env::temp_dir().join(format!("pelago-no-zeros-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("hi.pel"), dir.join("hi"));
+    std::fs::write(&src, "fn main() { print(\"hi\") }\n").unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .args([&exe, &src])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let bytes = std::fs::read(&exe).unwrap();
+    assert!(!bytes.windows(64).any(|w| w.iter().all(|&b| b == 0)));
+    // Nor are the strings of functions that were pruned.
+    assert!(!bytes.windows(12).any(|w| w == b"out of range"));
+    let ran = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(ran.stdout, b"hi\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A program that starts no thread keeps none of the language heap's locked code.
 #[cfg(target_os = "linux")]
 #[test]
@@ -691,6 +714,37 @@ fn main() -> void {
         out.lines().collect::<Vec<_>>(),
         [want.to_string(), String::from("true")]
     );
+}
+
+/// `std.os.trimStack` gives back the stack a deep call left behind, on every target. The stack stays usable afterwards,
+/// and the guard at its end still catches a recursion that never returns (trimming must not remove it).
+#[test]
+fn trimming_the_stack_keeps_it_usable_and_guarded() {
+    let src = r#"import std.os
+
+fn deep(n: int) -> int {
+    var a = [0; 64]
+    a[n % 64] = n
+    if n == 0 { return 0 }
+    deep(n - 1) + a[n % 64] - n + 1
+}
+
+fn main() {
+    print(deep(20000))
+    print(os.trimStack() > 0)
+    print(deep(20000))
+    print(os.trimStack() > 0)
+    print(deep(100000000))
+}
+"#;
+    let (out, err, code) = run(&["--native"], src);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["20000", "true", "20000", "true"],
+        "{err}"
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("stack overflow"), "{err}");
 }
 
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
@@ -894,6 +948,27 @@ fn the_tiered_runtime_agrees_with_a_plain_run() {
         let (out, err, code) = run_env(flags, &low, HOT);
         assert_eq!((out.as_str(), code), (want.as_str(), 0), "{flags:?}: {err}");
     }
+}
+
+/// The system itself refuses a sandboxed child files, processes and the network, whatever the
+/// interpreter would let through. Threads, which tasks use, still start.
+#[test]
+fn the_system_holds_a_sandboxed_run_too() {
+    let file = std::env::temp_dir().join(format!("pelago-probe-{}", std::process::id()));
+    std::fs::write(&file, "secret").unwrap();
+    let probe = [("PELAGO_SANDBOX_PROBE", file.to_str().unwrap())];
+    let (out, err, code) = run_env(&["--sandbox"], &probe, "fn main() {}\n");
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(code, 0, "{out}{err}");
+    let want: &str = if cfg!(windows) {
+        // Windows keeps reading and the network open to a low integrity process.
+        "read=allowed write=refused spawn=refused network=allowed thread=allowed"
+    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "read=refused write=refused spawn=refused network=refused thread=allowed"
+    } else {
+        return;
+    };
+    assert!(out.contains(want), "{out}{err}");
 }
 
 /// A loop that has moved to optimised code stops where, and as, a plain run does, with what it printed

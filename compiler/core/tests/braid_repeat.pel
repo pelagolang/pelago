@@ -1,0 +1,19 @@
+/// Repeated braid literals, long enough to be filled in blocks, and `split` of owned slots.
+
+fn main() {
+    var x = 5
+    const a: (int, int; 4096) = (x, x + 1; 4096)
+    var s = 0
+    for p in 0..a.pairs() { s += a.first(p) * 3 + a.second(p) }
+    print(s)
+
+    /// Slots whose places differ from round to round, and a length that ends part way through a round.
+    const b: (uint8, int, int, uint8; 30) = (1, 2, 3, 4; 30)
+    const c: (int, uint8; 11) = (9, 8; 11)
+    print(b)
+    print(c)
+
+    const d: (string, int; 7) = ("a#x", 1; 7)
+    const (names, numbers) = d.split()
+    print(names, numbers)
+}

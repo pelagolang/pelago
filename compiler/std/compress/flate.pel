@@ -1,0 +1,570 @@
+/// DEFLATE decompression (RFC 1951), written in Pelago. **Provisional**: names and shapes may still change.
+///
+/// A `decoder` is a coder with no I/O: it is handed input and room for output, as often as it takes.
+///
+/// ```
+/// import std.compress.flate
+///
+/// fn main() -> void ! compress_error {
+///     const packed: [byte] = [203, 72, 205, 201, 201, 7, 0]
+///     print(flate.decompress(packed, 1024)?.len())      /// 5
+/// }
+/// ```
+///
+/// A decoder is a plain value, so `copy` of it is a checkpoint. No input stops the program: every code, length and
+/// distance is checked before use.
+
+import std.compress
+import std.io
+import { coder, compress_error, compress_kind, progress, status } = std.compress
+
+//~ Reads the plain bytes of a raw DEFLATE stream from `inner`.
+pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = compress.readerOf(
+    inner,
+    decoder(),
+)
+
+//~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
+pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    var d = decoder()
+    compress.decompressWith(d!, data, maxOutput)
+}
+
+/// Where the decoder is between two calls.
+const atBlock = 0
+const atStoredLen = 1
+const inStored = 2
+const atCounts = 3
+const atCodeLens = 4
+const atLens = 5
+const atSymbol = 6
+const atLenExtra = 7
+const atDist = 8
+const atDistExtra = 9
+const inMatch = 10
+const atEnd = 11
+
+const windowSize = 32768
+/// The bits of the first table of each code; longer codes go on in a second table.
+const litRoot = 9
+const distRoot = 6
+const lenRoot = 7
+
+/// A table entry is `value << 16 | isLink << 8 | bits`; 0 is a code that does not exist.
+const link = 256
+
+const lengthBase: [int; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258]
+const lengthExtra: [int; 29] = [0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0]
+const distBase: [int; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const distExtra: [int; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13]
+/// The order in which the lengths of the code-length code are sent.
+const lenOrder: [int; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Fills `table` for the canonical code whose lengths are `lens[from..from + n]`. `false` when the lengths are not a
+/// code: more codes than fit, or (unless `partial` and there is at most one code, of one bit) too few.
+fn build(lens: [int], from: int, n: int, root: int, partial: bool, inout table: [int]) -> bool {
+    var count: [int; 16] = [0; 16]
+    for i of from..(from + n) { count[lens[i]] += 1 }
+    var left = 1
+    var longest = 0
+    for bits of 1..16 {
+        left = left * 2 - count[bits]
+        if left < 0 { return false }
+        if count[bits] > 0 { longest = bits }
+    }
+    const used = n - count[0]
+    if left > 0 && !(partial && (used == 0 || (used == 1 && count[1] == 1))) { return false }
+    var next: [int; 16] = [0; 16]
+    var code = 0
+    for bits of 1..16 {
+        code = (code + (bits > 1 ? count[bits - 1] : 0)) * 2
+        next[bits] = code
+    }
+    table.truncate!(0)
+    const rootSize = 1 << root
+    for i of 0..rootSize { table.push!(0) }
+    for sym of 0..n {
+        const len = lens[from + sym]
+        if len == 0 { continue }
+        var c = next[len]
+        next[len] += 1
+        /// The stream holds codes first bit first, so the table is indexed by the code reversed.
+        var rev = 0
+        for k of 0..len {
+            rev = (rev << 1) | (c & 1)
+            c = c >> 1
+        }
+        if len <= root {
+            var at = rev
+            while at < rootSize {
+                table[at] = (sym << 16) | len
+                at += 1 << len
+            }
+        } else {
+            const sub = longest - root
+            const low = rev & (rootSize - 1)
+            if table[low] == 0 {
+                table[low] = (table.len() << 16) | link | sub
+                for i of 0..(1 << sub) { table.push!(0) }
+            }
+            const base = table[low] >> 16
+            var at = rev >> root
+            while at < (1 << sub) {
+                table[base + at] = (sym << 16) | len
+                at += 1 << (len - root)
+            }
+        }
+    }
+    true
+}
+
+/// The entry for the code at the front of `bits`.
+fn lookup(table: [int], root: int, bits: int) -> int {
+    const e = table[bits & ((1 << root) - 1)]
+    if (e & link) == 0 { return e }
+    table[(e >> 16) + ((bits >> root) & ((1 << (e & 255)) - 1))]
+}
+
+//~ Decompresses one DEFLATE stream.
+pub struct decoder {
+    state: int
+    /// Input bits not used yet, the next one lowest.
+    bits: int
+    nbits: int
+    lastBlock: bool
+    lit: [int]
+    dist: [int]
+    lens: [int]
+    codeLen: [int]
+    litCount: int
+    distCount: int
+    lenCount: int
+    index: int
+    /// The length of the match or stored block in hand, and the match's distance.
+    length: int
+    distance: int
+    extra: int
+    /// The last 32 KiB of output, for matches that reach back past the caller's buffer.
+    window: [byte]
+    windowAt: int
+    windowHave: int
+    total: int
+    failed: compress_error?
+
+    //~ A decoder at the start of a stream.
+    init() {
+        self.state = atBlock
+        self.bits = 0
+        self.nbits = 0
+        self.lastBlock = false
+        self.lit = []
+        self.dist = []
+        self.lens = []
+        self.codeLen = []
+        self.litCount = 0
+        self.distCount = 0
+        self.lenCount = 0
+        self.index = 0
+        self.length = 0
+        self.distance = 0
+        self.extra = 0
+        self.window = []
+        self.windowAt = 0
+        self.windowHave = 0
+        self.total = 0
+        self.failed = none
+    }
+}
+
+impl decoder {
+    //~ Decompresses from `src` into `dst` until one of them runs out or the stream ends. Call again with the rest
+    //~ of the input (from `consumed` on) and fresh room.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error {
+        if self.failed is some(e) { return err(copy e) }
+        const inLen = src.len()
+        const room = dst.len()
+        var ip = 0
+        var op = 0
+        var bits = self.bits
+        var nbits = self.nbits
+        var state = self.state
+        var why = status.needInput
+        var bad = ""
+        while true {
+            while nbits <= 48 && ip < inLen {
+                bits = bits | ((src[ip] to int) << nbits)
+                nbits += 8
+                ip += 1
+            }
+            if state == atSymbol && ip + 16 <= inLen && op + 274 <= room {
+                /// The fast way, while there is surely input and room for a whole match: a symbol, its extra bits
+                /// and its distance are taken in one go.
+                while ip + 16 <= inLen && op + 274 <= room {
+                    if nbits < 48 {
+                        const more = (63 - nbits) >> 3
+                        for k of 0..more {
+                            bits = bits | ((src[ip] to int) << nbits)
+                            ip += 1
+                            nbits += 8
+                        }
+                    }
+                    const e = lookup(self.lit, litRoot, bits)
+                    const used = e & 255
+                    if used == 0 { break }
+                    const sym = e >> 16
+                    if sym < 256 {
+                        dst[op] = sym.wrapToByte()
+                        op += 1
+                        bits = bits >> used
+                        nbits -= used
+                        continue
+                    }
+                    /// The end of the block and anything odd are left to the careful way below.
+                    if sym == 256 || sym > 285 { break }
+                    const le = lengthExtra[sym - 257]
+                    var b = bits >> used
+                    const len = lengthBase[sym - 257] + (b & ((1 << le) - 1))
+                    b = b >> le
+                    const de = lookup(self.dist, distRoot, b)
+                    const dused = de & 255
+                    const dsym = de >> 16
+                    if dused == 0 || dsym > 29 { break }
+                    b = b >> dused
+                    const dx = distExtra[dsym]
+                    const d = distBase[dsym] + (b & ((1 << dx) - 1))
+                    if d > op + self.windowHave { break }
+                    bits = b >> dx
+                    nbits -= used + le + dused + dx
+                    for k of op..(op + len) {
+                        dst[k] = d <= k ? dst[k - d] : self.window[(self.windowAt - (d - k)) & (windowSize - 1)]
+                    }
+                    op += len
+                }
+            }
+            if state == atSymbol {
+                const e = lookup(self.lit, litRoot, bits)
+                const used = e & 255
+                if used == 0 || used > nbits {
+                    if used == 0 && nbits >= 15 { bad = "unknown literal or length code" }
+                    break
+                }
+                const sym = e >> 16
+                if sym < 256 {
+                    if op == room {
+                        why = status.needOutput
+                        break
+                    }
+                    dst[op] = sym.wrapToByte()
+                    op += 1
+                } else if sym == 256 {
+                    state = self.lastBlock ? atEnd : atBlock
+                } else if sym > 285 {
+                    bad = "unknown length code"
+                    break
+                } else {
+                    self.length = lengthBase[sym - 257]
+                    self.extra = lengthExtra[sym - 257]
+                    state = atLenExtra
+                }
+                bits = bits >> used
+                nbits -= used
+            } else if state == atLenExtra {
+                if nbits < self.extra { break }
+                self.length += bits & ((1 << self.extra) - 1)
+                bits = bits >> self.extra
+                nbits -= self.extra
+                state = atDist
+            } else if state == atDist {
+                const e = lookup(self.dist, distRoot, bits)
+                const used = e & 255
+                if used == 0 || used > nbits {
+                    if used == 0 && nbits >= 15 { bad = "unknown distance code" }
+                    break
+                }
+                const sym = e >> 16
+                if sym > 29 {
+                    bad = "unknown distance code"
+                    break
+                }
+                self.distance = distBase[sym]
+                self.extra = distExtra[sym]
+                bits = bits >> used
+                nbits -= used
+                state = atDistExtra
+            } else if state == atDistExtra {
+                if nbits < self.extra { break }
+                self.distance += bits & ((1 << self.extra) - 1)
+                bits = bits >> self.extra
+                nbits -= self.extra
+                if self.distance > op + self.windowHave {
+                    bad = "distance reaches before the start"
+                    break
+                }
+                state = inMatch
+            } else if state == inMatch {
+                const d = self.distance
+                var left = self.length
+                while left > 0 && op < room {
+                    if d <= op {
+                        dst[op] = dst[op - d]
+                    } else {
+                        dst[op] = self.window[(self.windowAt - (d - op)) & (windowSize - 1)]
+                    }
+                    op += 1
+                    left -= 1
+                }
+                self.length = left
+                if left > 0 {
+                    why = status.needOutput
+                    break
+                }
+                state = atSymbol
+            } else if state == atBlock {
+                if nbits < 3 { break }
+                self.lastBlock = (bits & 1) == 1
+                const kind = (bits >> 1) & 3
+                bits = bits >> 3
+                nbits -= 3
+                if kind == 0 {
+                    bits = bits >> (nbits & 7)
+                    nbits -= nbits & 7
+                    state = atStoredLen
+                } else if kind == 1 {
+                    var fixed: [int] = []
+                    for i of 0..288 { fixed.push!(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8) }
+                    for i of 0..32 { fixed.push!(5) }
+                    build(fixed, 0, 288, litRoot, false, self.lit!)
+                    build(fixed, 288, 32, distRoot, false, self.dist!)
+                    state = atSymbol
+                } else if kind == 2 {
+                    state = atCounts
+                } else {
+                    bad = "reserved block type"
+                    break
+                }
+            } else if state == atStoredLen {
+                if nbits < 32 { break }
+                const len = bits & 0xffff
+                if ((bits >> 16) & 0xffff) != (len ^ 0xffff) {
+                    bad = "stored block length does not match its complement"
+                    break
+                }
+                self.length = len
+                bits = bits >> 32
+                nbits -= 32
+                state = inStored
+            } else if state == inStored {
+                while self.length > 0 && op < room {
+                    if nbits >= 8 {
+                        dst[op] = (bits & 255).wrapToByte()
+                        bits = bits >> 8
+                        nbits -= 8
+                    } else if ip < inLen {
+                        dst[op] = src[ip]
+                        ip += 1
+                    } else {
+                        break
+                    }
+                    op += 1
+                    self.length -= 1
+                }
+                if self.length > 0 {
+                    if op == room { why = status.needOutput }
+                    break
+                }
+                state = self.lastBlock ? atEnd : atBlock
+            } else if state == atCounts {
+                if nbits < 14 { break }
+                self.litCount = (bits & 31) + 257
+                self.distCount = ((bits >> 5) & 31) + 1
+                self.lenCount = ((bits >> 10) & 15) + 4
+                bits = bits >> 14
+                nbits -= 14
+                if self.litCount > 286 || self.distCount > 30 {
+                    bad = "too many codes"
+                    break
+                }
+                self.lens.truncate!(0)
+                for i of 0..19 { self.lens.push!(0) }
+                self.index = 0
+                state = atCodeLens
+            } else if state == atCodeLens {
+                if self.index < self.lenCount {
+                    if nbits < 3 { break }
+                    self.lens[lenOrder[self.index]] = bits & 7
+                    bits = bits >> 3
+                    nbits -= 3
+                    self.index += 1
+                } else {
+                    if !build(self.lens, 0, 19, lenRoot, false, self.codeLen!) {
+                        bad = "bad code-length code"
+                        break
+                    }
+                    self.lens.truncate!(0)
+                    state = atLens
+                }
+            } else if state == atLens {
+                const all = self.litCount + self.distCount
+                if self.lens.len() < all {
+                    const e = lookup(self.codeLen, lenRoot, bits)
+                    const used = e & 255
+                    if used == 0 || used > nbits {
+                        if used == 0 && nbits >= 7 { bad = "unknown code-length code" }
+                        break
+                    }
+                    const sym = e >> 16
+                    if sym < 16 {
+                        self.lens.push!(sym)
+                        bits = bits >> used
+                        nbits -= used
+                    } else {
+                        const extra = sym == 16 ? 2 : sym == 17 ? 3 : 7
+                        if used + extra > nbits { break }
+                        const times = ((bits >> used) & ((1 << extra) - 1)) + (sym == 18 ? 11 : 3)
+                        if sym == 16 && self.lens.len() == 0 {
+                            bad = "repeat with no length before it"
+                            break
+                        }
+                        if self.lens.len() + times > all {
+                            bad = "more code lengths than codes"
+                            break
+                        }
+                        const value = sym == 16 ? self.lens[self.lens.len() - 1] : 0
+                        for i of 0..times { self.lens.push!(value) }
+                        bits = bits >> (used + extra)
+                        nbits -= used + extra
+                    }
+                } else {
+                    if self.lens[256] == 0 {
+                        bad = "no end-of-block code"
+                        break
+                    }
+                    if !build(self.lens, 0, self.litCount, litRoot, true, self.lit!)
+                        || !build(
+                            self.lens,
+                            self.litCount,
+                            self.distCount,
+                            distRoot,
+                            true,
+                            self.dist!,
+                        ) {
+                        bad = "bad literal or distance code"
+                        break
+                    }
+                    state = atSymbol
+                }
+            } else {
+                why = status.done
+                break
+            }
+        }
+        /// Whole bytes read ahead of the item in hand are given back, so `consumed` ends where the stream does. A
+        /// call that wants more input keeps them: they are all part of the item it is waiting on.
+        if why != status.needInput {
+            while nbits >= 8 && ip > 0 {
+                nbits -= 8
+                ip -= 1
+            }
+            bits = bits & ((1 << nbits) - 1)
+        }
+        self.bits = bits
+        self.nbits = nbits
+        self.state = state
+        self.total += ip
+        if bad != "" {
+            const e = compress_error { kind: compress_kind.badData, message: copy bad, offset: self.total }
+            self.failed = copy e
+            return err(e)
+        }
+        /// Keep the tail of this call's output for the next call's matches.
+        self.remember!(dst[..op])
+        ok(progress { consumed: ip, produced: op, status: why })
+    }
+
+    //~ Gives the decoder the bytes that are taken to come before the stream (only the last 32 KiB count), before
+    //~ the first `advance!`.
+    pub fn withDictionary(inout self, bytes: [byte..]) {
+        self.remember!(bytes)
+    }
+
+    /// Puts `bytes` at the end of the window.
+    fn remember(inout self, bytes: [byte..]) {
+        const n = bytes.len()
+        if n == 0 { return }
+        if self.window.len() == 0 {
+            for i of 0..windowSize { self.window.push!(0) }
+        }
+        var i = n > windowSize ? n - windowSize : 0
+        while i < n {
+            const run = min(n - i, windowSize - self.windowAt)
+            rtCopy(
+                rtOffset(rtHdrData(rtAddrOf(self.window)), self.windowAt),
+                rtOffset(rtHdrData(rtAddrOf(bytes)), i),
+                run,
+            )
+            self.windowAt = (self.windowAt + run) & (windowSize - 1)
+            i += run
+        }
+        self.windowHave = min(windowSize, self.windowHave + n)
+    }
+
+    //~ Starts again, ready for another stream.
+    pub fn reset(inout self) {
+        self.state = atBlock
+        self.bits = 0
+        self.nbits = 0
+        self.lastBlock = false
+        self.windowAt = 0
+        self.windowHave = 0
+        self.total = 0
+        self.failed = none
+    }
+
+    //~ Says that the input is over: an error unless the stream has ended.
+    pub fn end(self) -> void ! compress_error {
+        if self.state != atEnd {
+            return err(compress_error { kind: compress_kind.truncated, message: "the stream is cut short",
+                offset: self.total })
+        }
+    }
+}
+
+impl coder for decoder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error = self.advance!(
+        src,
+        dst!,
+    )
+    fn finished(self) -> void ! compress_error = self.end()
+    fn nextMember(inout self) -> bool = false
+}

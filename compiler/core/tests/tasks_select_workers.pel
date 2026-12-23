@@ -1,0 +1,32 @@
+//~ A `select` over channels filled by tasks on other workers misses nothing.
+fn main() {
+    const w = workers(4)
+    const (atx, arx) = chan<int>(1)
+    const (btx, brx) = chan<int>()
+    /// Kept, so that neither channel closes: a closed one is always ready.
+    const akeep = copy atx
+    const bkeep = copy btx
+    const p = spawn([sink atx] () ~> {
+        for i in 0..300 { atx.send(i) }
+        0
+    })
+    const q = spawn([sink btx] () ~> {
+        for i in 0..300 { btx.send(i) }
+        0
+    })
+    var sum = 0
+    var got = 0
+    while got < 600 {
+        select {
+            case x = arx.recv() {
+                sum += x ?? 0
+                got += 1
+            }
+            case y = brx.recv() {
+                sum += y ?? 0
+                got += 1
+            }
+        }
+    }
+    print(sum)
+}
