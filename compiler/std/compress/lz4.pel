@@ -26,6 +26,8 @@ const reach = 65535
 const window = 65536
 const blockOut = 65536
 const hashSize = 65536
+const seenBits = 12
+const seenSize = 4096
 /// A block ends in at least this many literals, and no match starts closer than `matchMargin` to the end.
 const lastLiterals = 5
 const matchMargin = 12
@@ -123,18 +125,39 @@ fn decodeBlock(
         const token = src[i] to int
         i += 1
         var lits = token >> 4
-        if lits == 15 { lits = longer(src, i!, 15)? }
-        if lits > n - i { return err(corrupt("literals run past the block")) }
-        if lits > stop - o { return err(corrupt("a block makes more than it may")) }
-        if lits > 0 {
-            if i + lits + slack <= n {
-                wild(rtOffset(to, o), rtOffset(given, i), lits)
-            } else {
-                rtCopy(rtOffset(to, o), rtOffset(given, i), lits)
+        /// The usual sequence, short literals and a short match well inside both buffers, is copied in whole words
+        /// without looking at how long it is.
+        if lits < 15 && i + 18 <= n && o + 40 <= stop {
+            rtStoreInt(rtOffset(to, o), rtLoadInt(rtOffset(given, i)))
+            rtStoreInt(rtOffset(to, o + 8), rtLoadInt(rtOffset(given, i + 8)))
+            i += lits
+            o += lits
+            const pair = rtLoadInt(rtOffset(given, i)) & 0xffff
+            const short = token & 15
+            if short != 15 && pair >= 8 && pair <= o - low {
+                const back = o - pair
+                rtStoreInt(rtOffset(to, o), rtLoadInt(rtOffset(to, back)))
+                rtStoreInt(rtOffset(to, o + 8), rtLoadInt(rtOffset(to, back + 8)))
+                rtStoreInt(rtOffset(to, o + 16), rtLoadInt(rtOffset(to, back + 16)))
+                i += 2
+                o += short + 4
+                continue
             }
+            /// Anything else takes the careful way from the match on: the literals are already in place.
+        } else {
+            if lits == 15 { lits = longer(src, i!, 15)? }
+            if lits > n - i { return err(corrupt("literals run past the block")) }
+            if lits > stop - o { return err(corrupt("a block makes more than it may")) }
+            if lits > 0 {
+                if i + lits + slack <= n {
+                    wild(rtOffset(to, o), rtOffset(given, i), lits)
+                } else {
+                    rtCopy(rtOffset(to, o), rtOffset(given, i), lits)
+                }
+            }
+            i += lits
+            o += lits
         }
-        i += lits
-        o += lits
         if i == n { break }
         if i + 2 > n { return err(corrupt("a cut match")) }
         const distance = (src[i] to int) | ((src[i + 1] to int) << 8)
@@ -230,11 +253,13 @@ fn emit(inout out: [byte], literals: [byte..], distance: int, length: int) {
 /// Finds repeats within one piece of input: `head` holds the last place each hash was seen plus one, `prev` the
 /// place before that.
 struct finder {
+    /// The table of `fast`: the last place each hash was seen.
+    seen: [uint32]
     head: [int]
     prev: [int]
 }
 
-fn newFinder() -> finder = finder { head: [], prev: [] }
+fn newFinder() -> finder = finder { seen: [], head: [], prev: [] }
 
 /// The longest match for `at` on the chain from `cand`, at most `most` long, as `length << 16 | distance`, or 0
 /// when there is none of four bytes.
@@ -244,7 +269,10 @@ fn search(p: ptr, prev: [int..], sink cand: int, at: int, most: int, sink tries:
     var best = 3
     var found = 0
     while from >= 0 && left > 0 && at - from <= reach {
-        const got = common(p, from, at, most)
+        /// A match can only be longer than the best so far if it agrees at the byte past it.
+        const got = best < most &&
+            rtLoadByte(rtOffset(p, from + best)) != rtLoadByte(rtOffset(p, at + best)) ? 0 :
+            common(p, from, at, most)
         if got > best {
             best = got
             found = at - from
@@ -258,10 +286,99 @@ fn search(p: ptr, prev: [int..], sink cand: int, at: int, most: int, sink tries:
     found == 0 ? 0 : (best << 16) | found
 }
 
+/// The `fast` way through a block: one place remembered per hash of five bytes, in a table small enough to stay in
+/// the processor's first cache.
+fn encodeFast(data: [byte..], inout out: [byte], inout f: finder) {
+    const n = data.len()
+    if f.seen.len() == 0 {
+        for i of 0..seenSize { f.seen.push!(0) }
+    } else {
+        for i of 0..seenSize { f.seen[i] = 0 }
+    }
+    const p = rtHdrData(rtAddrOf(data))
+    /// One check for every load below: no match is looked for past `n - lastLiterals`.
+    const _last = data[n - 1]
+    const limit = n - matchMargin
+    const end = n - lastLiterals
+    /// The most the block can take, so it is written without growing.
+    const start = out.len()
+    resize(out!, start + n + n / 255 + 32)
+    const to = rtHdrData(rtAddrOf(out))
+    const _room = out[start + n + n / 255 + 31]
+    var o = start
+    var anchor = 0
+    var at = 1
+    var tried = 64
+    while at <= limit {
+        const v = rtLoadInt(rtOffset(p, at))
+        const h = (((v << 24) *% 889523592379) >> (64 - seenBits)) & (seenSize - 1)
+        const seen = f.seen[h] to int
+        f.seen[h] = at.wrapToUint32()
+        if at - seen > reach || (rtLoadInt(rtOffset(p, seen)) & 0xffffffff) != (v & 0xffffffff) {
+            /// Where nothing repeats, the steps get longer.
+            at += tried >> 6
+            tried += 1
+            continue
+        }
+        tried = 64
+        var from = seen
+        /// The match may have begun before the place where it was found.
+        while at > anchor &&
+            from > 0 &&
+            rtLoadByte(rtOffset(p, at - 1)) == rtLoadByte(rtOffset(p, from - 1)) {
+            at -= 1
+            from -= 1
+        }
+        const length = 4 + common(p, from + 4, at + 4, end - at - 4)
+        const lits = at - anchor
+        const m = length - 4
+        out[o] = ((min(lits, 15) << 4) | min(m, 15)).wrapToByte()
+        o += 1
+        if lits >= 15 {
+            var left = lits - 15
+            while left >= 255 {
+                out[o] = 255
+                o += 1
+                left -= 255
+            }
+            out[o] = left.wrapToByte()
+            o += 1
+        }
+        /// A match starts at least `matchMargin` from the end, so the literals before it can be read past.
+        wild(rtOffset(to, o), rtOffset(p, anchor), lits)
+        o += lits
+        out[o] = ((at - from) & 255).wrapToByte()
+        out[o + 1] = ((at - from) >> 8).wrapToByte()
+        o += 2
+        if m >= 15 {
+            var left = m - 15
+            while left >= 255 {
+                out[o] = 255
+                o += 1
+                left -= 255
+            }
+            out[o] = left.wrapToByte()
+            o += 1
+        }
+        at += length
+        anchor = at
+        if at <= limit {
+            const back = rtLoadInt(rtOffset(p, at - 2))
+            f.seen[(((back << 24) *% 889523592379) >> (64 - seenBits)) & (seenSize - 1)] = (at - 2).wrapToUint32()
+        }
+    }
+    out.truncate!(o)
+    emit(out!, data[anchor..n], 0, 0)
+}
+
 /// Appends `data` as one block to `out`.
 fn encodeBlock(data: [byte..], inout out: [byte], inout f: finder, l: level) {
     const n = data.len()
     var anchor = 0
+    if n > matchMargin && (l == level.fast || l == level.balanced) {
+        encodeFast(data, out!, f!)
+        return
+    }
     if n > matchMargin && l != level.store {
         if f.head.len() == 0 {
             for i of 0..hashSize { f.head.push!(0) }
