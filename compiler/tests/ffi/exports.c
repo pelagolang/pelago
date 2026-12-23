@@ -53,6 +53,9 @@ int main(int argc, char **argv) {
     vec2 s1 = through(doubled, (vec2){1, 2});
     vec2 s2 = swapper()((vec2){1, 2});
     printf("%g %g %g %g\n", s1.x, s1.y, s2.x, s2.y);
+    __int128 big = negated(((__int128)3 << 64) + 7);
+    lanes e = ends((lanes){1, 2, 3, 4}, (lanes){10, 20, 30, 40});
+    printf("%lld %lld %g %g %g %g\n", (long long)(big >> 64), (long long)big, e[0], e[1], e[2], e[3]);
     puts("done");
     return 0;
 }

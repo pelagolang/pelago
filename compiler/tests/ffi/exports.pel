@@ -129,3 +129,11 @@ fn swapper() -> ext "C" fn(vec2) -> vec2 = swapped
 
 @export
 fn multiplier() -> ext "C" fn(int32, int32) -> int32 = mul
+
+@vector struct lanes { v: [float32; 4] }
+
+@export
+fn negated(x: int128) -> int128 = 0 - x
+
+@export
+fn ends(a: lanes, b: lanes) -> lanes = lanes { v: [a.v[0] + b.v[0], a.v[1], b.v[2], b.v[3]] }

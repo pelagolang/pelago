@@ -829,6 +829,8 @@ pub enum AbiLoc {
     Both(u8),
     /// The AArch64 register that holds the address of a large result.
     X8,
+    /// The x87 register `st0`, where System V returns a `long double`.
+    X87,
     /// In the outgoing argument area, `bytes` wide, `off` bytes from the stack pointer.
     Stack { off: u32, bytes: u8 },
     /// Not passed: the address where the result registers are stored.

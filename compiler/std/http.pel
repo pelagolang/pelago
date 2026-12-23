@@ -427,6 +427,8 @@ pub struct server_options {
     pub stallTimeout: time.duration
     pub maxHeaderBytes: int
     pub maxBody: int
+    //~ Connections served at once; more wait in the system's queue.
+    pub maxConnections: int
 }
 
 pub fn serverDefaults() -> server_options = server_options {
@@ -435,6 +437,7 @@ pub fn serverDefaults() -> server_options = server_options {
     stallTimeout: time.seconds(30),
     maxHeaderBytes: 65536,
     maxBody: 1048576,
+    maxConnections: 10000,
 }
 
 //~ One request and its response.
@@ -604,13 +607,27 @@ impl exchange {
     )
 }
 
+//~ Ends a server's `serve!` from any task: no more connections are taken, resting ones are closed, and
+//~ requests being answered finish with `connection: close`.
+pub struct stopper {
+    flag: atomic
+}
+
+impl stopper {
+    pub fn stop(self) {
+        self.flag.store(1)
+    }
+}
+
 pub struct server {
     l: tcp.listener
     options: server_options
+    stopping: atomic
 
     init(sink l: tcp.listener, options: server_options) {
         self.l = l
         self.options = copy options
+        self.stopping = atomic(0)
     }
 }
 
@@ -636,10 +653,30 @@ fn soon(after: time.duration) -> time.instant? {
     }
 }
 
+/// Waits for the first byte of a request, looking every tenth of a second whether the server is stopping.
+fn awaitRequest(inout w: wire, idle: time.duration, stopping: atomic) -> bool {
+    const until = soon(idle) ?? return false
+    while true {
+        if stopping.load() != 0 { return false }
+        w.s.deadline!(soon(time.millis(100)))
+        switch w.s.readable!() {
+            case ok(_): return true
+            case err(e): if e.kind != io_kind.timedOut { return false }
+        }
+        const now = switch time.now() {
+            case ok(t): t
+            case err(_): return false
+        }
+        if until.since(now).asNanos() <= 0 { return false }
+    }
+    false
+}
+
 /// Reads the next request head into the exchange; `false` when the connection is finished with.
-fn nextRequest(inout x: exchange, options: server_options) -> bool {
-    x.w.s.deadline!(soon(options.idleTimeout))
+fn nextRequest(inout x: exchange, options: server_options, stopping: atomic) -> bool {
     if x.w.start == x.w.end {
+        if !awaitRequest(inout x.w, options.idleTimeout, stopping) { return false }
+        x.w.s.deadline!(soon(options.headTimeout))
         switch x.w.fill!() {
             case ok(n): if n == 0 { return false }
             case err(_): return false
@@ -732,7 +769,7 @@ fn nextRequest(inout x: exchange, options: server_options) -> bool {
 fn serveConnection(
     sink s: tcp.stream,
     options: server_options,
-    handler: fn(exchange!) -> void ! error,
+    stopping: atomic, handler: fn(exchange!) -> void ! error,
 ) {
     var x = exchange {
         method: "",
@@ -753,7 +790,8 @@ fn serveConnection(
         close: false,
         old: false,
     }
-    while nextRequest(inout x, options) {
+    while nextRequest(inout x, options, stopping) {
+        if stopping.load() != 0 { x.close = true }
         switch handler(x!) {
             case ok(_):
                 if !x.sent {
@@ -774,10 +812,18 @@ fn start(
     inout s: scope_handle,
     sink peer: tcp.stream,
     options: server_options,
+    stopping: atomic,
+    live: atomic,
     handler: fn(exchange!) -> void ! error,
 ) {
     const mine = copy options
-    s.spawn([sink peer, sink mine] () ~> serveConnection(peer!!, mine, handler))
+    const flag = copy stopping
+    const count = copy live
+    count.add(1)
+    s.spawn([sink peer, sink mine, sink flag, sink count] () ~> {
+        serveConnection(peer!!, mine, flag, handler)
+        count.add(-1)
+    })
 }
 
 fn asIo(e: http_error, doing: str) -> io_error = io.failureOs(
@@ -815,7 +861,10 @@ impl server {
         }
     }
 
-    //~ Takes connections, one task each, until accepting fails; `count` above 0 stops after that many
+    //~ A handle that stops `serve!`.
+    pub fn stopper(self) -> stopper = stopper { flag: copy self.stopping }
+
+    //~ Takes connections, one task each, until stopped or accepting fails; `count` above 0 stops after that many
     //~ connections have been taken and served.
     pub fn serve(
         inout self,
@@ -825,16 +874,24 @@ impl server {
         const options = copy self.options
         var taken = 0
         var failure: http_error? = none
+        const live = atomic(0)
         scope s {
-            while count <= 0 || taken < count {
+            while (count <= 0 || taken < count) && self.stopping.load() == 0 {
+                if live.load() >= options.maxConnections {
+                    time.sleep(time.millis(5))
+                    continue
+                }
+                /// Accepting gives up now and then, to see whether the server is stopping.
+                self.l.deadline!(soon(time.millis(50)))
                 const peer = switch self.l.accept!() {
                     case ok(p): p
                     case err(e):
+                        if e.kind == io_kind.timedOut { continue }
                         failure = fromIo(e, "accepting")
                         break
                 }
                 taken += 1
-                start(inout s, peer, options, handler)
+                start(inout s, peer, options, self.stopping, live, handler)
             }
         }
         switch failure {
