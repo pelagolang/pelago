@@ -564,7 +564,11 @@ impl Jit {
             return Ok(());
         }
         let mut m2 = self.base.clone().unwrap_or_else(|| self.m1.clone());
-        crate::ir::opt::optimize(&mut m2, crate::ir::opt::Options::default());
+        let options = crate::ir::opt::Options {
+            new_data: false,
+            ..Default::default()
+        };
+        crate::ir::opt::optimize(&mut m2, options);
         let mut roots: Vec<&str> = vec!["main"];
         roots.extend(
             self.osr

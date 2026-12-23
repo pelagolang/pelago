@@ -4795,3 +4795,66 @@ fn a_vectorised_checked_loop_traps_exactly_at_the_edges() {
     let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
     assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
 }
+
+#[test]
+fn constant_tables_are_read_from_static_data_and_copies_stay_apart() {
+    let mut list = String::new();
+    for i in 0..300 {
+        list.push_str(&format!("{}, ", i * 37 % 251));
+    }
+    let src = format!(
+        r#"const SMALL: [int; 16] = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+const LIST: [int] = [{list}]
+const WIDE: [int; 300] = [{list}]
+const BYTES: [byte; 33] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+const HALVES: [float; 5] = [0.5, -1.5, 2.25, 0.0, 1000000.5]
+const FLAGS: [bool; 40] = [true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true]
+fn total(xs: [int]) -> int {{
+    var t = 0
+    for x in xs {{ t += x }}
+    t
+}}
+fn pick(i: int) -> int = SMALL[i % 16]
+fn main() {{
+    var t = 0
+    for i in 0..1000 {{ t += pick(i) + LIST[i % 300] + WIDE[(i * 7) % 300] }}
+    var low: byte = 0
+    for i in 0..1000 {{ low +%= BYTES[i % 33] }}
+    print(t, low)
+    var h = 0.0
+    for i in 0..5 {{ h += HALVES[i] }}
+    var on = 0
+    for i in 0..40 {{ if FLAGS[i] {{ on += 1 }} }}
+    print(h, on)
+    for r in 0..3 {{
+        var a = SMALL
+        a[r] = 1000
+        var b = copy LIST
+        b[r] = 2000
+        b.push!(r)
+        var c = WIDE
+        c[299] = r
+        print(a[0], a[1], a[2], SMALL[r], b[r], b.len(), LIST[r], c[299], WIDE[299])
+    }}
+    print(total(copy LIST), LIST.len())
+}}
+"#
+    );
+    agree(&src);
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    // A table built in place is one store per element in one block.
+    let most = main
+        .blocks
+        .iter()
+        .map(|b| {
+            let store = |i: &&usize| matches!(main.insts[**i].op, crate::ir::Op::Store(..));
+            b.insts.iter().filter(store).count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(most < 16, "{most} stores: a table is still built in place");
+}

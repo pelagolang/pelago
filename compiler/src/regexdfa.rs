@@ -670,6 +670,53 @@ pub enum Fixed {
     BeforeEnd(u32),
 }
 
+/// A punctuation byte that every match holds exactly once, so that a search can jump from one to the next and
+/// match outwards from it.
+pub struct Inner {
+    pub byte: u8,
+    /// Scans backward from the byte to the leftmost place a match can start.
+    pub before: Dfa,
+    pub anchored: Dfa,
+}
+
+/// The only instruction that reads `b`, when it reads nothing else, every match passes it and none passes it twice.
+fn only_reader(code: &Code, b: u8) -> Option<usize> {
+    let mut readers = (0..code.op.len()).filter(|&pc| code.consumes(pc) && code.accepts(pc, b));
+    let pc = readers.next()?;
+    if readers.next().is_some() || code.op[pc] != CHAR || skips(code, pc) {
+        return None;
+    }
+    let mut seen = vec![false; code.op.len()];
+    let mut work = follows(code, pc).0;
+    while let Some(at) = work.pop() {
+        if at == pc {
+            return None;
+        }
+        if !std::mem::replace(&mut seen[at], true) {
+            work.extend(follows(code, at).0);
+        }
+    }
+    Some(pc)
+}
+
+/// No match can start before an earlier occurrence of the byte than its own, as nothing else in the pattern
+/// reads it: so trying the occurrences in order finds the leftmost match, and no scan passes the next one.
+fn inner(forward: &Code, backward: &Code, classes: &Classes) -> Option<Inner> {
+    if forward.op.contains(&ASSERT) {
+        return None;
+    }
+    let byte = (0..forward.op.len())
+        .filter(|&pc| forward.op[pc] == CHAR)
+        .filter_map(|pc| u8::try_from(forward.x[pc]).ok())
+        .find(|&b| b.is_ascii_punctuation() && only_reader(forward, b).is_some())?;
+    let turned = only_reader(backward, byte)?;
+    Some(Inner {
+        byte,
+        before: determinise(backward, turned + 1, false, false, classes, false)?,
+        anchored: determinise(forward, 0, true, true, classes, false)?,
+    })
+}
+
 /// The instructions that can follow `pc`, and how many bytes `pc` takes to get there.
 fn follows(code: &Code, pc: usize) -> (Vec<usize>, u32) {
     match code.op[pc] {
@@ -766,6 +813,7 @@ pub struct Automata {
     /// Set when no scan is needed for the captures.
     pub fixed: Option<Vec<Fixed>>,
     pub window: Option<Window>,
+    pub inner: Option<Inner>,
 }
 
 /// Builds the automata of `forward` (starting at instruction 0) and `backward`, its reversed program.
@@ -795,5 +843,6 @@ pub fn build(forward: &Code, backward: &Code, slots: usize) -> Option<Automata> 
         captures,
         fixed: fixed_slots(forward, slots),
         window,
+        inner: inner(forward, backward, &classes),
     })
 }

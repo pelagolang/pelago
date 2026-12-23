@@ -186,11 +186,33 @@ fn category_codes(name: &str) -> Option<Vec<&'static str>> {
     (!found.is_empty()).then_some(found)
 }
 
-/// `\p{Name}`: the code points of a general category (`L`, `Lu`, `Letter`, `Uppercase_Letter`, `Nd`, ...), from Python's
+/// The code points of a script, by its long or short name (`Greek`, `Grek`).
+fn script(name: &str) -> Option<Set> {
+    use crate::regexunicode_tables::{SCRIPTS, SCRIPT_NAMES};
+    let at = SCRIPT_NAMES
+        .iter()
+        .position(|&(long, short)| long == name || short == name)?;
+    let set: Set = SCRIPTS
+        .iter()
+        .filter(|&&(_, _, s)| s as usize == at)
+        .map(|&(lo, hi, _)| (lo, hi))
+        .collect();
+    Some(norm(set))
+}
+
+/// `\p{Name}`: a script (`Greek`, `Grek`, `Script=Greek`, `sc=Grek`), or the code points of a general category (`L`, `Lu`, `Letter`, `Uppercase_Letter`, `Nd`, ...), from Python's
 /// `unicodedata` for the same Unicode version as `\w`. `None` for a name that is not one.
 pub fn property(name: &str) -> Option<Set> {
     use crate::regexunicode_tables::{CATEGORIES, CATEGORY_NAMES};
-    let codes = category_codes(name)?;
+    if let Some(named) = name
+        .strip_prefix("Script=")
+        .or_else(|| name.strip_prefix("sc="))
+    {
+        return script(named);
+    }
+    let Some(codes) = category_codes(name) else {
+        return script(name);
+    };
     let wanted: Vec<usize> = codes
         .iter()
         .filter_map(|c| CATEGORY_NAMES.iter().position(|n| n == c))
@@ -328,7 +350,11 @@ mod tests {
         assert!(letters.iter().any(|&(lo, hi)| lo <= 0x4E00 && hi >= 0x4E00));
         assert_eq!(property("Letter").unwrap(), letters);
         assert!(property("Nd").unwrap().contains(&(0x30, 0x39)));
-        assert!(property("Greek").is_none());
+        let greek = property("Greek").unwrap();
+        assert!(greek.iter().any(|&(lo, hi)| lo <= 0x3B1 && hi >= 0x3B1));
+        assert_eq!(property("sc=Grek").unwrap(), greek);
+        assert!(property("Script=Lu").is_none());
+        assert!(property("Greekish").is_none());
         // Surrogates are not code points of text.
         assert!(property("Cs").unwrap().is_empty());
     }
