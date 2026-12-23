@@ -777,8 +777,8 @@ fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     let mut link = Command::new(cc);
     link.current_dir(&dir).arg("main.c");
     if cfg!(windows) {
-        // MinGW links against the DLL itself.
-        link.arg(library);
+        // Through the import library, as Microsoft's linker would (MinGW takes either).
+        link.arg("calc.lib");
     } else {
         link.args(["-L.", "-lcalc"])
             .arg(format!("-Wl,-rpath,{}", dir.display()));
