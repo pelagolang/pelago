@@ -709,3 +709,17 @@ fn a_value_made_each_round_can_be_given_to_its_own_task() {
         "`p`",
     );
 }
+
+#[test]
+fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
+    clean("fn t() { scope s { const n = \"a\" + \"b\"\n s.spawn(() ~> print(n)) } }");
+    clean("fn t() { scope s { for i in 0..3 { s.spawn(() ~> print(i)) } } }");
+    flagged(
+        "fn t() { scope s { for i in 0..3 { const n = \"a\" + \"b\"\n s.spawn(() ~> print(n, i)) } } }",
+        "gone when its block ends",
+    );
+    flagged(
+        "fn t() { scope s { if true { var x = 1\n s.spawn([inout x] () ~> { x += 1 }) } } }",
+        "gone when its block ends",
+    );
+}
