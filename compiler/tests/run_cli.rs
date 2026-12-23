@@ -337,11 +337,12 @@ fn zone_database_matches_python_where_the_system_has_one() {
 
 #[test]
 fn x509_chains_are_judged_as_expected() {
-    // Dozens of signature checks are far beyond the interpreter's step limit, so this runs as machine code.
+    // Dozens of signature checks are far beyond the interpreter's step limit, so this runs as machine code
+    // (`--native`: plain `run` interprets on macOS).
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
     let src = std::fs::read_to_string(dir.join("x509.pel")).unwrap();
     let expected = std::fs::read_to_string(dir.join("x509.out")).unwrap();
-    let (out, err, code) = run_with(&["--leak-check"], &src, &[], "");
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
     assert_eq!(out, expected, "{err}");
     assert!(!err.contains("leaked"), "{err}");
     assert_eq!(code, 0);
