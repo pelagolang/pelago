@@ -468,6 +468,14 @@ fn rtUnlink(t: int) {
     rtSetNext(t, 0)
 }
 
+//~ A cancelled task looks at its condition again, whatever list it waits on; a wait that ends on cancellation
+//~ sees the flag then (the big lock is held).
+fn rtRouse(t: int) {
+    if rtLoadInt(rtOffset(rtCast<int, ptr>(t), 64)) == 0 { return }
+    rtUnlink(t)
+    rtPushReady(t)
+}
+
 //~ What `rtBlock` did is undone: the task runs again.
 fn rtUnblock(t: int) {
     rtUnlink(t)
@@ -1087,7 +1095,7 @@ pub fn rtTaskBody<T>(s: ptr, sink f: once fn() -> T) {
 }
 
 //~ Whether the running task was asked to stop (`t.cancel()`). A task that wants to stop early looks at this between
-//~ steps; nothing is interrupted and nothing unwinds. Always false in `main`.
+//~ steps, and a wait on a socket or in `recvOrCancel` ends early; nothing unwinds. Always false in `main`.
 pub fn cancelled() -> bool = rtCancelled()
 
 pub fn rtCancelled() -> bool {
@@ -1101,6 +1109,7 @@ impl<T> task<T> {
     fn cancel(self) {
         rtLock()
         rtStoreInt(rtOffset(self.state, 48), 1)
+        rtRouse(rtAddrInt(self.state))
         rtNotify(0)
         rtUnlock()
     }
@@ -1196,7 +1205,10 @@ impl scope_handle {
         rtCancelledScopes.push!(self.id)
         for t of rtTasks {
             const b = rtCast<int, ptr>(t)
-            if rtLoadInt(rtOffset(b, 56)) == self.id { rtStoreInt(rtOffset(b, 48), 1) }
+            if rtLoadInt(rtOffset(b, 56)) == self.id {
+                rtStoreInt(rtOffset(b, 48), 1)
+                rtRouse(t)
+            }
         }
         rtNotify(0)
         rtUnlock()
@@ -1461,6 +1473,35 @@ impl<T> receiver<T> {
         }
         const v = rtTake<T>(self.ch)
         rtUnlock()
+        return v
+    }
+
+    //~ Like `recv`, but also gives up with `none` once the running task is cancelled, or at `deadline`
+    //~ (nanoseconds on the monotonic clock; 0: none). `cancelled()` and the clock say which it was.
+    fn recvOrCancel(self, deadline: int) -> T? {
+        const ch = self.ch
+        rtChanLock(ch)
+        while rtLoadInt(rtOffset(ch, 24)) == 0 {
+            if rtLoadInt(rtOffset(ch, 32)) == 0 {
+                rtChanUnlock(ch)
+                return none
+            }
+            rtLock()
+            /// Looked at under the scheduler's lock, so that a `cancel` between the look and the wait is not lost.
+            if rtCancelled() || deadline != 0 && rtNow() >= deadline {
+                rtUnlock()
+                rtChanUnlock(ch)
+                return none
+            }
+            if rtWorkers > 1 { rtStoreInt(rtOffset(rtW(), 40), rtAddrInt(ch)) }
+            const ok = rtPark(rtBucket(rtAddrInt(ch)), deadline)
+            rtUnlock()
+            if !ok { panic("deadlock: waiting for a value that nobody can provide") }
+            rtChanLock(ch)
+        }
+        const v = rtTakeQuiet<T>(ch)
+        rtChanUnlock(ch)
+        rtNotifyChan(ch)
         return v
     }
 
@@ -2055,13 +2096,14 @@ impl clone for condvar {
     }
 }
 
-//~ A module-level `const` or `var` holding a lock or the like is made once, by whichever thread reaches it
-//~ first: `rtGlobalClaim` says whether this one is to make it, waiting while another does. The word is
+//~ A module-level value is made once, by whichever thread reaches it first: `rtGlobalClaim` says whether this one is to make it, waiting while another does. The word is
 //~ 0 (not made), 1 (being made) or 2 (made).
 pub fn rtGlobalClaim(state: ptr) -> bool {
     while true {
         const s = rtAtomicAdd(state, 0)
         if s == 2 { return false }
+        /// With one thread nothing else can be making it: its own initialiser reads it.
+        if s == 1 && rtWorkers == 1 { return false }
         if s == 0 && rtAtomicCas(state, 0, 1) == 0 { return true }
     }
     false

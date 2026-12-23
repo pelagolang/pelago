@@ -339,6 +339,133 @@ fn sfMul(dst: ptr, ca: ptr, cb: ptr, n: int, eb: int, mb: int) {
     rtFree(cr)
 }
 
+/// `dst = a * b + c`, rounded once. The product is exact in `2n` words; `c` is then added in a buffer wide
+/// enough to line the two up, or, when one of them lies wholly below the last bit that can matter, as a single
+/// unit three places under the other.
+fn sfFma(dst: ptr, ca: ptr, cb: ptr, cc: ptr, addend: ptr, n: int, eb: int, mb: int) {
+    const ka = wGet(ca, 2)
+    const kb = wGet(cb, 2)
+    const kc = wGet(cc, 2)
+    const sp = (wGet(ca, 0) + wGet(cb, 0)) % 2
+    const sc = wGet(cc, 0)
+    if ka == 3 || kb == 3 || kc == 3 || (ka == 2 && kb == 0) || (ka == 0 && kb == 2) {
+        sfNan(dst, n, eb, mb)
+        return
+    }
+    if ka == 2 || kb == 2 {
+        if kc == 2 && sc != sp { sfNan(dst, n, eb, mb) } else { sfInf(dst, n, eb, mb, sp) }
+        return
+    }
+    if kc == 2 {
+        sfInf(dst, n, eb, mb, sc)
+        return
+    }
+    if ka == 0 || kb == 0 {
+        if kc == 0 { sfZero(dst, n, eb, mb, if sp == sc { sp } else { 0 }) } else { rtCopy(dst, addend, n * 8) }
+        return
+    }
+    const l = n * 6
+    const p = cNew(l)
+    wPut(p, 3, 0)
+    wPut(p, 4, l)
+    wPut(p, 0, sp)
+    wPut(p, 1, wGet(ca, 1) + wGet(cb, 1))
+    wZero(cM(p), l)
+    wMulFull(cM(p), cM(ca), cM(cb), n)
+    if kc == 0 {
+        sfPack(dst, p, n, eb, mb)
+        rtFree(p)
+        return
+    }
+    const ep = wGet(p, 1)
+    const ec = wGet(cc, 1)
+    const tp = ep + wBitLen(cM(p), l) - 1
+    const tc = ec + wBitLen(cM(cc), n * 2) - 1
+    var hi = p
+    var lo = cc
+    var th = tp
+    var tl = tc
+    if tc > tp {
+        hi = cc
+        lo = p
+        th = tc
+        tl = tp
+    }
+    const eh = wGet(hi, 1)
+    var floor = th - mb - 3
+    if eh < floor { floor = eh }
+    const big = rtAlloc(l * 8)
+    const small = rtAlloc(l * 8)
+    wZero(big, l)
+    wZero(small, l)
+    /// `hi` and `lo` hold `2n` words of mantissa; `c` uses only the first `n`.
+    var i = 0
+    while i < n * 2 {
+        wPut(big, i, wGet(cM(hi), i))
+        wPut(small, i, wGet(cM(lo), i))
+        i += 1
+    }
+    const t = rtAlloc(l * 8)
+    var e = eh
+    if tl < floor - 1 {
+        wShlTo(t, big, 3, l)
+        rtCopy(big, t, l * 8)
+        e -= 3
+        wZero(small, l)
+        wPut(small, 0, 1)
+    } else {
+        const el = wGet(lo, 1)
+        if el < e { e = el }
+        wShlTo(t, big, eh - e, l)
+        rtCopy(big, t, l * 8)
+        wShlTo(t, small, el - e, l)
+        rtCopy(small, t, l * 8)
+    }
+    const r = cNew(l)
+    wPut(r, 3, 0)
+    wPut(r, 4, l)
+    wPut(r, 1, e)
+    const mr = cM(r)
+    if wGet(hi, 0) == wGet(lo, 0) {
+        wAddIn(big, small, l)
+        rtCopy(mr, big, l * 8)
+        wPut(r, 0, wGet(hi, 0))
+    } else if wGeU(big, small, l) {
+        wSubIn(big, small, l)
+        rtCopy(mr, big, l * 8)
+        wPut(r, 0, wGet(hi, 0))
+    } else {
+        wSubIn(small, big, l)
+        rtCopy(mr, small, l * 8)
+        wPut(r, 0, wGet(lo, 0))
+    }
+    if wIsZero(mr, l) { wPut(r, 0, 0) }
+    sfPack(dst, r, n, eb, mb)
+    rtFree(r)
+    rtFree(t)
+    rtFree(small)
+    rtFree(big)
+    rtFree(p)
+}
+
+//~ `dst = a * b + c`, rounded once.
+pub fn rtFloatFma(dst: ptr, a: ptr, b: ptr, c: ptr, n: int, eb: int, mb: int) {
+    const l = n * 2
+    const ca = cNew(l)
+    const cb = cNew(l)
+    const cc = cNew(l)
+    sfUnpack(ca, a, n, eb, mb, l)
+    sfUnpack(cb, b, n, eb, mb, l)
+    sfUnpack(cc, c, n, eb, mb, l)
+    const tmp = rtAlloc(n * 8)
+    sfFma(tmp, ca, cb, cc, c, n, eb, mb)
+    rtCopy(dst, tmp, n * 8)
+    rtFree(tmp)
+    rtFree(ca)
+    rtFree(cb)
+    rtFree(cc)
+}
+
 fn sfDiv(dst: ptr, ca: ptr, cb: ptr, n: int, eb: int, mb: int) {
     const l = n * 2
     const ka = wGet(ca, 2)

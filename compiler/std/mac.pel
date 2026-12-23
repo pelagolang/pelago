@@ -1,4 +1,5 @@
-/// Message authentication codes: HMAC (RFC 2104 / FIPS 198-1) over any `hasher`.
+/// Message authentication codes: HMAC (RFC 2104 / FIPS 198-1) over any `hasher`, and AES-CMAC (RFC 4493 /
+/// SP 800-38B) and GMAC (SP 800-38D).
 ///
 /// ```
 import std.hash
@@ -18,6 +19,7 @@ import std.secret
 /// block are hashed first, shorter ones are zero padded. `verify` compares in constant time (`hash.equalConstTime`).
 /// Checked against Python's `hmac` and the RFC 4231 vectors (`compiler/std/tests/mac.pel`).
 
+import std.aes
 import std.hash
 import std.secret
 import { hasher } = std.hash
@@ -73,3 +75,62 @@ pub fn sign<H: hasher>(h: H, key: [byte], msg: [byte]) -> [byte] {
 //~ True when `tag` is the HMAC of `msg` under `key`; compares in constant time.
 pub fn verify<H: hasher>(h: H, key: [byte], msg: [byte], tag: [byte]) -> bool =
     hash.equalConstTime(sign(h, key, msg), tag)
+
+/// ---- AES-CMAC and GMAC ----------------------------------------------------------------------------------------
+
+/// Twice `b` in the field of 128 bits, which is how the two subkeys of CMAC are made.
+fn double(b: [byte]) -> [byte] {
+    var out: [byte] = []
+    for i of 0..16 {
+        const next = i < 15 ? (b[i + 1] to int) >> 7 : 0
+        out.push!((((b[i] to int) << 1) | next).wrapToByte())
+    }
+    /// The same work whether or not the top bit was set.
+    out[15] = ((out[15] to int) ^ (135 * ((b[0] to int) >> 7))).wrapToByte()
+    out
+}
+
+//~ The 16-byte AES-CMAC tag of `msg` under `key` (16, 24 or 32 bytes).
+pub fn cmac(key: [byte], msg: [byte]) -> [byte] {
+    const c = aes.cipher.new(key)
+    var zero: [byte] = []
+    for _ in 0..16 { zero.push!(0) }
+    var l = c.encryptBlocks(zero)
+    var k1 = double(l)
+    var k2 = double(k1)
+    const n = msg.len()
+    const whole = n > 0 && n % 16 == 0
+    const blocks = n == 0 ? 1 : (n + 15) / 16
+    var x = zero
+    for b of 0..blocks {
+        const last = b == blocks - 1
+        var y: [byte] = []
+        for i of 0..16 {
+            const at = 16 * b + i
+            var v = 0
+            if at < n { v = msg[at] to int } else if at == n { v = 128 }
+            if last { v = v ^ ((whole ? k1[i] : k2[i]) to int) }
+            y.push!((v ^ (x[i] to int)).wrapToByte())
+        }
+        x = c.encryptBlocks(y)
+    }
+    secret.wipe(l!)
+    secret.wipe(k1!)
+    secret.wipe(k2!)
+    x
+}
+
+//~ True when `tag` is the AES-CMAC of `msg` under `key`; compares in constant time.
+pub fn verifyCmac(key: [byte], msg: [byte], tag: [byte]) -> bool =
+    hash.equalConstTime(cmac(key, msg), tag)
+
+//~ The 16-byte GMAC tag of `msg`: AES-GCM with nothing to encrypt. `nonce` is 12 bytes and must **never**
+//~ repeat under one key, or tags can be forged.
+pub fn gmac(key: [byte], nonce: [byte], msg: [byte]) -> [byte] {
+    var none_: [byte] = []
+    aes.seal(key, nonce, none_, msg)
+}
+
+//~ True when `tag` is the GMAC of `msg` under `key` and `nonce`; compares in constant time.
+pub fn verifyGmac(key: [byte], nonce: [byte], msg: [byte], tag: [byte]) -> bool =
+    hash.equalConstTime(gmac(key, nonce, msg), tag)
