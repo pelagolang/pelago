@@ -199,6 +199,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
             "os.windows",
             "env",
             "process",
+            "signal",
             "ffi",
         ],
     ),
