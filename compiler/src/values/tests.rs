@@ -737,3 +737,19 @@ fn a_program_with_workers_cannot_change_a_shared_module_variable() {
         "shared by every thread",
     );
 }
+
+#[test]
+fn a_module_value_cannot_be_given_away() {
+    let eat = "fn eat(sink a: atomic) {}\n";
+    clean(&format!(
+        "{eat}const h = atomic(1)\nfn t() {{ eat(sink copy h) }}"
+    ));
+    flagged(
+        &format!("{eat}const h = atomic(1)\nfn t() {{ eat(sink h) }}"),
+        "cannot be given away",
+    );
+    flagged(
+        &format!("{eat}var h = atomic(1)\nfn t() {{ eat(sink h) }}"),
+        "cannot be given away",
+    );
+}
