@@ -46,7 +46,7 @@ fn route(inout x: http.exchange) -> void ! error {
 
 fn run(sink srv: http.server) -> bool {
     var s = srv
-    s.serve!(route, 9).isOk()
+    s.serve!((x!) ~> route(inout x), 9).isOk()
 }
 
 fn calls(at: string) -> void ! error {
