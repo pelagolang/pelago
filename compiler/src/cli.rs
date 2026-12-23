@@ -27,6 +27,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--target=",
             "--arch=",
             "--lib",
+            "--lib=",
             "--lib-path=",
             "--cache",
             "--profile-use=",
@@ -94,6 +95,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
+            "--lib=" => &["static", "shared"],
             // Checked where it is used: it has to be a directory.
             "--lib-path=" | "--profile-out=" | "--profile-use=" => continue,
             _ => {
@@ -114,7 +116,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
 }
 
 pub fn check_path(path: &str) {
-    let mut program = crate::package::Program::with_core();
+    let mut program = crate::serve::program_with_core();
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
         std::process::exit(2);
@@ -156,7 +158,7 @@ pub fn check_path(path: &str) {
 /// fails on an error in its own code or in anything it imports.
 pub fn check_paths(paths: &[String]) {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut program = crate::package::Program::with_core();
+    let mut program = crate::serve::program_with_core();
     let mut shared = BTreeMap::new();
     let mut roots = Vec::new();
     // Every project is added before any dependency, so one that another depends on is loaded once.
@@ -275,7 +277,7 @@ pub fn ir_or_run(
         || (!sandboxed && flags.contains(&"--native"))
         || (run && !interp && (can_native || outcome || mac_tier));
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
-    let mut program = crate::package::Program::with_core();
+    let mut program = crate::serve::program_with_core();
     set_build_target(&mut program, flags);
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
@@ -530,7 +532,7 @@ pub fn ir_or_run(
 }
 
 /// The file name a library is built under: that of `-o`, else `lib<source>.so`, `<source>.dll` or `lib<source>.dylib`.
-fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String {
+fn library_name(out: Option<&str>, path: &str, os: crate::native::Os, fixed: bool) -> String {
     let name = |p: &str| {
         std::path::Path::new(p)
             .file_name()
@@ -541,10 +543,21 @@ fn library_name(out: Option<&str>, path: &str, os: crate::native::Os) -> String 
             .file_stem()
             .map_or("a".to_string(), |s| s.to_string_lossy().into_owned());
         match os {
+            crate::native::Os::Windows if fixed => format!("{stem}.lib"),
+            _ if fixed => format!("lib{stem}.a"),
             crate::native::Os::Windows => format!("{stem}.dll"),
             crate::native::Os::MacOs => format!("lib{stem}.dylib"),
             _ => format!("lib{stem}.so"),
         }
+    })
+}
+
+/// Whether a library is asked for, and if so whether a static one (`--lib=static`).
+fn library_flag(flags: &[&str]) -> Option<bool> {
+    flags.iter().rev().find_map(|f| match *f {
+        "--lib" | "--lib=shared" => Some(false),
+        "--lib=static" => Some(true),
+        _ => None,
     })
 }
 
@@ -719,9 +732,8 @@ fn native_build(
         // A program run from a temporary file has nothing of its own beside it (and the temporary
         // directory is shared).
         beside: build,
-        lib: flags
-            .contains(&"--lib")
-            .then(|| library_name(out_name.as_deref(), path, os)),
+        lib: library_flag(flags).map(|fixed| library_name(out_name.as_deref(), path, os, fixed)),
+        static_lib: library_flag(flags) == Some(true),
     };
     let compile = match arch {
         crate::native::Arch::X86_64 => crate::native::gen::compile,
@@ -913,7 +925,7 @@ fn native_build(
     let target = match (&out_name, build) {
         (Some(o), _) => std::path::PathBuf::from(o),
         (None, true) if opts.lib.is_some() => {
-            std::path::PathBuf::from(library_name(None, path, os))
+            std::path::PathBuf::from(library_name(None, path, os, opts.static_lib))
         }
         (None, true) => {
             let stem = std::path::Path::new(path)

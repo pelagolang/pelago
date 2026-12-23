@@ -1,0 +1,263 @@
+/// Web addresses of the `http` and `https` kinds (RFC 3986), as `std.http` uses them.
+
+import std.io
+
+//~ Why an address was refused.
+pub struct url_error { message: string }
+
+impl show for url_error {
+    fn show(self) -> string = "#(self.message)"
+}
+
+//~ A parsed address. `port` is 0 when none was written; `path` starts with `/`; `query` has no `?`.
+pub struct url {
+    pub scheme: string
+    pub host: string
+    pub port: int
+    pub path: string
+    pub query: string
+}
+
+fn bad(message: str) -> url_error = url_error { message: "#message" }
+
+fn hexValue(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    -1
+}
+
+/// Spaces and control bytes are never part of an address: they would let one split a request line.
+fn printable(text: str) -> bool {
+    for i in 0..text.len() {
+        const b = text.byteAt(i) to int
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+fn readPort(text: str) -> int {
+    if text.len() == 0 || text.len() > 5 { return -1 }
+    var n = 0
+    for i in 0..text.len() {
+        const b = text.byteAt(i) to int
+        if b < 48 || b > 57 { return -1 }
+        n = n * 10 + b - 48
+    }
+    n > 0 && n < 65536 ? n : -1
+}
+
+/// Where the first of `/`, `?` and `#` is, or the end.
+fn authorityEnd(text: str) -> int {
+    for i in 0..text.len() {
+        const b = text.byteAt(i) to int
+        if b == 47 || b == 63 || b == 35 { return i }
+    }
+    text.len()
+}
+
+/// Removes the `.` and `..` segments (RFC 3986 section 5.2.4).
+fn tidy(path: str) -> string {
+    var kept: [string] = []
+    var trailing = false
+    for part of path.split("/") {
+        trailing = false
+        if part == "." || part == "%2e" || part == "%2E" {
+            trailing = true
+        } else if part == ".." ||
+            part.toLower() == "%2e%2e" ||
+            part.toLower() == ".%2e" ||
+            part.toLower() == "%2e." {
+            if kept.len() > 1 { const gone = kept.pop!() }
+            trailing = true
+        } else {
+            kept.push!("#part")
+        }
+    }
+    if trailing { kept.push!("") }
+    const out = kept.join("/")
+    out.startsWith("/") ? out : "/#out"
+}
+
+fn split(rest: str) -> (string, string) {
+    var cut = rest
+    switch cut.splitOnce("\#") {
+        case some((head, _)): cut = head
+        case none:
+    }
+    switch cut.splitOnce("?") {
+        case some((path, query)): ("#path", "#query")
+        case none: ("#cut", "")
+    }
+}
+
+//~ Reads an absolute `http://` or `https://` address. User names in it are refused: they disguise hosts.
+pub fn parse(text: str) -> url ! url_error {
+    if !printable(text) { return err(bad("an address cannot hold spaces or control characters")) }
+    const (scheme, rest) = text.splitOnce("://") ?? return err(bad("not an absolute address"))
+    const kind = scheme.toLower()
+    if kind != "http" &&
+        kind != "https" { return err(bad("only http and https addresses are read")) }
+    const end = authorityEnd(rest)
+    const authority = rest[0..end]
+    if authority.contains("@") { return err(bad("an address cannot hold a user name")) }
+    var host = authority
+    var portText = authority[0..0]
+    if authority.startsWith("[") {
+        const close = authority.find("]") ?? return err(bad("`[` without `]`"))
+        host = authority[1..close]
+        const after = authority[close + 1..authority.len()]
+        if after.len() > 0 {
+            if !after.startsWith(":") { return err(bad("unexpected text after `]`")) }
+            portText = after[1..after.len()]
+        }
+    } else {
+        switch authority.splitOnce(":") {
+            case some((h, p)):
+                host = h
+                portText = p
+            case none:
+        }
+    }
+    if host.len() == 0 { return err(bad("no host")) }
+    var port = 0
+    if portText.len() > 0 {
+        port = readPort(portText)
+        if port < 0 { return err(bad("the port is not a number from 1 to 65535")) }
+    }
+    const (path, query) = split(rest[end..rest.len()])
+    ok(url { scheme: kind, host: host.toLower(), port: port, path: tidy(path), query: query })
+}
+
+/// The text of a segment with `%XX` undone.
+fn unescape(text: str, plusIsSpace: bool) -> string ! url_error {
+    var out: [byte] = []
+    var i = 0
+    while i < text.len() {
+        const b = text.byteAt(i) to int
+        if b == 37 {
+            if i + 2 >= text.len() { return err(bad("a `%` without two digits")) }
+            const hi = hexValue(text.byteAt(i + 1) to int)
+            const lo = hexValue(text.byteAt(i + 2) to int)
+            if hi < 0 || lo < 0 { return err(bad("a `%` without two digits")) }
+            out.push!((hi * 16 + lo).wrapToByte())
+            i += 3
+        } else {
+            out.push!(b == 43 && plusIsSpace ? 32.wrapToByte() : text.byteAt(i))
+            i += 1
+        }
+    }
+    var bytes = io.cursorOf(out)
+    switch io.readText(inout bytes) {
+        case ok(s): ok(s)
+        case err(_): err(bad("not UTF-8 once decoded"))
+    }
+}
+
+fn hexDigit(n: int) -> byte = (n < 10 ? 48 + n : 55 + n).wrapToByte()
+
+fn escape(text: str, keep: str) -> string {
+    var out = ""
+    for i in 0..text.len() {
+        const b = text.byteAt(i)
+        const n = b to int
+        const plain = (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+        var kept = plain
+        for k in 0..keep.len() {
+            if keep.byteAt(k) == b { kept = true }
+        }
+        if kept {
+            out.pushByte!(b)
+        } else {
+            out.pushChar!('%')
+            out.pushByte!(hexDigit(n / 16))
+            out.pushByte!(hexDigit(n % 16))
+        }
+    }
+    out
+}
+
+//~ Escapes text for use as one path segment.
+pub fn encodeSegment(text: str) -> string = escape(text, "-._~!$&'()*+,;=:@")
+
+//~ Builds a query from name and value pairs, escaped.
+pub fn encodeQuery(pairs: [(string, string)]) -> string {
+    var parts: [string] = []
+    for (name, value) of pairs {
+        parts.push!("#(escape(name, "-._~"))=#(escape(value, "-._~"))")
+    }
+    parts.join("&")
+}
+
+/// The path split at `/`, then decoded. A segment that decodes to `/`, `.` or `..` is refused, so a route
+/// cannot be fooled.
+pub fn segmentsOf(path: str) -> [string] ! url_error {
+    var out: [string] = []
+    for part of path.split("/") {
+        if part.len() == 0 { continue }
+        const s = unescape(part, false)?
+        if s.contains("/") ||
+            s == "." ||
+            s == ".." { return err(bad("a path segment hides `/` or `..`")) }
+        out.push!(sink s)
+    }
+    ok(out)
+}
+
+//~ The name and value pairs of a query, decoded.
+pub fn pairsOf(query: str) -> [(string, string)] ! url_error {
+    var out: [(string, string)] = []
+    for part of query.split("&") {
+        if part.len() == 0 { continue }
+        switch part.splitOnce("=") {
+            case some((n, v)): out.push!((unescape(n, true)?, unescape(v, true)?))
+            case none: out.push!((unescape(part, true)?, ""))
+        }
+    }
+    ok(out)
+}
+
+impl url {
+    //~ The port to connect to: the written one, else 80 or 443.
+    pub fn portOrDefault(self) -> int = self.port != 0 ? self.port : (self.scheme == "https" ? 443 : 80)
+
+    //~ The path and query, as a request line carries them.
+    pub fn target(self) -> string = self.query.len() > 0 ? "#(self.path)?#(self.query)" : "#(self.path)"
+
+    //~ The host and port as a `host` header carries them.
+    pub fn authority(self) -> string {
+        const host = self.host.contains(":") ? "[#(self.host)]" : "#(self.host)"
+        self.port == 0 ? host : "#host:#(self.port)"
+    }
+
+    //~ The segments of the path, decoded.
+    pub fn pathSegments(self) -> [string] ! url_error = segmentsOf(self.path)
+
+    //~ The pairs of the query, decoded.
+    pub fn queryPairs(self) -> [(string, string)] ! url_error = pairsOf(self.query)
+
+    //~ Resolves a reference, such as a `location` header, against this address.
+    pub fn join(self, reference: str) -> url ! url_error {
+        if !printable(reference) { return err(bad("an address cannot hold spaces or control characters")) }
+        if reference.contains("://") { return parse(reference) }
+        if reference.startsWith("//") { return parse("#(self.scheme):#reference") }
+        var next = copy self
+        const (path, query) = split(reference)
+        if path.len() == 0 {
+            if reference.startsWith("?") { next.query = query }
+            return ok(next)
+        }
+        if path.startsWith("/") {
+            next.path = tidy(path)
+        } else {
+            const slash = self.path.findLast("/") ?? 0
+            next.path = tidy("#(self.path[0..slash])/#path")
+        }
+        next.query = query
+        ok(next)
+    }
+}
+
+impl show for url {
+    fn show(self) -> string = "#(self.scheme)://#(self.authority())#(self.target())"
+}

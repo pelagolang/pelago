@@ -414,6 +414,7 @@ fn captured(src: &str, limits: &crate::native::outcome::Limits) -> crate::native
         lib_path: Vec::new(),
         beside: false,
         lib: None,
+        static_lib: false,
     };
     let image = match Arch::host() {
         Some(Arch::Aarch64) => gen_a64::compile(&l.module, "main", &opts),
@@ -605,6 +606,7 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let image = match gen::compile(m, "main", &opts) {
                 Ok(i) => i,
@@ -1280,11 +1282,23 @@ fn program_g3() {
 
 #[test]
 fn program_f5() {
-    let src = "fn main() { const s = \"héllo\"\n for c of s.chars() { print(c) }\n print(s[0..2], 'a' to int, 3.7.floor(), 10 / 3, 10 % 3, 2.0 * 3.5)\n print(1_000 + 0xff + 0b101, -5 % 3, 1 << 4, 6 & 3, 6 | 1, 6 ^ 3) }\n";
+    let src = "fn main() { const s = \"héllo\"\n for c of s.chars() { print(c) }\n print(s[0..3], 'a' to int, 3.7.floor(), 10 / 3, 10 % 3, 2.0 * 3.5)\n print(1_000 + 0xff + 0b101, -5 % 3, 1 << 4, 6 & 3, 6 | 1, 6 ^ 3) }\n";
     assert_eq!(
         output_of(src),
-        "h\né\nl\nl\no\nh� 97 3 3 1 7\n1260 -2 16 2 7 5\n"
+        "h\né\nl\nl\no\nhé 97 3 3 1 7\n1260 -2 16 2 7 5\n"
     );
+}
+
+/// A slice of text never cuts a character in two.
+#[test]
+fn slices_of_text_keep_characters_whole() {
+    let whole = "fn main() { const s = \"aé€\"\n var i = 1\n print(s[0..1], s[i..3], s[3..6], s[6..6].len()) }\n";
+    assert_eq!(output_of(whole), "a é € 0\n");
+    for cut in ["s[0..2]", "s[2..3]", "s[3..5]"] {
+        let src = format!("fn main() {{ const s = \"aé€\"\n print({cut}) }}\n");
+        let ran = run_main(&src);
+        assert!(ran.result.is_err(), "{cut}: {:?}", ran.output);
+    }
 }
 
 // ---- Boxes -------------------------------------------------------------------------------------
@@ -1841,6 +1855,7 @@ fn native_clock_on_macos() {
         lib_path: Vec::new(),
         beside: false,
         lib: None,
+        static_lib: false,
     };
     let image = crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap();
     let r = exec::run_image_arch(Arch::Aarch64, Os::MacOs, &image).unwrap();
@@ -1872,6 +1887,7 @@ fn native_sleep_waits() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -1919,6 +1935,7 @@ fn native_stop_names_its_place() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = gen::compile(&l.module, "main", &opts).unwrap();
         let r = exec::run_image(os, &image).unwrap();
@@ -2014,6 +2031,7 @@ fn native_args_and_environment() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2074,6 +2092,7 @@ fn native_file_system_calls() {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         let image = if a64 {
             crate::native::gen_a64::compile(&l.module, "main", &opts).unwrap()
@@ -2124,6 +2143,7 @@ fn agree(src: &str) {
             lib_path: Vec::new(),
             beside: false,
             lib: None,
+            static_lib: false,
         };
         gen::REG_LIMIT.with(|l| l.set(limit));
         let image = gen::compile(m, "main", &opts).unwrap();
@@ -3148,6 +3168,7 @@ fn native_runaway_recursion_stops_cleanly() {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let image = gen::compile(&l.module, "main", &opts).unwrap();
             let r = exec::run_image(os, &image).unwrap();
@@ -4437,6 +4458,7 @@ fn a_large_main_builds_with_one_register_of_each_kind() {
                 lib_path: Vec::new(),
                 beside: false,
                 lib: None,
+                static_lib: false,
             };
             let x86 = gen::compile(m, "main", &opts);
             let a64 = gen_a64::compile(m, "main", &opts);
@@ -4794,4 +4816,67 @@ fn a_vectorised_checked_loop_traps_exactly_at_the_edges() {
     assert!(verify_module(&m).is_empty());
     let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
     assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
+
+#[test]
+fn constant_tables_are_read_from_static_data_and_copies_stay_apart() {
+    let mut list = String::new();
+    for i in 0..300 {
+        list.push_str(&format!("{}, ", i * 37 % 251));
+    }
+    let src = format!(
+        r#"const SMALL: [int; 16] = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+const LIST: [int] = [{list}]
+const WIDE: [int; 300] = [{list}]
+const BYTES: [byte; 33] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+const HALVES: [float; 5] = [0.5, -1.5, 2.25, 0.0, 1000000.5]
+const FLAGS: [bool; 40] = [true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true, true, false, true, true, false, true, false, false, true, true]
+fn total(xs: [int]) -> int {{
+    var t = 0
+    for x in xs {{ t += x }}
+    t
+}}
+fn pick(i: int) -> int = SMALL[i % 16]
+fn main() {{
+    var t = 0
+    for i in 0..1000 {{ t += pick(i) + LIST[i % 300] + WIDE[(i * 7) % 300] }}
+    var low: byte = 0
+    for i in 0..1000 {{ low +%= BYTES[i % 33] }}
+    print(t, low)
+    var h = 0.0
+    for i in 0..5 {{ h += HALVES[i] }}
+    var on = 0
+    for i in 0..40 {{ if FLAGS[i] {{ on += 1 }} }}
+    print(h, on)
+    for r in 0..3 {{
+        var a = SMALL
+        a[r] = 1000
+        var b = copy LIST
+        b[r] = 2000
+        b.push!(r)
+        var c = WIDE
+        c[299] = r
+        print(a[0], a[1], a[2], SMALL[r], b[r], b.len(), LIST[r], c[299], WIDE[299])
+    }}
+    print(total(copy LIST), LIST.len())
+}}
+"#
+    );
+    agree(&src);
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    // A table built in place is one store per element in one block.
+    let most = main
+        .blocks
+        .iter()
+        .map(|b| {
+            let store = |i: &&usize| matches!(main.insts[**i].op, crate::ir::Op::Store(..));
+            b.insts.iter().filter(store).count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(most < 16, "{most} stores: a table is still built in place");
 }

@@ -554,6 +554,13 @@ pub fn rtFindSet(text: str, from: int, table: str) -> int {
     -1
 }
 
+//~ The position of the first byte `b` at or after `from`, or -1.
+pub fn rtFindByteIn(text: str, from: int, b: int) -> int {
+    const n = text.len()
+    const i = rtFindByte(rtHdrData(rtAddrOf(text)), from, n, b)
+    i < n ? i : -1
+}
+
 //~ The position of the first occurrence of `part` in `text`, or -1.
 pub fn rtFind(text: str, part: str) -> int {
     const n = text.len()
@@ -578,6 +585,14 @@ impl string {
     //~ Appends `text` to the end.
     fn pushStr(inout self, text: str) {
         rtStrPush(rtAddrOf(self), rtHdrData(rtAddrOf(text)), rtHdrLen(rtAddrOf(text)))
+    }
+
+    //~ Appends the bytes `from..to` of `text`, which may cut a character (a slice of `text` may not): for code
+    //~ that works on bytes. Stops the program when the range is out of `text`.
+    fn pushBytes(inout self, text: str, from: int, to: int) {
+        const h = rtAddrOf(text)
+        if from < 0 || from > to || to > rtHdrLen(h) { panic("pushBytes: range out of bounds") }
+        rtStrPush(rtAddrOf(self), rtOffset(rtHdrData(h), from), to - from)
     }
 
     //~ Appends a character, encoded as UTF-8.

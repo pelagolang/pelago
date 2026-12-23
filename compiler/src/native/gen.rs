@@ -50,8 +50,10 @@ pub struct Options {
     pub lib_path: Vec<String>,
     /// The program is kept and may have its own libraries beside it.
     pub beside: bool,
-    /// Build a shared library of the `@export` functions under this file name, not a program.
+    /// Build a library of the `@export` functions under this file name, not a program.
     pub lib: Option<String>,
+    /// The library is a static one, for a C toolchain to link, rather than a shared one.
+    pub static_lib: bool,
 }
 
 /// A loop that stores at least this many bytes of one value is a `rep stos`: it starts slowly.
@@ -89,6 +91,17 @@ pub(super) fn classify(tys: &[IrTy]) -> Vec<Loc> {
 
 /// Compiles the module to an executable whose entry runs the function named `entry`.
 pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, String> {
+    // A program has no exports: what they would give C is only a library's to give.
+    let program = (opts.lib.is_none() && !m.exports.is_empty()).then(|| {
+        let mut m = m.clone();
+        m.exports.clear();
+        m
+    });
+    let m = program.as_ref().unwrap_or(m);
+    // A static library does not link its C inputs: it carries them along.
+    let plain = opts.static_lib.then(|| super::without_static(m)).flatten();
+    let inputs = plain.as_ref().map_or(&[][..], |p| &p.1[..]);
+    let m = plain.as_ref().map_or(m, |p| &p.0);
     if !matches!(opts.target, super::Os::Linux | super::Os::Windows) && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }
@@ -190,6 +203,29 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     // After the functions, so only the stubs that a check jumps to are emitted.
     g.stop_stubs();
+    if opts.static_lib {
+        // The C runtime of Windows passes the start code nothing; it expects the arguments of `DllMain`.
+        let mut init = 0;
+        if opts.target == Os::Windows {
+            let start = g.a.new_label();
+            g.a.bind_at(start, 0);
+            init = g.a.here() as u64;
+            g.a.mov_ri(RDX, 1);
+            g.a.jmp(start);
+        }
+        let (code, refs) = g.a.relocatable()?;
+        let program = super::obj::Program {
+            code,
+            refs,
+            rodata: g.ro.bytes,
+            data: g.data.bytes,
+            bss: bss as u64,
+            exports: exported,
+            imports: Vec::new(),
+            init,
+        };
+        return super::static_library(m, program, inputs, opts.target, super::Arch::X86_64);
+    }
     if let Some(name) = &opts.lib {
         if opts.target == Os::Windows {
             let dll = pe::Dll {

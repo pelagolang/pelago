@@ -1,0 +1,11 @@
+/// Hyperbolic functions on `float16`, `float128` and `float256`.
+fn main() {
+    const x: float128 = 2.0
+    print(x.sinh(), x.cosh(), x.tanh())
+    const y: float256 = 0.25
+    print(y.sinh())
+    print(y.cosh())
+    print(y.tanh())
+    const s: float16 = 2.0
+    print(s.sinh(), s.cosh(), s.tanh())
+}

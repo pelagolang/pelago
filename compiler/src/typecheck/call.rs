@@ -318,7 +318,8 @@ impl<'p> Checker<'p> {
                 if let Some(c) = crate::typeconst::lookup(&tyname, &field) {
                     self.record(base, self.tt.unknown);
                     return match c {
-                        crate::typeconst::TypeConst::Int(_) => {
+                        crate::typeconst::TypeConst::Int(_)
+                        | crate::typeconst::TypeConst::Wide { .. } => {
                             self.builtin_type(&tyname, &[], name.span)
                         }
                         crate::typeconst::TypeConst::Bits(_) => self.tt.int,
@@ -554,7 +555,15 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        if !spread {
+        if self.c_layouts.get(&def).is_some_and(|l| l.union) {
+            if given.len() != 1 || spread {
+                let tn = self.def(def).name.clone();
+                self.err(
+                    e.span,
+                    format!("`{tn}` is a `@union`: give exactly one of its fields"),
+                );
+            }
+        } else if !spread {
             let missing: Vec<String> = all
                 .iter()
                 .filter(|f| !given.contains(f))

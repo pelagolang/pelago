@@ -218,6 +218,23 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `int128.MAX` and its kin, written to `dst`.
+    pub(crate) fn wide_const(&mut self, e: &Expr, dst: Value, t: Ty) -> Res {
+        let (Some((n, _)), Some(crate::typeconst::TypeConst::Wide { signed, max })) =
+            (self.wide_of(t), self.type_const(e))
+        else {
+            return self.unsupported(e.span, "this constant");
+        };
+        for (i, w) in crate::typeconst::wide_words(n, signed, max)
+            .into_iter()
+            .enumerate()
+        {
+            let k = self.i64c(w);
+            self.store_at(dst, 8 * i as u32, k);
+        }
+        Res::Unit
+    }
+
     /// An integer literal of a wide type, written to `dst`.
     pub(crate) fn wide_int_literal(&mut self, e: &Expr, dst: Value, words: u32) -> Res {
         self.wide_store_literal(dst, e.span, false, words);
