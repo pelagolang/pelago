@@ -392,6 +392,62 @@ fn main() {
 }
 "##;
 
+/// A read whose time passes leaves the connection usable, and `abort` in one half wakes a read in the other.
+const GIVEN_UP: &str = r##"
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.time
+
+fn listen_(sink from: tcp.read_half) -> int {
+    var r = from
+    var buf: [byte; 8] = [0; 8]
+    switch r.read!(buf[..]!) {
+        case ok(n): return n
+        case err(_): return -1
+    }
+}
+
+fn run() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    var client = tcp.connect(at)?
+    var peer = server.accept!()?
+    var buf: [byte; 8] = [0; 8]
+    client.deadline!(time.deadline(time.millis(20))?)
+    switch client.read!(buf[..]!) {
+        case ok(_): print("data")
+        case err(e): print("#(e)".len() > 0)
+    }
+    client.deadline!(time.deadline(time.seconds(30))?)
+    io.writeAll!(peer!, "late".bytes().toList())?
+    var four: [byte; 4] = [0; 4]
+    io.readExact(inout client, four[..]!)?
+    print(four[0])
+    var (from, into) = client.split!!()
+    const task = spawn([sink from] () ~> listen_(from!!))
+    time.sleep(time.millis(20))
+    into.abort!()
+    print(task.join!!())
+}
+
+fn main() {
+    switch run() {
+        case ok(_): print("done")
+        case err(e): print(e)
+    }
+}
+"##;
+
+#[test]
+fn a_wait_given_up() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = GIVEN_UP.replace("fn main() {\n", &format!("fn main() {{\n{workers}"));
+        let (text, errors) = run("net-given-up", &program);
+        assert!(text.ends_with("true\n108\n0\ndone\n"), "{text}{errors}");
+    }
+}
+
 /// Connections one after another, each with a wait on both ends.
 const MANY_CONNECTIONS: &str = r#"
 import std.io

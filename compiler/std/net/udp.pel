@@ -73,7 +73,7 @@ impl socket {
         const src = rtHdrData(rtAddrOf(data))
         if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "sending to", "#to_")) }
         while true {
-            const k = sys.sendTo(self.fd, src, n, to_)
+            const k = sys.writeTo(self.fd, src, n, to_, self.until)
             if k >= 0 { return ok(k) }
             if k == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, true, self.until)
@@ -92,7 +92,7 @@ impl socket {
         if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "receiving on", "a socket")) }
         var from = ip.endpoint { address: ip.any(), port: 0 }
         while true {
-            const n = sys.receiveFrom(self.fd, dst, room, inout from)
+            const n = sys.readFrom(self.fd, dst, room, inout from, self.until)
             if n >= 0 { return ok(datagram { len: n > room ? room : n, from: from, truncated: n > room }) }
             if n == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, false, self.until)
@@ -117,7 +117,7 @@ impl socket {
         const src = rtHdrData(rtAddrOf(data))
         if sys.passed(self.until) { return err(failed(0 - sys.eTimedOut, "sending on", "a socket")) }
         while true {
-            const k = sys.send(self.fd, src, n)
+            const k = sys.writeSome(self.fd, src, n, self.until)
             if k >= 0 { return ok(k) }
             if k == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, true, self.until)
