@@ -34,7 +34,7 @@ fn main() {
     }
     same("Zg", "f".bytes().toList())
     const two = "note\n#(pem.encode("A B", bytesOf(100, 3)))between\r\n#(pem.encode("KEY", bytesOf(1, 1)))"
-    print(two)
+    print(pem.encode("A B", bytesOf(100, 3)))
     if pem.decode(two) is some(blocks) {
         assert(blocks.len() == 2 && blocks[0].label == "A B" && blocks[0].data == bytesOf(100, 3))
         assert(blocks[1].label == "KEY" && blocks[1].data == bytesOf(1, 1))
