@@ -1,0 +1,45 @@
+/// A branch that ends a `void ! E` function passes its error on.
+fn fails(n: int) -> void ! string {
+    if n > 0 { return err("bad #n") }
+}
+
+fn viaIf(n: int) -> void ! string {
+    if n > 0 { fails(n) } else { print("fine") }
+}
+
+fn noElse(n: int) -> void ! string {
+    if n > 0 { fails(n) }
+}
+
+fn viaSwitch(n: int) -> void ! string {
+    switch n {
+        case 0: print("zero")
+        case _: fails(n)
+    }
+}
+
+fn nested(n: int) -> void ! string {
+    defer print("leaving #n")
+    {
+        if n > 1 { if n > 2 { fails(n) } } else { fails(n) }
+    }
+}
+
+fn pick(n: int) -> void ! string = n > 0 ? fails(n) : fails(0)
+
+fn show(r: void ! string) {
+    switch r {
+        case ok(_): print("ok")
+        case err(e): print(e)
+    }
+}
+
+fn main() {
+    for n of 0..4 {
+        show(viaIf(n))
+        show(noElse(n))
+        show(viaSwitch(n))
+        show(nested(n))
+        show(pick(n))
+    }
+}

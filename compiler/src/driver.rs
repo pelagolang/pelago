@@ -14,6 +14,9 @@ pub const MARK: &str = concat!("pelago-build-mark:", env!("PELAGO_STAMP"), ";");
 
 /// Runs `pelagoc` with `args` and returns its exit code, or `None` if this process should compile.
 pub fn hand_off(args: &[&str]) -> Option<i32> {
+    if crate::serve::in_worker() {
+        return None;
+    }
     let pelagoc = sibling()?;
     if !carries_mark(&pelagoc) {
         return None;

@@ -37,6 +37,7 @@ python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [na
 cargo run -- fmt [--check] <path>   # format .pel files in place (`-` filters stdin)
 cargo run -- highlight <file>    # colour a `.pel` file (`--ansi`, `--html`, `--html-page`, `--plain`, `--theme dark|light`)
 cargo run -- lsp                  # the language server (stdio)
+cargo run -- serve                # warm server: JSON requests (check, ir, build, run, test) on stdin, answers on stdout (`serve/mod.rs`)
 cargo run -- grammar             # print the generated TextMate grammar; `keywords --json` prints the word lists
 BLESS=1 cargo test editors       # regenerate editors/textmate after a keyword change
 BLESS=1 cargo test               # rewrite compiler/tests/golden/*.ast after an intended syntax change

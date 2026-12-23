@@ -295,6 +295,23 @@ ext "C" fn nine(a: float32, b: float32, c: float32, d: float32, e: float32, f: f
 @link("LIB")
 ext "C" fn bump(p!: pair32)
 
+@c @packed struct packed_head {
+    tag: uint8
+    len: uint32
+    stamp: uint64
+}
+
+@link("LIB")
+ext "C" fn packed_step(h!: packed_head)
+
+@c @union struct c_word {
+    bits: uint64
+    real: float64
+}
+
+@link("LIB")
+ext "C" fn word_double(w!: c_word)
+
 fn main() {
     const s = unsafe { p_add(point { x: 1.0, y: 2.0 }, point { x: 10.0, y: 20.0 }) }
     print("#(s.x) #(s.y)")
@@ -323,10 +340,16 @@ fn main() {
     print(unsafe { qspill(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, quad { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }, 5.0) })
     print(unsafe { narrow(1, 1, 1, 1, 1, 1, 1, 1, -2, 200, -3, 4, 5) })
     print(unsafe { nine(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0) })
+    var head = packed_head { tag: 1, len: 2, stamp: 3 }
+    unsafe { packed_step(head!) }
+    print(head.tag, head.len, head.stamp)
+    var cw = c_word { real: 1.25 }
+    unsafe { word_double(cw!) }
+    print(cw.real, cw.bits)
 }
 "##;
 
-const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n";
+const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n2 12 300\n2.5 4612811918334230528\n";
 
 /// Pelago functions handed to C: the C library's `qsort` and the test library's callers.
 const CALLBACKS: &str = r##"

@@ -60,6 +60,8 @@ pub(crate) enum ScopeItem<'a> {
 }
 
 pub(crate) struct FnState<'a> {
+    /// The branch whose error is being passed on, while its own value is lowered.
+    pub passing: Option<(ModuleId, u32, u32)>,
     /// The handle of the `scope` whose body is the next block to be lowered.
     pub join_next: Option<Value>,
     /// Printing in the `#(x:?)` form.
@@ -128,6 +130,7 @@ impl<'a> FnState<'a> {
             parked: Vec::new(),
             inlining: Vec::new(),
             join_next: None,
+            passing: None,
             stack_env: None,
             item: None,
             borrow_source: None,
