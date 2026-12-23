@@ -248,10 +248,18 @@ pub(crate) struct Resolver<'p> {
 /// Resolves every module of the program.
 pub fn resolve(program: &Program) -> Resolved {
     let mut r = Resolver::new(program);
-    r.collect_all();
-    r.fill_prelude_from_core();
-    r.resolve_imports();
-    r.resolve_all_bodies();
+    r.build_scopes();
+    // By package: `core` first, completely, then everything else. Nothing in `core` can name the program, so
+    // what it defines is numbered and resolved the same whatever is compiled with it.
+    for core in [true, false] {
+        r.collect(core);
+        if core {
+            r.fill_prelude_from_core();
+        }
+        r.resolve_imports();
+        r.resolve_all_bodies(core);
+        r.pending.clear();
+    }
     r.finish()
 }
 
@@ -422,19 +430,11 @@ impl<'p> Resolver<'p> {
 
     // ---- Phase 1: collect ---------------------------------------------------------------
 
-    fn collect_all(&mut self) {
+    /// One scope per file module (same index as the module id), then one root pseudo-module per package.
+    /// Their definitions are filled in by `collect`.
+    fn build_scopes(&mut self) {
         let program = self.program;
-        // One root pseudo-module per package, then one scope per file module (same index as the
-        // module id, so the roots come after).
         for m in &program.modules {
-            let def = self.new_def(
-                DefKind::Module,
-                &m.name,
-                None,
-                Span::new(0, 0),
-                Vis::Pub,
-                None,
-            );
             self.scopes.push(Scope {
                 file: m.id,
                 package: m.package,
@@ -443,21 +443,11 @@ impl<'p> Resolver<'p> {
                 children: HashMap::new(),
                 names: HashMap::new(),
                 stmts: &m.file.stmts,
-                def,
+                def: DefId(0),
             });
-            let idx = self.scopes.len() - 1;
-            self.defs[def.0 as usize].scope = Some(idx);
-            self.defs[def.0 as usize].module = Some(idx);
         }
         for p in &program.packages {
-            let def = self.new_def(
-                DefKind::Module,
-                &p.name,
-                None,
-                Span::new(0, 0),
-                Vis::Pub,
-                None,
-            );
+            self.package_roots.push(self.scopes.len());
             self.scopes.push(Scope {
                 file: ModuleId(0),
                 package: p.id,
@@ -466,11 +456,8 @@ impl<'p> Resolver<'p> {
                 children: HashMap::new(),
                 names: HashMap::new(),
                 stmts: &[],
-                def,
+                def: DefId(0),
             });
-            let idx = self.scopes.len() - 1;
-            self.defs[def.0 as usize].scope = Some(idx);
-            self.package_roots.push(idx);
         }
         for m in &program.modules {
             let idx = m.id.0 as usize;
@@ -481,11 +468,45 @@ impl<'p> Resolver<'p> {
             self.scopes[idx].parent = Some(parent);
             self.scopes[parent].children.insert(m.name.clone(), idx);
         }
-        // Declarations. File modules first, in order.
-        let n = program.modules.len();
-        for idx in 0..n {
+    }
+
+    /// The definitions of the modules and packages of one group (`core`, or all the others), then the
+    /// declarations in their files, in order.
+    fn collect(&mut self, core: bool) {
+        let program = self.program;
+        let core_package = program.find_package("core");
+        let in_group = |p: PackageId| (Some(p) == core_package) == core;
+        for m in program.modules.iter().filter(|m| in_group(m.package)) {
+            let idx = m.id.0 as usize;
+            let def = self.new_def(
+                DefKind::Module,
+                &m.name,
+                None,
+                Span::new(0, 0),
+                Vis::Pub,
+                None,
+            );
+            self.scopes[idx].def = def;
+            self.defs[def.0 as usize].scope = Some(idx);
+            self.defs[def.0 as usize].module = Some(idx);
+        }
+        for p in program.packages.iter().filter(|p| in_group(p.id)) {
+            let idx = self.package_roots[p.id.0 as usize];
+            let def = self.new_def(
+                DefKind::Module,
+                &p.name,
+                None,
+                Span::new(0, 0),
+                Vis::Pub,
+                None,
+            );
+            self.scopes[idx].def = def;
+            self.defs[def.0 as usize].scope = Some(idx);
+        }
+        for m in program.modules.iter().filter(|m| in_group(m.package)) {
+            let idx = m.id.0 as usize;
             self.cur_scope = idx;
-            self.cur_file = ModuleId(idx as u32);
+            self.cur_file = m.id;
             let stmts = self.scopes[idx].stmts;
             self.check_mod_line(idx, stmts);
             self.collect_stmts(idx, stmts);

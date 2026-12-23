@@ -29,7 +29,7 @@ mod stmt;
 mod tests;
 
 use crate::ast::*;
-use crate::package::{Diagnostic, ModuleId, PackageId, Program};
+use crate::package::{Diagnostic, Module, ModuleId, PackageId, Program};
 use crate::resolve::{Def, DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::token::Punct;
@@ -272,12 +272,33 @@ impl Typed {
 /// Checks every module of the program. `resolved` is the result of name resolution.
 pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     let mut c = Checker::new(program, resolved);
-    c.index_all();
-    c.prepare_impls();
-    c.check_impls();
-    c.check_entry();
-    c.check_declarations();
-    c.check_all();
+    // By package: `core` first, completely, then everything else. Nothing in `core` can name the program, so
+    // checking it gives the same types and results whatever is compiled with it.
+    let core_package = program.find_package("core");
+    for core in [true, false] {
+        let modules: Vec<&Module> = program
+            .modules
+            .iter()
+            .filter(|m| (Some(m.package) == core_package) == core)
+            .collect();
+        let older: std::collections::HashSet<DefId> = c.nodes.keys().copied().collect();
+        let first_impl = c.impls.len();
+        c.index(&modules);
+        let mut new: Vec<DefId> = c
+            .nodes
+            .keys()
+            .copied()
+            .filter(|d| !older.contains(d))
+            .collect();
+        new.sort();
+        c.prepare_impls(first_impl);
+        c.check_impls(first_impl, &new);
+        c.check_entry(&modules);
+        c.check_declarations(&new);
+        c.check_all(&new);
+        // Which types own something was worked out from the types seen so far.
+        c.owning_cache = None;
+    }
     c.check_arena_types();
     c.finish()
 }
@@ -1011,9 +1032,8 @@ impl<'p> Checker<'p> {
 
     // ---- Phase 1: index declarations -----------------------------------------------------------
 
-    fn index_all(&mut self) {
-        let program = self.program;
-        for m in &program.modules {
+    fn index(&mut self, modules: &[&'p Module]) {
+        for m in modules {
             let scope = m.id.0 as usize;
             self.file = m.id;
             self.index_stmts(m.id, scope, &m.file.stmts, true);
@@ -1289,8 +1309,8 @@ impl<'p> Checker<'p> {
     }
 
     /// Works out the generics and the target type of every `impl`.
-    fn prepare_impls(&mut self) {
-        for i in 0..self.impls.len() {
+    fn prepare_impls(&mut self, first: usize) {
+        for i in first..self.impls.len() {
             let (file, scope, decl) = {
                 let im = &self.impls[i];
                 (im.file, im.scope, im.decl)
@@ -2146,13 +2166,9 @@ impl<'p> Checker<'p> {
 
     // ---- Phase 3: driver -----------------------------------------------------------------------------
 
-    fn check_all(&mut self) {
+    fn check_all(&mut self, defs: &[DefId]) {
         // Every function with a body, in a stable order.
-        let mut defs: Vec<DefId> = self.nodes.keys().copied().collect();
-        defs.sort();
-        for d in defs {
-            self.queue.push(d);
-        }
+        self.queue.extend_from_slice(defs);
         let tops = std::mem::take(&mut self.top_stmts);
         let tests = std::mem::take(&mut self.tests);
         // Process the queue until empty; checking a body can queue local functions.

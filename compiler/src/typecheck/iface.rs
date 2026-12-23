@@ -13,6 +13,7 @@
 //!   builds on it.
 
 use super::*;
+use crate::package::Module;
 use crate::token::Punct;
 
 /// A bound that is checked once the types in it are known.
@@ -794,9 +795,8 @@ impl<'p> Checker<'p> {
     }
 
     /// `fn main()`, `fn main(args: [string])`, and a result `void ! E` for either.
-    pub(crate) fn check_entry(&mut self) {
-        let program = self.program;
-        for m in &program.modules {
+    pub(crate) fn check_entry(&mut self, modules: &[&'p Module]) {
+        for m in modules {
             for s in &m.file.stmts {
                 let StmtKind::Item(it) = &s.kind else {
                     continue;
@@ -855,10 +855,8 @@ impl<'p> Checker<'p> {
 
     /// Rules about declarations: views are not stored, functions do not return function values,
     /// `linear` types are not hidden inside other types and have no `deinit`.
-    pub(crate) fn check_declarations(&mut self) {
-        let mut defs: Vec<DefId> = self.nodes.keys().copied().collect();
-        defs.sort();
-        for d in defs {
+    pub(crate) fn check_declarations(&mut self, defs: &[DefId]) {
+        for &d in defs {
             match self.nodes.get(&d).copied() {
                 Some(Node::Field {
                     file,
@@ -943,8 +941,8 @@ impl<'p> Checker<'p> {
     // ---- impl checks ------------------------------------------------------------------------------------
 
     /// Completeness of `impl iface for type` and of types that list interfaces, and the orphan rule.
-    pub(crate) fn check_impls(&mut self) {
-        for idx in 0..self.impls.len() {
+    pub(crate) fn check_impls(&mut self, first: usize, defs: &[DefId]) {
+        for idx in first..self.impls.len() {
             let (file, decl, self_ty) = {
                 let im = &self.impls[idx];
                 (im.file, im.decl, im.self_ty)
@@ -964,12 +962,11 @@ impl<'p> Checker<'p> {
             }
             self.file = saved;
         }
-        let mut adts: Vec<DefId> = self
-            .nodes
+        let adts: Vec<DefId> = defs
             .iter()
-            .filter_map(|(d, n)| matches!(n, Node::Adt { .. }).then_some(*d))
+            .copied()
+            .filter(|d| matches!(self.nodes.get(d), Some(Node::Adt { .. })))
             .collect();
-        adts.sort();
         for d in adts {
             if self.def(d).kind == DefKind::Interface {
                 continue;
