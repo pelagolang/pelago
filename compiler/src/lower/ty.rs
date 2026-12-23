@@ -106,7 +106,7 @@ impl<'a> Lowerer<'a> {
             TyKind::Bool => Repr::Scalar(IrTy::Bool),
             TyKind::Char => Repr::Scalar(IrTy::Int(32)),
             TyKind::Void | TyKind::Never => Repr::Zst,
-            TyKind::Ptr | TyKind::Box(_) => Repr::Scalar(IrTy::Ptr),
+            TyKind::Ptr | TyKind::CFn(..) | TyKind::Box(_) => Repr::Scalar(IrTy::Ptr),
             TyKind::Adt(d, _) if self.res.def(d).kind == DefKind::Obj => Repr::Scalar(IrTy::Ptr),
             TyKind::Unknown | TyKind::Var(_) | TyKind::Param(_) => {
                 // Not a concrete type: the lowering cannot go on.
@@ -149,6 +149,7 @@ impl<'a> Lowerer<'a> {
             | TyKind::Bool
             | TyKind::Char
             | TyKind::Ptr
+            | TyKind::CFn(..)
             | TyKind::Box(_) => {
                 let s = self.scalar_of(t).unwrap_or(IrTy::I64);
                 Layout {

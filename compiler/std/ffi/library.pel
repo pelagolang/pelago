@@ -1,0 +1,129 @@
+/// Loading a shared library while the program runs: `dlopen` on Linux and macOS, `LoadLibraryW` on Windows.
+///
+/// Use `ext "C" fn` with `@link` for a library the program cannot run without. Use this module for one that may be
+/// missing, such as a plugin. A symbol is an address. To call it, declare its signature as an `@indirect` function,
+/// whose first parameter is that address.
+///
+/// ```
+/// import std.ffi.library
+///
+/// @indirect
+/// ext "C" fn cosine(f: ptr, x: float64) -> float64
+///
+/// fn main() {
+///     switch library.open("libm.so.6") {
+///         case ok(m): {
+///             if const cos = m.symbol("cos") {
+///                 print(unsafe { cosine(cos, 0.0) })   /// 1
+///             }
+///         }
+///         case err(why): print(why)
+///     }
+/// }
+/// ```
+
+import std.ffi
+
+meta if target.os != windows {
+    @symbol("dlopen")
+    ext "C" fn sysOpen(name: ptr, flags: int32) -> ptr
+
+    @symbol("dlsym")
+    ext "C" fn sysSymbol(handle: ptr, name: ptr) -> ptr
+
+    @symbol("dlclose")
+    ext "C" fn sysClose(handle: ptr) -> int32
+
+    @symbol("dlerror")
+    ext "C" fn sysError() -> ptr
+}
+
+meta if target.os == windows {
+    @link("kernel32")
+    @symbol("LoadLibraryW")
+    ext "C" fn sysOpen(name: ptr) -> ptr
+
+    @link("kernel32")
+    @symbol("GetProcAddress")
+    ext "C" fn sysSymbol(handle: ptr, name: ptr) -> ptr
+
+    @link("kernel32")
+    @symbol("FreeLibrary")
+    ext "C" fn sysClose(handle: ptr) -> int32
+
+    @link("kernel32")
+    @symbol("GetLastError")
+    ext "C" fn sysError() -> uint32
+
+    @link("kernel32")
+    @symbol("MultiByteToWideChar")
+    ext "C" fn sysWiden(
+        page: uint32,
+        flags: uint32,
+        text: ptr,
+        bytes: int32,
+        out: ptr,
+        units: int32,
+    ) -> int32
+}
+
+//~ A library that is loaded. It stays loaded until `close`, also after this value goes out of scope, because an
+//~ address taken from it may still be in use.
+pub struct handle {
+    raw: ptr
+
+    init(raw: ptr) {
+        self.raw = raw
+    }
+}
+
+//~ Loads the library `name`: a path, or a file name that the system's loader searches for (`--lib-path` adds
+//~ folders on Linux and macOS). The error is the loader's own words on Linux and macOS, and its error number on
+//~ Windows.
+pub fn open(name: str) -> handle ! string {
+    switch ffi.cstr(name) {
+        case none: err("a library name cannot hold a zero byte")
+        case some(c): {
+            meta if target.os == windows {
+                const units = unsafe { sysWiden(65001, 0, c.ptr(), -1, rtIntAddr(0), 0) }
+                const wide = rtAlloc((units to int) * 2 + 2)
+                unsafe { sysWiden(65001, 0, c.ptr(), -1, wide, units) }
+                const raw = unsafe { sysOpen(wide) }
+                const code = if rtIsNull(raw) { unsafe { sysError() } to int } else { 0 }
+                rtFree(wide)
+                if code != 0 {
+                    return err("cannot load `#name`: Windows error #code")
+                }
+                return ok(handle(raw))
+            } else {
+                const raw = unsafe { sysOpen(c.ptr(), 2) }
+                if rtIsNull(raw) {
+                    const why = unsafe { sysError() }
+                    if rtIsNull(why) {
+                        return err("cannot load `#name`")
+                    }
+                    return err(unsafe { ffi.fromC(why) })
+                }
+                return ok(handle(raw))
+            }
+        }
+    }
+}
+
+impl handle {
+    //~ The address of the symbol `name`, or `none` when the library has none of that name.
+    pub fn symbol(self, name: str) -> option<ptr> {
+        switch ffi.cstr(name) {
+            case none: none
+            case some(c): {
+                const at = unsafe { sysSymbol(self.raw, c.ptr()) }
+                if rtIsNull(at) { none } else { at }
+            }
+        }
+    }
+
+    //~ Unloads the library. Unsafe: an address taken from it must not be used afterwards.
+    pub unsafe fn close(sink self) {
+        unsafe { sysClose(self.raw) }
+    }
+}

@@ -392,6 +392,7 @@ ext "C" fn cos(x: float64) -> float64
 @symbol("strlen")
 ext "C" fn cStrLen(s: ptr) -> int
 ext "C" fn printf(fmt: ptr, ...) -> int32
+ext "C" fn signal(sig: int32, handler: ext "C" fn(int32)) -> ext "C" fn(int32)
 unsafe fn raw_poke(p: ptr) { }
 
 test "addition works" {

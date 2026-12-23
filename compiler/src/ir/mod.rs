@@ -448,10 +448,15 @@ pub enum OsKind {
     /// six arguments. Gives what the kernel gives, with an error as the negated error number on both systems.
     /// `OS_FAIL` on Windows, which has no stable system call numbers, and in the interpreter.
     Syscall,
+    /// `()`: in a shared library, take the lock an exported function runs under (the same thread may
+    /// take it again).
+    LibraryEnter,
+    /// `()`: give it back; output is written when the outermost call leaves.
+    LibraryLeave,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 28] = [
+    pub const ALL: [OsKind; 30] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -480,6 +485,8 @@ impl OsKind {
         OsKind::ThreadWord,
         OsKind::AdviseHuge,
         OsKind::Syscall,
+        OsKind::LibraryEnter,
+        OsKind::LibraryLeave,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -532,13 +539,19 @@ impl OsKind {
             OsKind::ThreadWord => "os_thread_word",
             OsKind::AdviseHuge => "os_advise_huge",
             OsKind::Syscall => "os_syscall",
+            OsKind::LibraryEnter => "library_enter",
+            OsKind::LibraryLeave => "library_leave",
         }
     }
 
     /// How many operands the call reads (the others are not looked at).
     pub fn arity(self) -> usize {
         match self {
-            OsKind::Argv | OsKind::State | OsKind::ThreadWord => 0,
+            OsKind::Argv
+            | OsKind::State
+            | OsKind::ThreadWord
+            | OsKind::LibraryEnter
+            | OsKind::LibraryLeave => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release
@@ -703,6 +716,9 @@ pub struct Func {
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
     /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
     pub c_callback: bool,
+    /// For an `@export` wrapper: where C puts the arguments and takes the result. Without it a callback
+    /// is placed like any call of the compiler's own.
+    pub c_abi: Option<Box<CAbi>>,
     /// The pointer parameters that are `let` parameters passed in memory: what they reach is not written during
     /// the call. Set by lowering.
     pub let_ptrs: Vec<Value>,
@@ -775,6 +791,27 @@ pub struct ForeignFn {
     pub variadic: bool,
 }
 
+/// The C convention of one function that C calls.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct CAbi {
+    /// Per parameter.
+    pub params: Vec<AbiLoc>,
+    /// For a struct that goes back in registers: the function returns its address, and each register
+    /// gets the piece of this type at this offset.
+    pub result: Vec<(AbiLoc, u32, IrTy)>,
+}
+
+/// One `@export` function.
+#[derive(Clone, Debug)]
+pub struct Export {
+    /// The name the library gives it.
+    pub symbol: String,
+    /// The name of its C-callable wrapper among the module's functions.
+    pub func: String,
+    /// Its declaration for the C header.
+    pub declaration: String,
+}
+
 /// Where an operand of a foreign call, or a piece of its result, is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AbiLoc {
@@ -790,6 +827,8 @@ pub enum AbiLoc {
     Stack { off: u32, bytes: u8 },
     /// Not passed: the address where the result registers are stored.
     Dest,
+    /// Not passed: the address of the function to call (`@indirect`). Such an entry imports nothing.
+    Target,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -797,6 +836,10 @@ pub struct Module {
     pub funcs: Vec<Func>,
     /// The foreign functions the program calls (see `Op::CallForeign`).
     pub foreign: Vec<ForeignFn>,
+    /// The `@export` functions (what a shared library gives its users).
+    pub exports: Vec<Export>,
+    /// The `typedef`s of the `@c struct`s the exports use, each after those it holds.
+    pub c_types: Vec<String>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.
@@ -864,6 +907,7 @@ impl Func {
             inline_always: None,
             leaf: None,
             c_callback: false,
+            c_abi: None,
             let_ptrs: Vec::new(),
             frozen: std::collections::HashSet::new(),
             vars: Vec::new(),

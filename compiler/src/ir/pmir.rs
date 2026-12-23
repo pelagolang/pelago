@@ -1,7 +1,8 @@
 //! The `.pmir` form of a function: its IR as bytes, written and read back exactly.
 //!
 //! It is what the module cache stores ([`crate::mircache`]). Only the optimiser's view is kept: the
-//! source variables (`Func::vars`) are for debuggers, which run unoptimised code, and are left out.
+//! source variables (`Func::vars`) are for debuggers, which run unoptimised code, and are left out, as
+//! is the C convention (`Func::c_abi`), which no pass reads or changes: the cache keeps the caller's.
 //!
 //! Source locations are written as numbers into a table of the function's distinct spans, in order of
 //! first use, so a function that only moved in its file has the same bytes. The table is not part of
@@ -635,6 +636,7 @@ pub(crate) fn read(bytes: &[u8], spans: &Spans) -> Option<Func> {
         inline_always: r.mark()?,
         leaf: r.mark()?,
         c_callback: r.flag()?,
+        c_abi: None,
         let_ptrs: r.vals()?,
         frozen: r.list(R::index)?.into_iter().collect(),
         vars: Vec::new(),
@@ -668,6 +670,7 @@ mod tests {
             checkfree: None,
             inline_always: Some((2, at(9))),
             leaf: None,
+            c_abi: None,
             c_callback: false,
             let_ptrs: Vec::new(),
             frozen: Default::default(),
