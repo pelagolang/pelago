@@ -2256,7 +2256,12 @@ fn rtDomTake() -> int {
     panic("no free domain")
 }
 
+/// A slot keeps this much of its memory between uses; what a heavier request touched above it goes back.
+const RT_DOM_KEEP: int = 4194304
+
 fn rtDomGive(d: int) {
+    const high = rtLoadInt(rtDomWord(d, 0)) - (d + RT_DOM_KEEP)
+    if high > 0 { rtOsDiscard(rtIntAddr(d + RT_DOM_KEEP), (high + 4095) & -4096) }
     /// A new slot is zero, and only a free writes the lists.
     if rtLoadInt(rtDomWord(d, 56)) != 0 {
         for i in 0..48 { rtStoreInt(rtDomWord(d, 64 + i * 8), 0) }
