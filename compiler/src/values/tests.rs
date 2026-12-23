@@ -263,6 +263,20 @@ fn become_cannot_lend_locals() {
 }
 
 #[test]
+fn a_strand_is_not_used_after_its_braid_moves() {
+    const B: &str =
+        "var b: (string, int; 4) = (\"a\", 1, \"b\", 2)\n var s = b.firstStrandMut!()\n";
+    flagged(
+        &format!("fn t() {{ {B} const whole = b\n s.set(0, \"z\")\n print(whole) }}"),
+        "`s` points into `b`",
+    );
+    // Writing the braid in place is what the strand reads, and a second strand does not spoil the first.
+    clean(&format!(
+        "fn t() {{ {B} b[0] = \"c\"\n var other = b.secondStrandMut!()\n other.set(0, 3)\n s.set(0, \"z\")\n print(b) }}"
+    ));
+}
+
+#[test]
 fn a_strand_does_not_outlive_its_braid() {
     flagged(
         "fn t() -> strand<int> { const b: (int, int; 4) = (1, 2, 3, 4)\n b.firstStrand() }",
