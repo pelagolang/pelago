@@ -1231,6 +1231,23 @@ impl<'m> Sel<'m> {
                     ],
                 ));
             }
+            Op::ScanSet(a, t) => {
+                let d = self.reg_of(res.unwrap());
+                let (p, t) = (self.vr(*a), self.vr(*t));
+                self.emit(
+                    MInst::new(
+                        op::SCANSET,
+                        vec![Operand::def(d), Operand::use_(p), Operand::use_(t)],
+                    )
+                    .clobbering(RegSet::of(&[
+                        x::xmm(11),
+                        x::xmm(12),
+                        x::xmm(13),
+                        x::xmm(14),
+                        x::xmm(15),
+                    ])),
+                );
+            }
             Op::Scan(k, a) => {
                 let d = self.reg_of(res.unwrap());
                 let p = self.vr(*a);

@@ -258,6 +258,7 @@ pub(super) fn inst_uses(op: &Op, out: &mut Vec<Value>) {
         | Op::Cmp(_, a, b)
         | Op::VBin(_, a, b)
         | Op::PtrAdd(a, b)
+        | Op::ScanSet(a, b)
         | Op::Store(a, b)
         | Op::Realloc(a, b)
         | Op::CtxSwitch(a, b)

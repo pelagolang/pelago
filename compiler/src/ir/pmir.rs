@@ -213,6 +213,11 @@ impl W<'_> {
                 put_fun(self, *o);
                 self.val(*a);
             }
+            Op::ScanSet(a, b) => {
+                tag(self, 31);
+                self.val(*a);
+                self.val(*b);
+            }
             Op::Scan(o, a) => {
                 tag(self, 9);
                 put_scan(self, *o);
@@ -538,6 +543,7 @@ impl<'a> R<'a> {
             }
             7 => Op::Neg(self.val()?),
             8 => Op::FUn(get_fun(self)?, self.val()?),
+            31 => Op::ScanSet(self.val()?, self.val()?),
             9 => Op::Scan(get_scan(self)?, self.val()?),
             10 => Op::Not(self.val()?),
             11 => {

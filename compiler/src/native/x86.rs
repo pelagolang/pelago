@@ -1199,6 +1199,50 @@ impl Asm {
         self.sse(None, false, &[0x0F, 0xBC], dst.0, Rm::Reg(0)); // bsf dst, eax
     }
 
+    /// `dst` = the number of the first of the 16 places at `[ptr]` whose next four bytes match a group of
+    /// `[table]` (see `Op::ScanSet`), or 16. Uses `eax` last, and `xmm11` to `xmm15`.
+    pub fn scan_set(&mut self, dst: Reg, ptr: Reg, table: Reg) {
+        // v: the bytes, then what their low halves allow; h: their high halves; l: a table; m: 0x0f in every
+        // byte; all: the groups that every position so far allows.
+        let (v, h, l, m, all) = (Xmm(15), Xmm(14), Xmm(13), Xmm(12), Xmm(11));
+        let two = |a: &mut Self, opcode: &[u8], d: Xmm, s: Xmm| {
+            a.sse(Some(0x66), false, opcode, d.0, Rm::Reg(s.0));
+        };
+        let load = |a: &mut Self, d: Xmm, base: Reg, at: i32| {
+            a.sse(
+                Some(0xF3),
+                false,
+                &[0x0F, 0x6F],
+                d.0,
+                Rm::Mem(mem(base, at)),
+            );
+        };
+        two(self, &[0x0F, 0x76], m, m); // pcmpeqd: all ones
+        self.sse(Some(0x66), false, &[0x0F, 0x71], 2, Rm::Reg(m.0)); // psrlw m, 12
+        self.bytes(&[12]);
+        two(self, &[0x0F, 0x67], m, m); // packuswb
+        for k in 0..4 {
+            load(self, v, ptr, k);
+            two(self, &[0x0F, 0x6F], h, v); // movdqa
+            self.sse(Some(0x66), false, &[0x0F, 0x71], 2, Rm::Reg(h.0)); // psrlw h, 4
+            self.bytes(&[4]);
+            two(self, &[0x0F, 0xDB], h, m); // pand
+            two(self, &[0x0F, 0xDB], v, m);
+            load(self, l, table, 32 * k);
+            two(self, &[0x0F, 0x38, 0x00], l, v); // pshufb
+            load(self, v, table, 32 * k + 16);
+            two(self, &[0x0F, 0x38, 0x00], v, h);
+            two(self, &[0x0F, 0xDB], l, v);
+            two(self, &[0x0F, if k == 0 { 0x6F } else { 0xDB }], all, l);
+        }
+        two(self, &[0x0F, 0xEF], v, v); // pxor
+        two(self, &[0x0F, 0x74], all, v); // pcmpeqb: ones where no group is left
+        self.sse(Some(0x66), false, &[0x0F, 0xD7], 0, Rm::Reg(all.0)); // pmovmskb eax, all
+        self.bytes(&[0x35, 0xFF, 0xFF, 0, 0]); // xor eax, 0xffff
+        self.bytes(&[0x0D, 0, 0, 1, 0]); // or eax, 0x10000
+        self.sse(None, false, &[0x0F, 0xBC], dst.0, Rm::Reg(0)); // bsf dst, eax
+    }
+
     // ---- x87 (only for the floating-point remainder) ---------------------------------------------------
 
     /// `fld` of a 4- or 8-byte float onto the x87 stack.
