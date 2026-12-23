@@ -22,7 +22,18 @@ API i128 (*neg128_address(void))(i128) { return neg128; }
 API i128 apply128(i128 (*f)(i128), i128 x) { return f(x); }
 
 API f4 add4(f4 a, f4 b) { return a + b; }
+#ifdef _WIN32
+/* Windows x64 has one 8-byte vector type, `__m64`, which travels in an integer register. (Clang passes its
+   own 8-byte float vectors by address there, unlike GCC.) */
+typedef long long m64 __attribute__((vector_size(8)));
+API m64 add2(m64 a, m64 b) {
+    union { m64 m; f2 f; } x = {a}, y = {b};
+    x.f += y.f;
+    return x.m;
+}
+#else
 API f2 add2(f2 a, f2 b) { return a + b; }
+#endif
 /* The ninth vector goes on the stack. */
 API float ninth(f4 a, f4 b, f4 c, f4 d, f4 e, f4 f, f4 g, f4 h, int32_t n, f4 i) {
     return a[0] + h[1] + i[3] * 100 + n * 1000;

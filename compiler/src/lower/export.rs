@@ -193,8 +193,12 @@ impl Lowerer<'_> {
                 while let TyKind::Array(elem, _) = self.kind(lane) {
                     lane = elem;
                 }
-                let lane = self.c_name(lane)?;
+                let mut lane = self.c_name(lane)?;
                 let size = self.layout(t).size;
+                // Windows' 8-byte vector is `__m64`, whatever it holds.
+                if size == 8 && self.program.target.os == "windows" {
+                    lane = "long long".to_string();
+                }
                 format!("typedef {lane} {name} __attribute__((vector_size({size})));")
             } else {
                 format!("typedef struct {name} {{\n{body}}} {name};")
