@@ -1064,6 +1064,10 @@ impl<'a> Lowerer<'a> {
             Some(_) => h,
             None => self.load_at(h, 0, IrTy::Ptr),
         };
+        // Text is UTF-8, and a slice of it must be too: neither end may fall inside a character.
+        if matches!(self.kind(bt), TyKind::String | TyKind::Str) {
+            self.call_core("rtSliceCheck", vec![data, len, lo, hi]);
+        }
         let sz = self.i64c(esize);
         let off = self
             .emit(Op::Bin(BinOp::Mul, lo, sz), Some(IrTy::I64), e.span)

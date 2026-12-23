@@ -1280,11 +1280,23 @@ fn program_g3() {
 
 #[test]
 fn program_f5() {
-    let src = "fn main() { const s = \"héllo\"\n for c of s.chars() { print(c) }\n print(s[0..2], 'a' to int, 3.7.floor(), 10 / 3, 10 % 3, 2.0 * 3.5)\n print(1_000 + 0xff + 0b101, -5 % 3, 1 << 4, 6 & 3, 6 | 1, 6 ^ 3) }\n";
+    let src = "fn main() { const s = \"héllo\"\n for c of s.chars() { print(c) }\n print(s[0..3], 'a' to int, 3.7.floor(), 10 / 3, 10 % 3, 2.0 * 3.5)\n print(1_000 + 0xff + 0b101, -5 % 3, 1 << 4, 6 & 3, 6 | 1, 6 ^ 3) }\n";
     assert_eq!(
         output_of(src),
-        "h\né\nl\nl\no\nh� 97 3 3 1 7\n1260 -2 16 2 7 5\n"
+        "h\né\nl\nl\no\nhé 97 3 3 1 7\n1260 -2 16 2 7 5\n"
     );
+}
+
+/// A slice of text never cuts a character in two.
+#[test]
+fn slices_of_text_keep_characters_whole() {
+    let whole = "fn main() { const s = \"aé€\"\n var i = 1\n print(s[0..1], s[i..3], s[3..6], s[6..6].len()) }\n";
+    assert_eq!(output_of(whole), "a é € 0\n");
+    for cut in ["s[0..2]", "s[2..3]", "s[3..5]"] {
+        let src = format!("fn main() {{ const s = \"aé€\"\n print({cut}) }}\n");
+        let ran = run_main(&src);
+        assert!(ran.result.is_err(), "{cut}: {:?}", ran.output);
+    }
 }
 
 // ---- Boxes -------------------------------------------------------------------------------------
