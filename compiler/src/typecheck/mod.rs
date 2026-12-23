@@ -271,36 +271,27 @@ impl Typed {
 
 /// Checks every module of the program. `resolved` is the result of name resolution.
 pub fn check(program: &Program, resolved: &Resolved) -> Typed {
-    let mut c = Checker::new(program, resolved);
     // By package: `core` first, completely, then everything else. Nothing in `core` can name the program, so
     // checking it gives the same types and results whatever is compiled with it.
-    let core_package = program.find_package("core");
-    for core in [true, false] {
-        let modules: Vec<&Module> = program
-            .modules
-            .iter()
-            .filter(|m| (Some(m.package) == core_package) == core)
-            .collect();
-        let older: std::collections::HashSet<DefId> = c.nodes.keys().copied().collect();
-        let first_impl = c.impls.len();
-        c.index(&modules);
-        let mut new: Vec<DefId> = c
-            .nodes
-            .keys()
-            .copied()
-            .filter(|d| !older.contains(d))
-            .collect();
-        new.sort();
-        c.prepare_impls(first_impl);
-        c.check_impls(first_impl, &new);
-        c.check_entry(&modules);
-        c.check_declarations(&new);
-        c.check_all(&new);
-        // Which types own something was worked out from the types seen so far.
-        c.owning_cache = None;
-    }
+    let mut c = match crate::warm::core_for(program) {
+        Some(core) => {
+            let mut c: Checker = core.checker.clone();
+            c.program = program;
+            c.res = resolved;
+            c
+        }
+        None => check_core(program, resolved),
+    };
+    c.group(false);
     c.check_arena_types();
     c.finish()
+}
+
+/// The first half of `check`: `core` alone.
+pub(crate) fn check_core<'p>(program: &'p Program, resolved: &'p Resolved) -> Checker<'p> {
+    let mut c = Checker::new(program, resolved);
+    c.group(true);
+    c
 }
 
 // ---- Indexing ------------------------------------------------------------------------------
@@ -356,6 +347,7 @@ pub(crate) enum Node<'p> {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct ImplInfo<'p> {
     file: ModuleId,
     scope: usize,
@@ -429,6 +421,7 @@ pub(crate) enum LoopKind {
     Block,
 }
 
+#[derive(Clone)]
 pub(crate) struct LoopCtx {
     label: Option<String>,
     kind: LoopKind,
@@ -437,6 +430,7 @@ pub(crate) struct LoopCtx {
     has_break: bool,
 }
 
+#[derive(Clone)]
 struct LitCheck {
     ty: Ty,
     magnitude: u128,
@@ -467,6 +461,7 @@ impl Exp {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Checker<'p> {
     program: &'p Program,
     res: &'p Resolved,
@@ -1031,6 +1026,39 @@ impl<'p> Checker<'p> {
     }
 
     // ---- Phase 1: index declarations -----------------------------------------------------------
+
+    /// Whether nothing has been reported.
+    pub(crate) fn is_silent(&self) -> bool {
+        self.diags.is_empty()
+    }
+
+    /// Checks the modules of `core`, or all the others.
+    fn group(&mut self, core: bool) {
+        let program = self.program;
+        let core_package = program.find_package("core");
+        let modules: Vec<&'p Module> = program
+            .modules
+            .iter()
+            .filter(|m| (Some(m.package) == core_package) == core)
+            .collect();
+        let older: std::collections::HashSet<DefId> = self.nodes.keys().copied().collect();
+        let first_impl = self.impls.len();
+        self.index(&modules);
+        let mut new: Vec<DefId> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|d| !older.contains(d))
+            .collect();
+        new.sort();
+        self.prepare_impls(first_impl);
+        self.check_impls(first_impl, &new);
+        self.check_entry(&modules);
+        self.check_declarations(&new);
+        self.check_all(&new);
+        // Which types own something was worked out from the types seen so far.
+        self.owning_cache = None;
+    }
 
     fn index(&mut self, modules: &[&'p Module]) {
         for m in modules {

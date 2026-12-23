@@ -186,6 +186,7 @@ struct Entry {
     clash: Vec<DefId>,
 }
 
+#[derive(Clone)]
 struct Scope<'p> {
     /// The file that holds this module (an inline `mod` shares its file's id).
     file: ModuleId,
@@ -199,6 +200,7 @@ struct Scope<'p> {
     def: DefId,
 }
 
+#[derive(Clone)]
 struct PendingImport<'p> {
     scope: usize,
     imp: &'p Import,
@@ -206,6 +208,7 @@ struct PendingImport<'p> {
     span: Span,
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     names: HashMap<String, DefId>,
     /// A function body: names of the enclosing function cannot be used past this.
@@ -219,6 +222,7 @@ enum Target {
     Item(DefId),
 }
 
+#[derive(Clone)]
 pub(crate) struct Resolver<'p> {
     program: &'p Program,
     defs: Vec<Def>,
@@ -247,20 +251,22 @@ pub(crate) struct Resolver<'p> {
 
 /// Resolves every module of the program.
 pub fn resolve(program: &Program) -> Resolved {
-    let mut r = Resolver::new(program);
-    r.build_scopes();
     // By package: `core` first, completely, then everything else. Nothing in `core` can name the program, so
     // what it defines is numbered and resolved the same whatever is compiled with it.
-    for core in [true, false] {
-        r.collect(core);
-        if core {
-            r.fill_prelude_from_core();
-        }
-        r.resolve_imports();
-        r.resolve_all_bodies(core);
-        r.pending.clear();
-    }
+    let mut r = match crate::warm::core_for(program) {
+        Some(core) => Resolver::after_core(&core.resolver, program),
+        None => resolve_core(program),
+    };
+    r.group(false);
     r.finish()
+}
+
+/// The first half of `resolve`: `core` alone.
+pub(crate) fn resolve_core(program: &Program) -> Resolver<'_> {
+    let mut r = Resolver::new(program);
+    r.build_scopes();
+    r.group(true);
+    r
 }
 
 pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
@@ -305,7 +311,53 @@ impl<'p> Resolver<'p> {
         r
     }
 
-    fn finish(self) -> Resolved {
+    fn group(&mut self, core: bool) {
+        self.collect(core);
+        if core {
+            self.fill_prelude_from_core();
+        }
+        self.resolve_imports();
+        self.resolve_all_bodies(core);
+        self.pending.clear();
+    }
+
+    /// A resolver that has done `core`, for a program that holds the same `core` and more. A scope's
+    /// index is its module id, then come the package roots, then inline modules, so the kept ones that
+    /// are not files move up.
+    fn after_core(kept: &Resolver<'p>, program: &'p Program) -> Resolver<'p> {
+        let mut r = kept.clone();
+        r.program = program;
+        let old_files = kept.program.modules.len();
+        let files = program.modules.len();
+        let packages = program.packages.len();
+        let moved = |i: usize| match i {
+            _ if i < old_files => i,
+            _ if i == old_files => files,
+            _ => i - old_files - 1 + files + packages,
+        };
+        for d in &mut r.defs {
+            d.module = d.module.map(moved);
+            d.scope = d.scope.map(moved);
+        }
+        let mut old = std::mem::take(&mut r.scopes);
+        for s in &mut old {
+            s.parent = s.parent.map(moved);
+            for child in s.children.values_mut() {
+                *child = moved(*child);
+            }
+        }
+        let inline = old.split_off(old_files + 1);
+        let core_root = old.pop();
+        r.scopes = old;
+        r.package_roots.clear();
+        r.add_scopes(old_files, 1);
+        r.scopes.splice(files..files, core_root);
+        r.package_roots.insert(0, files);
+        r.scopes.extend(inline);
+        r
+    }
+
+    pub(crate) fn finish(self) -> Resolved {
         let mut diagnostics = self.program.diagnostics.clone();
         diagnostics.extend(self.diags);
         Resolved {
@@ -433,8 +485,13 @@ impl<'p> Resolver<'p> {
     /// One scope per file module (same index as the module id), then one root pseudo-module per package.
     /// Their definitions are filled in by `collect`.
     fn build_scopes(&mut self) {
+        self.add_scopes(0, 0);
+    }
+
+    /// The scopes of the modules from `first_module` on and of the packages from `first_package` on.
+    fn add_scopes(&mut self, first_module: usize, first_package: usize) {
         let program = self.program;
-        for m in &program.modules {
+        for m in &program.modules[first_module..] {
             self.scopes.push(Scope {
                 file: m.id,
                 package: m.package,
@@ -446,8 +503,10 @@ impl<'p> Resolver<'p> {
                 def: DefId(0),
             });
         }
-        for p in &program.packages {
-            self.package_roots.push(self.scopes.len());
+        for (k, p) in program.packages[first_package..].iter().enumerate() {
+            // Kept roots of earlier packages take the places before these.
+            self.package_roots
+                .push(program.modules.len() + first_package + k);
             self.scopes.push(Scope {
                 file: ModuleId(0),
                 package: p.id,
@@ -459,14 +518,21 @@ impl<'p> Resolver<'p> {
                 def: DefId(0),
             });
         }
-        for m in &program.modules {
+        for m in &program.modules[first_module..] {
             let idx = m.id.0 as usize;
             let parent = match m.parent {
                 Some(p) => p.0 as usize,
-                None => self.package_roots[m.package.0 as usize],
+                // A module of a new package: its root's place, whether or not earlier roots are in yet.
+                None => program.modules.len() + m.package.0 as usize,
             };
             self.scopes[idx].parent = Some(parent);
-            self.scopes[parent].children.insert(m.name.clone(), idx);
+            // Until the kept roots are put back, the new ones sit that much lower.
+            let at = if parent >= program.modules.len() {
+                parent - first_package
+            } else {
+                parent
+            };
+            self.scopes[at].children.insert(m.name.clone(), idx);
         }
     }
 

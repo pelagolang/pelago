@@ -17,6 +17,7 @@ use crate::package::Module;
 use crate::token::Punct;
 
 /// A bound that is checked once the types in it are known.
+#[derive(Clone)]
 pub(crate) struct PendingBound {
     pub file: ModuleId,
     pub span: Span,
