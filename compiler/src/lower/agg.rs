@@ -688,15 +688,19 @@ impl<'a> Lowerer<'a> {
         let saved = self.f.file;
         self.f.file = file;
         let t = self.ty_of(init);
-        let shared = t.is_some_and(|t| self.typed.holds_sync(self.res, self.program, t));
+        // Several threads can reach a module value for the first time together: one makes it and the
+        // others wait. The `core` library's own are what the scheduler is made of, so they cannot wait
+        // through it; they are set by constants before any thread starts.
+        let package = self.program.module(file).package;
+        let claimed = self.program.package(package).name != "core";
         let result = (|| {
             let t = t?;
             let size = self.layout(t).size as usize;
             let idx = match self.global_data.get(&def) {
                 Some(i) => *i,
                 None => {
-                    // A shared value's state is a whole word, for the atomic operations on it.
-                    let bytes = if shared {
+                    // A claimed value's state is a whole word, for the atomic operations on it.
+                    let bytes = if claimed {
                         size.next_multiple_of(8) + 8
                     } else {
                         size + 1
@@ -710,9 +714,18 @@ impl<'a> Lowerer<'a> {
             let p = self.emit(Op::DataAddr(idx), Some(IrTy::Ptr), sp)?;
             let go = self.new_block(&[]);
             let join = self.new_block(&[]);
-            // Threads can arrive together: only one makes a shared value, the others wait for it.
-            let state = shared.then(|| self.addr(p, size.next_multiple_of(8) as u32));
+            let state = claimed.then(|| self.addr(p, size.next_multiple_of(8) as u32));
             if let Some(state) = state {
+                // x86 keeps the order of loads, so a made value can be seen with a plain one. Other
+                // processors ask through the atomic operation each time.
+                if self.program.target.arch == "x86_64" {
+                    let now = self.load_at(state, 0, IrTy::Int(64));
+                    let made = self.konst(IrTy::Int(64), Const::Int(2), sp);
+                    let seen = self.emit(Op::Cmp(CmpOp::Eq, now, made), Some(IrTy::Bool), sp)?;
+                    let ask = self.new_block(&[]);
+                    self.branch(seen, join, ask);
+                    self.start(ask);
+                }
                 let mine = self.call_core("rtGlobalClaim", vec![state])?;
                 self.branch(mine, go, join);
                 self.start(go);

@@ -1319,3 +1319,14 @@ fn the_environment_and_stdin_hold_up_to_threads() {
         assert_eq!(code, 0, "{flags:?}");
     }
 }
+
+/// Threads that reach a module `var` first all see its finished value.
+#[test]
+fn a_module_var_is_made_before_any_thread_reads_it() {
+    let src = "fn make() -> string {\n    var s = \"\"\n    for i in 0..20000 { s = \"x#(i)\" }\n    \"ready \" + s\n}\n\nvar name = make()\n\nfn main() {\n    workers(4)\n    scope s {\n        for k in 0..8 {\n            s.spawn(() ~> {\n                if name.len() != 12 { print(\"saw\", name.len()) }\n            })\n        }\n    }\n    print(name)\n}\n";
+    for flags in args_modes() {
+        let (out, err, code) = run_with(flags, src, &[], "");
+        assert_eq!(out, "ready x19999\n", "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
