@@ -46,6 +46,10 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
 /// Unlike `core`, the package is added only when a program imports `std.<module>`.
 pub const STD_MODULES: &[(&str, &str)] = &[
     ("big", include_str!("../std/big.pel")),
+    ("compress", include_str!("../std/compress/compress.pel")),
+    ("compress.gzip", include_str!("../std/compress/gzip.pel")),
+    ("compress.zlib", include_str!("../std/compress/zlib.pel")),
+    ("compress.flate", include_str!("../std/compress/flate.pel")),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
@@ -160,6 +164,17 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "Ciphers and AEAD",
         "stream ciphers and authenticated encryption",
         &["chacha", "aead", "aes"],
+    ),
+    (
+        "compress",
+        "Compression",
+        "DEFLATE, gzip and zlib decompression",
+        &[
+            "compress",
+            "compress.flate",
+            "compress.gzip",
+            "compress.zlib",
+        ],
     ),
     (
         "collections",

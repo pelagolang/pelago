@@ -547,6 +547,7 @@ fn a64_words(build: fn(&mut super::a64::Asm)) -> String {
     build(&mut a);
     let code = a
         .finish(super::a64::SectAddrs {
+            front: (0, 0),
             text: 0,
             rodata: 0,
             data: 0,

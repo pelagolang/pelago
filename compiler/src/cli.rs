@@ -242,6 +242,8 @@ pub fn ir_or_run(
     if sandboxed {
         // `meta` code runs while compiling, so it is held to the same rules.
         crate::ir::restrict_compile_time(sandbox_memory);
+        // The operating system holds the child to the same, should the interpreter fail to.
+        confine(crate::native::confine::Stage::Compile);
     }
     let run = cmd == "run";
     let build = cmd == "build";
@@ -459,6 +461,13 @@ pub fn ir_or_run(
                 live_output: true,
             }),
         };
+        if sandboxed {
+            confine(crate::native::confine::Stage::Run);
+            if let Ok(file) = std::env::var("PELAGO_SANDBOX_PROBE") {
+                println!("{}", crate::native::confine::probe(&file));
+                std::process::exit(0);
+            }
+        }
         let out = crate::ir::run_os(&module, "main", &[], env);
         // A sandboxed run has written its output already.
         if !sandboxed {
@@ -486,6 +495,13 @@ pub fn ir_or_run(
     print!("{}", crate::ir::print_module(&module));
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// Applies the system's filter to a sandboxed child, and says when there is none to apply.
+fn confine(stage: crate::native::confine::Stage) {
+    if !crate::native::confine::apply(stage) {
+        eprintln!("note: this system gives the sandbox no filter of its own");
     }
 }
 
