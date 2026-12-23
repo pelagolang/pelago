@@ -398,9 +398,3 @@ pub fn rtFmtFixed(out: ptr, x: ptr, eb: int, mb: int, places: int) {
     }
     for k of have..places { rtPushByte(out, 48) }
 }
-
-//~ Stops when a slice of text from `lo` to `hi` would cut a character in two: a byte 10xxxxxx continues one.
-fn rtSliceCheck(data: ptr, len: int, lo: int, hi: int) {
-    if lo < len && (rtLoadByte(rtOffset(data, lo)) to int) & 192 == 128 { panic("slice splits a character") }
-    if hi < len && (rtLoadByte(rtOffset(data, hi)) to int) & 192 == 128 { panic("slice splits a character") }
-}
