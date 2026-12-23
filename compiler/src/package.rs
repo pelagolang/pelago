@@ -51,6 +51,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("compress.zlib", include_str!("../std/compress/zlib.pel")),
     ("compress.flate", include_str!("../std/compress/flate.pel")),
     ("compress.zstd", include_str!("../std/compress/zstd.pel")),
+    ("compress.lz4", include_str!("../std/compress/lz4.pel")),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
@@ -188,13 +189,14 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip, zlib and Zstandard compression",
+        "DEFLATE, gzip, zlib, Zstandard and LZ4 compression",
         &[
             "compress",
             "compress.flate",
             "compress.gzip",
             "compress.zlib",
             "compress.zstd",
+            "compress.lz4",
         ],
     ),
     (

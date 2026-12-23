@@ -1,0 +1,30 @@
+hello: 5 907060870
+empty: 0 0
+run: 3000 2477454953
+noise: 100 2818363477
+prose: 993 2102771339
+linked, checked, sized: 993 2102771339
+two frames: 998 1769492026
+only skippable: 0 0
+hello by 1: 5 907060870
+hello by 13: 5 907060870
+two frames by 1: 998 1769492026
+two frames by 13: 998 1769492026
+cut: the stream is cut short
+checksum: the checksum does not match
+legacy: not an LZ4 frame
+trailing: bytes after the end of the stream
+header: the header checksum does not match
+limit: the output is over the limit
+true true
+true
+over: the output is over the limit
+true true
+true
+over: the output is over the limit
+true true
+true
+over: the output is over the limit
+true
+true
+true
