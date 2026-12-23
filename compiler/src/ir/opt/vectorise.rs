@@ -493,8 +493,13 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
             Kind::Counter(_) => {}
         }
     }
-    // A checked pass ends by adding up its overflow flags and branching, so it does more at once.
-    let width = if upward.is_empty() { U } else { 2 * U };
+    // A checked pass ends by adding up its overflow flags and branching, so over one array it does
+    // twice as much at once. Over two, memory sets the pace and the shorter pass is faster and smaller.
+    let width = if upward.is_empty() || bases.len() > 1 {
+        U
+    } else {
+        2 * U
+    };
     let flag = usize::from(checked_loads > 0);
     let live = width * vec_params.len() + flag + splats.len() + vec_params.len() + 2 * flag;
     if live > MAX_LIVE || (vec_params.is_empty() && stores == 0) {
