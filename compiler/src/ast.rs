@@ -851,6 +851,8 @@ pub struct FieldDecl {
     pub vis: Vis,
     pub name: Ident,
     pub ty: Type,
+    /// `name: uint32 : 4`, a bit field of a `@c struct`.
+    pub bits: Option<Expr>,
     pub default: Option<Expr>,
     pub span: Span,
 }

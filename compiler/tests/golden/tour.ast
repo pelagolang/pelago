@@ -390,6 +390,14 @@
   (fn ext printf ((fmt : ptr) (... ...)) -> int32)
   (fn ext signal ((sig : int32) (handler : (c-fn (int32)))) -> (c-fn (int32)))
   (var ext environ (: ptr))
+  (struct
+    (@ c)
+    (@ packed)
+    ip_header
+    (field header_words : uint8 : 4)
+    (field version : uint8 : 4 = 4)
+    (field _ : uint8 : 0)
+    (field total : uint16))
   (fn unsafe raw_poke ((p : ptr)) (block))
   (test (str "addition works") (block (tail (call assert (== (call add 1 2) 3)))))
   (meta-if

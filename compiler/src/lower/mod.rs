@@ -16,6 +16,7 @@
 mod abi;
 mod agg;
 mod any;
+mod bits;
 mod builder;
 mod call;
 mod closure;

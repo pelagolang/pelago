@@ -394,6 +394,12 @@ ext "C" fn cStrLen(s: ptr) -> int
 ext "C" fn printf(fmt: ptr, ...) -> int32
 ext "C" fn signal(sig: int32, handler: ext "C" fn(int32)) -> ext "C" fn(int32)
 ext "C" var environ: ptr
+@c @packed struct ip_header {
+    header_words: uint8 : 4
+    version: uint8 : 4 = 4
+    _: uint8 : 0
+    total: uint16
+}
 unsafe fn raw_poke(p: ptr) { }
 
 test "addition works" {
