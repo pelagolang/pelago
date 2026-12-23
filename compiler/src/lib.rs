@@ -48,4 +48,5 @@ pub mod types;
 pub mod values;
 pub mod version;
 pub mod visit;
+pub mod warm;
 pub mod yaml;

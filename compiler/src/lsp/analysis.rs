@@ -43,7 +43,8 @@ pub struct Analysis {
 
 /// Checks a package made of `files` (and the core library).
 pub fn analyze(name: &str, files: &[SourceFile]) -> Analysis {
-    let mut program = Program::with_core();
+    // The core library is checked once; each change after it checks only the rest.
+    let mut program = crate::warm::prepare();
     let refs: Vec<(&str, &str)> = files
         .iter()
         .map(|f| (f.module.as_str(), f.text.as_str()))

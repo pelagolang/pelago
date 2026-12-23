@@ -441,6 +441,12 @@ pub fn reg_id(r: Reg, nphys: usize) -> usize {
     }
 }
 
+/// Whether a move can go between registers of these classes: `Float` and `Vec` share the vector registers,
+/// and a move copies all of one.
+fn same_file(a: Option<Class>, b: Option<Class>) -> bool {
+    (a == Some(Class::Int)) == (b == Some(Class::Int))
+}
+
 pub struct Liveness {
     /// Registers live at the start of each block.
     pub live_in: Vec<Bits>,
@@ -576,7 +582,7 @@ pub fn verify(f: &MFunc, t: &dyn Target) -> Result<(), String> {
                         return err(bi, k, "COPY wants `dst(def), src(use|imm|frame)`");
                     }
                     if let [Operand::Reg(d, _), Operand::Reg(s, _)] = i.ops.as_slice() {
-                        if class_of(*d) != class_of(*s) {
+                        if !same_file(class_of(*d), class_of(*s)) {
                             return err(bi, k, "COPY between classes");
                         }
                     }
@@ -596,7 +602,9 @@ pub fn verify(f: &MFunc, t: &dyn Target) -> Result<(), String> {
                         }
                         seen.push(*d);
                         match s {
-                            Operand::Reg(s, Role::Use) if class_of(*s) != class_of(*d) => {
+                            Operand::Reg(s, Role::Use)
+                                if !same_file(class_of(*s), class_of(*d)) =>
+                            {
                                 return err(bi, k, "PARCOPY between classes")
                             }
                             Operand::Reg(_, Role::Use) | Operand::Imm(_) | Operand::Frame(..) => {}

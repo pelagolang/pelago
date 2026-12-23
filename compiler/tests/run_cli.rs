@@ -1398,3 +1398,20 @@ fn a_module_var_is_made_before_any_thread_reads_it() {
         assert_eq!(code, 0, "{flags:?}");
     }
 }
+
+/// Leaving with `?` half-way through building a value drops the parts already made.
+#[test]
+fn a_value_left_unfinished_drops_its_parts() {
+    let src = "struct p {\n    a: string\n    b: string\n}\nfn make(ok_: bool) -> string ! string {\n    if ok_ { return ok(\"aaaaaaaaaaaaaaaaaaaaaaaa\" + \"!\") }\n    err(\"no\")\n}\nfn two(sink a: string, sink b: string) {}\nfn tup() -> int ! string { const t = (make(true)?, make(false)?)\n    ok(1) }\nfn args() -> int ! string { two(sink make(true)?, sink make(false)?)\n    ok(1) }\nfn list() -> int ! string { const t = [make(true)?, make(false)?]\n    ok(1) }\nfn strukt() -> int ! string { const t = p { a: make(true)?, b: make(false)? }\n    ok(1) }\nfn interp() -> int ! string { const t = \"#(make(true)?) #(make(false)?)\"\n    ok(1) }\nfn cat() -> int ! string { const t = (make(true)? + \"x\") + make(false)?\n    ok(1) }\nfn borrow(a: string, b: string) {}\nfn lent() -> int ! string { borrow(make(true)?, make(false)?)\n    ok(1) }\nfn variant() -> int ! string { const t: (string, string)? = (make(true)?, make(false)?)\n    ok(1) }\nobj o {\n    n: string\n    m: string\n}\nfn objlit() -> int ! string {\n    const t = o { n: make(true)?, m: make(false)? }\n    ok(1)\n}\nfn mapl() -> int ! string {\n    const t = map { make(true)?: make(true)?, make(true)? + \"2\": make(false)?}\n    ok(1)\n}\nfn spread() -> int ! string {\n    const a = [make(true)?]\n    const t = [make(true)?, ...a, make(false)?]\n    ok(1)\n}\nfn nested() -> int ! string {\n    const t = [(make(true)?, [make(true)?, make(true)?]), (make(true)?, [make(false)?])]\n    ok(1)\n}\nfn loops() -> int ! string {\n    for i in 0..50 {\n        const t = [make(true)?, i == 40 ? make(false)? : make(true)?]\n    }\n    ok(1)\n}\nfn main() {\n    switch tup() { case ok(_): {} case err(e): print(e) }\n    switch args() { case ok(_): {} case err(e): print(e) }\n    switch list() { case ok(_): {} case err(e): print(e) }\n    switch strukt() { case ok(_): {} case err(e): print(e) }\n    switch interp() { case ok(_): {} case err(e): print(e) }\n    switch variant() { case ok(_): {} case err(e): print(e) }\n    switch objlit() { case ok(_): {} case err(e): print(e) }\n    switch mapl() { case ok(_): {} case err(e): print(e) }\n    switch spread() { case ok(_): {} case err(e): print(e) }\n    switch nested() { case ok(_): {} case err(e): print(e) }\n    switch loops() { case ok(_): {} case err(e): print(e) }\n    print(\"done\")\n}\n";
+    for flags in args_modes() {
+        let mut flags = flags.to_vec();
+        flags.push("--leak-check");
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(
+            out, "no\nno\nno\nno\nno\nno\nno\nno\nno\nno\nno\ndone\n",
+            "{flags:?}: {err}"
+        );
+        assert!(!err.contains("leaked"), "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}

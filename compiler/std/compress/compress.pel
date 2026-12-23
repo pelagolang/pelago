@@ -1,4 +1,4 @@
-/// Compression, written in Pelago: what `std.compress.flate`, `.gzip`, `.zlib` and `.zstd` share. There are three ways in,
+/// Compression, written in Pelago: what `std.compress.flate`, `.gzip`, `.zlib`, `.zstd`, `.lz4` and `.brotli` share. There are three ways in,
 /// the same for each format: `decompress` for bytes held in memory, `reader` for a stream, and `decoder` for code
 /// that owns its buffers.
 ///

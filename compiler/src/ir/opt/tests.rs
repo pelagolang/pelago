@@ -1028,6 +1028,19 @@ fn a_load_moves_only_when_the_loop_writes_no_memory() {
 }
 
 #[test]
+fn a_comparison_that_only_decides_its_branch_stays_in_the_loop() {
+    // The loop's own test is `i < n` against a constant: compared in place, it needs no register.
+    let f = invariant_loop(BinOp::Mul, false, 5);
+    let mut g = f.clone();
+    licm::run(&mut g);
+    assert!(in_loop_blocks(&g, |o| matches!(o, Op::Cmp(..))));
+    assert!(!in_loop_blocks(&g, |o| matches!(
+        o,
+        Op::Bin(BinOp::Mul, ..)
+    )));
+}
+
+#[test]
 fn a_loop_is_laid_out_with_its_test_at_the_bottom() {
     // entry, head, body, done  ->  entry, body, head, done
     let f = counter_loop(Some(0), 1, BinOp::Add, CmpOp::Lt, Some(10));
@@ -2168,4 +2181,37 @@ fn a_heap_block_that_leaves_the_function_stays_on_the_heap() {
     let mut o = module_of(f);
     optimize(&mut o, Options::default());
     assert_eq!(count(&o.funcs[0], |op| matches!(op, Op::Alloc(_))), 1);
+}
+
+#[test]
+fn a_chain_of_single_calls_does_not_become_one_huge_function() {
+    // Each function has one caller, so without a limit they would all end up in the first, and the
+    // passes take time with the square of its size (a TLS server once took over ten minutes).
+    let funcs = (0..200u32).map(|i| {
+        let name = format!("f{i}");
+        let mut f = Func::new(&name, &[IrTy::I64], IrTy::I64);
+        let e = f.entry();
+        let mut x = f.block_params(e)[0];
+        for _ in 0..100 {
+            x = f
+                .emit(e, Op::Bin(BinOp::Mul, x, x), Some(IrTy::I64))
+                .unwrap();
+        }
+        if i < 199 {
+            x = f
+                .emit(e, Op::Call(FuncId(i + 1), vec![x]), Some(IrTy::I64))
+                .unwrap();
+        }
+        f.terminate(e, Term::Return(Some(x)));
+        f
+    });
+    let mut m = Module {
+        funcs: funcs.collect(),
+        ..Default::default()
+    };
+    super::inline::run(&mut m);
+    let size = |f: &Func| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+    let biggest = m.funcs.iter().map(size).max().unwrap();
+    assert!(biggest < 9000, "{biggest} instructions in one function");
+    assert!(biggest > 7000, "{biggest}: nothing was inlined");
 }

@@ -52,6 +52,11 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("compress.zlib", include_str!("../std/compress/zlib.pel")),
     ("compress.flate", include_str!("../std/compress/flate.pel")),
     ("compress.zstd", include_str!("../std/compress/zstd.pel")),
+    ("compress.lz4", include_str!("../std/compress/lz4.pel")),
+    (
+        "compress.brotli",
+        include_str!("../std/compress/brotli.pel"),
+    ),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
@@ -198,13 +203,15 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip, zlib and Zstandard compression",
+        "DEFLATE, gzip, zlib, Zstandard, LZ4 and Brotli compression",
         &[
             "compress",
             "compress.flate",
             "compress.gzip",
             "compress.zlib",
             "compress.zstd",
+            "compress.lz4",
+            "compress.brotli",
         ],
     ),
     (
@@ -336,6 +343,9 @@ pub struct Package {
     /// A second major of a dependency, by the first two segments: `("json", "v2")` is what
     /// `import json.v2.decode` reaches.
     pub majors: BTreeMap<(String, String), PackageId>,
+    /// Installed code the program uses, as opposed to the program's own (the project, and the other
+    /// members of its repository).
+    pub dependency: bool,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -488,6 +498,7 @@ impl Program {
             roots: Vec::new(),
             imports: BTreeMap::new(),
             majors: BTreeMap::new(),
+            dependency: false,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
