@@ -625,7 +625,17 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             );
         }
     }
-    // The AArch64 build (run under qemu on other machines) must print the same and leak nothing.
+    // The AArch64 build (run under qemu on other machines) must print the same and leak nothing. A module
+    // that makes raw system calls was lowered with this machine's numbers for them, so on another
+    // processor it says nothing (the AArch64 CI runners run it lowered for themselves).
+    let raw_calls = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.insts)
+        .any(|i| matches!(&i.op, crate::ir::Op::Os(crate::ir::OsKind::Syscall, ..)));
+    if raw_calls && !cfg!(target_arch = "aarch64") {
+        return;
+    }
     if let Some(r) = exec::build_and_run_a64(m, true) {
         assert_eq!(r.out, want, "AArch64 output ({what}) differs in {src}");
         assert_eq!(

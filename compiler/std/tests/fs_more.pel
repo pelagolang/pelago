@@ -1,0 +1,43 @@
+/// Times, permissions, hard links and locks.
+import std.fs
+import std.path
+import std.time
+
+fn main() -> void ! io_error {
+    const dir = fs.tempDir("pelago-more")?
+    const a = path.join(dir.path, "a")
+    const b = path.join(dir.path, "b")
+    fs.writeText(a, "one")?
+
+    const t = fs.times(a)?
+    /// 2001-09-09, before which no test was run.
+    const old = time.fromUnix(1000000000)
+    print(t.modified > old, t.accessed > old)
+    print((t.created ?? t.modified) > old)
+
+    fs.hardLink(a, b)?
+    fs.writeText(a, "two")?
+    print(fs.readText(b)?)
+    print(fs.hardLink(a, b) is err(_))
+
+    const before = fs.permissionsOf(a)?
+    print(before.readOnly)
+    fs.setReadOnly(a, true)?
+    const shut = fs.permissionsOf(a)?
+    print(shut.readOnly)
+    fs.setReadOnly(a, false)?
+    const open = fs.permissionsOf(a)?
+    print(open.readOnly)
+
+    const first = fs.open(a)?
+    const second = fs.open(a)?
+    print(fs.tryLock(first, false)?, fs.tryLock(second, false)?)
+    fs.unlock(second)?
+    print(fs.tryLock(second, true)?)
+    fs.unlock(first)?
+    print(fs.tryLock(second, true)?, fs.tryLock(first, false)?)
+    fs.unlock(second)?
+    fs.lock(first, true)?
+    fs.unlock(first)?
+    print(fs.times(path.join(dir.path, "missing")) is err(_))
+}

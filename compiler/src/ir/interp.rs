@@ -4,6 +4,10 @@
 //! Integers are kept as bits masked to their width; operations that care about signedness (division,
 //! comparison, shifts, checked arithmetic) read them as signed or unsigned.
 
+mod files;
+mod process;
+mod signal;
+
 use super::*;
 use std::collections::BTreeMap;
 
@@ -155,6 +159,8 @@ struct OsState {
     block: usize,
     /// Files opened by `os_open`: descriptor `3 + i` is `files[i]` (a closed one is `None`).
     files: Vec<Option<std::fs::File>>,
+    /// Programs started by `std.process`: handle `1 + i` is `children[i]` (a finished one is `None`).
+    children: Vec<Option<std::process::Child>>,
     /// The entries of a directory opened for reading, by descriptor: (name, type) and how many were handed
     /// out by `Dents`.
     dirs: std::collections::HashMap<i64, (Vec<(String, u8)>, usize)>,
@@ -461,6 +467,7 @@ fn run_inner(
             exit: None,
             block: 0,
             files: Vec::new(),
+            children: Vec::new(),
             dirs: std::collections::HashMap::new(),
             cwd: None,
         },
@@ -1559,6 +1566,9 @@ impl Machine<'_> {
                 std::thread::sleep(std::time::Duration::new(a as u64, b as u32));
                 0
             }
+            OsKind::Fs if (20..=23).contains(&a) => return self.process_op(a, b, c),
+            OsKind::Fs if (24..=26).contains(&a) => return self.signal_op(a, b, c),
+            OsKind::Fs if (27..=30).contains(&a) => return self.file_op(a, b, c),
             OsKind::Fs => {
                 // The calls that take no path: the current directory (6), the process id (8) and the system's
                 // identification record, whose second field is the host name (9).
