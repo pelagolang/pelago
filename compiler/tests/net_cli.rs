@@ -88,6 +88,8 @@ fn extras() -> void ! io_error {
     /// A machine without IPv6 runs the rest over IPv4.
     const six = tcp.listen(ip.endpoint { address: ip.any6(), port: 0 }).isOk()
     const every = six ? ip.any6() : ip.any()
+    /// Whether IPv6 runs here: the test knows what the machine has.
+    print("ipv6 #six")
     var server = tcp.listen(ip.endpoint { address: every, port: 0 })?
     const bound = server.local()?
     const port = bound.port
@@ -282,7 +284,7 @@ fn main() {
 "#;
 
 const OUTPUT: &str =
-    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ntrue\ntrue\n2 true 104\n2 false\ntrue\ndone\n";
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\nipv6 SIX\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ntrue\ntrue\n2 true 104\n2 false\ntrue\ndone\n";
 
 /// 500 round trips while 200 other tasks wait for their sockets: each wait must not slow the others down.
 const MANY_WAITERS: &str = r#"
@@ -348,6 +350,48 @@ fn main() -> void ! io_error {
 }
 "#;
 
+/// Two tasks wait for a datagram that never comes, one leading the socket wait and one parked behind it, and a
+/// third waits for a connection with a deadline far off. Cancelling ends each wait with `interrupted`.
+const CANCELLED: &str = r##"
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.net.udp
+import std.time
+
+fn deaf() -> void ! io_error {
+    var socket = udp.bind(ip.endpoint { address: ip.localhost(), port: 0 })?
+    var buf: [byte; 8] = [0; 8]
+    switch socket.receiveFrom!(buf[..]!) {
+        case ok(_): print("a datagram")
+        case err(e): print("#(e)")
+    }
+}
+
+fn nobody() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    server.deadline!(time.deadline(time.seconds(60))?)
+    switch server.accept!() {
+        case ok(_): print("a connection")
+        case err(e): print("#(e)")
+    }
+}
+
+fn main() {
+    const first = spawn(() ~> deaf().isOk())
+    time.sleep(time.millis(20))
+    const second = spawn(() ~> deaf().isOk())
+    const third = spawn(() ~> nobody().isOk())
+    time.sleep(time.millis(20))
+    second.cancel()
+    print(second.join!!())
+    third.cancel()
+    print(third.join!!())
+    first.cancel()
+    print(first.join!!())
+}
+"##;
+
 fn run(name: &str, program: &str) -> (String, String) {
     let dir = std::env::temp_dir().join(format!("pelago-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -374,7 +418,19 @@ fn many_waiting_sockets() {
 }
 
 #[test]
+fn cancel_wakes_a_socket_wait() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = CANCELLED.replace("fn main() {\n", &format!("fn main() {{\n{workers}"));
+        let (text, errors) = run("net-cancel", &program);
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("interrupted")).collect();
+        assert_eq!(lines.len(), 3, "{text}{errors}");
+    }
+}
+
+#[test]
 fn sockets_over_loopback() {
     let (text, errors) = run("net", PROGRAM);
-    assert_eq!(text, OUTPUT, "{errors}");
+    // A machine with IPv6 must have run the IPv6 part, not skipped it.
+    let six = std::net::TcpListener::bind("[::1]:0").is_ok();
+    assert_eq!(text, OUTPUT.replace("SIX", &six.to_string()), "{errors}");
 }
