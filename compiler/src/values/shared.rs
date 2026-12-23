@@ -1,17 +1,24 @@
-//! Module variables in a program that runs tasks on several threads.
+//! The rules for module variables.
 //!
-//! A program that calls `workers` has tasks that run at the same time, and every one of them sees the
-//! module's variables. Changing a `string`, a list, a map or any value wider than a number while another
-//! thread reads or changes it can free memory still in use. Until the language has a full rule for this,
-//! such a program may not change a module variable unless it is a number, `bool` or `char`: what the
-//! tasks share goes behind `lock`, `rwlock` or `atomic`, which are changed through their methods.
-//! The library's own modules are not held to this: the scheduler guards its variables itself.
+//! A module `var` is seen by every thread, and nothing stops two threads changing it: a number loses
+//! updates, and a `string`, list or map can free memory still in use. So a plain module `var` is for a
+//! program with one thread:
+//!
+//! - a program that calls `workers` has none: what its tasks share is a `const` holding `atomic`, `lock`
+//!   or `rwlock`;
+//! - a dependency has none, since it cannot know whether its caller has threads;
+//! - a dependency does not call `workers`, so it cannot give its caller threads.
+//!
+//! The program is its own packages: the project and the other members of its repository. The library's
+//! own modules are not held to this: the scheduler guards its variables itself.
+
+use std::collections::HashSet;
 
 use crate::ast::{CallMark, Expr, ExprKind, Mode};
-use crate::package::{Diagnostic, ModuleId, Program};
+use crate::package::{Diagnostic, ModuleId, PackageId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};
+use crate::span::Span;
 use crate::typecheck::Typed;
-use crate::types::TyKind;
 use crate::visit::{self, Visitor};
 
 pub(super) fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
@@ -24,8 +31,7 @@ pub(super) fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Dia
         typed,
         file: ModuleId(0),
         program,
-        threaded: false,
-        diags: Vec::new(),
+        starts: Vec::new(),
         moved: Vec::new(),
     };
     for m in program.modules.iter().filter(|m| own(m.id)) {
@@ -34,11 +40,74 @@ pub(super) fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Dia
             found.visit_stmt(s);
         }
     }
-    if !found.threaded {
-        found.diags.clear();
+    let mut diags = found.moved;
+    diags.extend(variables(program, res, &found.starts, own));
+    diags
+}
+
+/// The declarations and `workers` calls the rules refuse.
+fn variables(
+    program: &Program,
+    res: &Resolved,
+    starts: &[(ModuleId, Span)],
+    own: impl Fn(ModuleId) -> bool,
+) -> Vec<Diagnostic> {
+    let package = |m: ModuleId| program.module(m).package;
+    let dependency = |m: ModuleId| program.package(package(m)).dependency;
+    let mut diags = Vec::new();
+    for &(m, span) in starts.iter().filter(|(m, _)| dependency(*m)) {
+        diags.push(Diagnostic {
+            module: m,
+            span,
+            message: "only the program itself may call `workers`: a dependency cannot give its caller threads".into(),
+            warning: false,
+        });
     }
-    found.diags.extend(found.moved);
-    found.diags
+    // The packages that run in the same program as a call of `workers`: the caller, what it imports,
+    // and what imports it. Projects checked together and unrelated are left alone.
+    let callers: HashSet<PackageId> = starts.iter().map(|&(m, _)| package(m)).collect();
+    let imports = |id: PackageId| {
+        let p = program.package(id);
+        p.imports.values().chain(p.majors.values()).copied()
+    };
+    let mut threaded = callers.clone();
+    let mut next: Vec<PackageId> = callers.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        next.extend(imports(id).filter(|i| threaded.insert(*i)));
+    }
+    let mut users = callers;
+    loop {
+        let before = users.len();
+        for p in &program.packages {
+            if imports(p.id).any(|i| users.contains(&i)) {
+                users.insert(p.id);
+            }
+        }
+        if users.len() == before {
+            break;
+        }
+    }
+    threaded.extend(users);
+    for def in &res.defs {
+        let Some(m) = def.file.filter(|m| def.kind == DefKind::Var && own(*m)) else {
+            continue;
+        };
+        let n = &def.name;
+        let message = if dependency(m) {
+            format!("`{n}` is a module `var` in a dependency, which every thread of its caller would share: make it a `const` holding `atomic` or `lock`, or let the caller keep it")
+        } else if threaded.contains(&package(m)) {
+            format!("`{n}` is a module `var` and the program calls `workers`, so every thread would share it: make it a `const` holding `atomic` or `lock`")
+        } else {
+            continue;
+        };
+        diags.push(Diagnostic {
+            module: m,
+            span: def.span,
+            message,
+            warning: false,
+        });
+    }
+    diags
 }
 
 struct Writes<'a> {
@@ -46,11 +115,9 @@ struct Writes<'a> {
     res: &'a Resolved,
     typed: &'a Typed,
     file: ModuleId,
-    /// The program calls `workers`.
-    threaded: bool,
-    /// Writes, reported only for a program with threads.
-    diags: Vec<Diagnostic>,
-    /// Module values given away, reported always.
+    /// Where `workers` is named.
+    starts: Vec<(ModuleId, Span)>,
+    /// Module values given away.
     moved: Vec<Diagnostic>,
 }
 
@@ -98,34 +165,6 @@ impl Writes<'_> {
             });
         }
     }
-
-    fn written(&mut self, e: &Expr) {
-        let Some(d) = self.root(e) else {
-            return;
-        };
-        let def = self.res.def(d);
-        if def.kind != DefKind::Var {
-            return;
-        }
-        let plain = self.typed.local_tys.get(&d).is_some_and(|t| {
-            matches!(
-                self.typed.types.kind_of(*t),
-                TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-            )
-        });
-        if plain || def.module.is_none() {
-            return;
-        }
-        let n = &def.name;
-        self.diags.push(Diagnostic {
-            module: self.file,
-            span: e.span,
-            message: format!(
-                "`{n}` is shared by every thread once the program calls `workers`, so it cannot be changed: put it behind `lock`, `rwlock` or `atomic`"
-            ),
-            warning: false,
-        });
-    }
 }
 
 impl Visitor for Writes<'_> {
@@ -134,27 +173,23 @@ impl Visitor for Writes<'_> {
             ExprKind::Name(id) => {
                 if let Some(d) = self.res.use_at(self.file, id.span.start) {
                     let def = self.res.def(d);
-                    self.threaded |= def.kind == DefKind::Fn
+                    if def.kind == DefKind::Fn
                         && def.name == "workers"
                         && def
                             .file
-                            .is_some_and(|f| self.program.module(f).name == "tasks");
+                            .is_some_and(|f| self.program.module(f).name == "tasks")
+                    {
+                        self.starts.push((self.file, id.span));
+                    }
                 }
             }
-            ExprKind::Assign { lhs, .. } => self.written(lhs),
             ExprKind::Call { callee, args, mark } => {
-                if *mark != CallMark::None {
+                if *mark == CallMark::Consumes {
                     if let ExprKind::Field { base, .. } = &callee.kind {
-                        self.written(base);
-                        if *mark == CallMark::Consumes {
-                            self.given_away(base);
-                        }
+                        self.given_away(base);
                     }
                 }
                 for a in args {
-                    if matches!(a.mode, Some(Mode::Inout | Mode::Sink)) {
-                        self.written(&a.value);
-                    }
                     if a.mode == Some(Mode::Sink) {
                         self.given_away(&a.value);
                     }
@@ -162,19 +197,12 @@ impl Visitor for Writes<'_> {
             }
             ExprKind::Closure(c) => {
                 for cap in &c.captures {
-                    if matches!(cap.mode, Some(Mode::Inout | Mode::Sink)) {
-                        if let Some(d) = self.var(cap.name.span.start) {
-                            let name = cap.name;
-                            let at = Expr {
-                                span: name.span,
-                                kind: ExprKind::Name(name),
-                            };
-                            debug_assert_eq!(self.root(&at), Some(d));
-                            self.written(&at);
-                            if cap.mode == Some(Mode::Sink) {
-                                self.given_away(&at);
-                            }
-                        }
+                    if cap.mode == Some(Mode::Sink) && self.var(cap.name.span.start).is_some() {
+                        let at = Expr {
+                            span: cap.name.span,
+                            kind: ExprKind::Name(cap.name),
+                        };
+                        self.given_away(&at);
                     }
                 }
             }

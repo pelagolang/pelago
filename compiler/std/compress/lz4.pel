@@ -1,0 +1,736 @@
+/// LZ4: the frame format (what the `lz4` tool writes) and the bare block format.
+///
+/// ```
+/// import std.compress.lz4
+/// import { compress_error, level } = std.compress
+///
+/// fn main() -> void ! compress_error {
+///     const data: [byte] = [104, 101, 108, 108, 111]
+///     print(lz4.decompress(lz4.compress(data, level.fast), 1024)?.len())      /// 5
+/// }
+/// ```
+///
+/// Written frames have independent 64 KiB blocks and a content checksum. Reading takes every block size, linked
+/// blocks and all the checksums, reads frames that follow one another as one stream and skips skippable frames.
+/// Dictionaries and the old legacy format are not supported.
+
+import std.fasthash
+import std.io
+import { xxh32 } = std.fasthash
+import { coder, compressWith, compress_error, compress_kind, decompressWith, flush, level, progress, readerOf, squeezer, status, stream_reader, stream_writer, writerOf } = std.compress
+
+const magic = 0x184d2204
+const skippableMagic = 0x184d2a50
+/// How far back a match may reach, and the block size written.
+const reach = 65535
+const window = 65536
+const blockOut = 65536
+const hashSize = 65536
+/// A block ends in at least this many literals, and no match starts closer than `matchMargin` to the end.
+const lastLiterals = 5
+const matchMargin = 12
+/// Room kept past the output for copies that go eight bytes at a time.
+const slack = 8
+
+/// What the decoder is gathering.
+const inMagic = 0
+const inFlags = 1
+const inHeader = 2
+const inSkipSize = 3
+const inSkip = 4
+const inBlockSize = 5
+const inBlock = 6
+const inChecksum = 7
+const atEnd = 8
+
+fn corrupt(message: str) -> compress_error = compress_error {
+    kind: compress_kind.badData, message: message to string, offset: 0,
+}
+
+/// `count` bytes of `data` from `at` as a number, lowest byte first. The caller has checked the length.
+fn number(data: [byte..], at: int, count: int) -> int {
+    var v = 0
+    for k of 0..count { v = v | ((data[at + k] to int) << (8 * k)) }
+    v
+}
+
+fn digest(data: [byte..]) -> int {
+    var sum = xxh32.new(0)
+    sum.feed!(data)
+    rtCast<uint64, int>(sum.value())
+}
+
+/// Makes `list` `n` long without clearing what is new: every byte is written before it is read, and the slack at
+/// the end is only copied onwards into places that are written again.
+fn resize(inout list: [byte], n: int) {
+    const h = rtAddrOf(list)
+    rtGrow(h, 1, n)
+    rtHdrSetLen(h, n)
+}
+
+/// Copies all of `from` to the start of `to`, which is at least as long.
+fn copyBytes(from: [byte..], to!: [byte..]) {
+    const n = from.len()
+    if n == 0 { return }
+    const _last = to[n - 1]
+    rtCopy(rtHdrData(rtAddrOf(to)), rtHdrData(rtAddrOf(from)), n)
+}
+
+fn append(inout out: [byte], part: [byte..]) {
+    const len = out.len()
+    const n = part.len()
+    if n == 0 { return }
+    resize(out!, len + n)
+    copyBytes(part, out[len..(len + n)]!)
+}
+
+fn put32(inout out: [byte], v: int) {
+    for k of 0..4 { out.push!(((v >> (8 * k)) & 255).wrapToByte()) }
+}
+
+/// A length whose first part, in a token, was 15: more bytes follow until one is below 255.
+fn longer(src: [byte..], inout at: int, sink n: int) -> int ! compress_error {
+    var total = n
+    while true {
+        if at >= src.len() { return err(corrupt("a length runs past the block")) }
+        const b = src[at] to int
+        at += 1
+        total += b
+        if b != 255 { break }
+    }
+    ok(total)
+}
+
+/// Decodes the block `src` into `out` from `from` on and gives where the output ends. A match may reach back to
+/// `low`. No more than `most` bytes are made; `out` has `slack` bytes beyond them.
+fn decodeBlock(
+    src: [byte..],
+    inout out: [byte],
+    from: int,
+    low: int,
+    most: int,
+) -> int ! compress_error {
+    const n = src.len()
+    const stop = from + most
+    /// The last place the copies may write to: everything below is checked against it once.
+    const _last = out[stop + slack - 1]
+    const to = rtHdrData(rtAddrOf(out))
+    const given = rtHdrData(rtAddrOf(src))
+    var i = 0
+    var o = from
+    while true {
+        if i >= n { return err(corrupt("a block with no last literals")) }
+        const token = src[i] to int
+        i += 1
+        var lits = token >> 4
+        if lits == 15 { lits = longer(src, i!, 15)? }
+        if lits > n - i { return err(corrupt("literals run past the block")) }
+        if lits > stop - o { return err(corrupt("a block makes more than it may")) }
+        if lits > 0 {
+            if i + lits + slack <= n {
+                wild(rtOffset(to, o), rtOffset(given, i), lits)
+            } else {
+                rtCopy(rtOffset(to, o), rtOffset(given, i), lits)
+            }
+        }
+        i += lits
+        o += lits
+        if i == n { break }
+        if i + 2 > n { return err(corrupt("a cut match")) }
+        const distance = (src[i] to int) | ((src[i + 1] to int) << 8)
+        i += 2
+        var length = (token & 15) + 4
+        if length == 19 { length = longer(src, i!, 19)? }
+        if distance == 0 ||
+            distance > o - low { return err(corrupt("distance reaches before the start")) }
+        if length > stop - o { return err(corrupt("a block makes more than it may")) }
+        if distance >= 8 {
+            wild(rtOffset(to, o), rtOffset(to, o - distance), length)
+        } else {
+            for k of o..(o + length) { out[k] = out[k - distance] }
+        }
+        o += length
+    }
+    ok(o)
+}
+
+/// Copies `n` bytes (at least one) in words of eight, so up to seven more are read and written. The source is
+/// apart from the target or at least eight bytes behind it.
+fn wild(to: ptr, from: ptr, n: int) {
+    var k = 0
+    while k < n {
+        rtStoreInt(rtOffset(to, k), rtLoadInt(rtOffset(from, k)))
+        k += 8
+    }
+}
+
+//~ Decompresses one raw block, refusing to give more than `maxOutput` bytes. A raw block has no length or checksum
+//~ of its own.
+pub fn decompressBlock(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    /// No block expands more than 255 times, so a large limit does not mean a large allocation.
+    const most = min(max(maxOutput, 0), data.len() * 255)
+    var out: [byte] = []
+    resize(out!, most + slack)
+    switch decodeBlock(data, out!, 0, 0, most) {
+        case ok(end): out.truncate!(end)
+        case err(e):
+            var seen = copy e
+            if seen.message == "a block makes more than it may" && most == maxOutput {
+                seen = compress_error { kind: compress_kind.tooLarge, message: "the output is over the limit",
+                    offset: 0 }
+            }
+            return err(seen)
+    }
+    ok(out)
+}
+
+/// How hard to look: the number of earlier places tried.
+fn depth(l: level) -> int = l == level.best ? 256 : 1
+
+/// The hash of the four bytes at `at`. The caller has checked that eight can be loaded there.
+fn hashAt(p: ptr, at: int) -> int {
+    const v = rtLoadInt(rtOffset(p, at)) & 0xffffffff
+    ((v *% 2654435761) >> 16) & (hashSize - 1)
+}
+
+/// How many bytes from `a` and from `b` are the same, up to `most`. The caller has checked that both run that far.
+fn common(p: ptr, a: int, b: int, most: int) -> int {
+    var n = 0
+    while n + 8 <= most {
+        if rtLoadInt(rtOffset(p, a + n)) != rtLoadInt(rtOffset(p, b + n)) { break }
+        n += 8
+    }
+    while n < most && rtLoadByte(rtOffset(p, a + n)) == rtLoadByte(rtOffset(p, b + n)) { n += 1 }
+    n
+}
+
+/// A literal or match length past the 15 that fits in the token.
+fn putLength(inout out: [byte], sink n: int) {
+    var left = n
+    while left >= 255 {
+        out.push!(255)
+        left -= 255
+    }
+    out.push!(left.wrapToByte())
+}
+
+/// One sequence: the literals, then a match unless `length` is 0 (the end of the block).
+fn emit(inout out: [byte], literals: [byte..], distance: int, length: int) {
+    const lits = literals.len()
+    const m = length == 0 ? 0 : length - 4
+    out.push!(((min(lits, 15) << 4) | min(m, 15)).wrapToByte())
+    if lits >= 15 { putLength(out!, lits - 15) }
+    append(out!, literals)
+    if length == 0 { return }
+    out.push!((distance & 255).wrapToByte())
+    out.push!((distance >> 8).wrapToByte())
+    if m >= 15 { putLength(out!, m - 15) }
+}
+
+/// Finds repeats within one piece of input: `head` holds the last place each hash was seen plus one, `prev` the
+/// place before that.
+struct finder {
+    head: [int]
+    prev: [int]
+}
+
+fn newFinder() -> finder = finder { head: [], prev: [] }
+
+/// The longest match for `at` on the chain from `cand`, at most `most` long, as `length << 16 | distance`, or 0
+/// when there is none of four bytes.
+fn search(p: ptr, prev: [int..], sink cand: int, at: int, most: int, sink tries: int) -> int {
+    var from = cand
+    var left = tries
+    var best = 3
+    var found = 0
+    while from >= 0 && left > 0 && at - from <= reach {
+        const got = common(p, from, at, most)
+        if got > best {
+            best = got
+            found = at - from
+            if got == most { break }
+        }
+        const next = prev[from & (window - 1)] - 1
+        if next >= from { break }
+        from = next
+        left -= 1
+    }
+    found == 0 ? 0 : (best << 16) | found
+}
+
+/// Appends `data` as one block to `out`.
+fn encodeBlock(data: [byte..], inout out: [byte], inout f: finder, l: level) {
+    const n = data.len()
+    var anchor = 0
+    if n > matchMargin && l != level.store {
+        if f.head.len() == 0 {
+            for i of 0..hashSize { f.head.push!(0) }
+            for i of 0..window { f.prev.push!(0) }
+        } else {
+            for i of 0..hashSize { f.head[i] = 0 }
+        }
+        const tries = depth(l)
+        const p = rtHdrData(rtAddrOf(data))
+        /// One check for every load below: no match is looked for past `n - lastLiterals`.
+        const _last = data[n - 1]
+        const limit = n - matchMargin
+        var at = 0
+        var misses = 0
+        while at <= limit {
+            const h = hashAt(p, at)
+            const cand = f.head[h] - 1
+            f.prev[at & (window - 1)] = cand + 1
+            f.head[h] = at + 1
+            const hit = search(p, f.prev[..], cand, at, n - lastLiterals - at, tries)
+            var best = hit >> 16
+            var found = hit & 0xffff
+            if found == 0 {
+                /// Where nothing repeats, `fast` steps further and further.
+                misses += 1
+                at += tries == 1 ? 1 + (misses >> 6) : 1
+                continue
+            }
+            misses = 0
+            /// `best` also looks one byte on, and takes what starts there if it is longer.
+            while tries > 1 && at + 1 <= limit {
+                const g = hashAt(p, at + 1)
+                const next = f.head[g] - 1
+                const other = search(p, f.prev[..], next, at + 1, n - lastLiterals - at - 1, tries)
+                if (other >> 16) <= best { break }
+                at += 1
+                f.prev[at & (window - 1)] = next + 1
+                f.head[g] = at + 1
+                best = other >> 16
+                found = other & 0xffff
+            }
+            emit(out!, data[anchor..at], found, best)
+            const end = at + best
+            if tries > 1 {
+                var k = at + 1
+                while k < end && k <= limit {
+                    const g = hashAt(p, k)
+                    f.prev[k & (window - 1)] = f.head[g]
+                    f.head[g] = k + 1
+                    k += 1
+                }
+            } else if end - 2 <= limit {
+                f.head[hashAt(p, end - 2)] = end - 1
+            }
+            at = end
+            anchor = end
+        }
+    }
+    emit(out!, data[anchor..n], 0, 0)
+}
+
+//~ Compresses `data` as one raw block, with no header. A block longer than 64 KiB may be given; matches still reach
+//~ at most 65535 bytes back.
+pub fn compressBlock(data: [byte..], level: level) -> [byte] {
+    var out: [byte] = []
+    var f = newFinder()
+    encodeBlock(data, out!, f!, level)
+    out
+}
+
+//~ Decompresses a stream of LZ4 frames one frame at a time, with no I/O.
+pub struct decoder {
+    state: int
+    /// The bytes of the unit being gathered, and how many it needs.
+    held: [byte]
+    need: int
+    skip: int
+    linked: bool
+    blockSums: bool
+    hasSum: bool
+    declared: int
+    blockMost: int
+    stored: bool
+    /// Recent output: `end` bytes of it, of which `given` were handed out.
+    out: [byte]
+    end: int
+    given: int
+    made: int
+    sum: xxh32
+    total: int
+    failed: compress_error?
+
+    //~ A decoder at the start of a stream.
+    init() {
+        self.state = inMagic
+        self.held = []
+        self.need = 4
+        self.skip = 0
+        self.linked = false
+        self.blockSums = false
+        self.hasSum = false
+        self.declared = -1
+        self.blockMost = 0
+        self.stored = false
+        self.out = []
+        self.end = 0
+        self.given = 0
+        self.made = 0
+        self.sum = xxh32.new(0)
+        self.total = 0
+        self.failed = none
+    }
+}
+
+impl decoder {
+    //~ Decompresses from `src` into `dst` until one of them runs out or a frame ends. Call again with the rest of
+    //~ the input (from `consumed` on) and fresh room.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error {
+        if self.failed is some(e) { return err(copy e) }
+        var ip = 0
+        var op = 0
+        var why = status.needInput
+        while true {
+            if self.given < self.end {
+                const n = min(self.end - self.given, dst.len() - op)
+                if n > 0 {
+                    copyBytes(self.out[self.given..(self.given + n)], dst[op..(op + n)]!)
+                    self.given += n
+                    op += n
+                }
+                if self.given < self.end {
+                    why = status.needOutput
+                    break
+                }
+            }
+            if self.state == atEnd {
+                why = status.done
+                break
+            }
+            if self.state == inSkip {
+                const n = min(self.skip, src.len() - ip)
+                self.skip -= n
+                ip += n
+                self.total += n
+                if self.skip > 0 { break }
+                self.state = atEnd
+                continue
+            }
+            const have = self.held.len()
+            const n = min(self.need - have, src.len() - ip)
+            if n > 0 {
+                resize(self.held!, have + n)
+                copyBytes(src[ip..(ip + n)], self.held[have..(have + n)]!)
+                ip += n
+                self.total += n
+            }
+            if self.held.len() < self.need { break }
+            switch self.step!() {
+                case ok(_):
+                case err(e):
+                    var seen = copy e
+                    seen.offset = self.total
+                    self.failed = copy seen
+                    return err(seen)
+            }
+        }
+        ok(progress { consumed: ip, produced: op, status: why })
+    }
+
+    //~ Says that the input is over: an error unless a frame has just ended.
+    pub fn end(self) -> void ! compress_error {
+        if self.state != atEnd {
+            return err(compress_error { kind: compress_kind.truncated, message: "the stream is cut short",
+                offset: self.total })
+        }
+    }
+
+    //~ Starts again, ready for another stream.
+    pub fn reset(inout self) {
+        self.total = 0
+        self.failed = none
+        self.nextFrame!()
+    }
+
+    fn nextFrame(inout self) {
+        self.state = inMagic
+        resize(self.held!, 0)
+        self.need = 4
+        self.end = 0
+        self.given = 0
+        self.made = 0
+        self.declared = -1
+        self.sum = xxh32.new(0)
+    }
+
+    fn expect(inout self, state: int, need: int) {
+        self.state = state
+        self.need = need
+        resize(self.held!, 0)
+    }
+
+    /// Acts on the unit that `held` now has all of.
+    fn step(inout self) -> void ! compress_error {
+        if self.state == inMagic {
+            const found = number(self.held[..], 0, 4)
+            if found == magic {
+                self.expect!(inFlags, 2)
+            } else if (found & 0xfffffff0) == skippableMagic {
+                self.expect!(inSkipSize, 4)
+            } else {
+                return err(compress_error { kind: compress_kind.badHeader, message: "not an LZ4 frame",
+                    offset: 0 })
+            }
+        } else if self.state == inSkipSize {
+            self.skip = number(self.held[..], 0, 4)
+            self.expect!(inSkip, 0)
+        } else if self.state == inFlags {
+            const flags = self.held[0] to int
+            const bd = self.held[1] to int
+            if (flags >> 6) != 1 || (flags & 2) != 0 || (bd & 0x8f) != 0 || (bd >> 4) < 4 {
+                return err(compress_error { kind: compress_kind.badHeader, message: "a bad frame header",
+                    offset: 0 })
+            }
+            /// The two bytes stay in `held`: the header's checksum covers them.
+            self.need = 3 + ((flags & 8) != 0 ? 8 : 0) + ((flags & 1) != 0 ? 4 : 0)
+            self.state = inHeader
+        } else if self.state == inHeader {
+            const flags = self.held[0] to int
+            const body = self.need - 1
+            if ((digest(self.held[..body]) >> 8) & 255) != (self.held[body] to int) {
+                return err(compress_error { kind: compress_kind.badHeader,
+                    message: "the header checksum does not match", offset: 0 })
+            }
+            if (flags & 1) != 0 {
+                return err(compress_error { kind: compress_kind.needDictionary,
+                    message: "the frame was made with a dictionary", offset: 0 })
+            }
+            self.linked = (flags & 32) == 0
+            self.blockSums = (flags & 16) != 0
+            self.hasSum = (flags & 4) != 0
+            self.declared = -1
+            if (flags & 8) != 0 {
+                if (self.held[9] to int) >= 128 { return err(self.badLength()) }
+                self.declared = number(self.held[..], 2, 8)
+            }
+            self.blockMost = 1 << (8 + 2 * ((self.held[1] to int) >> 4))
+            self.expect!(inBlockSize, 4)
+        } else if self.state == inBlockSize {
+            const v = number(self.held[..], 0, 4)
+            if v == 0 {
+                if self.declared >= 0 && self.made != self.declared { return err(self.badLength()) }
+                if self.hasSum {
+                    self.expect!(inChecksum, 4)
+                } else {
+                    self.expect!(atEnd, 0)
+                }
+            } else {
+                self.stored = v >= 0x80000000
+                const size = v & 0x7fffffff
+                if size == 0 ||
+                    size > self.blockMost { return err(corrupt("a block is larger than allowed")) }
+                self.expect!(inBlock, size + (self.blockSums ? 4 : 0))
+            }
+        } else if self.state == inBlock {
+            self.block!()?
+        } else {
+            if rtCast<uint64, int>(self.sum.value()) != number(self.held[..], 0, 4) {
+                return err(compress_error { kind: compress_kind.badChecksum,
+                    message: "the checksum does not match", offset: 0 })
+            }
+            self.expect!(atEnd, 0)
+        }
+    }
+
+    fn badLength(self) -> compress_error = compress_error {
+        kind: compress_kind.badLength, message: "the frame is not the size it says", offset: 0,
+    }
+
+    fn block(inout self) -> void ! compress_error {
+        var size = self.held.len()
+        if self.blockSums {
+            size -= 4
+            if digest(self.held[..size]) != number(self.held[..], size, 4) {
+                return err(compress_error { kind: compress_kind.badChecksum,
+                    message: "a block checksum does not match", offset: 0 })
+            }
+        }
+        /// Everything was handed out before this block was gathered. Keep what a linked block may reach back to.
+        const keep = self.linked ? min(self.end, window) : 0
+        if self.end + self.blockMost + slack > 2 * (self.blockMost + window) || !self.linked {
+            if keep > 0 {
+                const p = rtHdrData(rtAddrOf(self.out))
+                rtCopy(p, rtOffset(p, self.end - keep), keep)
+            }
+            self.end = keep
+            self.given = keep
+        }
+        const from = self.end
+        const room = self.stored ? size : min(self.blockMost, size * 255)
+        if self.out.len() < from + room + slack { resize(self.out!, from + room + slack) }
+        if self.stored {
+            copyBytes(self.held[..size], self.out[from..(from + size)]!)
+            self.end = from + size
+        } else {
+            const low = self.linked ? max(from - window, 0) : from
+            self.end = decodeBlock(self.held[..size], self.out!, from, low, room)?
+        }
+        const n = self.end - from
+        self.made += n
+        if self.declared >= 0 && self.made > self.declared { return err(self.badLength()) }
+        if self.hasSum && n > 0 { self.sum.feed!(self.out[from..self.end]) }
+        self.expect!(inBlockSize, 4)
+    }
+}
+
+impl coder for decoder {
+    fn feed(inout self, src: [byte..], dst!: [byte..]) -> progress ! compress_error = self.advance!(
+        src,
+        dst!,
+    )
+    fn finished(self) -> void ! compress_error = self.end()
+    fn nextMember(inout self) -> bool {
+        self.nextFrame!()
+        true
+    }
+}
+
+//~ Reads the plain bytes of an LZ4 frame stream from `inner`.
+pub fn reader<R: io.reader>(sink inner: R) -> stream_reader<R, decoder> = readerOf(
+    inner,
+    decoder(),
+)
+
+//~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
+pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
+    var d = decoder()
+    decompressWith(d!, data, maxOutput)
+}
+
+//~ Compresses one LZ4 frame, with no I/O.
+pub struct encoder {
+    level: level
+    /// Input waiting for its block.
+    buf: [byte]
+    /// Frame bytes still to be handed out, from `at`.
+    pending: [byte]
+    at: int
+    scratch: [byte]
+    find: finder
+    sum: xxh32
+    started: bool
+    ended: bool
+
+    //~ An encoder at the start of a stream.
+    init(level: level) {
+        self.level = level
+        self.buf = []
+        self.pending = []
+        self.at = 0
+        self.scratch = []
+        self.find = newFinder()
+        self.sum = xxh32.new(0)
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl encoder {
+    fn header(inout self) {
+        put32(self.pending!, magic)
+        /// Version 1, independent blocks, a content checksum; blocks of at most 64 KiB.
+        const fields: [byte] = [0x64, 0x40]
+        for i of 0..2 { self.pending.push!(fields[i]) }
+        self.pending.push!(((digest(fields[..]) >> 8) & 255).wrapToByte())
+    }
+
+    /// Turns what is in `buf` into a block.
+    fn block(inout self) {
+        const n = self.buf.len()
+        if n == 0 { return }
+        self.sum.feed!(self.buf[..])
+        resize(self.scratch!, 0)
+        if self.level != level.store { encodeBlock(self.buf[..], self.scratch!, self.find!, self.level) }
+        if self.level != level.store && self.scratch.len() < n {
+            put32(self.pending!, self.scratch.len())
+            append(self.pending!, self.scratch[..])
+        } else {
+            put32(self.pending!, n | 0x80000000)
+            append(self.pending!, self.buf[..])
+        }
+        resize(self.buf!, 0)
+    }
+
+    //~ Compresses from `src` into `dst`. With `flush.more`, call until it says `needInput`. With `flush.sync` or
+    //~ `flush.finish`, call with the same value until it says `needInput` or `done` with all of `src` consumed.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress {
+        if !self.started {
+            self.started = true
+            self.header!()
+        }
+        var ip = 0
+        var op = 0
+        var why = status.needInput
+        while true {
+            if self.at < self.pending.len() {
+                const n = min(self.pending.len() - self.at, dst.len() - op)
+                if n > 0 {
+                    copyBytes(self.pending[self.at..(self.at + n)], dst[op..(op + n)]!)
+                    self.at += n
+                    op += n
+                }
+                if self.at < self.pending.len() {
+                    why = status.needOutput
+                    break
+                }
+            }
+            resize(self.pending!, 0)
+            self.at = 0
+            if self.ended {
+                why = status.done
+                break
+            }
+            const n = min(blockOut - self.buf.len(), src.len() - ip)
+            if n > 0 {
+                append(self.buf!, src[ip..(ip + n)])
+                ip += n
+            }
+            if self.buf.len() == blockOut {
+                self.block!()
+            } else if ip == src.len() && mode != flush.more && self.buf.len() > 0 {
+                self.block!()
+            } else if ip == src.len() && mode == flush.finish {
+                put32(self.pending!, 0)
+                put32(self.pending!, rtCast<uint64, int>(self.sum.value()))
+                self.ended = true
+            } else if ip == src.len() {
+                break
+            }
+        }
+        progress { consumed: ip, produced: op, status: why }
+    }
+
+    //~ Starts another stream.
+    pub fn reset(inout self) {
+        resize(self.buf!, 0)
+        resize(self.pending!, 0)
+        self.at = 0
+        self.sum = xxh32.new(0)
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl squeezer for encoder {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress = self.advance!(
+        src,
+        dst!,
+        mode,
+    )
+}
+
+//~ Takes plain bytes and writes them to `inner` as an LZ4 frame.
+pub fn writer<W: io.writer>(sink inner: W, level: level) -> stream_writer<W, encoder> = writerOf(
+    inner,
+    encoder(level),
+)
+
+//~ Compresses `data` into one LZ4 frame.
+pub fn compress(data: [byte..], level: level) -> [byte] {
+    var e = encoder(level)
+    compressWith(e!, data)
+}
