@@ -73,6 +73,10 @@ pub var rtWorkers: int = 1
 pub var rtSched: int = 0
 pub var rtRegion: int = 0
 pub var rtIdle: int = 0
+/// A wake of an idle worker is on its way: set when one is asked for, cleared by the next worker to get up. The wake
+/// itself is made by `rtUnlock`, after the lock is free, so that the woken worker does not run into it.
+pub var rtWaking: int = 0
+pub var rtToWake: int = 0
 pub var rtRunning: int = 0
 pub var rtStop: int = 0
 pub var rtMainT: int = 0
@@ -89,7 +93,15 @@ pub fn rtLock() {
 
 pub fn rtUnlock() {
     if rtWorkers == 1 { return }
+    const n = rtToWake
+    if n == 0 {
+        rtRelease(rtCast<int, ptr>(rtSched))
+        return
+    }
+    rtToWake = 0
+    const w = rtOffset(rtCast<int, ptr>(rtSched), 8)
     rtRelease(rtCast<int, ptr>(rtSched))
+    rtFutexWake(w, n)
 }
 
 //~ A futex lock on the word at `l`: 0 free, 1 held, 2 held with a thread asleep on it.
@@ -190,13 +202,22 @@ fn rtParkReceiver(ch: ptr) -> bool {
     handed
 }
 
-//~ Wakes `n` of the workers that have nothing to do.
+//~ Wakes `n` of the workers that have nothing to do (the scheduler's lock is held). One at a time: while a woken
+//~ worker is still on its way, asking for another does nothing. That worker looks at the queues once it has the lock,
+//~ and wakes the next if it leaves work behind.
 fn rtWakeIdle(n: int) {
-    if rtIdle > 0 {
-        const w = rtOffset(rtCast<int, ptr>(rtSched), 8)
-        rtAtomicAdd(w, 1)
-        rtFutexWake(w, n)
+    if rtIdle == 0 || (n == 1 && rtWaking != 0) { return }
+    rtWaking = 1
+    rtToWake = n
+    rtAtomicAdd(rtOffset(rtCast<int, ptr>(rtSched), 8), 1)
+}
+
+//~ Whether a queue holds more than the one task that its own worker turns to next.
+fn rtStealable() -> bool {
+    for w of 0..rtReadyIn.len() {
+        if rtReadyIn[w].len() + rtReadyOut[w].len() > 1 { return true }
     }
+    false
 }
 
 //~ Wakes `main`'s thread, which sleeps on a word of its own since only it can go on with `main`.
@@ -567,7 +588,12 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
     rtUnlock()
     rtFutexWait(wake, seen % 4294967296, ns)
     rtLock()
-    if main { rtMainIdle = 0 } else { rtIdle -= 1 }
+    if main {
+        rtMainIdle = 0
+    } else {
+        rtIdle -= 1
+        rtWaking = 0
+    }
     if !watch { return false }
     rtWatcher = 0
     var now_taken = 0
@@ -596,8 +622,8 @@ fn rtLoop(until: int) {
         lone = false
         if t != 0 {
             nap = 20000
-            /// More is queued: another worker takes it.
-            if rtQueued > 0 { rtWakeIdle(1) }
+            /// More than a worker can take next is queued: another worker takes it. Lone tasks are the watcher's.
+            if rtQueued > 0 && (rtWatcher == 0 || rtStealable()) { rtWakeIdle(1) }
             rtRunTask(t)
         } else {
             if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 {
