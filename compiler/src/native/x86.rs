@@ -1268,6 +1268,36 @@ impl Asm {
 
     /// Resolves every reference. `text`, `rodata` and `data` are the virtual addresses the sections
     /// will have; the code itself starts at `text`.
+    /// The code for a relocatable object: the jumps and calls within it resolved, and each reference to another
+    /// section left zero and listed.
+    pub fn relocatable(&self) -> Result<(Vec<u8>, Vec<super::obj::Ref>), String> {
+        use super::obj::{Area, How, Ref};
+        let mut out = self.code.clone();
+        let mut refs = Vec::new();
+        for f in &self.fixups {
+            match f.kind {
+                FixKind::Label(l) => {
+                    let to = self.labels[l.0 as usize]
+                        .ok_or_else(|| format!("label {} was never bound", l.0))?;
+                    let rel = to as i64 - (f.at + 4 + f.extra) as i64;
+                    out[f.at..f.at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+                }
+                FixKind::Sect(s, off) => refs.push(Ref {
+                    at: f.at,
+                    how: How::Rel32 { after: f.extra },
+                    area: match s {
+                        Sect::Text => Area::Text,
+                        Sect::Rodata => Area::Rodata,
+                        Sect::Data => Area::Data,
+                        Sect::Idata => Area::Imports,
+                    },
+                    offset: u64::from(off),
+                }),
+            }
+        }
+        Ok((out, refs))
+    }
+
     pub fn finish(&self, addrs: SectAddrs) -> Result<Vec<u8>, String> {
         self.seen.set(addrs);
         let SectAddrs {
