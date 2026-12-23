@@ -11,7 +11,7 @@ stored length :  stored block length does not match its complement at input byte
 distance before start :  distance reaches before the start at input byte 3
 cut :  the stream is cut short at input byte 20
 trailing byte :  bytes after the end of the stream at input byte 46
-over the limit :  the output is over the limit at input byte 46
+over the limit :  the output is over the limit at input byte 42
 gzip plain   true
 gzip all fields   true
 gzip two members   true
