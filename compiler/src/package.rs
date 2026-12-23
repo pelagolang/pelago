@@ -29,6 +29,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
         "core.transcendental",
         include_str!("../core/core/transcendental.pel"),
     ),
+    ("core.widemath", include_str!("../core/core/widemath.pel")),
     ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
@@ -100,6 +101,8 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("password", include_str!("../std/password.pel")),
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
+    ("url", include_str!("../std/url.pel")),
+    ("http", include_str!("../std/http.pel")),
     ("secret", include_str!("../std/secret.pel")),
     ("base64", include_str!("../std/base64.pel")),
     ("pem", include_str!("../std/pem.pel")),
@@ -246,8 +249,10 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "net",
         "Networking",
-        "addresses, sockets, host names",
-        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys"],
+        "addresses, sockets, host names, HTTP",
+        &[
+            "net.ip", "net.tcp", "net.udp", "net.dns", "net.sys", "url", "http",
+        ],
     ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
