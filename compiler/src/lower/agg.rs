@@ -609,7 +609,7 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn global_value(&mut self, e: &'a Expr, def: DefId) -> Res {
         match self.res.def(def).kind {
             DefKind::Variant => self.rvalue_expr(e),
-            DefKind::Var if self.is_global_var(def) => {
+            DefKind::Var | DefKind::Const if self.is_global_var(def) && self.stored_once(def) => {
                 let Some(p) = self.global_place(def, e.span) else {
                     return Res::Never;
                 };
@@ -665,6 +665,25 @@ impl<'a> Lowerer<'a> {
         self.globals.contains_key(&def) || self.foreign_vars.contains_key(&def)
     }
 
+    /// Whether a module-level name is one stored value: every `var`, and a `const` that holds a lock,
+    /// an atomic or the like, which every use must share (other constants are evaluated where used).
+    pub(crate) fn stored_once(&mut self, def: DefId) -> bool {
+        match self.res.def(def).kind {
+            DefKind::Var => true,
+            DefKind::Const => {
+                let Some(init) = self.globals.get(&def).map(|g| (g.file, g.init)) else {
+                    return false;
+                };
+                let saved = self.f.file;
+                self.f.file = init.0;
+                let t = self.ty_of(init.1);
+                self.f.file = saved;
+                t.is_some_and(|t| self.typed.holds_sync(self.res, self.program, t))
+            }
+            _ => false,
+        }
+    }
+
     /// The address of a module-level `var`, initialized the first time it is reached.
     pub(crate) fn global_place(&mut self, def: DefId, at: Span) -> Option<Value> {
         if self.foreign_vars.contains_key(&def) {
@@ -675,33 +694,51 @@ impl<'a> Lowerer<'a> {
         let saved = self.f.file;
         self.f.file = file;
         let t = self.ty_of(init);
+        let shared = t.is_some_and(|t| self.typed.holds_sync(self.res, self.program, t));
         let result = (|| {
             let t = t?;
             let size = self.layout(t).size as usize;
             let idx = match self.global_data.get(&def) {
                 Some(i) => *i,
                 None => {
-                    let i = self.module.add_zeroed_data(size + 1);
+                    // A shared value's state is a whole word, for the atomic operations on it.
+                    let bytes = if shared {
+                        size.next_multiple_of(8) + 8
+                    } else {
+                        size + 1
+                    };
+                    let i = self.module.add_zeroed_data(bytes);
                     self.global_data.insert(def, i);
                     i
                 }
             };
             let sp = init.span;
             let p = self.emit(Op::DataAddr(idx), Some(IrTy::Ptr), sp)?;
-            let flag = self.addr(p, size as u32);
-            let set = self.load_at(flag, 0, IrTy::Bool);
             let go = self.new_block(&[]);
             let join = self.new_block(&[]);
-            self.branch(set, join, go);
-            self.start(go);
-            let one = self.konst(IrTy::Bool, Const::Bool(true), sp);
-            self.emit(Op::Store(flag, one), None, sp);
+            // Threads can arrive together: only one makes a shared value, the others wait for it.
+            let state = shared.then(|| self.addr(p, size.next_multiple_of(8) as u32));
+            if let Some(state) = state {
+                let mine = self.call_core("rtGlobalClaim", vec![state])?;
+                self.branch(mine, go, join);
+                self.start(go);
+            } else {
+                let flag = self.addr(p, size as u32);
+                let set = self.load_at(flag, 0, IrTy::Bool);
+                self.branch(set, join, go);
+                self.start(go);
+                let one = self.konst(IrTy::Bool, Const::Bool(true), sp);
+                self.emit(Op::Store(flag, one), None, sp);
+            }
             self.push_scope();
             let r = self.into(init, p, t);
             if matches!(r, Res::Never) {
                 self.f.scopes.pop();
             } else {
                 self.pop_scope();
+                if let Some(state) = state {
+                    self.call_core("rtGlobalReady", vec![state]);
+                }
                 self.jump(join, vec![]);
             }
             self.start(join);

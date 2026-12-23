@@ -9,6 +9,15 @@ pub struct aref<T> {
 //~ Handed to each new arena and to each reset, so a handle from before a reset (or from another arena) is recognised.
 pub var rtArenaEpoch: int = 0
 
+//~ The next epoch. With several workers it is counted atomically in the scheduler's block, where `workers` puts the
+//~ count so far, so that arenas made at once do not get the same one. Not under the scheduler's lock: an arena can be
+//~ dropped while that is held (a value left in a channel).
+fn rtNextEpoch() -> int {
+    if rtWorkers > 1 { return rtAtomicAdd(rtOffset(rtCast<int, ptr>(rtSched), 56), 1) + 1 }
+    rtArenaEpoch += 1
+    rtArenaEpoch
+}
+
 const rtArenaMax: int = 4294967296
 /// The bytes at the start of the block that are never handed out.
 const rtArenaStart: int = 16
@@ -59,18 +68,17 @@ pub struct arena {
     /// as before. `cap` is exactly 1 while values are being dropped.
 
     init() {
-        rtArenaEpoch = rtArenaEpoch + 1
+        const epoch = rtNextEpoch()
         self.base = rtNull()
         self.top = rtArenaStart
         self.cap = 0
-        self.epoch = rtArenaEpoch & 2147483647
+        self.epoch = epoch & 2147483647
     }
 
     deinit {
         if self.cap & 1 != 0 {
             /// A new epoch first: a `deinit` cannot follow a handle to a value that may be gone.
-            rtArenaEpoch = rtArenaEpoch + 1
-            self.epoch = rtArenaEpoch & 2147483647
+            self.epoch = rtNextEpoch() & 2147483647
             rtArenaEndSlow(inout self)
         }
         if self.cap > 0 { rtFree(self.base) }
@@ -122,8 +130,7 @@ impl arena {
     //~ Forgets every value at once; all handles made so far are stale. Values that need dropping are dropped, the
     //~ newest first. A `deinit` run here must not allocate in this arena or reset it.
     fn reset(inout self) {
-        rtArenaEpoch = rtArenaEpoch + 1
-        self.epoch = rtArenaEpoch & 2147483647
+        self.epoch = rtNextEpoch() & 2147483647
         if self.cap & 1 != 0 { rtArenaResetSlow(inout self) }
         self.top = rtArenaStart
     }
@@ -198,8 +205,7 @@ pub fn rtArenaMarkSlow(inout a: arena) -> arenamark {
         id = s.points[n - 1].id
     } else {
         /// Drawn from the epoch counter, so a mark of one arena is not a mark of another.
-        rtArenaEpoch = rtArenaEpoch + 1
-        id = rtArenaEpoch
+        id = rtNextEpoch()
         s.points.push!(arenapoint { id: id, top: a.top })
     }
     rtWrite<arenamarks>(p, sink s)
@@ -233,8 +239,7 @@ pub fn rtArenaReleaseSlow(inout a: arena, m: arenamark) {
         rtArenaCacheOldest(marks, -1, 0)
     }
     rtWrite<arenamarks>(p, sink s)
-    rtArenaEpoch = rtArenaEpoch + 1
-    a.epoch = rtArenaEpoch & 2147483647
+    a.epoch = rtNextEpoch() & 2147483647
     rtArenaDropSlow(inout a, top)
     a.top = top
 }

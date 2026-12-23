@@ -286,6 +286,12 @@ impl<'a> Lowerer<'a> {
             Op::Call(target, args),
             (ir_ret != IrTy::Void).then_some(ir_ret),
         );
+        let zero = func.emit(entry, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))?;
+        func.emit(
+            entry,
+            Op::Os(crate::ir::OsKind::CallbackLeave, zero, zero, zero),
+            Some(IrTy::I64),
+        );
         let result = match (result, ir_ret) {
             (Some(v), IrTy::Bool) => {
                 let one = func.emit(entry, Op::Const(IrTy::I32, Const::Int(1)), Some(IrTy::I32))?;

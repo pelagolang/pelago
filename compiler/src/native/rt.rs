@@ -602,7 +602,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `rdi`, `rsi`, `rdx`, the result in `rax` (an address or 0, or a negative error).
-    pub os: [Label; 30],
+    pub os: [Label; OsKind::ALL.len()],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -644,7 +644,7 @@ pub fn emit_for(
     assert_eq!(state_at, 0, "the runtime state must come first in .data");
     data.front = STATE_SIZE;
     let library = uses.library.then(|| (a.new_label(), a.new_label()));
-    let mut os_calls = [(); 30].map(|_| a.new_label());
+    let mut os_calls = [(); OsKind::ALL.len()].map(|_| a.new_label());
     // The library's lock is called like the system calls.
     if let Some((enter, leave)) = library {
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
@@ -703,6 +703,8 @@ pub fn emit_for(
         (0, 0)
     };
 
+    // The main thread's `fs:0`, for a program that C may call on threads of its own.
+    let main_fs = (mt && uses.callbacks).then(|| data.add_zero(8, 8));
     // ---- _start ------------------------------------------------------------------------------------
     if uses.library {
         // The loader calls this like `main(argc, argv, envp)` when the library is loaded, on its own
@@ -922,6 +924,14 @@ pub fn emit_for(
         }
         a.ret();
     } else {
+        if let Some(word) = main_fs {
+            // The heap and the output buffer are locked from the start: C may call back on any thread.
+            state(a, R11, 176);
+            a.store_imm(mem(R11, 0), 1, 8);
+            a.bytes(&[0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]); // mov rax, fs:[0]
+            a.lea_sect(RCX, Sect::Data, word);
+            a.store(mem(RCX, 0), RAX, 8);
+        }
         a.call(main);
     }
     let clean = a.new_label();
@@ -1538,6 +1548,27 @@ pub fn emit_for(
             unlock(a);
             a.ret();
         }
+    }
+    if uses.os && rt.library.is_none() {
+        // A program that also has `@export` functions takes no library lock: it is one already (see
+        // `has_callbacks`).
+        a.bind(rt.os[os_index(OsKind::LibraryEnter)]);
+        a.bind(rt.os[os_index(OsKind::LibraryLeave)]);
+        a.ret();
+    }
+    if uses.os {
+        // callback_leave(): a thread that C made may end without a word, so it keeps no cached blocks.
+        a.bind(rt.os[os_index(OsKind::CallbackLeave)]);
+        if let Some(word) = main_fs {
+            let main_thread = a.new_label();
+            a.bytes(&[0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]); // mov rax, fs:[0]
+            a.lea_sect(RCX, Sect::Data, word);
+            a.alu_rm(Alu::Cmp, RAX, mem(RCX, 0), 8);
+            a.jcc(Cc::E, main_thread);
+            a.jmp(flush_all);
+            a.bind(main_thread);
+        }
+        a.ret();
     }
     let oom = a.new_label();
     if alloc_used {

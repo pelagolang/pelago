@@ -92,6 +92,15 @@ pub fn rtUnlock() {
     rtRelease(rtCast<int, ptr>(rtSched))
 }
 
+//~ One thread at a time reads standard input: its buffer is shared. The word is in the scheduler's block.
+pub fn rtStdinLock() {
+    if rtWorkers > 1 { rtAcquire(rtOffset(rtCast<int, ptr>(rtSched), 56)) }
+}
+
+pub fn rtStdinUnlock() {
+    if rtWorkers > 1 { rtRelease(rtOffset(rtCast<int, ptr>(rtSched), 56)) }
+}
+
 //~ A futex lock on the word at `l`: 0 free, 1 held, 2 held with a thread asleep on it.
 fn rtAcquire(l: ptr) {
     var c = rtAtomicCas(l, 0, 1)
@@ -748,6 +757,7 @@ pub fn workers(n: int) -> int {
     const region = rtAddrInt(rtStackNew(16384))
     rtRegion = region
     rtSched = region
+    rtStoreInt(rtOffset(rtCast<int, ptr>(region), 56), rtArenaEpoch)
     const w0 = rtOffset(rtCast<int, ptr>(region), 64)
     rtMainT = rtTasks[0]
     rtStoreInt(rtOffset(rtCast<int, ptr>(rtMainT), 80), 1)
@@ -2043,4 +2053,21 @@ impl clone for condvar {
         rtAtomicAdd(rtOffset(self.p, 8), 1)
         condvar { p: self.p }
     }
+}
+
+//~ A module-level `const` or `var` holding a lock or the like is made once, by whichever thread reaches it
+//~ first: `rtGlobalClaim` says whether this one is to make it, waiting while another does. The word is
+//~ 0 (not made), 1 (being made) or 2 (made).
+pub fn rtGlobalClaim(state: ptr) -> bool {
+    while true {
+        const s = rtAtomicAdd(state, 0)
+        if s == 2 { return false }
+        if s == 0 && rtAtomicCas(state, 0, 1) == 0 { return true }
+    }
+    false
+}
+
+//~ The value claimed with `rtGlobalClaim` is in place.
+pub fn rtGlobalReady(state: ptr) {
+    rtAtomicCas(state, 1, 2)
 }

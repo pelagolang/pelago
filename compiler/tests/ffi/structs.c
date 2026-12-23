@@ -94,6 +94,41 @@ API void packed_step(packed_head *h) { h->tag += 1; h->len += 10; h->stamp *= 10
 typedef union { uint64_t bits; double real; } word;
 API void word_double(word *w) { w->real *= 2; }
 
+/* Callbacks on threads that C makes: a few long-lived ones beside the caller, and many short ones. */
+typedef void (*work_t)(int32_t);
+typedef struct { work_t work; int32_t arg, times; } job;
+#ifdef _WIN32
+#include <windows.h>
+static DWORD WINAPI run_job(void *p) { job *j = p; for (int i = 0; i < j->times; i++) j->work(j->arg); return 0; }
+typedef HANDLE thread_t;
+static void start(thread_t *t, job *j) { *t = CreateThread(0, 0, run_job, j, 0, 0); }
+static void finish(thread_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+#else
+#include <pthread.h>
+static void *run_job(void *p) { job *j = p; for (int i = 0; i < j->times; i++) j->work(j->arg); return 0; }
+typedef pthread_t thread_t;
+static void start(thread_t *t, job *j) { pthread_create(t, 0, run_job, j); }
+static void finish(thread_t t) { pthread_join(t, 0); }
+#endif
+
+static thread_t threads[4];
+static job jobs[4];
+API void threads_start(work_t work, int32_t times) {
+    for (int i = 0; i < 4; i++) {
+        jobs[i] = (job){work, i, times};
+        start(&threads[i], &jobs[i]);
+    }
+}
+API void threads_join(void) { for (int i = 0; i < 4; i++) finish(threads[i]); }
+API void threads_churn(work_t work, int32_t count) {
+    for (int i = 0; i < count; i++) {
+        thread_t t;
+        job j = {work, i, 1};
+        start(&t, &j);
+        finish(t);
+    }
+}
+
 /* Variables the program reads and writes in place. */
 static int32_t triple(int32_t x) { return 3 * x; }
 API int32_t g_count = 7;
