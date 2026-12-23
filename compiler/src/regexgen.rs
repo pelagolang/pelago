@@ -151,9 +151,8 @@ impl<'a> Parser<'a> {
             Some(rest) => (rest.to_string(), !negated),
             None => (name, negated),
         };
-        let set = uni::property(&name).ok_or_else(|| {
-            format!("`{name}` is not a Unicode general category (scripts are not supported)")
-        })?;
+        let set = uni::property(&name)
+            .ok_or_else(|| format!("`{name}` is not a Unicode general category or script"))?;
         Ok(if negated { uni::complement(&set) } else { set })
     }
 
