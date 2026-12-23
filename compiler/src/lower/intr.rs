@@ -568,6 +568,22 @@ impl<'a> Lowerer<'a> {
                 self.clone_into(s, d, t);
                 Res::Unit
             }
+            "rtRehome" => {
+                let Some(t) = self.intr_type(def, map) else {
+                    return self.unsupported(sp, "`rtRehome` of an unknown type");
+                };
+                let Some(p) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                if self.needs_drop(t) && !self.has_deinit(t, &mut Vec::new()) {
+                    // A copy that the scope does not own: it is moved back over the original.
+                    let new = self.slot_for(t);
+                    self.clone_into(p, new, t);
+                    self.drop_at(p, t);
+                    self.copy_mem_or_scalar(p, new, t);
+                }
+                Res::Unit
+            }
             "rtDropAt" => {
                 let Some(t) = self.intr_type(def, map) else {
                     return self.unsupported(sp, "`rtDropAt` of an unknown type");

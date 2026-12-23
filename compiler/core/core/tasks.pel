@@ -1432,7 +1432,8 @@ pub fn rtRecvSharedSlow<T>(ch: ptr) -> T? {
 impl<T> sender<T> {
     //~ Queues the value; waits while a bounded channel is full. `closed` when the receiver is gone.
     fn send(self, sink value: T) -> void ! closed {
-        if rtWorkers > 1 { return rtSendSharedSlow<T>(self.ch, sink value) }
+        const out = rtDomOut<T>(sink value)
+        if rtWorkers > 1 { return rtSendSharedSlow<T>(self.ch, sink out) }
         rtLock()
         const ch = self.ch
         var room = false
@@ -1450,7 +1451,7 @@ impl<T> sender<T> {
         }
         if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
         const len = rtLoadInt(rtOffset(ch, 24))
-        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtWrite<T>(rtChanSlot(ch, len), sink out)
         rtStoreInt(rtOffset(ch, 24), len + 1)
         rtNotifyOne(rtAddrInt(ch))
         rtUnlock()
@@ -1627,7 +1628,10 @@ impl<T> lock<T> {
         const d = rtDomSlot()
         if d != 0 { rtDomHold(d, rtAddrInt(self.p)) }
         const r = f(inout v)
-        if d != 0 { rtDomUnhold(d) }
+        if d != 0 {
+            rtRehome<T>(rtAddrOf(v))
+            rtDomUnhold(d)
+        }
         rtLock()
         rtWrite<T>(rtOffset(self.p, 16), sink v)
         rtStoreInt(self.p, 0)
@@ -2362,6 +2366,24 @@ pub fn rtDomRealloc(p: int, n: int) -> int {
     rtCopy(rtIntAddr(q), rtIntAddr(p), cap)
     rtDomFree(p)
     q
+}
+
+/// Doors: a value that leaves a domain for something that outlives it is moved to the outer heap.
+fn rtDomOuter(d: int) -> int {
+    const before = rtLoadInt(rtDomWord(d, 32))
+    rtStoreInt(rtDomWord(d, 32), 1)
+    before
+}
+
+pub fn rtDomOut<T>(sink value: T) -> T {
+    var v = value
+    const d = rtDomSlot()
+    if d != 0 {
+        const before = rtDomOuter(d)
+        rtRehome<T>(rtAddrOf(v))
+        rtStoreInt(rtDomWord(d, 32), before)
+    }
+    v
 }
 
 fn rtDomainEntry() {

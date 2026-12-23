@@ -156,6 +156,9 @@ pub ext fn rtRead<T>(src: ptr) -> T
 pub ext fn rtClone<T>(src: ptr) -> T
 pub ext fn rtCloneTo<T>(src: ptr, dst: ptr)
 pub ext fn rtDropAt<T>(p: ptr)
+//~ Puts the value at `p` in new blocks, allocated by whoever allocates now, and frees its old ones. A value that
+//~ holds a type with a `deinit` stays as it is: copying it would run the `deinit` twice over one resource.
+pub ext fn rtRehome<T>(p: ptr)
 pub ext fn rtCast<A, B>(sink x: A) -> B
 pub ext fn rtDropFn<T>() -> ptr
 pub ext fn rtCloneFn<T>() -> ptr

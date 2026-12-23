@@ -29,3 +29,19 @@ fn a_stop_in_a_domain_leaves_the_program_running() {
         assert!(text.lines().any(|l| l == line), "no `{line}` in:\n{text}");
     }
 }
+
+#[test]
+fn values_sent_out_of_a_domain_outlive_it() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/isolation/doors.pel");
+    let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["run", "--native", program])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}{errors}");
+    for i in [0, 1, 2, 10, 11, 12] {
+        let line = format!("a word long enough to be on the heap, number {i}");
+        assert!(text.lines().any(|l| l == line), "no `{line}` in:\n{text}");
+    }
+}
