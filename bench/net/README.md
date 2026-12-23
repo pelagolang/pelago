@@ -27,5 +27,8 @@ per connection. `pel1` is Pelago with one worker (the default), `pel4` with four
 | | Go | 511 MB/s | 0.27 ms | |
 | | Tokio | 507 MB/s | 0.28 ms | |
 
-The target is met for bulk transfer and not for request rates: one worker reaches 66% of Go at 100 connections
+Single runs vary a lot: a second run gave pel1 220,689, 175,365 and 56,764 requests/s at 100, 1,000 and 10,000
+connections (Go 291,301, 336,830 and 267,426), and pel4 only 7,563 at 10,000.
+
+The target is met for bulk transfer and not for request rates: one worker reaches 66 to 76% of Go at 100 connections
 and about 20% of the better of the two at 10,000, and four workers are slower than one.
