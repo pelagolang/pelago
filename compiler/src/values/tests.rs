@@ -792,3 +792,35 @@ fn a_module_value_cannot_be_given_away() {
         "cannot be given away",
     );
 }
+
+#[test]
+fn a_call_cannot_change_a_module_var_that_is_in_use() {
+    let g =
+        "var g: [string] = []\nfn w() { g.clear!() }\nfn via() { w() }\nfn read(a: [string]) {}\n";
+    flagged(
+        &format!("{g}fn f(a: [string]) {{ g.clear!() }}\nfn t() {{ f(g) }}"),
+        "can change `g`",
+    );
+    flagged(
+        &format!("{g}fn t() {{ for x in g {{ via() }} }}"),
+        "goes over it",
+    );
+    flagged(
+        &format!("{g}fn run(h: fn()) {{ h() }}\nfn f(a: [string], h: fn()) {{ run(h) }}\nfn t() {{ f(g, w) }}"),
+        "can change `g`",
+    );
+    flagged(
+        "var s = \"\"\nfn w() { s.clear!() }\nfn t() { const v = s[0..1]\n w()\n print(v) }",
+        "points into `s`",
+    );
+    flagged(
+        "fn f(a: [int], h: fn()) {}\nfn t() { var xs = [1]\n f(xs, [inout xs] () ~> { xs.clear!() }) }",
+        "changed by the closure",
+    );
+    clean(&format!(
+        "{g}fn t() {{ read(g)\n w()\n for x in copy g {{ via() }} }}"
+    ));
+    clean(&format!(
+        "{g}fn f(a: [string]) {{ g.clear!() }}\nfn t() {{ f(copy g) }}"
+    ));
+}
