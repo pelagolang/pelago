@@ -3514,7 +3514,7 @@ fn emit_os(
     } else {
         a.sub_ri(SP, SP, 16);
         a.stp(X0, X1, SP, 0);
-        a.mov_rr(X0, SP);
+        a.mov_from_sp(X0);
         a.mov_ri(X1, 0);
         sys(a, os, Sys::Nanosleep);
         a.add_ri(SP, SP, 16);
