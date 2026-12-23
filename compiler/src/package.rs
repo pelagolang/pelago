@@ -53,7 +53,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("compress.flate", include_str!("../std/compress/flate.pel")),
     ("compress.zstd", include_str!("../std/compress/zstd.pel")),
     ("compress.lz4", include_str!("../std/compress/lz4.pel")),
-    ("compress.brotli", include_str!("../std/compress/brotli.pel")),
+    (
+        "compress.brotli",
+        include_str!("../std/compress/brotli.pel"),
+    ),
     (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
