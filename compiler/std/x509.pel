@@ -15,11 +15,18 @@
 /// allowed this depth and use, name constraints, and unknown critical extensions (refused). Names come only
 /// from the subject alternative names. Revocation is **not** checked.
 ///
-/// Signatures: only Ed25519 so far; a chain signed with RSA or ECDSA gives `unsupported`.
+/// Signatures: RSA (PKCS #1 v1.5 and PSS, 2048 bits and more), ECDSA on P-256 and P-384, and Ed25519, over
+/// SHA-256, SHA-384 or SHA-512. Anything else, SHA-1 included, gives `unsupported`.
 
 import std.der
 import std.pem
 import std.ed25519
+import std.p256
+import std.p384
+import std.rsa
+import std.hash
+import std.sha2
+import { sha256, sha512 } = std.sha2
 import std.time
 import std.fs
 import std.env
@@ -38,6 +45,17 @@ const oidClientAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 2]
 const oidEd25519: [byte] = [0x2b, 0x65, 0x70]
 const oidRsa: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]
 const oidEc: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
+const oidRsaSha256: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 11]
+const oidRsaSha384: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 12]
+const oidRsaSha512: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 13]
+const oidRsaPss: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 10]
+const oidMgf1: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 8]
+const oidEcdsaSha256: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]
+const oidEcdsaSha384: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 3]
+const oidEcdsaSha512: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 4]
+const oidSha256: [byte] = [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1]
+const oidSha384: [byte] = [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 2]
+const oidSha512: [byte] = [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 3]
 const oidP256: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]
 const oidP384: [byte] = [0x2b, 0x81, 0x04, 0x00, 0x22]
 
@@ -724,13 +742,134 @@ meta if target.os == windows {
     }
 }
 
+/// The digest of `data` with a SHA-2 of `bits` bits.
+fn digestOf(bits: int, data: [byte]) -> [byte] {
+    if bits == 256 { return hash.digest(sha256.new(), data) }
+    if bits == 384 { return hash.digest(sha512.new384(), data) }
+    hash.digest(sha512.new(), data)
+}
+
+/// The size of the hash an AlgorithmIdentifier at `at` names, or 0.
+fn hashBits(data: [byte], at: int, limit: int) -> int {
+    if der.read(data, at, limit) is some(algorithm) {
+        if der.read(data, algorithm.body, algorithm.end) is some(oid) {
+            const which = der.contents(data, oid)
+            if which == oidSha256 { return 256 }
+            if which == oidSha384 { return 384 }
+            if which == oidSha512 { return 512 }
+        }
+    }
+    0
+}
+
+/// Whether the RSASSA-PSS signature on `c` holds under `signer`. The parameters must name a SHA-2, MGF1 with
+/// the same hash, and may give the salt length (20 when absent).
+fn pssGood(c: certificate, signer: certificate) -> bool {
+    const p = copy c.signatureParameters
+    var bits = 0
+    var maskBits = 0
+    var salt = 20
+    if der.read(p, 0, p.len()) is some(all) {
+        var at = all.body
+        while at < all.end {
+            if der.read(p, at, all.end) is some(field) {
+                if field.tag == 0xa0 {
+                    bits = hashBits(p, field.body, field.end)
+                } else if field.tag == 0xa1 {
+                    if der.read(p, field.body, field.end) is some(mask) {
+                        if der.read(p, mask.body, mask.end) is some(oid) {
+                            if der.contents(
+                                p,
+                                oid,
+                            ) == oidMgf1 { maskBits = hashBits(p, oid.end, mask.end) }
+                        }
+                    }
+                } else if field.tag == 0xa2 {
+                    if der.read(
+                        p,
+                        field.body,
+                        field.end,
+                    ) is some(n) { salt = der.smallInt(p, n) ?? -1 }
+                }
+                at = field.end
+            } else {
+                return false
+            }
+        }
+    }
+    bits != 0 && maskBits == bits
+        && rsa.verifyPssSalt(
+            signer.publicKey,
+            signer.exponent,
+            digestOf(bits, c.tbs),
+            c.signature,
+            salt,
+        )
+}
+
+/// An ECDSA signature (`SEQUENCE { r, s }`) as `r || s` of `size` bytes each; empty when it is not one.
+fn rawSignature(data: [byte], size: int) -> [byte] {
+    var out: [byte] = []
+    if der.read(data, 0, data.len()) is some(all) {
+        if all.tag != der.sequence || all.end != data.len() { return [] }
+        var at = all.body
+        for i of 0..2 {
+            if der.read(data, at, all.end) is some(n) {
+                if der.unsigned(data, n) is some(value) {
+                    if value.len() > size { return [] }
+                    for k of value.len()..size { out.push!(0) }
+                    for b of value { out.push!(b) }
+                } else {
+                    return []
+                }
+                at = n.end
+            } else {
+                return []
+            }
+        }
+        if at != all.end { return [] }
+    }
+    out
+}
+
 /// Whether `signer`'s key made the signature on `c`.
 fn checkSignature(c: certificate, signer: certificate) -> void ! x509_error {
-    if c.signatureAlgorithm != oidEd25519 {
-        return err(fail(x509_kind.unsupported, "#(c.commonName): this signature algorithm is not supported yet"))
+    const algorithm = copy c.signatureAlgorithm
+    var good = false
+    if algorithm == oidRsaSha256 || algorithm == oidRsaSha384 || algorithm == oidRsaSha512 {
+        const bits = algorithm == oidRsaSha256 ? 256 : (algorithm == oidRsaSha384 ? 384 : 512)
+        good = signer.keyKind == key_kind.rsa
+            && rsa.verifyPkcs1(
+                signer.publicKey,
+                signer.exponent,
+                digestOf(bits, c.tbs),
+                c.signature,
+            )
+    } else if algorithm == oidRsaPss {
+        good = signer.keyKind == key_kind.rsa && pssGood(c, signer)
+    } else if algorithm == oidEcdsaSha256 ||
+        algorithm == oidEcdsaSha384 ||
+        algorithm == oidEcdsaSha512 {
+        const bits = algorithm == oidEcdsaSha256 ? 256 : (algorithm == oidEcdsaSha384 ? 384 : 512)
+        if signer.keyKind == key_kind.p256 {
+            good = p256.verify(
+                signer.publicKey,
+                digestOf(bits, c.tbs),
+                rawSignature(c.signature, 32),
+            )
+        } else if signer.keyKind == key_kind.p384 {
+            good = p384.verify(
+                signer.publicKey,
+                digestOf(bits, c.tbs),
+                rawSignature(c.signature, 48),
+            )
+        }
+    } else if algorithm == oidEd25519 {
+        good = signer.keyKind == key_kind.ed25519 && c.signature.len() == 64
+            && ed25519.verify(signer.publicKey, c.tbs, c.signature)
+    } else {
+        return err(fail(x509_kind.unsupported, "#(c.commonName): this signature algorithm is not supported"))
     }
-    const good = signer.keyKind == key_kind.ed25519 && c.signature.len() == 64
-        && ed25519.verify(signer.publicKey, c.tbs, c.signature)
     if !good { return err(fail(x509_kind.badSignature, "#(c.commonName): the signature does not match its issuer")) }
 }
 

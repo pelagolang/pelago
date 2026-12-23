@@ -1,0 +1,293 @@
+/// RSA signatures (RFC 8017): checking PKCS #1 v1.5 and PSS, and signing with PSS.
+///
+/// Every number is big-endian bytes. The digest is a finished SHA-256, SHA-384 or SHA-512, and its length says
+/// which. Keys from 2048 to 8192 bits are accepted. Signing is constant time in the private key, blinded, and
+/// checks its own result before giving it out. Checking takes public values only and is not constant time.
+
+import std.hash
+import std.mac
+import std.montgomery
+import std.secret
+import std.sha2
+
+//~ A private key: the public `n` and `e`, the primes `p` and `q`, `dp = d mod (p-1)`, `dq = d mod (q-1)` and
+//~ `qinv = 1/q mod p`. The private parts are wiped when the key is dropped.
+pub struct privateKey {
+    pub n: [byte]
+    pub e: [byte]
+    pub p: [byte]
+    pub q: [byte]
+    pub dp: [byte]
+    pub dq: [byte]
+    pub qinv: [byte]
+
+    deinit {
+        secret.wipe(self.p!)
+        secret.wipe(self.q!)
+        secret.wipe(self.dp!)
+        secret.wipe(self.dq!)
+        secret.wipe(self.qinv!)
+    }
+}
+
+fn trimmed(bytes: [byte]) -> [byte] {
+    var out: [byte] = []
+    for b of bytes { if out.len() > 0 || b != 0 { out.push!(b) } }
+    out
+}
+
+fn goodKey(n: [byte], e: [byte]) -> bool {
+    if n.len() < 256 || n.len() > 1024 || (n.len() == 256 && n[0] < 128) { return false }
+    if n[n.len() - 1] & 1 == 0 { return false }
+    if e.len() == 0 || e.len() > 8 || e[e.len() - 1] & 1 == 0 { return false }
+    e.len() > 1 || e[0] > 1
+}
+
+/// `signature ^ e mod n` as bytes of `n`'s length; `none` when a value is not acceptable.
+fn opened(n: [byte], e: [byte], signature: [byte]) -> [byte]? {
+    const nn = trimmed(n)
+    const ee = trimmed(e)
+    if !goodKey(nn, ee) || signature.len() != nn.len() { return none }
+    const m = montgomery.new(nn)
+    const s = montgomery.fromBytes(signature, montgomery.size(m))
+    if montgomery.less(s, montgomery.value(m)) == 0 { return none }
+    const r = montgomery.leave(m, montgomery.powPublic(m, montgomery.enter(m, s), ee))
+    montgomery.toBytes(r, nn.len())
+}
+
+fn digestInfo(size: int) -> string {
+    if size == 32 { return "3031300d060960864801650304020105000420" }
+    if size == 48 { return "3041300d060960864801650304020205000430" }
+    if size == 64 { return "3051300d060960864801650304020305000440" }
+    ""
+}
+
+//~ Whether `signature` is the PKCS #1 v1.5 signature of `digest` under the key `n`, `e`. The expected block is
+//~ built and compared whole; nothing in the signature is parsed.
+pub fn verifyPkcs1(n: [byte], e: [byte], digest: [byte], signature: [byte]) -> bool {
+    const prefix = digestInfo(digest.len())
+    if prefix.len() == 0 { return false }
+    if opened(n, e, signature) is some(em) {
+        if hash.fromHex(prefix) is some(info) {
+            var want: [byte] = [0, 1]
+            for i of 0..em.len() - 3 - info.len() - digest.len() { want.push!(255) }
+            want.push!(0)
+            for b of info { want.push!(b) }
+            for b of digest { want.push!(b) }
+            return hash.equalConstTime(want, em)
+        }
+    }
+    false
+}
+
+fn hashOf(size: int, data: [byte]) -> [byte] {
+    if size == 32 { return hash.digest(sha2.sha256.new(), data) }
+    if size == 48 { return hash.digest(sha2.sha512.new384(), data) }
+    hash.digest(sha2.sha512.new(), data)
+}
+
+/// MGF1 (RFC 8017, B.2.1) with the hash of the digest.
+fn masked(data: [byte], seed: [byte]) -> [byte] {
+    var out: [byte] = []
+    var counter = 0
+    while out.len() < data.len() {
+        var block: [byte] = copy seed
+        for i of 0..4 { block.push!(((counter >> (24 - 8 * i)) & 255).wrapToByte()) }
+        for b of hashOf(seed.len(), block) {
+            if out.len() < data.len() { out.push!(b ^ data[out.len()]) }
+        }
+        counter += 1
+    }
+    out
+}
+
+fn pssHash(digest: [byte], salt: [byte]) -> [byte] {
+    var m: [byte] = []
+    for i of 0..8 { m.push!(0) }
+    for b of digest { m.push!(b) }
+    for b of salt { m.push!(b) }
+    hashOf(digest.len(), m)
+}
+
+/// The number of bits of a modulus without leading zero bytes.
+fn bits(n: [byte]) -> int {
+    var top = n[0] to int
+    var count = 8 * (n.len() - 1)
+    while top > 0 {
+        top = top >> 1
+        count += 1
+    }
+    count
+}
+
+//~ Whether `signature` is the PSS signature of `digest` under the key `n`, `e`, with MGF1 of the same hash and
+//~ a salt of `saltLength` bytes (certificates say which).
+pub fn verifyPssSalt(
+    n: [byte],
+    e: [byte],
+    digest: [byte],
+    signature: [byte],
+    saltLength: int,
+) -> bool {
+    const size = digest.len()
+    if digestInfo(size).len() == 0 || saltLength < 0 || saltLength > 1024 { return false }
+    if opened(n, e, signature) is some(block) {
+        const emBits = bits(trimmed(n)) - 1
+        const emLen = (emBits + 7) / 8
+        const skip = block.len() - emLen
+        if skip == 1 && block[0] != 0 { return false }
+        if emLen < size + saltLength + 2 || block[block.len() - 1] != 0xbc { return false }
+        const dbLen = emLen - size - 1
+        const spare = 8 * emLen - emBits
+        const top = block[skip] to int
+        if top >> (8 - spare) != 0 { return false }
+        var db: [byte] = []
+        for i of 0..dbLen { db.push!(block[skip + i]) }
+        var h: [byte] = []
+        for i of 0..size { h.push!(block[skip + dbLen + i]) }
+        var plain = masked(db, h)
+        plain[0] = ((plain[0] to int) & (255 >> spare)).wrapToByte()
+        const pad = dbLen - saltLength - 1
+        for i of 0..pad { if plain[i] != 0 { return false } }
+        if plain[pad] != 1 { return false }
+        var salt: [byte] = []
+        for i of pad + 1..dbLen { salt.push!(plain[i]) }
+        return hash.equalConstTime(pssHash(digest, salt), h)
+    }
+    false
+}
+
+//~ `verifyPssSalt` with a salt as long as the digest, which TLS requires.
+pub fn verifyPss(n: [byte], e: [byte], digest: [byte], signature: [byte]) -> bool =
+    verifyPssSalt(n, e, digest, signature, digest.len())
+
+/// `len` bytes that depend on `entropy` and `label`.
+fn expand(entropy: [byte], label: int, len: int) -> [byte] {
+    var out: [byte] = []
+    var counter = 0
+    while out.len() < len {
+        const info: [byte] = [label.wrapToByte(), (counter >> 8).wrapToByte(), counter.wrapToByte()]
+        for b of mac.sign(sha2.sha512.new(), entropy, info) { if out.len() < len { out.push!(b) } }
+        counter += 1
+    }
+    out
+}
+
+/// `x` of up to twice as many limbs as `m`, reduced by it.
+fn reduceWide(m: montgomery.modulus, x: [uint64]) -> [uint64] {
+    const k = montgomery.size(m)
+    var low: [uint64] = [0; k]
+    var high: [uint64] = [0; k]
+    for i of 0..x.len() {
+        if i < k {
+            low[i] = x[i]
+        } else {
+            high[i - k] = x[i]
+        }
+    }
+    montgomery.add(m, montgomery.enter(m, high), montgomery.reduce(m, low))
+}
+
+/// `a + h * q`, in `len` limbs.
+fn combine(a: [uint64], h: [uint64], q: [uint64], len: int) -> [uint64] {
+    const k = h.len()
+    var out: [uint64] = [0; 2 * k]
+    for i of 0..a.len() { out[i] = a[i] }
+    for i of 0..k {
+        var c: uint64 = 0
+        for j of 0..k {
+            const s = out[i + j] +% h[i] *% q[j] +% c
+            out[i + j] = s & 0xffffffff
+            c = s >> 32
+        }
+        for j of i + k..2 * k {
+            const s = out[j] +% c
+            out[j] = s & 0xffffffff
+            c = s >> 32
+        }
+    }
+    var cut: [uint64] = [0; len]
+    for i of 0..len { cut[i] = out[i] }
+    cut
+}
+
+/// `em ^ d mod n` by the primes, blinded with `entropy`; `none` when the key does not fit or the result is wrong.
+fn private(key: privateKey, em: [byte], entropy: [byte]) -> [byte]? {
+    const nn = trimmed(key.n)
+    const ee = trimmed(key.e)
+    const pb = trimmed(key.p)
+    const qb = trimmed(key.q)
+    if !goodKey(
+        nn,
+        ee,
+    ) || pb.len() == 0 || pb.len() != qb.len() || 2 * pb.len() < nn.len() || pb.len() >= nn.len() {
+        return none
+    }
+    if pb[pb.len() - 1] & 1 == 0 || qb[qb.len() - 1] & 1 == 0 { return none }
+    const mn = montgomery.new(nn)
+    const mp = montgomery.new(pb)
+    const mq = montgomery.new(qb)
+    const k = montgomery.size(mn)
+    const kh = montgomery.size(mp)
+    if k > 2 * kh || montgomery.size(mq) != kh { return none }
+    /// The blinding factor, shorter than the modulus and so below it.
+    const r = montgomery.fromBytes(expand(entropy, 1, nn.len() - 1), k)
+    const re = montgomery.powPublic(mn, montgomery.enter(mn, r), ee)
+    const m = montgomery.fromBytes(em, k)
+    const blinded = montgomery.mul(mn, m, re)
+
+    var two: [uint64] = [0; kh]
+    two[0] = 2
+    const none2: [uint64] = [0; kh]
+    const pm2 = montgomery.toBytes(montgomery.sub(mp, none2, two), pb.len())
+    const qm2 = montgomery.toBytes(montgomery.sub(mq, none2, two), qb.len())
+    const dp = montgomery.toBytes(montgomery.fromBytes(key.dp, kh), pb.len())
+    const dq = montgomery.toBytes(montgomery.fromBytes(key.dq, kh), qb.len())
+
+    const cp = montgomery.enter(mp, reduceWide(mp, blinded))
+    const cq = montgomery.enter(mq, reduceWide(mq, blinded))
+    const rp = montgomery.enter(mp, reduceWide(mp, r))
+    const rq = montgomery.enter(mq, reduceWide(mq, r))
+    /// (m r^e)^d = m^d r, and Fermat gives 1/r modulo each prime.
+    const sp = montgomery.leave(
+        mp,
+        montgomery.mul(mp, montgomery.pow(mp, cp, dp), montgomery.pow(mp, rp, pm2)),
+    )
+    const sq = montgomery.leave(
+        mq,
+        montgomery.mul(mq, montgomery.pow(mq, cq, dq), montgomery.pow(mq, rq, qm2)),
+    )
+
+    const diff = montgomery.sub(mp, sp, montgomery.reduce(mp, sq))
+    const h = montgomery.mul(mp, montgomery.enter(mp, diff), montgomery.fromBytes(key.qinv, kh))
+    const s = combine(sq, h, montgomery.value(mq), k)
+    /// A result that is wrong modulo one prime would give the other away (Boneh, DeMillo and Lipton).
+    if montgomery.less(s, montgomery.value(mn)) == 0 { return none }
+    const back = montgomery.leave(mn, montgomery.powPublic(mn, montgomery.enter(mn, s), ee))
+    if montgomery.equal(back, m) == 0 { return none }
+    montgomery.toBytes(s, nn.len())
+}
+
+//~ The PSS signature of `digest`, with a salt as long as the digest. `entropy` is at least 32 fresh random
+//~ bytes (from `std.csprng`); it gives the salt and the blinding. `none` for a key, digest or entropy that is
+//~ not acceptable.
+pub fn signPss(key: privateKey, digest: [byte], entropy: [byte]) -> [byte]? {
+    const size = digest.len()
+    const nn = trimmed(key.n)
+    if digestInfo(size).len() == 0 || entropy.len() < 32 || nn.len() < 256 { return none }
+    const emBits = bits(nn) - 1
+    const emLen = (emBits + 7) / 8
+    const salt = expand(entropy, 0, size)
+    const h = pssHash(digest, salt)
+    const dbLen = emLen - size - 1
+    var db: [byte] = [0; dbLen]
+    db[dbLen - size - 1] = 1
+    for i of 0..size { db[dbLen - size + i] = salt[i] }
+    var em = masked(db, h)
+    em[0] = ((em[0] to int) & (255 >> (8 * emLen - emBits))).wrapToByte()
+    for b of h { em.push!(b) }
+    em.push!(0xbc)
+    var whole: [byte] = [0; nn.len() - emLen]
+    for b of em { whole.push!(b) }
+    private(key, whole, entropy)
+}

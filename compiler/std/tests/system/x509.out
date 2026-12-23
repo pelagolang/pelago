@@ -33,4 +33,20 @@ wildcard over an excluded name: nameMismatch
 permitted range: ok
 outside the range: nameMismatch
 unknown critical extension: badCertificate
+rsa sha256: ok
+rsa sha256 tampered: badSignature
+rsa sha384: ok
+rsa sha384 tampered: badSignature
+rsa sha512: ok
+rsa sha512 tampered: badSignature
+rsa pss: ok
+rsa pss tampered: badSignature
+p256: ok
+p256 tampered: badSignature
+p256 with sha384: ok
+p256 with sha384 tampered: badSignature
+p384: ok
+p384 tampered: badSignature
+p384 with sha256: ok
+p384 with sha256 tampered: badSignature
 true

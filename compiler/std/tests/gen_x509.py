@@ -4,7 +4,8 @@ import ipaddress
 import pathlib
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID as EKU, NameOID
 
@@ -103,6 +104,43 @@ case("wildcard over an excluded name", [under(names=["*.example.com"]), limited(
 case("permitted range", [under(names=["192.0.2.7"]), limited(permitted=["192.0.2.0/24"])], "ok", "192.0.2.7")
 case("outside the range", [under(names=["198.51.100.1"]), limited(permitted=["192.0.2.0/24"])], "nameMismatch", "198.51.100.1")
 case("unknown critical extension", [under(extra=x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.3.4"), b"\x05\x00")), inter], "badCertificate")
+
+
+# The other signature algorithms, each as root -> intermediate -> leaf.
+def signed(cn, k, issuer_cn, issuer_key, digest, pss=False, ca=False, names=()):
+    serial[0] += 1
+    b = (x509.CertificateBuilder().subject_name(name(cn)).issuer_name(name(issuer_cn)).public_key(k.public_key())
+         .serial_number(serial[0]).not_valid_before(START).not_valid_after(END)
+         .add_extension(x509.BasicConstraints(ca, None), True))
+    if names:
+        b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), False)
+    extra = {"rsa_padding": padding.PSS(padding.MGF1(digest), digest.digest_size)} if pss else {}
+    return b.sign(issuer_key, digest, **extra).public_bytes(PEM).decode()
+
+
+def flipped(pem):
+    """The certificate with the last byte of its signature changed."""
+    der = bytearray(x509.load_pem_x509_certificate(pem.encode()).public_bytes(serialization.Encoding.DER))
+    der[-1] ^= 1
+    return x509.load_der_x509_certificate(bytes(der)).public_bytes(PEM).decode()
+
+
+rsa1, rsa2 = (rsa.generate_private_key(65537, 2048) for _ in range(2))
+p256a, p256b = (ec.derive_private_key(n, ec.SECP256R1()) for n in (11, 12))
+p384a, p384b = (ec.derive_private_key(n, ec.SECP384R1()) for n in (13, 14))
+for label, a, b, digest, pss in [("rsa sha256", rsa1, rsa2, hashes.SHA256(), False),
+                                 ("rsa sha384", rsa1, rsa2, hashes.SHA384(), False),
+                                 ("rsa sha512", rsa1, rsa2, hashes.SHA512(), False),
+                                 ("rsa pss", rsa1, rsa2, hashes.SHA256(), True),
+                                 ("p256", p256a, p256b, hashes.SHA256(), False),
+                                 ("p256 with sha384", p256a, p256b, hashes.SHA384(), False),
+                                 ("p384", p384a, p384b, hashes.SHA384(), False),
+                                 ("p384 with sha256", p384a, p384b, hashes.SHA256(), False)]:
+    top = signed("top", a, "top", a, digest, pss, ca=True)
+    mid = signed("mid", b, "top", a, digest, pss, ca=True)
+    end = signed("end", lk, "mid", b, digest, pss, names=["example.com"])
+    case(label, [end, mid], "ok", roots=[top])
+    case(label + " tampered", [flipped(end), mid], "badSignature", roots=[top])
 
 
 def text(s):

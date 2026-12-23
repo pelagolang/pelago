@@ -632,6 +632,43 @@ fn par_for_bodies_change_nothing_from_outside() {
 }
 
 #[test]
+fn a_loop_holds_what_it_walks() {
+    const XS: &str = "var xs = [\"a\" + \"b\"]";
+    for change in [
+        "xs.push!(\"z\")",
+        "xs.clear!()",
+        "xs = []",
+        "xs[0] = \"z\"",
+        "grow(inout xs)",
+    ] {
+        for over in ["xs", "xs[0..1]"] {
+            flagged(
+                &format!("fn grow(inout a: [string]) {{ a.push!(\"z\") }}\nfn t() {{ {XS}\n for x of {over} {{ {change}\n print(x) }} }}"),
+                "goes over it",
+            );
+        }
+    }
+    flagged(
+        &format!("fn t() {{ {XS}\n const f = [inout xs] i ~> xs.push!(\"z\")\n for x of xs {{ f(1)\n print(x) }} }}"),
+        "goes over it",
+    );
+    flagged(
+        "fn t() { var s = \"a\" + \"b\"\n for c of s.chars() { s += \"z\"\n print(c) } }",
+        "goes over it",
+    );
+    flagged(
+        "struct h { items: [string] }\nfn t() { var v = h { items: [] }\n for x of v.items { v.items.push!(\"z\")\n print(x) } }",
+        "goes over it",
+    );
+    // Writing plain data in place frees nothing, and other lists are free to change.
+    clean("fn t() { var xs = [1, 2]\n for i, x of xs { xs[i] = x + 1 } }");
+    clean(&format!("fn t() {{ {XS}\n var out: [string] = []\n for x of xs {{ out.push!(copy x) }}\n xs.push!(\"z\") }}"));
+    clean(&format!(
+        "fn t() {{ {XS}\n for x of copy xs {{ xs.push!(copy x) }} }}"
+    ));
+}
+
+#[test]
 fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
     const E: &str = "enum e { a(s: string), b }\n";
     flagged(
