@@ -735,6 +735,14 @@ fn main() {
 
 const LONG_OUT: &str = "2.5\n8.25\n16\n0\n";
 
+/// `LONG` against a MinGW library, whose `long double` is x87's even on Windows.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn mingw_long() -> String {
+    LONG.replace("ffi.clongdouble", "ffi.mingwlongdouble")
+        .replace("ffi.toLongDouble", "ffi.toMingwLongDouble")
+        .replace("ffi.fromLongDouble", "ffi.fromMingwLongDouble")
+}
+
 /// `float128` as C's `__float128`, which only Linux has.
 const QUAD: &str = r#"
 @link("LIB")
@@ -1331,6 +1339,16 @@ mod windows {
         let (out, err, code, _) = pelago(&["run"], src);
         assert_eq!(out, "true\n", "{err}");
         assert_eq!(code, 0);
+    }
+
+    /// The runner's `gcc` is MinGW's; Clang here follows MSVC, whose `long double` is a `double`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_mingw_long_double_crosses() {
+        if let Some(dir) = c_library(&["gcc"], "mg.dll") {
+            let lib = format!("--lib-path={}", dir.display());
+            run_against(&dir, "mg", &[&lib], &[], &mingw_long(), LONG_OUT);
+        }
     }
 
     #[test]

@@ -205,6 +205,13 @@ impl Lowerer<'_> {
                 return None;
             }
             if self.typed.c_long_doubles.contains(&d) {
+                // On Windows only MinGW has this type: any other compiler must not take the header.
+                if self.program.target.os == "windows" {
+                    let guard = "#if !defined(__LDBL_MANT_DIG__) || __LDBL_MANT_DIG__ != 64\n#error \"this library takes MinGW's 80-bit long double\"\n#endif".to_string();
+                    if !self.module.c_types.contains(&guard) {
+                        self.module.c_types.push(guard);
+                    }
+                }
                 return Some("long double".to_string());
             }
             let name = self.res.def(d).name.clone();
