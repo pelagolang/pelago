@@ -25,7 +25,7 @@ fn failed(code: int, verb: str, what: str) -> io_error {
     if code == -3 {
         return io_error { kind: io_kind.other, code: 0, message: "#verb #what: sockets are not supported here" }
     }
-    io.failure(code, verb, what)
+    io.failureOs(code, verb, what)
 }
 
 //~ One datagram received: how many bytes of it are in the buffer, who sent it, and whether it was longer
