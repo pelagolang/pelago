@@ -97,6 +97,8 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("password", include_str!("../std/password.pel")),
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
+    ("url", include_str!("../std/url.pel")),
+    ("http", include_str!("../std/http.pel")),
     ("secret", include_str!("../std/secret.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
     ("x25519", include_str!("../std/x25519.pel")),
@@ -228,8 +230,8 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "net",
         "Networking",
-        "addresses, sockets, host names",
-        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys"],
+        "addresses, sockets, host names, HTTP",
+        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys", "url", "http"],
     ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
