@@ -50,6 +50,14 @@ pub(crate) enum ScopeItem<'a> {
         ty: Ty,
         flag: Option<Value>,
     },
+    /// A part of a value still being built (ty), or with no type its raw allocation. The item is taken
+    /// back once the value is whole, so it only runs when `?`, `return`, `break` or `continue` leaves first.
+    Partial {
+        /// Which holding it is: an address alone does not say, as a whole and its first part share one.
+        id: usize,
+        ptr: Value,
+        ty: Option<Ty>,
+    },
     /// Code to run when the scope ends.
     Defer(&'a Expr),
     /// A library function to call when the scope ends (`rtRunPending` at the end of `main`).
@@ -62,6 +70,8 @@ pub(crate) enum ScopeItem<'a> {
 pub(crate) struct FnState<'a> {
     /// The branch whose error is being passed on, while its own value is lowered.
     pub passing: Option<(ModuleId, u32, u32)>,
+    /// How many parts of values being built have been held.
+    pub held_ids: usize,
     /// The handle of the `scope` whose body is the next block to be lowered.
     pub join_next: Option<Value>,
     /// Printing in the `#(x:?)` form.
@@ -133,6 +143,7 @@ impl<'a> FnState<'a> {
             inlining: Vec::new(),
             join_next: None,
             passing: None,
+            held_ids: 0,
             stack_env: None,
             item: None,
             borrow_source: None,
@@ -422,6 +433,12 @@ impl<'a> Lowerer<'a> {
         for item in items.iter().rev() {
             match item {
                 ScopeItem::Drop { ptr, ty, flag } => self.emit_drop(*ptr, *ty, *flag),
+                ScopeItem::Partial { ptr, ty, .. } => match ty {
+                    Some(ty) => self.emit_drop(*ptr, *ty, None),
+                    None => {
+                        self.emit(Op::Free(*ptr, 0), None, Span::new(0, 0));
+                    }
+                },
                 ScopeItem::Defer(e) => {
                     let e: &'a Expr = e;
                     // Its temporaries end with it, not with whichever scope was open at the exit.
@@ -467,6 +484,11 @@ impl<'a> Lowerer<'a> {
                         ptr: *ptr,
                         ty: *ty,
                         flag: *flag,
+                    },
+                    ScopeItem::Partial { id, ptr, ty } => ScopeItem::Partial {
+                        id: *id,
+                        ptr: *ptr,
+                        ty: *ty,
                     },
                     ScopeItem::Defer(e) => ScopeItem::Defer(e),
                     ScopeItem::CoreCall(n) => ScopeItem::CoreCall(n),
@@ -515,6 +537,38 @@ impl<'a> Lowerer<'a> {
             });
         }
         Some(f)
+    }
+
+    /// Notes a finished part of a value being built, so that leaving early drops it.
+    pub(crate) fn hold(&mut self, held: &mut Vec<usize>, ptr: Value, ty: Ty) {
+        if self.needs_drop(ty) {
+            self.hold_item(held, ptr, Some(ty));
+        }
+    }
+
+    pub(crate) fn hold_item(&mut self, held: &mut Vec<usize>, ptr: Value, ty: Option<Ty>) {
+        self.f.held_ids += 1;
+        let id = self.f.held_ids;
+        if let Some(s) = self.f.scopes.last_mut() {
+            s.push(ScopeItem::Partial { id, ptr, ty });
+            held.push(id);
+        }
+    }
+
+    /// Runs `build`, then takes back what it held: the value is whole, or nothing runs on.
+    pub(crate) fn building<R>(&mut self, build: impl FnOnce(&mut Self, &mut Vec<usize>) -> R) -> R {
+        let mut held = Vec::new();
+        let r = build(self, &mut held);
+        self.release(&held);
+        r
+    }
+
+    pub(crate) fn release(&mut self, held: &[usize]) {
+        if !held.is_empty() {
+            for s in &mut self.f.scopes {
+                s.retain(|it| !matches!(it, ScopeItem::Partial { id, .. } if held.contains(id)));
+            }
+        }
     }
 
     /// A fresh owning scalar (an object or a box that a call or a literal just made): it is owed a

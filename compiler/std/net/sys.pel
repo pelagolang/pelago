@@ -350,12 +350,15 @@ meta if target.os == linux {
 
     //~ Waits up to `millis` for news and puts the tags of the sockets that can be used into `tags`.
     pub fn collect(q: [int], millis: int, inout tags: [int]) -> int {
+        /// A sleep needs both instances watched; a look asks each of them directly.
         var ready: [bool] = []
-        const rc = pollAll(q, [false, false], millis, inout ready)
-        if rc <= 0 { return rc }
+        if millis > 0 {
+            const rc = pollAll(q, [false, false], millis, inout ready)
+            if rc <= 0 { return rc }
+        }
         const events = zeroed(64 * eventSize)
         for k of 0..2 {
-            if !ready[k] { continue }
+            if millis > 0 && !ready[k] { continue }
             const n = unsafe { linux.syscall6(sysEpollWait, q[k], rtAddrInt(events), 64, 0, 0, 8) }
             for e of 0..(n > 0 ? n : 0) {
                 var tag = 0
@@ -1090,9 +1093,13 @@ var waiting: lock<waiters> = lock(
 //~ The tasks that wait are parked, and one of them, the leader, asks the system about all their sockets in one
 //~ call (epoll on Linux, kqueue on macOS, `WSAPoll` on Windows) and wakes the ones that can go on.
 pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
-    const at_once = poll(fd, forWrite, 0)
-    if at_once > 0 { return 0 }
-    if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
+    /// `WSAPoll` learns of a new socket only at its next call, so one that is ready already is asked first. The
+    /// other systems report it as soon as it is registered.
+    meta if target.os == windows {
+        const at_once = poll(fd, forWrite, 0)
+        if at_once > 0 { return 0 }
+        if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
+    }
     var tag = 0
     var leads = false
     var failed = 0
