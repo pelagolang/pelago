@@ -643,6 +643,108 @@ fn main() {
 
 const C_POINTERS_OUT: &str = "5 9\nshow 7\n30\n1 -2 3000000000 4.5 true 6\n3000000001\n1 2.5 3 4.5 5 6 7 8 9\n10\n1 2 3\n2\n42 3\n45 1 2\n";
 
+/// `__int128`, vectors, a complex number and a `va_list` passed on.
+const RARE: &str = r#"
+@vector struct f4 { v: [float32; 4] }
+@vector struct f2 { x: float32, y: float32 }
+@c struct complex { re: float64, im: float64 }
+
+@link("LIB")
+ext "C" fn neg128(x: int128) -> int128
+@link("LIB")
+ext "C" fn spill128(a: int64, b: int64, c: int64, d: int64, e: int64, x: int128, t: int64) -> int64
+@link("LIB")
+ext "C" fn odd128(a: int32, x: int128, t: int64) -> int64
+@link("LIB")
+ext "C" fn late128(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64, s: int64, x: int128) -> int128
+@link("LIB")
+ext "C" fn neg128_address() -> ext "C" fn(int128) -> int128
+@link("LIB")
+ext "C" fn apply128(f: fn(int128) -> int128, x: int128) -> int128
+@link("LIB")
+ext "C" fn add4(a: f4, b: f4) -> f4
+@link("LIB")
+ext "C" fn add2(a: f2, b: f2) -> f2
+@link("LIB")
+ext "C" fn ninth(a: f4, b: f4, c: f4, d: f4, e: f4, f: f4, g: f4, h: f4, n: int32, i: f4) -> float32
+@link("LIB")
+ext "C" fn apply4(f: fn(f4, f4) -> f4, x: f4) -> f4
+@link("LIB")
+ext "C" fn turned(z: complex) -> complex
+@link("LIB")
+ext "C" fn sum_list(ignored: ptr, args: ptr) -> int32
+@link("LIB")
+ext "C" fn pass_list(f: fn(ptr, ptr) -> int32) -> int32
+
+fn twice(x: int128) -> int128 { x + x }
+fn plus(a: f4, b: f4) -> f4 { f4 { v: [a.v[0] + b.v[0], a.v[1], a.v[2], a.v[3] + b.v[3]] } }
+fn hand_on(data: ptr, args: ptr) -> int32 { unsafe { sum_list(data, args) } }
+
+fn main() {
+    const big: int128 = 170141183460469231731687303715884105000
+    const x: int128 = 36893488147419103239
+    print(unsafe { neg128(big) })
+    print(unsafe { spill128(1, 2, 3, 4, 5, x, 6) })
+    print(unsafe { odd128(3, x, 4) })
+    print(unsafe { late128(1, 2, 3, 4, 5, 6, 7, 8, 9, x) })
+    const negate = unsafe { neg128_address() }
+    print(unsafe { negate(x) })
+    print(unsafe { apply128(twice, x) })
+    const a = f4 { v: [1.0, 2.0, 3.0, 4.0] }
+    const b = f4 { v: [10.0, 20.0, 30.0, 40.0] }
+    const s = unsafe { add4(a, b) }
+    print(s.v[0] + s.v[3] * 1000.0)
+    const t = unsafe { add2(f2 { x: 1.5, y: 2.5 }, f2 { x: 1.0, y: 1.0 }) }
+    print(t.x + t.y * 100.0)
+    print(unsafe { ninth(a, a, a, a, a, a, a, b, 7, b) })
+    const u = unsafe { apply4(plus, a) }
+    print(u.v[0] + u.v[3] * 100.0)
+    const z = unsafe { turned(complex { re: 1.0, im: 2.0 }) }
+    print(z.re * 10.0 + z.im)
+    print(unsafe { pass_list(hand_on) })
+}
+"#;
+
+const RARE_OUT: &str = "-170141183460469231731687303715884105000\n67254321\n4723\n36893488147419103257\n-36893488147419103239\n73786976294838206478\n44011\n352.5\n11021\n802\n21\n42\n";
+
+/// `long double`, whatever it is on the target.
+const LONG: &str = r#"
+import std.ffi
+
+@link("LIB")
+ext "C" fn third(x: ffi.clongdouble) -> ffi.clongdouble
+@link("LIB")
+ext "C" fn sum_long(a: int32, x: ffi.clongdouble, y: ffi.clongdouble) -> ffi.clongdouble
+@link("LIB")
+ext "C" fn apply_long(f: fn(ffi.clongdouble) -> ffi.clongdouble, x: ffi.clongdouble) -> ffi.clongdouble
+
+fn doubled(x: ffi.clongdouble) -> ffi.clongdouble = ffi.toLongDouble(ffi.fromLongDouble(x) * 2.0)
+
+fn show(x: ffi.clongdouble) {
+    print(ffi.fromLongDouble(x).toFloat())
+}
+
+fn main() {
+    const x = ffi.toLongDouble(7.5)
+    show(unsafe { third(x) })
+    show(unsafe { sum_long(1, x, ffi.toLongDouble(-0.25)) })
+    show(unsafe { apply_long(doubled, x) })
+    show(unsafe { third(ffi.toLongDouble(0.0)) })
+}
+"#;
+
+const LONG_OUT: &str = "2.5\n8.25\n16\n0\n";
+
+/// `float128` as C's `__float128`, which only Linux has.
+const QUAD: &str = r#"
+@link("LIB")
+ext "C" fn twice128(x: float128) -> float128
+
+fn main() {
+    print(unsafe { twice128(1.25) })
+}
+"#;
+
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
 fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
@@ -682,6 +784,11 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
     run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
     run_against(dir, link, flags, runner, BITS, BITS_OUT);
+    run_against(dir, link, flags, runner, RARE, RARE_OUT);
+    run_against(dir, link, flags, runner, LONG, LONG_OUT);
+    if cfg!(target_os = "linux") {
+        run_against(dir, link, flags, runner, QUAD, "2.5\n");
+    }
 }
 
 fn run_against(
@@ -901,7 +1008,7 @@ fn run_exporting(cc: &str, flags: &[&str], runner: &[&str]) {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).replace('\r', ""),
         "1275\n10936\n11 22\n2 4 19 5 12\n8 5\n[hello, bob] 4 0\nfirst second \n6 0 2 4 6 14\n\
-         4999950000\n4999950000\n4999950000\n4999950000\n7 42\n2 4 2 1\ndone\n",
+         4999950000\n4999950000\n4999950000\n4999950000\n7 42\n2 4 2 1\n-4 -7 11 2 30 40\ndone\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

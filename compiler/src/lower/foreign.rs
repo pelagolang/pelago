@@ -99,9 +99,29 @@ impl<'a> Lowerer<'a> {
     /// How C sees a `@c struct`: its size and every scalar in it, arrays and inner structs spread out.
     pub(super) fn struct_desc(&mut self, t: Ty) -> abi::StructDesc {
         let size = self.layout(t).size;
+        let class = match self.kind(t) {
+            TyKind::Int(k) if k.bits() == 128 => abi::Class::Int128,
+            TyKind::Float(FloatKind::F128) => abi::Class::Vector,
+            TyKind::Adt(d, _) if size == 16 && self.typed.c_vectors.contains(&d) => {
+                abi::Class::Vector
+            }
+            TyKind::Adt(d, _) if self.typed.c_long_doubles.contains(&d) => abi::Class::LongDouble,
+            _ => abi::Class::Struct,
+        };
         let mut leaves = Vec::new();
-        self.leaves(t, 0, &mut leaves);
-        abi::StructDesc { size, leaves }
+        if class == abi::Class::Struct {
+            if matches!(self.kind(t), TyKind::Adt(d, _) if self.typed.c_vectors.contains(&d)) {
+                // An 8-byte vector travels like a `double`.
+                leaves.push((0, IrTy::F64));
+            } else {
+                self.leaves(t, 0, &mut leaves);
+            }
+        }
+        abi::StructDesc {
+            class,
+            size,
+            leaves,
+        }
     }
 
     fn leaves(&mut self, t: Ty, off: u32, out: &mut Vec<(u32, IrTy)>) {
@@ -116,6 +136,15 @@ impl<'a> Lowerer<'a> {
             for f in self.struct_fields(t) {
                 self.leaves(f.ty, off + f.off, out);
             }
+        }
+    }
+
+    /// The copy of an argument that is passed from memory. Windows x64 hands C its address for a value of 16
+    /// bytes, and C reads a vector or an `__int128` there with instructions that need it aligned.
+    fn arg_slot(&mut self, desc: &abi::StructDesc) -> Value {
+        match desc.class {
+            abi::Class::Struct => self.word_slot(desc.size),
+            _ => self.slot_bytes(desc.size, 16),
         }
     }
 
@@ -334,7 +363,7 @@ impl<'a> Lowerer<'a> {
         for (a, p) in args.iter().zip(&ps) {
             if self.is_mem(*p) {
                 let desc = self.struct_desc(*p);
-                let copy = self.word_slot(desc.size);
+                let copy = self.arg_slot(&desc);
                 if let Res::Never = self.into(&a.value, copy, *p) {
                     return Res::Never;
                 }
@@ -507,7 +536,7 @@ impl<'a> Lowerer<'a> {
             };
             if i < fixed && self.is_mem(t) {
                 let desc = self.struct_desc(t);
-                let copy = self.word_slot(desc.size);
+                let copy = self.arg_slot(&desc);
                 if let Res::Never = self.into(&a.value, copy, t) {
                     return Res::Never;
                 }

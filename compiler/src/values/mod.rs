@@ -35,6 +35,7 @@ use crate::types::{Ty, TyKind};
 use crate::visit::{self, Visitor};
 use std::collections::{HashMap, HashSet};
 
+mod modvars;
 mod shared;
 #[cfg(test)]
 mod tests;
@@ -47,9 +48,10 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
 }
 
 fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
+    let effects = modvars::Effects::new(program, res, typed);
     let module = |i: usize| {
         let m = &program.modules[i];
-        let mut w = Walker::new(program, res, typed, m.id);
+        let mut w = Walker::new(program, res, typed, m.id, &effects);
         w.top(&m.file.stmts);
         w.diags
     };
@@ -221,6 +223,7 @@ struct Walker<'a> {
     res: &'a Resolved,
     typed: &'a Typed,
     file: ModuleId,
+    effects: &'a modvars::Effects,
     diags: Vec<Diagnostic>,
     seen: HashSet<(u32, &'static str)>,
     binds: HashMap<DefId, Bind>,
@@ -262,12 +265,19 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(program: &'a Program, res: &'a Resolved, typed: &'a Typed, file: ModuleId) -> Self {
+    fn new(
+        program: &'a Program,
+        res: &'a Resolved,
+        typed: &'a Typed,
+        file: ModuleId,
+        effects: &'a modvars::Effects,
+    ) -> Self {
         Walker {
             program,
             res,
             typed,
             file,
+            effects,
             diags: Vec::new(),
             seen: HashSet::new(),
             binds: HashMap::new(),
@@ -2446,7 +2456,84 @@ impl<'a> Walker<'a> {
             self.store(root, value);
         }
         self.exclusive(&accesses);
-        let _ = e;
+        self.closure_aliases(receiver, args);
+        self.module_borrows(e, callee, receiver, args);
+    }
+
+    /// A closure that changes a local, handed to the same call as that local.
+    fn closure_aliases(&mut self, receiver: Option<&Expr>, args: &[Arg]) {
+        let mut changed: Vec<DefId> = Vec::new();
+        for a in args {
+            let v = Self::strip(&a.value);
+            let of = match &v.kind {
+                ExprKind::Closure(_) => self.closure_changes.get(&v.span.start),
+                ExprKind::Name(id) => self
+                    .def_at_use(id.span.start)
+                    .and_then(|d| self.changers.get(&d)),
+                _ => None,
+            };
+            changed.extend(of.into_iter().flatten().copied());
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let lent = args.iter().filter(|a| a.mode.is_none()).map(|a| &a.value);
+        for e in receiver.into_iter().chain(lent) {
+            let Some(p) = self.place_of(e) else {
+                continue;
+            };
+            if changed.contains(&p.root) && self.ty_owning(e) {
+                let n = self.name_of(p.root);
+                self.report(
+                    e.span,
+                    "exclusive",
+                    format!("`{n}` is used by this call and changed by the closure it is given; pass `copy {n}`"),
+                );
+            }
+        }
+    }
+
+    /// The callee can reach module variables. One it can change must not be lent to it, looped over or
+    /// viewed while it runs.
+    fn module_borrows(&mut self, e: &Expr, callee: &Expr, receiver: Option<&Expr>, args: &[Arg]) {
+        let written = self.effects.call(self.res, self.typed, self.file, e);
+        for v in written {
+            let lent = args
+                .iter()
+                .filter(|a| a.mode != Some(Mode::Sink))
+                .map(|a| &a.value);
+            for a in receiver.into_iter().chain(lent) {
+                let direct = modvars::root(self.res, self.file, Self::strip(a)) == Some(v)
+                    && self.ty_owning(a);
+                let view = self
+                    .origin_place(a)
+                    .is_some_and(|p| p.root == v && self.is_view(a));
+                if direct || view {
+                    let n = self.name_of(v);
+                    let f = self.text(callee.span).to_string();
+                    self.report(
+                        a.span,
+                        "module",
+                        format!(
+                            "`{f}` can change `{n}` while this call still uses it; pass `copy {n}`"
+                        ),
+                    );
+                }
+            }
+            let whole = PlaceKey {
+                root: v,
+                segs: Vec::new(),
+            };
+            self.invalidate(&whole, e.span);
+            self.check_walked(&whole, e.span, true);
+        }
+    }
+
+    fn is_view(&self, e: &Expr) -> bool {
+        self.typed
+            .tys
+            .get(&(self.file, e.span.start, e.span.end))
+            .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Str | TyKind::Slice(_)))
     }
 
     /// Records the place an argument names. Reads of plain values are copies and do not count.

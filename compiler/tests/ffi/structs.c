@@ -150,3 +150,4 @@ API int32_t bits_size(int32_t which) {
 API void version_step(struct version_length *p) { p->version += 1; p->length += 100; p->id -= 1; }
 API void mixed_step(struct mixed_bits *p) { p->a += 1; p->b += 2; p->c -= 1000; p->d = !p->d; p->e += 1; p->f += 1; p->g -= 1; p->h += 1; }
 API void tight_step(struct tight_bits *p) { p->a ^= 7; p->b += 1; p->c += 1; p->d = -p->d; }
+#include "rare.c"
