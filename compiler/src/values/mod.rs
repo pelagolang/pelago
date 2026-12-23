@@ -38,13 +38,48 @@ mod tests;
 
 /// Checks moves, exclusive access and `const` depth in every module.
 pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    for m in &program.modules {
+    let module = |i: usize| {
+        let m = &program.modules[i];
         let mut w = Walker::new(program, res, typed, m.id);
         w.top(&m.file.stmts);
-        diags.extend(w.diags);
+        w.diags
+    };
+    // Each module is checked on its own, so several threads may take them; the results keep module order.
+    let count = program.modules.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(count)
+        .min(8);
+    if threads < 2 || program.modules.iter().map(|m| m.src.len()).sum::<usize>() < 64 << 10 {
+        return (0..count).flat_map(module).collect();
     }
-    diags
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<std::sync::Mutex<Vec<Diagnostic>>> =
+        (0..count).map(|_| Default::default()).collect();
+    let work = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= count {
+            break;
+        }
+        let diags = module(i);
+        *found[i].lock().expect("no checker panicked") = diags;
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // As deep a stack as the compiler's own thread has: nesting is bounded by the source.
+            let started = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(scope, work);
+            if started.is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    found
+        .into_iter()
+        .flat_map(|d| d.into_inner().expect("no checker panicked"))
+        .collect()
 }
 
 /// How a name was introduced, which decides what may be done with it.
@@ -956,7 +991,8 @@ impl<'a> Walker<'a> {
         if owning && matches!(ctx, Ctx::Consume) {
             self.typed
                 .moved_names
-                .borrow_mut()
+                .lock()
+                .expect("no checker panicked")
                 .insert((self.file, span.start, span.end));
         }
         let at = self.res.def(d).span;
