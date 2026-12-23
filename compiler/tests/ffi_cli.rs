@@ -367,6 +367,12 @@ ext "C" fn count_if(pred: fn(int32) -> bool, n: int32) -> int32
 @link("LIB")
 ext "C" fn each(f: fn(ptr, int32), ud: ptr, n: int32)
 @link("LIB")
+ext "C" fn threads_start(work: fn(int32), times: int32)
+@link("LIB")
+ext "C" fn threads_join()
+@link("LIB")
+ext "C" fn threads_churn(work: fn(int32), count: int32)
+@link("LIB")
 ext "C" fn many(f: fn(int, float64, int, float64, int, int, int, int, int, float64, float64, float64, float64, float64, float64, float64, float64, float64) -> float64) -> float64
 
 fn weigh(a: int, b: float64, c: int, d: float64, e: int, f: int, g: int, h: int, i: int, j: float64, k: float64, l: float64, m: float64, n: float64, o: float64, p: float64, q: float64, r: float64) -> float64 {
@@ -400,6 +406,17 @@ fn total(ud: ptr, i: int32) {
     unsafe { ffi.write<int64>(ud, 0, ffi.read<int64>(ud, 0) + (i to int64)) }
 }
 
+/// Allocates and frees enough that threads sharing the heap without care would corrupt it.
+fn fill(k: int32) {
+    var xs: [string] = []
+    for i in 0..40 {
+        xs.push!("item #k #i")
+    }
+    if xs[39] != "item #k 39" {
+        print("bad", xs[39])
+    }
+}
+
 fn main() {
     const xs = rtAlloc(20)
     var i = 0
@@ -420,10 +437,18 @@ fn main() {
     unsafe { each(total, sum, 100) }
     print(unsafe { ffi.read<int64>(sum, 0) })
     print(unsafe { many(weigh) })
+    unsafe { threads_start(fill, 500) }
+    for n in 0..2000 {
+        fill((100 + n % 3).wrapToInt32())
+    }
+    unsafe { threads_join() }
+    unsafe { threads_churn(fill, 200) }
+    print("threads done")
 }
 "##;
 
-const CALLBACKS_OUT: &str = "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n7654606.75\n";
+const CALLBACKS_OUT: &str =
+    "10\n20\n30\n40\n50\n50\n30330\n-2299\n6\n5050\n7654606.75\nthreads done\n";
 
 /// C function pointers: struct fields, results, `to ptr` and back, and callbacks with more parameters than
 /// the registers hold.

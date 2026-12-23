@@ -213,7 +213,7 @@ pub struct Runtime {
     pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 30],
+    pub os: [Label; OsKind::ALL.len()],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -615,7 +615,7 @@ pub fn emit_for(
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
     let library = uses.library.then(|| (a.new_label(), a.new_label()));
-    let mut os_calls = [(); 30].map(|_| a.new_label());
+    let mut os_calls = [(); OsKind::ALL.len()].map(|_| a.new_label());
     // The library's lock is called like the system calls.
     if let Some((enter, leave)) = library {
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
@@ -683,6 +683,8 @@ pub fn emit_for(
         (0, 0)
     };
 
+    // The main thread's `tpidr_el0`, for a program that C may call on threads of its own.
+    let main_tp = (threads && uses.callbacks).then(|| data.add_zero(8, 8));
     // ---- _start ------------------------------------------------------------------------------------
     // The registers a C caller expects back, in the order a library's initialiser saves them.
     let saved = [(X19, X20), (X21, X22), (X23, X24), (X25, X26), (X27, X28)];
@@ -890,6 +892,17 @@ pub fn emit_for(
         }
         a.ret();
     } else {
+        if uses.callbacks && !win {
+            // The heap and the output buffer are locked from the start: C may call back on any thread.
+            state(a, X9, 176);
+            a.mov_ri(X10, 1);
+            a.str(X10, X9, 0, 8);
+        }
+        if let Some(word) = main_tp {
+            a.word(0xD53B_D040 | u32::from(X9.0)); // mrs x9, tpidr_el0
+            a.lea_sect(X10, Sect::Data, word);
+            a.str(X9, X10, 0, 8);
+        }
         a.bl(main);
     }
     let clean = a.new_label();
@@ -1531,6 +1544,27 @@ pub fn emit_for(
             mac_key,
             uses.io,
         );
+        if uses.os && !uses.library {
+            // A program that also has `@export` functions takes no library lock (see `has_callbacks`).
+            a.bind(rt.os[os_index(OsKind::LibraryEnter)]);
+            a.bind(rt.os[os_index(OsKind::LibraryLeave)]);
+            a.ret();
+        }
+        if uses.os {
+            // callback_leave(): a thread that C made may end without a word, so it keeps no cached blocks.
+            a.bind(rt.os[os_index(OsKind::CallbackLeave)]);
+            if let Some(word) = main_tp {
+                let main_thread = a.new_label();
+                a.word(0xD53B_D040 | u32::from(X9.0)); // mrs x9, tpidr_el0
+                a.lea_sect(X10, Sect::Data, word);
+                a.ldr(X10, X10, 0, 8);
+                a.cmp_rr(X9, X10);
+                a.b_cond(Cond::Eq, main_thread);
+                a.b(flush_all);
+                a.bind(main_thread);
+            }
+            a.ret();
+        }
         if locks && !threads {
             emit_locked_entries(
                 a,

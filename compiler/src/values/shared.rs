@@ -26,6 +26,7 @@ pub(super) fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Dia
         program,
         threaded: false,
         diags: Vec::new(),
+        moved: Vec::new(),
     };
     for m in program.modules.iter().filter(|m| own(m.id)) {
         found.file = m.id;
@@ -33,11 +34,11 @@ pub(super) fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Dia
             found.visit_stmt(s);
         }
     }
-    if found.threaded {
-        found.diags
-    } else {
-        Vec::new()
+    if !found.threaded {
+        found.diags.clear();
     }
+    found.diags.extend(found.moved);
+    found.diags
 }
 
 struct Writes<'a> {
@@ -47,7 +48,10 @@ struct Writes<'a> {
     file: ModuleId,
     /// The program calls `workers`.
     threaded: bool,
+    /// Writes, reported only for a program with threads.
     diags: Vec<Diagnostic>,
+    /// Module values given away, reported always.
+    moved: Vec<Diagnostic>,
 }
 
 impl Writes<'_> {
@@ -64,9 +68,35 @@ impl Writes<'_> {
         }
     }
 
+    /// The module-level `var` or `const` named at `at`.
     fn var(&self, at: u32) -> Option<DefId> {
         let d = self.res.use_at(self.file, at)?;
-        (self.res.def(d).kind == DefKind::Var).then_some(d)
+        matches!(self.res.def(d).kind, DefKind::Var | DefKind::Const).then_some(d)
+    }
+
+    /// A module value that is stored once lives as long as the program: giving it away (`sink`, `!!`)
+    /// would free what the next use reads.
+    fn given_away(&mut self, e: &Expr) {
+        let Some(d) = self.root(e) else {
+            return;
+        };
+        let def = self.res.def(d);
+        let Some(&t) = self.typed.local_tys.get(&d) else {
+            return;
+        };
+        let stored = self.typed.holds_sync(self.res, self.program, t)
+            || (def.kind == DefKind::Var && self.typed.may_own(t));
+        if stored && def.module.is_some() {
+            let n = &def.name;
+            self.moved.push(Diagnostic {
+                module: self.file,
+                span: e.span,
+                message: format!(
+                    "`{n}` belongs to the whole module and cannot be given away: pass `copy {n}`"
+                ),
+                warning: false,
+            });
+        }
     }
 
     fn written(&mut self, e: &Expr) {
@@ -74,6 +104,9 @@ impl Writes<'_> {
             return;
         };
         let def = self.res.def(d);
+        if def.kind != DefKind::Var {
+            return;
+        }
         let plain = self.typed.local_tys.get(&d).is_some_and(|t| {
             matches!(
                 self.typed.types.kind_of(*t),
@@ -113,11 +146,17 @@ impl Visitor for Writes<'_> {
                 if *mark != CallMark::None {
                     if let ExprKind::Field { base, .. } = &callee.kind {
                         self.written(base);
+                        if *mark == CallMark::Consumes {
+                            self.given_away(base);
+                        }
                     }
                 }
                 for a in args {
                     if matches!(a.mode, Some(Mode::Inout | Mode::Sink)) {
                         self.written(&a.value);
+                    }
+                    if a.mode == Some(Mode::Sink) {
+                        self.given_away(&a.value);
                     }
                 }
             }
@@ -132,6 +171,9 @@ impl Visitor for Writes<'_> {
                             };
                             debug_assert_eq!(self.root(&at), Some(d));
                             self.written(&at);
+                            if cap.mode == Some(Mode::Sink) {
+                                self.given_away(&at);
+                            }
                         }
                     }
                 }
