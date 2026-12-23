@@ -87,13 +87,16 @@ impl<'a> Lowerer<'a> {
         if fs.len() != es.len() {
             return self.unsupported(e.span, "a tuple of this shape");
         }
-        for (x, f) in es.iter().zip(fs.iter()) {
-            let p = self.at(dst, f.off);
-            if let Res::Never = self.into(x, p, f.ty) {
-                return Res::Never;
+        self.building(|s, held| {
+            for (x, f) in es.iter().zip(fs.iter()) {
+                let p = s.at(dst, f.off);
+                if let Res::Never = s.into(x, p, f.ty) {
+                    return Res::Never;
+                }
+                s.hold(held, p, f.ty);
             }
-        }
-        Res::Unit
+            Res::Unit
+        })
     }
 
     /// `(a, b; 6)`: the items written again and again, in order, up to the length of the braid.
@@ -204,56 +207,61 @@ impl<'a> Lowerer<'a> {
         if union {
             self.zero(dst, t);
         }
-        for (fd, f) in decls.iter().zip(fs.iter()) {
-            let name = self.res.def(*fd).name.clone();
-            if union
-                && !inits.iter().any(
-                    |i| matches!(i, StructInit::Field(fi) if self.src_text(fi.name.span) == name),
-                )
-            {
-                continue;
-            }
-            let p = self.at(dst, f.off);
-            let init = inits.iter().find_map(|i| match i {
-                StructInit::Field(fi) if self.src_text(fi.name.span) == name => Some(fi),
-                _ => None,
-            });
-            match init {
-                Some(fi) => match &fi.value {
-                    Some(v) => {
-                        if let Res::Never = self.into(v, p, f.ty) {
-                            return Res::Never;
+        self.building(|s, held| {
+            for (fd, f) in decls.iter().zip(fs.iter()) {
+                let name = s.res.def(*fd).name.clone();
+                if union
+                    && !inits.iter().any(
+                        |i| matches!(i, StructInit::Field(fi) if s.src_text(fi.name.span) == name),
+                    )
+                {
+                    continue;
+                }
+                let p = s.at(dst, f.off);
+                let init = inits.iter().find_map(|i| match i {
+                    StructInit::Field(fi) if s.src_text(fi.name.span) == name => Some(fi),
+                    _ => None,
+                });
+                match init {
+                    Some(fi) => match &fi.value {
+                        Some(v) => {
+                            if let Res::Never = s.into(v, p, f.ty) {
+                                return Res::Never;
+                            }
                         }
-                    }
-                    None => {
-                        // `point { x, y }`: the variable of the same name.
-                        let Some(def) = self.res.use_at(self.f.file, fi.name.span.start) else {
-                            return self.unsupported(fi.name.span, "a field shorthand");
-                        };
-                        self.move_local_into(def, p, f.ty, fi.name.span);
-                    }
-                },
-                None => match spread {
-                    Some(base) => {
-                        let src = self.at(base, f.off);
-                        self.clone_into(src, p, f.ty);
-                    }
-                    None => {
-                        let Some(&(file, dflt)) = self.field_defaults.get(fd) else {
-                            return self.unsupported(e.span, "a field without a value");
-                        };
-                        let saved = self.f.file;
-                        self.f.file = file;
-                        let r = self.into(dflt, p, f.ty);
-                        self.f.file = saved;
-                        if let Res::Never = r {
-                            return Res::Never;
+                        None => {
+                            // `point { x, y }`: the variable of the same name.
+                            let Some(def) = s.res.use_at(s.f.file, fi.name.span.start) else {
+                                return s.unsupported(fi.name.span, "a field shorthand");
+                            };
+                            s.move_local_into(def, p, f.ty, fi.name.span);
                         }
-                    }
-                },
+                    },
+                    None => match spread {
+                        Some(base) => {
+                            let src = s.at(base, f.off);
+                            s.clone_into(src, p, f.ty);
+                        }
+                        None => {
+                            let Some(&(file, dflt)) = s.field_defaults.get(fd) else {
+                                return s.unsupported(e.span, "a field without a value");
+                            };
+                            let saved = s.f.file;
+                            s.f.file = file;
+                            let r = s.into(dflt, p, f.ty);
+                            s.f.file = saved;
+                            if let Res::Never = r {
+                                return Res::Never;
+                            }
+                        }
+                    },
+                }
+                if !union {
+                    s.hold(held, p, f.ty);
+                }
             }
-        }
-        Res::Unit
+            Res::Unit
+        })
     }
 
     /// Zeroes the storage of a value of type `t` at `dst`.
@@ -530,6 +538,8 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let mut next = 0usize;
+        let mut held = Vec::new();
+        let mut whole = Some(());
         for a in args {
             let idx = match &a.label {
                 Some(l) => {
@@ -545,10 +555,13 @@ impl<'a> Lowerer<'a> {
             let f = fields.get(idx)?;
             let p = self.at(dst, f.off);
             if let Res::Never = self.into(&a.value, p, f.ty) {
-                return None;
+                whole = None;
+                break;
             }
+            self.hold(&mut held, p, f.ty);
         }
-        Some(())
+        self.release(&held);
+        whole
     }
 
     pub(crate) fn enum_ctor_by_name(
