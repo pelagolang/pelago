@@ -14,11 +14,31 @@ fn route(inout x: http.exchange) -> void ! error {
     const parts = x.pathSegments()
     if x.method == "GET" && parts.len() == 0 {
         x.text!(200, "hello")?
-    } else if x.method == "POST" {
+    } else if x.method == "POST" && parts.len() == 1 && parts[0] == "echo" {
         const body = x.readAll!()?
         x.send!(201, "application/octet-stream", body)?
     } else if parts.len() == 1 && parts[0] == "fail" {
         const bad = url.parse("x")?
+    } else if parts.len() == 1 && parts[0] == "count" {
+        var buf: [byte; 3] = [0; 3]
+        var total = 0
+        var reads = 0
+        while true {
+            const n = x.read!(buf[..]!)?
+            if n == 0 { break }
+            total += n
+            reads += 1
+        }
+        x.start!(200, "text/plain")?
+        io.writeText(inout x, "#total ")?
+        io.writeText(inout x, "#reads")?
+        x.finish!()?
+    } else if parts.len() == 1 && parts[0] == "moved" {
+        x.response.set!("location", "/")?
+        x.send!(302, "", [])?
+    } else if parts.len() == 1 && parts[0] == "loop" {
+        x.response.set!("location", "loop")?
+        x.send!(307, "", [])?
     } else {
         x.text!(404, "not found")?
     }
@@ -26,7 +46,7 @@ fn route(inout x: http.exchange) -> void ! error {
 
 fn run(sink srv: http.server) -> bool {
     var s = srv
-    s.serve!(route, 7).isOk()
+    s.serve!(route, 9).isOk()
 }
 
 fn calls(at: string) -> void ! error {
@@ -41,6 +61,14 @@ fn calls(at: string) -> void ! error {
     const f = c.get("#at/fail")?
     print(n.status, f.status)
     print(c.get("https://x/").isErr())
+    const s1 = c.post("#at/count", "text/plain", "0123456789".bytes().toList())?
+    print(s1.text()?, s1.headers.get("transfer-encoding"))
+    const s2 = c.post("#at/moved", "text/plain", "x".bytes().toList())?
+    print(s2.status, s2.text()?, s2.url.endsWith("/"))
+    switch c.get("#at/loop") {
+        case ok(r): print("unexpected")
+        case err(e): print(e.kind == http.http_kind.tooManyRedirects)
+    }
 }
 
 
@@ -63,7 +91,7 @@ fn hostile(at: ip.endpoint) -> void ! error {
     raw(at, "GET / HTTP/1.1\r\n\r\n")?
     raw(at, "GET / HTTP/1.1\r\nhost : a\r\n\r\n")?
     raw(at, "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2000000\r\n\r\n")?
-    raw(at, "POST /x HTTP/1.1\r\nhost: a\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")?
+    raw(at, "POST /echo HTTP/1.1\r\nhost: a\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")?
 }
 
 
@@ -114,6 +142,9 @@ const WANT: &str = "200 hello
 201 body here some(\"application/octet-stream\")
 404
 404 500
+true
+10 4 some(\"chunked\")
+200 hello true
 true
 HTTP/1.1 400 Bad Request
 HTTP/1.1 400 Bad Request

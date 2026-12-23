@@ -26,6 +26,7 @@ pub enum http_kind {
     badHeader
     alreadySent
     lengthMismatch
+    tooManyRedirects
 }
 
 //~ What went wrong. `sent` says whether any request byte may have reached the server.
@@ -283,6 +284,19 @@ impl wire {
         ok(n)
     }
 
+    /// Up to `limit` bytes written to the front of `out`; 0 at the end of the stream.
+    fn copyTo(inout self, out!: [byte..], limit: int) -> int ! http_error {
+        if self.start == self.end {
+            if self.fill!()? == 0 { return ok(0) }
+        }
+        var n = self.end - self.start
+        if n > limit { n = limit }
+        if n > out.len() { n = out.len() }
+        for i in 0..n { out[i] = self.buf[self.start + i] }
+        self.start += n
+        ok(n)
+    }
+
     fn send(inout self, data: [byte]) -> void ! http_error {
         switch io.writeAll(inout self.s, data[..]) {
             case ok(_):
@@ -435,6 +449,11 @@ pub struct exchange {
     framing: int
     maxBody: int
     bodyRead: bool
+    /// Bytes still to come of the body (or of the chunk being read), and those received so far in chunks.
+    left: int
+    received: int
+    waiting: bool
+    streaming: bool
     sent: bool
     close: bool
     old: bool
@@ -457,21 +476,57 @@ impl exchange {
         }
     }
 
-    //~ The whole request body.
-    pub fn readAll(inout self) -> [byte] ! http_error {
-        if self.bodyRead { return ok([]) }
-        if self.headers.lists("expect", "100-continue") {
-            self.w.send!("HTTP/1.1 100 Continue\r\n\r\n".bytes().toList())?
+    //~ The next part of the request body; 0 once it has all been read.
+    fn readSome(inout self, buf!: [byte..]) -> int ! http_error {
+        if self.bodyRead || buf.len() == 0 { return ok(0) }
+        if self.waiting {
+            self.waiting = false
+            if !self.sent { self.w.send!("HTTP/1.1 100 Continue\r\n\r\n".bytes().toList())? }
         }
-        self.bodyRead = true
-        readBody(inout self.w, self.framing == -2 ? 0 : self.framing, self.maxBody)
+        if self.framing == -1 && self.left == 0 {
+            const size = chunkSize(self.w.line!(256)?)?
+            if size == 0 {
+                const trailers = readFields(inout self.w, 8192)?
+                self.bodyRead = true
+                return ok(0)
+            }
+            if size > self.maxBody - self.received {
+                return err(fault(http_kind.bodyTooLarge, "the body is too large"))
+            }
+            self.received += size
+            self.left = size
+        }
+        const n = self.w.copyTo!(buf[..]!, self.left)?
+        if n == 0 { return err(fault(http_kind.badMessage, "the body ended early")) }
+        self.left -= n
+        if self.left == 0 {
+            if self.framing == -1 {
+                const after = self.w.line!(2)?
+                if after.len() != 0 { return err(fault(http_kind.badMessage, "a chunk ends wrongly")) }
+            } else {
+                self.bodyRead = true
+            }
+        }
+        ok(n)
     }
 
-    //~ Sends the whole response.
-    pub fn send(inout self, status: int, contentType: str, body: [byte]) -> void ! http_error {
+    //~ The whole of what is left of the request body.
+    pub fn readAll(inout self) -> [byte] ! http_error {
+        var out: [byte] = []
+        var buf: [byte; 8192] = [0; 8192]
+        while true {
+            const n = self.readSome!(buf[..]!)?
+            if n == 0 { return ok(out) }
+            for i in 0..n { out.push!(buf[i]) }
+        }
+        ok(out)
+    }
+
+    /// The status line and the handler's headers, without the ones that frame the body.
+    fn head(inout self, status: int, contentType: str) -> string ! http_error {
         if self.sent { return err(fault(http_kind.alreadySent, "the response was already sent")) }
         self.sent = true
-        if !self.bodyRead && (self.framing > 0 || self.framing == -1) { self.close = true }
+        if !self.bodyRead { self.close = true }
         var head = "HTTP/1.1 #status #(reason(status))\r\n"
         if contentType.len() > 0 { self.response.set!("content-type", contentType)? }
         self.response.remove!("content-length")
@@ -479,13 +534,60 @@ impl exchange {
         if self.response.lists("connection", "close") { self.close = true }
         self.response.remove!("connection")
         self.response.write(inout head)
-        const empty = status == 204 || status == 304 || status < 200
-        if !empty { head.pushStr!("content-length: #(body.len())\r\n") }
+        ok(head)
+    }
+
+    fn connectionLine(self, inout head: string) {
         if self.close {
             head.pushStr!("connection: close\r\n")
         } else if self.old {
             head.pushStr!("connection: keep-alive\r\n")
         }
+    }
+
+    //~ Sends the head of a response whose body follows through `write!`, in chunks as it comes. `finish!`
+    //~ ends it (returning from the handler does too).
+    pub fn start(inout self, status: int, contentType: str) -> void ! http_error {
+        /// HTTP/1.0 has no chunks: the body ends with the connection.
+        if self.old && !self.sent { self.close = true }
+        var head = self.head!(status, contentType)?
+        if !self.old { head.pushStr!("transfer-encoding: chunked\r\n") }
+        self.connectionLine(inout head)
+        head.pushStr!("\r\n")
+        self.streaming = true
+        self.w.send!(head.bytes().toList())
+    }
+
+    /// The next part of a response begun with `start!`.
+    fn writeSome(inout self, data: [byte..]) -> void ! http_error {
+        if !self.streaming { return err(fault(http_kind.alreadySent, "no streamed response is open")) }
+        /// An empty chunk would end the body.
+        if data.len() > 0 && self.method != "HEAD" {
+            var chunk: [byte] = self.old ? [] : "#(data.len():x)\r\n".bytes().toList()
+            for b of data { chunk.push!(b) }
+            if !self.old {
+                chunk.push!(13)
+                chunk.push!(10)
+            }
+            self.w.send!(chunk)?
+        }
+    }
+
+    //~ Ends a response begun with `start!`.
+    pub fn finish(inout self) -> void ! http_error {
+        const open = self.streaming
+        self.streaming = false
+        if open && !self.old && self.method != "HEAD" {
+            self.w.send!("0\r\n\r\n".bytes().toList())?
+        }
+    }
+
+    //~ Sends the whole response.
+    pub fn send(inout self, status: int, contentType: str, body: [byte]) -> void ! http_error {
+        var head = self.head!(status, contentType)?
+        const empty = status == 204 || status == 304 || status < 200
+        if !empty { head.pushStr!("content-length: #(body.len())\r\n") }
+        self.connectionLine(inout head)
         head.pushStr!("\r\n")
         if empty || self.method == "HEAD" {
             self.w.send!(head.bytes().toList())
@@ -616,6 +718,10 @@ fn nextRequest(inout x: exchange, options: server_options) -> bool {
     x.response = noHeaders()
     x.framing = how
     x.maxBody = options.maxBody
+    x.left = how > 0 ? how : 0
+    x.received = 0
+    x.waiting = !old && x.headers.lists("expect", "100-continue")
+    x.streaming = false
     x.bodyRead = how == 0
     x.sent = false
     x.close = close
@@ -639,6 +745,10 @@ fn serveConnection(
         framing: 0,
         maxBody: 0,
         bodyRead: true,
+        left: 0,
+        received: 0,
+        waiting: false,
+        streaming: false,
         sent: false,
         close: false,
         old: false,
@@ -649,6 +759,7 @@ fn serveConnection(
                 if !x.sent {
                     const done = x.send!(200, "", [])
                 }
+                if x.finish!().isErr() { return }
             case err(_):
                 if x.sent { return }
                 x.close = true
@@ -667,6 +778,32 @@ fn start(
 ) {
     const mine = copy options
     s.spawn([sink peer, sink mine] () ~> serveConnection(peer!!, mine, handler))
+}
+
+fn asIo(e: http_error, doing: str) -> io_error = io.failureOs(
+    e.kind == http_kind.badMessage ? -71 : -3,
+    doing,
+    e.message,
+)
+
+impl io.reader for exchange {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        switch self.readSome!(buf[..]!) {
+            case ok(n): ok(n)
+            case err(e): return err(asIo(e, "reading a request body"))
+        }
+    }
+}
+
+impl io.writer for exchange {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        switch self.writeSome!(data) {
+            case ok(_): ok(data.len())
+            case err(e): return err(asIo(e, "writing a response body"))
+        }
+    }
+
+    fn flush(inout self) -> void ! io_error {}
 }
 
 impl server {
@@ -710,6 +847,8 @@ impl server {
 /// ---- Client -----------------------------------------------------------------------------------
 
 pub struct response {
+    //~ The address that answered, after any redirects.
+    pub url: string
     pub status: int
     pub headers: headers
     pub body: [byte]
@@ -727,6 +866,7 @@ pub struct client_options {
     pub maxHeaderBytes: int
     pub idlePerHost: int
     pub maxPerHost: int
+    pub maxRedirects: int
     pub userAgent: string
 }
 
@@ -737,6 +877,7 @@ pub fn clientDefaults() -> client_options = client_options {
     maxHeaderBytes: 65536,
     idlePerHost: 8,
     maxPerHost: 64,
+    maxRedirects: 10,
     userAgent: "pelago",
 }
 
@@ -858,8 +999,62 @@ impl client {
         })
     }
 
-    //~ Sends one request and reads the whole response. A status such as 404 is a response, not an error.
+    //~ Sends a request, follows redirects and reads the whole response. A status such as 404 is a response,
+    //~ not an error.
     pub fn send(
+        self,
+        method: str,
+        address: str,
+        fields: headers,
+        body: [byte],
+    ) -> response ! http_error {
+        var verb = "#method"
+        var current = "#address"
+        var sending = copy fields
+        var data = copy body
+        var followed = 0
+        while true {
+            var r = self.once(verb, current, sending, data)?
+            r.url = copy current
+            const moved = r.status == 301 ||
+                r.status == 302 ||
+                r.status == 303 ||
+                r.status == 307 ||
+                r.status == 308
+            const to = r.headers.get("location")
+            if !moved || to.isNone() || self.options.maxRedirects <= 0 { return ok(r) }
+            if followed == self.options.maxRedirects {
+                return err(fault(http_kind.tooManyRedirects, "too many redirects"))
+            }
+            followed += 1
+            const from = switch url.parse(current) {
+                case ok(u): u
+                case err(e): return err(fault(http_kind.badUrl, "#e"))
+            }
+            const next = switch from.join(to ?? "") {
+                case ok(u): u
+                case err(e): return err(fault(http_kind.badUrl, "a redirect to a bad address: #e"))
+            }
+            if next.scheme != from.scheme || next.host != from.host ||
+                next.portOrDefault() != from.portOrDefault() {
+                /// Credentials meant for one server are not handed to another.
+                sending.remove!("authorization")
+                sending.remove!("cookie")
+                sending.remove!("proxy-authorization")
+            }
+            if (r.status == 303 && verb != "HEAD") ||
+                ((r.status == 301 || r.status == 302) && verb == "POST") {
+                verb = "GET"
+                data = []
+                sending.remove!("content-type")
+            }
+            current = "#next"
+        }
+        err(fault(http_kind.io, "unreachable"))
+    }
+
+    /// One request and its response.
+    fn once(
         self,
         method: str,
         address: str,
@@ -957,7 +1152,7 @@ impl client {
         } else {
             keep = keep && !fields.lists("connection", "close")
         }
-        ok((response { status: status, headers: fields, body: body }, keep))
+        ok((response { url: "", status: status, headers: fields, body: body }, keep))
     }
 
     pub fn get(self, address: str) -> response ! http_error = self.send(
