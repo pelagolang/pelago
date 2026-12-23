@@ -1804,8 +1804,9 @@ impl<'a> Lowerer<'a> {
         match &s.kind {
             StmtKind::Decl(d) => self.decl(d),
             // `defer` registers with the enclosing block, not with the statement's own temporary
-            // scope (which ends at once and would run the deferred code on the spot).
-            StmtKind::Expr(e) if matches!(e.kind, ExprKind::Defer(_)) => {
+            // scope (which ends at once and would run the deferred code on the spot). So does
+            // `guard`: the names its condition binds live on, and so must what they view.
+            StmtKind::Expr(e) if matches!(e.kind, ExprKind::Defer(_) | ExprKind::Guard { .. }) => {
                 self.expr(e);
             }
             StmtKind::Expr(e) => {
