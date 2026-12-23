@@ -89,3 +89,7 @@ API double many(double (*f)(int64_t, double, int64_t, double, int64_t, int64_t, 
 typedef struct { uint8_t tag; uint32_t len; uint64_t stamp; } packed_head;
 #pragma pack(pop)
 API void packed_step(packed_head *h) { h->tag += 1; h->len += 10; h->stamp *= 100; }
+
+/* A union crosses by address too. */
+typedef union { uint64_t bits; double real; } word;
+API void word_double(word *w) { w->real *= 2; }

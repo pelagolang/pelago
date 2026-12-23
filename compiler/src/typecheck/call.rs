@@ -554,7 +554,15 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        if !spread {
+        if self.c_layouts.get(&def).is_some_and(|l| l.union) {
+            if given.len() != 1 || spread {
+                let tn = self.def(def).name.clone();
+                self.err(
+                    e.span,
+                    format!("`{tn}` is a `@union`: give exactly one of its fields"),
+                );
+            }
+        } else if !spread {
             let missing: Vec<String> = all
                 .iter()
                 .filter(|f| !given.contains(f))

@@ -27,6 +27,38 @@ import std.ffi
     w: wide
 }
 
+@c struct halves {
+    lo: uint32
+    hi: uint32
+}
+
+@c @union struct word {
+    bits: uint64
+    pair: halves
+    real: float64
+    bytes: [uint8; 8]
+}
+
+const one = word { real: 1.0 }
+
+/// Writes through one field and reads through another, which the optimiser must not reorder.
+fn shuffle(n: uint32) -> uint64 {
+    var w = word { bits: 0 }
+    var total: uint64 = 0
+    var i: uint64 = 0
+    while i < n to uint64 {
+        w.bits = i
+        i += 1
+        w.pair.hi = 1
+        total +%= w.bits
+        w.real = 0.5
+        total +%= w.bits >> 32
+        w.bytes[0] = 7
+        total +%= w.pair.lo to uint64
+    }
+    total
+}
+
 fn make() -> head = head { tag: 1, len: 2, stamp: 3, ratio: 2.5 }
 
 fn main() {
@@ -51,4 +83,11 @@ fn main() {
         total += x.stamp
     }
     print(w.a, w.h.stamp, w.h.ratio, w.b, total, xs[3].stamp)
+    print(ffi.sizeOf<word>(), ffi.alignOf<word>(), one.bits, one.pair.hi)
+    var u = word { bytes: [1, 2, 3, 4, 0, 0, 0, 0] }
+    u.pair.hi = 2
+    print(u.bits)
+    const kept = u
+    u.real = 2.0
+    print(kept.bits, u.bits, shuffle(1000))
 }

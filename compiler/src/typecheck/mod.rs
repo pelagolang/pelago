@@ -38,7 +38,7 @@ use std::collections::HashMap;
 
 const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
 
-const ODD_BY_VALUE: &str = "a `@packed` or `@align` struct does not cross by value: take it with `inout`, which gives C its address";
+const ODD_BY_VALUE: &str = "a `@packed`, `@align` or `@union` struct does not cross by value: take it with `inout`, which gives C its address";
 
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
@@ -97,13 +97,15 @@ pub struct CallTarget {
     pub subst: Vec<(DefId, Ty)>,
 }
 
-/// How `@packed` and `@align(n)` change the layout of a `@c struct`.
+/// How `@packed`, `@align(n)` and `@union` change the layout of a `@c struct`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CLayout {
     /// No padding between the fields, and alignment 1.
     pub packed: bool,
     /// The least alignment, or 0.
     pub align: u32,
+    /// Every field starts at the first byte, as in a C `union`.
+    pub union: bool,
 }
 
 /// The result of checking a program.
@@ -1334,12 +1336,12 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `@packed` and `@align(n)`, which change how a `@c struct` is laid out.
+    /// `@packed`, `@align(n)` and `@union`, which change how a `@c struct` is laid out.
     fn register_c_layout(&mut self, file: ModuleId, def: DefId, attrs: &[Attr]) {
         let mut layout = CLayout::default();
         for a in attrs {
             let name = self.text_in(file, &a.name).to_string();
-            if name != "packed" && name != "align" {
+            if !matches!(name.as_str(), "packed" | "align" | "union") {
                 continue;
             }
             self.file = file;
@@ -1347,11 +1349,12 @@ impl<'p> Checker<'p> {
                 self.err(a.name.span, format!("`@{name}` goes on a `@c struct`"));
                 continue;
             }
-            if name == "packed" {
+            if name != "align" {
                 if !a.args.is_empty() {
-                    self.err(a.name.span, "`@packed` takes no argument");
+                    self.err(a.name.span, format!("`@{name}` takes no argument"));
                 }
-                layout.packed = true;
+                layout.packed |= name == "packed";
+                layout.union |= name == "union";
                 continue;
             }
             let n = match a.args.as_slice() {
@@ -1418,6 +1421,9 @@ impl<'p> Checker<'p> {
             if info.fields.is_empty() {
                 self.err(span, "a `@c struct` needs a field: C has no empty struct");
             }
+            if self.c_layouts.get(&d).is_some_and(|l| l.union) {
+                self.check_union(d, info);
+            }
             for &(f, t) in &info.fields {
                 if !self.c_field_ok(t) {
                     let span = self.def(f).span;
@@ -1427,6 +1433,43 @@ impl<'p> Checker<'p> {
                     );
                 }
             }
+        }
+    }
+
+    /// A `@union` may be read through any of its fields, so each must be a valid value whatever its bytes
+    /// are: no `bool` and no `char`. Nothing fills a union in field by field, so it has no defaults and no
+    /// `init`.
+    fn check_union(&mut self, def: DefId, info: &AdtInfo) {
+        let span = self.def(def).span;
+        if self.res.member(def, "init").is_some() {
+            self.err(
+                span,
+                "a `@union` has no `init`: write `name { field: value }`",
+            );
+        }
+        for &(f, t) in &info.fields {
+            let at = self.def(f).span;
+            if matches!(self.nodes.get(&f), Some(Node::Field { f, .. }) if f.default.is_some()) {
+                self.err(at, "a `@union` field has no default value");
+            }
+            if self.holds_bool_or_char(t, 0) {
+                self.err(
+                    at,
+                    "a `@union` field cannot hold a `bool` or a `char`: the bytes may have been written through another field",
+                );
+            }
+        }
+    }
+
+    fn holds_bool_or_char(&mut self, t: Ty, depth: u32) -> bool {
+        match self.tt.kind_of(t).clone() {
+            TyKind::Bool | TyKind::Char => true,
+            TyKind::Array(e, _) => self.holds_bool_or_char(e, depth),
+            TyKind::Adt(d, args) if depth < 32 && self.c_structs.contains(&d) => self
+                .collect_fields(d, &args)
+                .into_iter()
+                .any(|(_, t)| self.holds_bool_or_char(t, depth + 1)),
+            _ => false,
         }
     }
 

@@ -186,7 +186,7 @@ impl<'a> Lowerer<'a> {
     fn struct_layout(&mut self, t: Ty) -> Layout {
         let fields = self.struct_fields(t);
         let odd = self.c_layout(t);
-        if !odd.packed && odd.align == 0 {
+        if odd == Default::default() {
             return self.fields_layout(&fields);
         }
         let (mut size, mut align) = (0, odd.align.max(1));
@@ -304,7 +304,10 @@ impl<'a> Lowerer<'a> {
             TyKind::Error => vec![self.types.string],
             _ => Vec::new(),
         };
-        let fields = if self.c_layout(t).packed {
+        let layout = self.c_layout(t);
+        let fields = if layout.union {
+            tys.iter().map(|&ty| Field { off: 0, ty }).collect()
+        } else if layout.packed {
             let mut off = 0;
             tys.iter()
                 .map(|&ty| {
