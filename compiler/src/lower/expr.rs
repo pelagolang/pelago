@@ -332,7 +332,7 @@ impl<'a> Lowerer<'a> {
         // A branch's result is dropped by whoever takes it, so unless the name is given away it is a copy.
         let at = (self.f.file, e.span.start, e.span.end);
         if self.branch_places.contains(&at)
-            && !self.typed.moved_names.borrow().contains(&at)
+            && !self.typed.moved_names.lock().is_ok_and(|m| m.contains(&at))
             && self.needs_drop(t)
             && !self.one_owner(t, 0)
         {
