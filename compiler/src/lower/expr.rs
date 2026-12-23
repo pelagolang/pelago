@@ -665,8 +665,8 @@ impl<'a> Lowerer<'a> {
                 if let Some(p) = self.local_place(def) {
                     return Some(p);
                 }
-                if self.res.def(def).kind == DefKind::Var && self.globals.contains_key(&def) {
-                    return self.global_place(def);
+                if self.res.def(def).kind == DefKind::Var && self.is_global_var(def) {
+                    return self.global_place(def, e.span);
                 }
                 None
             }

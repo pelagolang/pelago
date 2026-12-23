@@ -135,7 +135,7 @@ pub fn uses_foreign(m: &crate::ir::Module) -> bool {
         && m.funcs
             .iter()
             .flat_map(|f| &f.insts)
-            .any(|i| matches!(&i.op, Op::CallForeign(..)))
+            .any(|i| matches!(&i.op, Op::CallForeign(..) | Op::ForeignAddr(_)))
 }
 
 /// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C

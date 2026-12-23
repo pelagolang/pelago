@@ -132,6 +132,8 @@ pub mod op {
     /// `d = address of static data number Imm`.
     pub const DATAADDR: u16 = B + 37;
     /// `d = address of the function Sym`.
+    /// The address of a foreign variable: `def, number`.
+    pub const FOREIGNADDR: u16 = B + 68;
     pub const FUNCADDR: u16 = B + 38;
     /// `cmp a, b; jcc cc, stop`: `[Imm cc, a Use, b Use|Imm, Sym]`.
     pub const CMPSTOP: u16 = B + 39;

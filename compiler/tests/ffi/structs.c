@@ -93,3 +93,12 @@ API void packed_step(packed_head *h) { h->tag += 1; h->len += 10; h->stamp *= 10
 /* A union crosses by address too. */
 typedef union { uint64_t bits; double real; } word;
 API void word_double(word *w) { w->real *= 2; }
+
+/* Variables the program reads and writes in place. */
+static int32_t triple(int32_t x) { return 3 * x; }
+API int32_t g_count = 7;
+API int32_t g_table[4] = {10, 20, 30, 40};
+API pair64 g_pair = {3, 4};
+API int32_t (*g_op)(int32_t) = triple;
+API void pair_bump(pair64 *p) { p->a += 1; p->b += 1; }
+API int64_t g_total(void) { return g_count + g_table[2] + 1000 * g_pair.b; }

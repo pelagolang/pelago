@@ -1071,6 +1071,13 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
+            Op::ForeignAddr(id) => {
+                let d = self.reg_of(res.unwrap());
+                self.emit(MInst::new(
+                    op::FOREIGNADDR,
+                    vec![Operand::def(d), Operand::Imm(i64::from(*id))],
+                ));
+            }
             Op::CallForeign(id, args) => {
                 self.call_foreign(*id, args, res);
             }

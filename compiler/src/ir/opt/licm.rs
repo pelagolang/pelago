@@ -112,6 +112,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
                 | Op::Cast(..)
                 | Op::PtrAdd(..)
                 | Op::DataAddr(_)
+                | Op::ForeignAddr(_)
                 | Op::FuncAddr(_) => true,
                 op @ Op::Bin(..) => f.may_speculate(op, defs),
                 Op::Load(_, a) => !writes && (b == lp.header || is_slot_address(f, defs, *a)),

@@ -450,6 +450,8 @@ pub(crate) struct Checker<'p> {
     unsafe_fns: std::collections::HashSet<DefId>,
     /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
     foreign_fns: std::collections::HashSet<DefId>,
+    /// The `ext "C" var`s: C's variables, which only `unsafe` code may touch.
+    foreign_vars: std::collections::HashSet<DefId>,
     /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
     c_structs: std::collections::HashSet<DefId>,
     c_layouts: HashMap<DefId, CLayout>,
@@ -564,6 +566,7 @@ impl<'p> Checker<'p> {
             meta_fns: std::collections::HashSet::new(),
             unsafe_fns: std::collections::HashSet::new(),
             foreign_fns: std::collections::HashSet::new(),
+            foreign_vars: std::collections::HashSet::new(),
             c_structs: std::collections::HashSet::new(),
             c_layouts: HashMap::new(),
             unsafe_depth: 0,
@@ -1161,7 +1164,18 @@ impl<'p> Checker<'p> {
                     );
                 }
             }
-            ItemKind::Decl(d) => self.index_decl(file, scope, d),
+            ItemKind::Decl(d) => {
+                self.index_decl(file, scope, d);
+                if item.mods.is_ext && item.mods.ext_abi.is_some() {
+                    let mut names = Vec::new();
+                    crate::resolve::collect_pattern_names(&d.pattern, &mut names);
+                    for (id, _) in names {
+                        if let Some(&def) = self.res.decls.get(&(file, id.span.start)) {
+                            self.foreign_vars.insert(def);
+                        }
+                    }
+                }
+            }
             ItemKind::Mod {
                 body: Some(body), ..
             } => {
@@ -1612,6 +1626,24 @@ impl<'p> Checker<'p> {
             span,
             format!(
                 "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
+            ),
+        );
+    }
+
+    /// C may change its variable at any time, and nothing checks the type it is declared with.
+    pub(crate) fn check_unsafe_var(&mut self, span: Span, def: DefId) {
+        if self.unsafe_depth > 0 || !self.foreign_vars.contains(&def) {
+            return;
+        }
+        let pkg = self.program.package(self.program.module(self.file).package);
+        if pkg.name == "core" || pkg.name == "std" {
+            return;
+        }
+        let name = self.def(def).name.clone();
+        self.err(
+            span,
+            format!(
+                "`{name}` is a C variable: use it inside `unsafe {{ ... }}`, or in an `unsafe fn`"
             ),
         );
     }
@@ -2509,6 +2541,14 @@ impl<'p> Checker<'p> {
             (None, Some(t)) => t,
             (None, None) => self.tt.unknown,
         };
+        if let (true, Some(t)) = (self.foreign_vars.contains(&def), decl.ty.as_ref()) {
+            if ty != self.tt.unknown && !self.c_field_ok(ty) {
+                self.err(
+                    t.span,
+                    "a C variable is a number, `bool`, `char`, `ptr`, a C function pointer, a `@c struct` or a fixed array of these",
+                );
+            }
+        }
         // Bind every name of the pattern (usually one).
         self.bind_decl_pattern(&decl.pattern, ty);
         self.fn_ctx.pop();

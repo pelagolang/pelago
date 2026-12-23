@@ -738,6 +738,7 @@ fn foreign_calls_are_checked_against_the_table() {
         ret: IrTy::F64,
         ret_regs: vec![],
         variadic: false,
+        data: false,
     });
     let printf = m.add_foreign(ForeignFn {
         lib: None,
@@ -747,6 +748,7 @@ fn foreign_calls_are_checked_against_the_table() {
         ret: IrTy::Int(32),
         ret_regs: vec![],
         variadic: true,
+        data: false,
     });
     // The same declaration twice is one entry.
     assert_eq!(m.add_foreign(m.foreign[cos as usize].clone()), cos);

@@ -164,6 +164,8 @@ pub(crate) struct Lowerer<'a> {
     pub body_placed: bool,
     pub fns: HashMap<DefId, FnEntry<'a>>,
     pub globals: HashMap<DefId, GlobalEntry<'a>>,
+    /// The `ext "C" var`s: the file and attributes of each.
+    pub foreign_vars: HashMap<DefId, (ModuleId, &'a [Attr])>,
     pub core_fns: HashMap<String, DefId>,
     pub field_defaults: HashMap<DefId, (ModuleId, &'a Expr)>,
     pub instances: HashMap<(DefId, Vec<(DefId, Ty)>), FuncId>,
@@ -238,6 +240,7 @@ fn lower_inner(
         body_placed: false,
         fns: HashMap::new(),
         globals: HashMap::new(),
+        foreign_vars: HashMap::new(),
         core_fns: HashMap::new(),
         field_defaults: HashMap::new(),
         instances: HashMap::new(),
@@ -505,6 +508,13 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            ItemKind::Decl(d) if item.mods.is_ext && item.mods.ext_abi.is_some() => {
+                if let PatternKind::Binding { name, .. } = &d.pattern.kind {
+                    if let Some(&def) = self.res.decls.get(&(file, name.span.start)) {
+                        self.foreign_vars.insert(def, (file, &item.attrs));
                     }
                 }
             }

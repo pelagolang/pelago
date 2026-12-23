@@ -25,6 +25,24 @@ struct CCall {
 }
 
 impl<'a> Lowerer<'a> {
+    /// Where the `ext "C" var` is: the address the loader found for it (or where it was linked in).
+    pub(super) fn foreign_var_place(&mut self, def: DefId, sp: Span) -> Option<Value> {
+        let symbol = self
+            .attr_text(def, "symbol")
+            .unwrap_or_else(|| self.res.def(def).name.clone());
+        let id = self.module.add_foreign(ForeignFn {
+            lib: self.attr_text(def, "link"),
+            symbol,
+            params: Vec::new(),
+            locs: Vec::new(),
+            ret: IrTy::Void,
+            ret_regs: Vec::new(),
+            variadic: false,
+            data: true,
+        });
+        self.emit(Op::ForeignAddr(id), Some(IrTy::Ptr), sp)
+    }
+
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
         self.fns
             .get(&def)
@@ -33,9 +51,12 @@ impl<'a> Lowerer<'a> {
 
     /// The first text argument of the attribute `name` on the function, without its quotes.
     pub(super) fn attr_text(&self, def: DefId, name: &str) -> Option<String> {
-        let entry = self.fns.get(&def)?;
-        let src = &self.program.module(entry.file).src;
-        let a = entry.attrs.iter().find(|a| {
+        let (file, attrs) = match self.foreign_vars.get(&def) {
+            Some(&(file, attrs)) => (file, attrs),
+            None => self.fns.get(&def).map(|f| (f.file, f.attrs))?,
+        };
+        let src = &self.program.module(file).src;
+        let a = attrs.iter().find(|a| {
             let n = &a.name;
             &src[n.span.start as usize..n.span.end as usize] == name
         })?;
@@ -617,6 +638,7 @@ impl<'a> Lowerer<'a> {
             ret,
             ret_regs,
             variadic,
+            data: false,
         });
         let result = self.emit(
             Op::CallForeign(id, operands),

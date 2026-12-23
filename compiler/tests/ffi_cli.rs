@@ -141,13 +141,45 @@ fn main() {
 
 const STD_FFI_OUT: &str = "8 16843009\n0 9 9\ntrue false\n6\n5\ntrue\n0\n";
 
-/// A C global variable is refused with a message, not left to fail while building.
+/// C's variables are read and written only in `unsafe` code, and only as they are declared.
 #[test]
-fn a_c_global_variable_is_refused() {
-    let (out, err, code, _) = pelago(&["check"], "ext \"C\" var opterr: int32\nfn main() {}\n");
+fn c_global_variables_are_checked() {
+    for (source, message) in [
+        (
+            "ext \"C\" var opterr: int32\nfn main() { print(opterr) }\n",
+            "`opterr` is a C variable",
+        ),
+        (
+            "ext \"C\" var opterr: int32\nfn main() { opterr = 0 }\n",
+            "`opterr` is a C variable",
+        ),
+        (
+            "ext \"C\" const opterr: int32\nfn main() {}\n",
+            "declare a C variable with `var`",
+        ),
+        (
+            "ext \"C\" var opterr: int32 = 1\nfn main() {}\n",
+            "one name with its type and no value",
+        ),
+        (
+            "ext \"C\" var opterr: string\nfn main() {}\n",
+            "a C variable is a number",
+        ),
+    ] {
+        let (out, err, code, _) = pelago(&["check"], source);
+        assert_ne!(code, 0, "{source}");
+        assert!(format!("{out}{err}").contains(message), "{out}{err}");
+    }
+}
+
+/// The interpreter has no loaded C to reach.
+#[test]
+fn the_interpreter_refuses_a_c_variable() {
+    let source = "ext \"C\" var opterr: int32\nfn main() { unsafe { print(opterr) } }\n";
+    let (out, err, code, _) = pelago(&["run", "--interp"], source);
     assert_ne!(code, 0);
     assert!(
-        format!("{out}{err}").contains("C global variables are not supported yet"),
+        format!("{out}{err}").contains("`opterr` is a foreign variable"),
         "{out}{err}"
     );
 }
@@ -312,6 +344,13 @@ ext "C" fn packed_step(h!: packed_head)
 @link("LIB")
 ext "C" fn word_double(w!: c_word)
 
+@link("LIB") ext "C" var g_count: int32
+@link("LIB") ext "C" var g_table: [int32; 4]
+@link("LIB") ext "C" var g_pair: pair64
+@link("LIB") ext "C" var g_op: ext "C" fn(int32) -> int32
+@link("LIB") ext "C" fn g_total() -> int64
+@link("LIB") @symbol("pair_bump") ext "C" fn bump_pair(inout p: pair64)
+
 fn main() {
     const s = unsafe { p_add(point { x: 1.0, y: 2.0 }, point { x: 10.0, y: 20.0 }) }
     print("#(s.x) #(s.y)")
@@ -346,10 +385,19 @@ fn main() {
     var cw = c_word { real: 1.25 }
     unsafe { word_double(cw!) }
     print(cw.real, cw.bits)
+    unsafe {
+        g_count += 1
+        g_table[2] = 31
+        g_pair.b = 5
+        bump_pair(g_pair!)
+        const op = g_op
+        print(g_count, g_table[2], g_pair.a, g_pair.b, op(14))
+        print(g_total())
+    }
 }
 "##;
 
-const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n2 12 300\n2.5 4612811918334230528\n";
+const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n2 12 300\n2.5 4612811918334230528\n8 31 4 6 42\n6039\n";
 
 /// Pelago functions handed to C: the C library's `qsort` and the test library's callers.
 const CALLBACKS: &str = r##"

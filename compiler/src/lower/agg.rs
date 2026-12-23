@@ -609,8 +609,8 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn global_value(&mut self, e: &'a Expr, def: DefId) -> Res {
         match self.res.def(def).kind {
             DefKind::Variant => self.rvalue_expr(e),
-            DefKind::Var if self.globals.contains_key(&def) => {
-                let Some(p) = self.global_place(def) else {
+            DefKind::Var if self.is_global_var(def) => {
+                let Some(p) = self.global_place(def, e.span) else {
                     return Res::Never;
                 };
                 let Some(t) = self.ty_of(e) else {
@@ -660,8 +660,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A module-level `var`, Pelago's own or C's.
+    pub(crate) fn is_global_var(&self, def: DefId) -> bool {
+        self.globals.contains_key(&def) || self.foreign_vars.contains_key(&def)
+    }
+
     /// The address of a module-level `var`, initialized the first time it is reached.
-    pub(crate) fn global_place(&mut self, def: DefId) -> Option<Value> {
+    pub(crate) fn global_place(&mut self, def: DefId, at: Span) -> Option<Value> {
+        if self.foreign_vars.contains_key(&def) {
+            return self.foreign_var_place(def, at);
+        }
         let g = self.globals.get(&def)?;
         let (file, init) = (g.file, g.init);
         let saved = self.f.file;
