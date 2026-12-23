@@ -234,6 +234,7 @@ fn inputs(op: &Op) -> Vec<Value> {
         | Op::VBin(_, a, b)
         | Op::Store(a, b)
         | Op::PtrAdd(a, b)
+        | Op::ScanSet(a, b)
         | Op::Realloc(a, b)
         | Op::CtxSwitch(a, b)
         | Op::Print(a, b) => {
@@ -377,6 +378,14 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
         Op::Neg(a) => {
             if !t(*a).is_some_and(|x| x.is_int() || x.is_float()) {
                 e.push("`neg` needs a number".to_string());
+            }
+        }
+        Op::ScanSet(p, table) => {
+            if t(*p) != Some(IrTy::Ptr)
+                || t(*table) != Some(IrTy::Ptr)
+                || result_ty != Some(IrTy::I64)
+            {
+                e.push("a set scan needs two pointers and makes an int".to_string());
             }
         }
         Op::Scan(_, a) => {
