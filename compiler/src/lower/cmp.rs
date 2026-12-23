@@ -104,7 +104,12 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         match self.kind(ty) {
-            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Ptr => {
+            TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Bool
+            | TyKind::Char
+            | TyKind::Ptr
+            | TyKind::CFn(..) => {
                 let s = self.scalar_of(ty).unwrap_or(IrTy::I64);
                 let x = self.load_at(a, 0, s);
                 let y = self.load_at(b, 0, s);
@@ -262,7 +267,12 @@ impl<'a> Lowerer<'a> {
             return true;
         }
         match self.kind(ty) {
-            TyKind::Int(_) | TyKind::Float(_) | TyKind::Char | TyKind::Bool | TyKind::Ptr => {
+            TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Char
+            | TyKind::Bool
+            | TyKind::Ptr
+            | TyKind::CFn(..) => {
                 let s = self.scalar_of(ty).unwrap_or(IrTy::I64);
                 let signed = self.is_signed(ty);
                 let x = self.load_at(a, 0, s);

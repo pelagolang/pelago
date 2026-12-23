@@ -138,7 +138,12 @@ impl Printer<'_> {
             }
             TypeKind::Option(e) => list("option", vec![self.ty(e)]),
             TypeKind::Result(a, b) => list("result", vec![self.ty(a), self.ty(b)]),
-            TypeKind::Fn { once, params, ret } => {
+            TypeKind::Fn {
+                once,
+                c_abi,
+                params,
+                ret,
+            } => {
                 let ps = params
                     .iter()
                     .map(|p| match p.mode {
@@ -151,7 +156,12 @@ impl Printer<'_> {
                     v.push(atom("->"));
                     v.push(self.ty(r));
                 }
-                list(if *once { "once-fn" } else { "fn" }, v)
+                let head = match (*c_abi, *once) {
+                    (true, _) => "c-fn",
+                    (false, true) => "once-fn",
+                    (false, false) => "fn",
+                };
+                list(head, v)
             }
             TypeKind::Any(e) => list("any", vec![self.ty(e)]),
             TypeKind::Error => atom("<error>"),

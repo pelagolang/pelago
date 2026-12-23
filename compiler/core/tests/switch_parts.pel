@@ -1,0 +1,57 @@
+//~ Moving one name out of a `switch` over a temporary still drops the other parts, once.
+struct two {
+    a: [int]
+    b: [int]
+}
+struct deep {
+    t: two
+    c: [int]
+}
+enum e {
+    pair(x: [int], y: [int])
+    none_
+}
+fn mk() -> two = two { a: [1], b: [2] }
+fn mkt() -> ([int], ([int], [int])) = ([3], ([4], [5]))
+fn mke() -> e = .pair(x: [6], y: [7])
+fn mko() -> ([int], [int])? = ([8], [9])
+fn mkd(i: int) -> deep = deep { t: mk(), c: [i] }
+fn run(n: int) -> [[int]] {
+    var keep: [[int]] = []
+    for i in 0..n {
+        switch mk() {
+            case two { a, .. }: { keep.push!(sink a) }
+        }
+        switch mkd(i) {
+            case deep { t: two { b, .. }, .. }: { keep.push!(sink b) }
+    }
+        switch mkt() {
+            case (x, (y, _)): { keep.push!(sink y) }
+        }
+        switch mke() {
+            case .pair(x: p, y: _): { keep.push!(sink p) }
+            case .none_: {}
+        }
+        switch mke() {
+            case .pair(x: _, y: q): {
+                if i > 0 { continue }
+                keep.push!(sink q)
+            }
+            case .none_: {}
+        }
+        switch mko() {
+            case some((l, r)) if r.len() > 0: { keep.push!(sink r) }
+            case some((l, _)): { keep.push!(sink l) }
+            case none: {}
+        }
+        const s = switch mkt() {
+            case (x, _): x.len()
+        }
+        const v = switch mkt() {
+            case (x, _): x
+        }
+        keep.push!(sink v)
+    }
+    keep
+}
+fn main() { print(run(2)) }

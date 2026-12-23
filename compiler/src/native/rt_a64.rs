@@ -34,6 +34,7 @@ use super::rt::{
     WAIT_ON_ADDRESS,
 };
 use super::{CThreads, Os, Uses};
+use crate::ir::OsKind;
 
 pub use super::rt::STATE_SIZE;
 
@@ -208,9 +209,11 @@ pub struct Runtime {
     /// `rtCtxSwitch(save = x0, to = x1)`: saves `x19` to `x30` on this stack, stores the stack pointer
     /// at `save`, and continues the context `to`.
     pub ctx_switch: Label,
+    /// In a shared library, the lock an exported function takes and releases (see `rt.rs`).
+    pub library: Option<(Label, Label)>,
     /// The operating system memory calls, by `OsKind` order (reserve, commit, release, remap, advise):
     /// arguments in `x0` to `x2`, the result in `x0` (an address or 0, or a negative error).
-    pub os: [Label; 28],
+    pub os: [Label; 30],
 }
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
@@ -611,6 +614,13 @@ pub fn emit_for(
     let locks = uses.threads;
     let (l_print, l_alloc, l_free, l_realloc) =
         (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    let library = uses.library.then(|| (a.new_label(), a.new_label()));
+    let mut os_calls = [(); 30].map(|_| a.new_label());
+    // The library's lock is called like the system calls.
+    if let Some((enter, leave)) = library {
+        os_calls[os_index(OsKind::LibraryEnter)] = enter;
+        os_calls[os_index(OsKind::LibraryLeave)] = leave;
+    }
     let rt = Runtime {
         write_fd: a.new_label(),
         print: l_print,
@@ -629,7 +639,8 @@ pub fn emit_for(
         fmod: a.new_label(),
         ctx_init: a.new_label(),
         ctx_switch: a.new_label(),
-        os: [(); 28].map(|_| a.new_label()),
+        library,
+        os: os_calls,
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -673,7 +684,32 @@ pub fn emit_for(
     };
 
     // ---- _start ------------------------------------------------------------------------------------
-    if os == Os::Linux {
+    // The registers a C caller expects back, in the order a library's initialiser saves them.
+    let saved = [(X19, X20), (X21, X22), (X23, X24), (X25, X26), (X27, X28)];
+    if uses.library {
+        // The loader calls this like `main(argc, argv, envp)` when the library is loaded, and it returns.
+        // Windows calls `DllMain(module, reason, reserved)`, also when a thread comes or goes: only the
+        // loading (reason 1) sets up.
+        if win {
+            let attach = a.new_label();
+            a.mov_ri(X9, 1);
+            a.cmp_rr(X1, X9);
+            a.b_cond(Cond::Eq, attach);
+            a.mov_ri(X0, 1);
+            a.ret();
+            a.bind(attach);
+        }
+        a.stp_pre(FP, LR, SP, -96);
+        for (k, (r, s)) in saved.into_iter().enumerate() {
+            a.stp(r, s, SP, 16 + 16 * k as i32);
+        }
+        // The arguments, as the loader passes them (`argc`, `argv`, `envp`).
+        if !win {
+            a.sub_ri(X9, X1, 8);
+            state(a, X10, 168);
+            a.str(X9, X10, 0, 8);
+        }
+    } else if os == Os::Linux {
         // The kernel's start block (argument count, arguments, environment) is where the stack starts.
         a.mov_from_sp(X9);
         state(a, X10, 168);
@@ -693,6 +729,10 @@ pub fn emit_for(
     // interpreter; if the mapping fails, the stack the system gave us stays.
     let keep = a.new_label();
     let stack = if win { STACK_WIN } else { STACK };
+    if uses.library {
+        // The host's stack stays.
+        a.b(keep);
+    }
     mmap(a, os, stack, 0x4022); // Linux: private, anonymous, no reservation
     failed(a, os, X0, keep);
     a.mov_rr(X19, X0);
@@ -840,7 +880,18 @@ pub fn emit_for(
         a.add_ri(SP, SP, 64);
     }
     a.bind(nosig);
-    a.bl(main);
+    if uses.library {
+        for (k, (r, s)) in saved.into_iter().enumerate() {
+            a.ldp(r, s, SP, 16 + 16 * k as i32);
+        }
+        a.ldp_post(FP, LR, SP, 96);
+        if win {
+            a.mov_ri(X0, 1);
+        }
+        a.ret();
+    } else {
+        a.bl(main);
+    }
     let clean = a.new_label();
     if leak_check {
         if threads {
@@ -900,6 +951,76 @@ pub fn emit_for(
     }
     a.brk();
 
+    if let Some((enter, leave)) = rt.library {
+        // The owner (the thread pointer, 0 when free) and how deep it is.
+        let words = data.add_zero(16, 8);
+        let (retry, wait, inside, done) =
+            (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.bind(enter);
+        // Who is calling: the thread pointer (`mrs x9, tpidr_el0`), or on Windows the thread's id in
+        // the block `x18` points at.
+        let who = |a: &mut Asm| {
+            if win {
+                a.ldr(X9, Reg(18), 0x48, 8);
+            } else if mac {
+                a.word(0xD53B_D069); // mrs x9, tpidrro_el0
+                a.lsr_ri(X9, X9, 3); // the low bits are not the thread's
+            } else {
+                a.word(0xD53B_D049);
+            }
+        };
+        who(a);
+        state(a, X10, words);
+        a.ldr(X11, X10, 0, 8);
+        a.cmp_rr(X11, X9);
+        a.b_cond(Cond::Eq, inside);
+        a.bind(retry);
+        a.ldaxr(X12, X10);
+        a.cbnz(X12, wait);
+        a.stlxr(X13, X9, X10);
+        a.cbnz(X13, retry);
+        a.b(inside);
+        a.bind(wait);
+        a.clrex();
+        if win {
+            a.stp_pre(FP, LR, SP, -16);
+            a.mov_ri(X0, 0);
+            win_call(a, super::rt::IMP_SLEEP);
+            a.ldp_post(FP, LR, SP, 16);
+        } else if mac {
+            a.mov_ri(X0, 0);
+            a.mov_ri(X16, -59); // swtch_pri
+            a.word(0xD400_1001); // svc #0x80
+        } else {
+            a.mov_ri(X8, 124); // sched_yield
+            a.word(0xD400_0001); // svc #0
+        }
+        who(a);
+        state(a, X10, words);
+        a.b(retry);
+        a.bind(inside);
+        a.ldr(X11, X10, 8, 8);
+        a.add_ri(X11, X11, 1);
+        a.str(X11, X10, 8, 8);
+        a.ret();
+
+        a.bind(leave);
+        state(a, X10, words);
+        a.ldr(X11, X10, 8, 8);
+        a.sub_ri(X11, X11, 1);
+        a.str(X11, X10, 8, 8);
+        a.cbnz(X11, done);
+        if uses.print {
+            a.stp_pre(FP, LR, SP, -16);
+            a.bl(flush);
+            a.ldp_post(FP, LR, SP, 16);
+            state(a, X10, words);
+        }
+        a.dmb_ish();
+        a.str(XZR, X10, 0, 8);
+        a.bind(done);
+        a.ret();
+    }
     if uses.print {
         // ---- rtFlush ----------------------------------------------------------------------------------
         // Writes what the output buffer holds. Ends in `rtWrite` or a `ret`.
@@ -4670,4 +4791,9 @@ fn emit_os(
     a.b(other);
     a.bind(ok);
     a.ret();
+}
+
+/// Where a system call's routine is among [`Runtime::os`].
+fn os_index(kind: OsKind) -> usize {
+    OsKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)
 }
