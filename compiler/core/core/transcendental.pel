@@ -381,6 +381,42 @@ fn tmAtan2(y: float, x: float) -> float {
     tmCopySign(v, y)
 }
 
+/// `e^a / 2` for `a` of at least zero, without overflowing before the result does.
+fn tmHalfExp(a: float) -> float {
+    if a < 709.0 { return 0.5 * tmExp(a, 0.0) }
+    /// `a - ln 2` as a head and what the head rounded away.
+    const hi = a - 0.6931471805599453
+    tmExp(hi, ((a - hi) - 0.6931471805599453) - 2.3190468138462996e-17)
+}
+
+/// The series of `sinh` for a small argument.
+fn tmSinhSmall(x: float) -> float {
+    const x2 = x * x
+    x + x * x2 * (1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (1.0 / 5040.0 + x2 * (1.0 / 362880.0 +
+        x2 * (1.0 / 39916800.0 + x2 * (1.0 / 6227020800.0 + x2 * (1.0 / 1307674368000.0)))))))
+}
+
+fn tmSinh(x: float) -> float {
+    const a = x.abs()
+    if a < 0.5 { return x == 0.0 ? x : tmSinhSmall(x) }
+    const e = tmHalfExp(a)
+    tmCopySign(a < 22.0 ? e - 0.25 / e : e, x)
+}
+
+fn tmCosh(x: float) -> float {
+    const a = x.abs()
+    const e = tmHalfExp(a)
+    a < 22.0 ? e + 0.25 / e : e
+}
+
+fn tmTanh(x: float) -> float {
+    const a = x.abs()
+    if a < 0.5 { return x == 0.0 ? x : tmSinhSmall(x) / tmCosh(x) }
+    if a != a { return x }
+    if a > 22.0 { return tmCopySign(1.0, x) }
+    tmCopySign(1.0 - 2.0 / (tmExp(2.0 * a, 0.0) + 1.0), x)
+}
+
 impl float {
     //~ `self` to the power `exponent`, with the special cases of IEEE 754 `pow`.
     fn pow(self, exponent: float) -> float = tmPow(self, exponent)
@@ -409,6 +445,15 @@ impl float {
     //~ The tangent of an angle in radians.
     fn tan(self) -> float = tmTan(self)
 
+    //~ The hyperbolic sine.
+    fn sinh(self) -> float = tmSinh(self)
+
+    //~ The hyperbolic cosine.
+    fn cosh(self) -> float = tmCosh(self)
+
+    //~ The hyperbolic tangent.
+    fn tanh(self) -> float = tmTanh(self)
+
     //~ The angle, from -pi/2 to pi/2, whose sine is `self`; NaN outside [-1, 1].
     fn asin(self) -> float {
         if !(self.abs() <= 1.0) { return tmNan() }
@@ -426,4 +471,55 @@ impl float {
 
     //~ The angle of the point (`x`, `self`), from -pi to pi: `y.atan2(x)`.
     fn atan2(self, x: float) -> float = tmAtan2(self, x)
+}
+
+/// `float32` works in `float` and rounds once.
+impl float32 {
+    //~ `self` to the power `exponent`.
+    fn pow(self, exponent: float32) -> float32 = (self to float).pow(exponent to float).toFloat32()
+
+    //~ `e` to the power `self`.
+    fn exp(self) -> float32 = (self to float).exp().toFloat32()
+
+    //~ The natural logarithm.
+    fn ln(self) -> float32 = (self to float).ln().toFloat32()
+
+    //~ The base 2 logarithm.
+    fn log2(self) -> float32 = (self to float).log2().toFloat32()
+
+    //~ The base 10 logarithm.
+    fn log10(self) -> float32 = (self to float).log10().toFloat32()
+
+    //~ The logarithm to any base.
+    fn log(self, base: float32) -> float32 = (self to float).log(base to float).toFloat32()
+
+    //~ The sine of an angle in radians.
+    fn sin(self) -> float32 = (self to float).sin().toFloat32()
+
+    //~ The cosine of an angle in radians.
+    fn cos(self) -> float32 = (self to float).cos().toFloat32()
+
+    //~ The tangent of an angle in radians.
+    fn tan(self) -> float32 = (self to float).tan().toFloat32()
+
+    //~ The hyperbolic sine.
+    fn sinh(self) -> float32 = (self to float).sinh().toFloat32()
+
+    //~ The hyperbolic cosine.
+    fn cosh(self) -> float32 = (self to float).cosh().toFloat32()
+
+    //~ The hyperbolic tangent.
+    fn tanh(self) -> float32 = (self to float).tanh().toFloat32()
+
+    //~ The angle whose sine is `self`; NaN outside [-1, 1].
+    fn asin(self) -> float32 = (self to float).asin().toFloat32()
+
+    //~ The angle whose cosine is `self`; NaN outside [-1, 1].
+    fn acos(self) -> float32 = (self to float).acos().toFloat32()
+
+    //~ The angle whose tangent is `self`.
+    fn atan(self) -> float32 = (self to float).atan().toFloat32()
+
+    //~ The angle of the point (`x`, `self`): `y.atan2(x)`.
+    fn atan2(self, x: float32) -> float32 = (self to float).atan2(x to float).toFloat32()
 }
