@@ -595,6 +595,10 @@ pub enum Op {
     FUn(FUn, Value),
     /// Looks at the 16 bytes at a pointer together and gives the number of the first one that `Scan` picks, or 16.
     Scan(Scan, Value),
+    /// `(p, table)`: the number of the first of the 16 places from `p` where the four bytes from there match one
+    /// of the table's groups, or 16. Reads `p[0..19]`. The table holds, for each of the four positions, 16 bytes
+    /// indexed by the low half of a byte and 16 by its high half, one bit for each group.
+    ScanSet(Value, Value),
     Not(Value),
     VUn(VUn, Value),
     VBin(VBin, Value, Value),

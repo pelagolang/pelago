@@ -995,6 +995,10 @@ impl Em<'_, '_> {
                     self.a().vushr(d, d, k);
                 }
             }
+            op::SCANSET => {
+                let (d, p, t) = (r(&ops[0]), r(&ops[1]), r(&ops[2]));
+                self.a().scan_set(d, p, t);
+            }
             op::SCAN => {
                 let (d, p) = (r(&ops[0]), r(&ops[1]));
                 self.a().scan16(d, p, imm(&ops[2]) == 1);
