@@ -69,6 +69,11 @@ pub fn run(f: &mut Func) -> bool {
         .collect();
     let mut did = false;
     for (h, b) in found {
+        // A loop in the checked copy of another one only runs when a guard has failed, which is
+        // nearly always on the way to a stop: not worth more code.
+        if f.blocks[h.0 as usize].slow || f.blocks[b.0 as usize].slow {
+            continue;
+        }
         if let Some(vector_header) = vectorise(f, h, b) {
             f.blocks[h.0 as usize].tail = true;
             f.blocks[vector_header.0 as usize].tail = true;
