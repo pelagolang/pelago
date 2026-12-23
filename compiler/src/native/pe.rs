@@ -234,7 +234,7 @@ pub fn write_dll(
         bss,
         imports,
         Some(dll),
-        &[],
+        &asm.rebases,
     )
 }
 
@@ -256,7 +256,7 @@ pub fn write_a64_dll(
         bss,
         imports,
         Some(dll),
-        &[],
+        &asm.rebases,
     )
 }
 

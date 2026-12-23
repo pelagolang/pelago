@@ -116,6 +116,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
+    if let Some(what) = opts
+        .lib
+        .as_ref()
+        .and(linked)
+        .and_then(|l| l.position_dependent())
+    {
+        return Err(format!(
+            "{what}: a shared library moves in memory, and this C code holds a fixed address: compile it with `-fPIC`"
+        ));
+    }
     let library = opts.lib.is_some();
     if library {
         super::check_library(m)?;
@@ -226,22 +236,6 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         };
         return super::static_library(m, program, inputs, opts.target, super::Arch::X86_64);
     }
-    if let Some(name) = &opts.lib {
-        if opts.target == Os::Windows {
-            let dll = pe::Dll {
-                name: name.clone(),
-                exports: exported,
-            };
-            let imports = super::windows_imports(m);
-            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
-        }
-        let dynamic = super::library_imports(m, &opts.lib_path);
-        let shared = elf::Shared {
-            name: name.clone(),
-            exports: exported,
-        };
-        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
-    }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;
         for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
@@ -251,7 +245,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         }
         g.a.rebases = p.rebases();
     }
-    let write = |g: &Gen| match opts.target {
+    // A library is written by its own writers, a program by these.
+    let program = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
             opts.base.unwrap_or(elf::BASE),
@@ -275,6 +270,26 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Windows => pe::write(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
+    };
+    let write = |g: &Gen| {
+        let Some(name) = &opts.lib else {
+            return program(g);
+        };
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported.clone(),
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, bss, &imports, &dll);
+        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported.clone(),
+            rebases: g.a.rebases.clone(),
+        };
+        elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared)
     };
     let image = write(&g)?;
     let Some(p) = place else {
