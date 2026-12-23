@@ -183,6 +183,7 @@ fn real_main() {
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
                     eprintln!("       pelago build --lib <path>        a shared library of the `@export` functions (Linux, Windows, macOS)");
                     eprintln!("       pelago build --lib=static <path> a static library of them, for a C build to link");
+                    eprintln!("       pelago build --lib --concurrent <path>  the same, for callers on several threads at once");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--heap=pelago|asm] [--symbols] [--target=linux|windows] [-o out] <path>");
                     eprintln!(
                         "       --heap=pelago is experimental on Linux, where the default is asm"

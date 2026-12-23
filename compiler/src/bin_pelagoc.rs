@@ -12,6 +12,7 @@ options:
   --no-opt           skip the optimiser
   --target=linux|windows, --arch=x86_64|aarch64
   --lib[=static]     build a library of the `@export` functions, shared or static
+  --concurrent       with --lib: callers on several threads run at once
   --lib-path=<dir>   also look for the program's libraries here (Linux, macOS)
   --leak-check, --symbols, --timings
   --version [--verbose]

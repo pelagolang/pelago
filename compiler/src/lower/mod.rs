@@ -201,23 +201,27 @@ pub(crate) struct Lowerer<'a> {
 }
 
 pub fn lower(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_with(program, res, typed, false)
+    lower_with(program, res, typed, false, false)
 }
 
 /// Like `lower`; with `language_heap` the library's `heap_alloc`, `heap_free` and `heap_realloc` are lowered too, for
 /// `opt::expand_heap` to call.
+/// The `core` function a concurrent library runs when it is loaded.
+pub const LIBRARY_START: &str = "rtLibraryStart";
+
 pub fn lower_with(
     program: &Program,
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
 ) -> Lowered {
-    lower_inner(program, res, typed, language_heap, false)
+    lower_inner(program, res, typed, language_heap, concurrent, false)
 }
 
 /// Like `lower`, and every function lists its source variables (`Func::vars`) for a debugger.
 pub fn lower_debug(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_inner(program, res, typed, false, true)
+    lower_inner(program, res, typed, false, false, true)
 }
 
 fn lower_inner(
@@ -225,6 +229,7 @@ fn lower_inner(
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
     debug: bool,
 ) -> Lowered {
     let types = typed.types.clone();
@@ -234,7 +239,10 @@ fn lower_inner(
         res,
         typed,
         types,
-        module: Module::default(),
+        module: Module {
+            concurrent,
+            ..Module::default()
+        },
         diags: Vec::new(),
         main_takes_args: false,
         main_result: None,
@@ -292,6 +300,13 @@ fn lower_inner(
     lw.run_jobs();
     lw.exports();
     lw.run_jobs();
+    if concurrent {
+        // Run when the library is loaded (see `native::gen`).
+        if let Some(def) = lw.core_fn(LIBRARY_START) {
+            lw.request_fn(def, &HashMap::new());
+            lw.run_jobs();
+        }
+    }
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
             "heap_threads_on",

@@ -96,6 +96,8 @@ pub struct Uses {
     /// A shared library: the start code is an initialiser that returns, and exported functions are
     /// entered under a lock.
     pub library: bool,
+    /// A library without the export lock (see `Module::concurrent`).
+    pub concurrent: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -193,6 +195,50 @@ pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
     }
     if crate::link::has_static(m) {
         return Err("a library cannot link C objects or static libraries yet".to_string());
+    }
+    if m.concurrent {
+        check_concurrent(m)?;
+    }
+    Ok(())
+}
+
+/// The callers of a concurrent library run Pelago code at the same time, so no export may reach anything they
+/// would share without knowing: a module `var`, or the scheduler behind tasks, channels, locks and generators.
+fn check_concurrent(m: &crate::ir::Module) -> Result<(), String> {
+    use crate::ir::Op;
+    // Set while the library is loaded, or counted atomically.
+    let safe = |v: &crate::ir::SharedVar| {
+        v.package == "core"
+            && ["rtWorkers", "rtSched", "rtHosted", "rtArenaEpoch"].contains(&v.name.as_str())
+    };
+    for export in &m.exports {
+        let mut seen = vec![false; m.funcs.len()];
+        let mut next: Vec<usize> = Vec::new();
+        next.extend(m.funcs.iter().position(|f| f.name == export.func));
+        while let Some(x) = next.pop() {
+            if std::mem::replace(&mut seen[x], true) {
+                continue;
+            }
+            let f = &m.funcs[x];
+            for &i in f.blocks.iter().flat_map(|b| &b.insts) {
+                match f.insts[i].op {
+                    Op::Call(c, _) | Op::FuncAddr(c) => next.push(c.0 as usize),
+                    Op::DataAddr(d) => {
+                        let shared = m.shared_vars.iter().find(|v| v.data == d);
+                        let Some(v) = shared.filter(|v| !safe(v)) else {
+                            continue;
+                        };
+                        let what = match v.package.as_str() {
+                            "core" => "uses tasks, channels, locks or generators, which a concurrent library cannot yet".to_string(),
+                            "std" => format!("reaches `{}` of the standard library, which concurrent callers cannot share yet", v.name),
+                            _ => format!("uses the module `var` `{}`, which every caller would share: make it a `const` holding `atomic`", v.name),
+                        };
+                        return Err(format!("`{}` {what}", export.symbol));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -461,6 +507,7 @@ impl Uses {
         c_threads: None,
         callbacks: false,
         library: false,
+        concurrent: false,
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
@@ -471,6 +518,7 @@ impl Uses {
             u.c_threads = c_threads(m, os);
         }
         u.callbacks = has_callbacks(m);
+        u.concurrent = m.concurrent;
         u.threads |= u.callbacks;
         u
     }

@@ -789,7 +789,8 @@ pub fn emit_for(
     }
     a.bind(keep);
     a.alu_ri(Alu::And, RSP, -16, 8);
-    if uses.print {
+    // A concurrent library has no buffer to share: each `print` writes, under the lock.
+    if uses.print && !uses.concurrent {
         // The output buffer; without one, `print` writes straight through.
         if win {
             a.alu_rr(Alu::Xor, RCX, RCX, 4);
@@ -915,6 +916,12 @@ pub fn emit_for(
         a.bind(nosig);
     }
     if uses.library {
+        if uses.concurrent {
+            // The heap and `print` are locked from now on; then what the library sets up in Pelago.
+            state(a, R11, 176);
+            a.store_imm(mem(R11, 0), 1, 8);
+            a.call(main);
+        }
         a.alu_ri(Alu::Add, RSP, 8, 8);
         for r in [R15, R14, R13, R12, RSI, RDI, RBX, RBP] {
             a.pop(r);

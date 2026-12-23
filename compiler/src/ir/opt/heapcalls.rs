@@ -41,7 +41,8 @@ pub fn expand_heap(m: &mut Module) -> bool {
     };
     // C may call a program back on a thread of its own: the heap is shared from the start.
     let callbacks = uses(OsKind::CallbackLeave);
-    let threaded = callbacks || uses(OsKind::ThreadStart);
+    // So are the callers of a concurrent library.
+    let threaded = callbacks || m.concurrent || uses(OsKind::ThreadStart);
     let mut dirty = find(m, "heap_alloc_dirty");
     // A block of known size goes straight to its lane. With threads the lists belong to a shard: the general way.
     let mut sized = None;

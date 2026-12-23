@@ -754,7 +754,8 @@ pub fn emit_for(
     a.mov_from_sp(X9);
     a.and_ri(X9, X9, !15);
     a.mov_to_sp(X9);
-    if uses.print {
+    // A concurrent library has no buffer to share: each `print` writes, under the lock.
+    if uses.print && !uses.concurrent {
         // The output buffer; without one, `print` writes straight through.
         mmap(a, os, PRINT_BUF, 0x22);
         let ok = a.new_label();
@@ -883,6 +884,13 @@ pub fn emit_for(
     }
     a.bind(nosig);
     if uses.library {
+        if uses.concurrent {
+            // As on x86-64: locked from now on, then what the library sets up in Pelago.
+            state(a, X9, 176);
+            a.mov_ri(X10, 1);
+            a.str(X10, X9, 0, 8);
+            a.bl(main);
+        }
         for (k, (r, s)) in saved.into_iter().enumerate() {
             a.ldp(r, s, SP, 16 + 16 * k as i32);
         }

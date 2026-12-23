@@ -2,6 +2,7 @@
 //! implicit conversions that put a value into a differently shaped destination.
 
 use super::*;
+use crate::ir::SharedVar;
 
 impl<'a> Lowerer<'a> {
     // ---- Conversions at a destination --------------------------------------------------------------------------
@@ -734,6 +735,13 @@ impl<'a> Lowerer<'a> {
                     };
                     let i = self.module.add_zeroed_data(bytes);
                     self.global_data.insert(def, i);
+                    if self.res.def(def).kind == DefKind::Var {
+                        self.module.shared_vars.push(SharedVar {
+                            data: i,
+                            name: self.res.def(def).name.clone(),
+                            package: self.program.package(package).name.clone(),
+                        });
+                    }
                     i
                 }
             };

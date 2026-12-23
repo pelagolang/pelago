@@ -29,6 +29,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--lib",
             "--lib=",
             "--lib-path=",
+            "--concurrent",
             "--cache",
             "--profile-use=",
         ],
@@ -320,7 +321,24 @@ pub fn ir_or_run(
         std::process::exit(1);
     }
     let language_heap = language_heap(&program.target.os, native, flags);
-    let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap);
+    let concurrent = flags.contains(&"--concurrent");
+    if concurrent {
+        let refused = match () {
+            _ if library_flag(flags).is_none() => Some("`--concurrent` needs `--lib`"),
+            _ if flags.contains(&"--leak-check") => {
+                Some("`--concurrent` cannot be used with `--leak-check`")
+            }
+            _ if flags.contains(&"--heap=asm") => {
+                Some("`--concurrent` cannot be used with `--heap=asm`")
+            }
+            _ => None,
+        };
+        if let Some(message) = refused {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+    let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap, concurrent);
     timer.lap("lower to IR");
     for d in &lowered.diagnostics {
         let module = program.module(d.module);
@@ -412,6 +430,9 @@ pub fn ir_or_run(
         let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
         let mut roots: Vec<&str> = exported.iter().map(String::as_str).collect();
         roots.push("main");
+        if module.concurrent {
+            roots.push(crate::lower::LIBRARY_START);
+        }
         crate::ir::opt::prune(&mut module, &roots);
         // `@checkfree` is judged on the optimised code.
         for f in &module.funcs {
@@ -636,6 +657,10 @@ fn add_to_windows_path(dirs: &[String]) {
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
 /// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
 fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
+    // The assembly heap keeps a cache for each thread the program starts, and a library's callers are not those.
+    if flags.contains(&"--concurrent") {
+        return true;
+    }
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
         // `check_flags` has already refused any other name.
         return name == "pelago";

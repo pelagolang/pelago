@@ -596,14 +596,18 @@ impl Lowerer<'_> {
         let outer = std::mem::replace(&mut self.f, state);
         let entry = self.f.func.entry();
         let text = self.f.func.block_params(entry)[0];
-        self.library_lock(OsKind::LibraryEnter);
+        if !self.module.concurrent {
+            self.library_lock(OsKind::LibraryEnter);
+        }
         let address = self.op(Op::Cast(CastKind::PtrToInt, text, IrTy::I64), IrTy::I64);
         let zero = self.i64c(0);
         let given = self.op(Op::Cmp(CmpOp::Ne, address, zero), IrTy::Bool);
         self.if_then_pub(given, |s| {
             s.emit(Op::Free(text, 0), None, NOWHERE);
         });
-        self.library_lock(OsKind::LibraryLeave);
+        if !self.module.concurrent {
+            self.library_lock(OsKind::LibraryLeave);
+        }
         self.terminate(Term::Return(None));
         let mut func = std::mem::replace(&mut self.f, outer).func;
         func.c_abi = Some(Box::new(CAbi {

@@ -128,7 +128,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
     let main_label = main_fn.map(|i| g.funcs[i]);
-    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    // A library never runs `main`; a concurrent one has something else to run when it is loaded.
+    if library && m.concurrent {
+        let start = m
+            .funcs
+            .iter()
+            .position(|f| f.name == crate::lower::LIBRARY_START);
+        main_label = g.funcs[start.ok_or("the library has no start function")?];
+    }
     let mut uses = super::Uses::of_for(m, opts.target);
     uses.library = library;
     let rt = rt::emit_for(

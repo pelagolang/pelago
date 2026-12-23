@@ -76,6 +76,8 @@ pub var rtIdle: int = 0
 pub var rtRunning: int = 0
 pub var rtStop: int = 0
 pub var rtMainT: int = 0
+//~ The callers of a concurrent library run at the same time, on threads of their own.
+pub var rtHosted: bool = false
 //~ `main` can go on (set only with several workers, where its thread alone resumes it); `main`'s thread is asleep.
 pub var rtMainReady: int = 0
 pub var rtMainIdle: int = 0
@@ -2103,10 +2105,18 @@ pub fn rtGlobalClaim(state: ptr) -> bool {
         const s = rtAtomicAdd(state, 0)
         if s == 2 { return false }
         /// With one thread nothing else can be making it: its own initialiser reads it.
-        if s == 1 && rtWorkers == 1 { return false }
+        if s == 1 && rtWorkers == 1 && !rtHosted { return false }
         if s == 0 && rtAtomicCas(state, 0, 1) == 0 { return true }
     }
     false
+}
+
+//~ Run when a concurrent library is loaded, before any caller: the heap is shared from here on, and the values the
+//~ runtime reads are made now, since two callers must not make them at once.
+pub fn rtLibraryStart() {
+    heap_threads_on()
+    rtHosted = rtWorkers == 1
+    rtArenaEpoch += 1
 }
 
 //~ The value claimed with `rtGlobalClaim` is in place.
