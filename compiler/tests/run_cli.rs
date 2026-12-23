@@ -1296,3 +1296,14 @@ fn a_profile_guides_a_build() {
     assert!(err.contains("not a profile"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every thread and every use of a module `const` lock or atomic sees the same one.
+#[test]
+fn a_module_const_lock_is_one_value() {
+    let src = "struct stats { hits: atomic; log: lock<list<int>> }\nconst all = stats { hits: atomic(0), log: lock<list<int>>([]) }\nconst names = lock<list<string>>([])\nfn add() {\n    all.hits.add(2)\n    all.log.with(x ~> { x.push!(1) })\n    names.with(x ~> { x.push!(\"a\" + \"b\") })\n}\nfn main() {\n    workers(4)\n    scope s {\n        for k in 0..8 {\n            s.spawn(() ~> { for i in 0..500 { add() } })\n        }\n    }\n    print(all.hits.load(), all.log.with(x ~> x.len()), names.with(x ~> x.len()))\n}\n";
+    for flags in args_modes() {
+        let (out, err, code) = run_with(flags, src, &[], "");
+        assert_eq!(out, "8000 4000 4000\n", "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
