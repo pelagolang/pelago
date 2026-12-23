@@ -958,7 +958,11 @@ fn native_build(
     timer.lap("write executable");
     if let Some(name) = &opts.lib {
         let stem = name.split('.').next().unwrap_or(name);
-        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        // `libfoo.so` is the library `foo`. A Windows name has no such prefix, and `lib.dll` is not nameless.
+        let stem = stem
+            .strip_prefix("lib")
+            .filter(|rest| !rest.is_empty() && os != crate::native::Os::Windows)
+            .unwrap_or(stem);
         let header = target.with_file_name(format!("{stem}.h"));
         if let Err(e) = std::fs::write(&header, c_header(&module.exports, &module.c_types, stem)) {
             eprintln!("cannot write `{}`: {e}", header.display());
