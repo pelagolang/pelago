@@ -448,7 +448,11 @@ impl<'a> Lowerer<'a> {
             _ => self.expr(&c.body),
         };
         if !self.failed() {
+            // A body that is itself a `void ! E` value (`(x!) ~> save(inout x)`) is already in place,
+            // error or not.
+            self.body_placed = sig.ret_pass == RetPass::Sret && self.is_result(&c.body);
             self.finish_return(r, &sig, c.body.span);
+            self.body_placed = false;
         }
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
         match st.fail {
