@@ -350,12 +350,15 @@ meta if target.os == linux {
 
     //~ Waits up to `millis` for news and puts the tags of the sockets that can be used into `tags`.
     pub fn collect(q: [int], millis: int, inout tags: [int]) -> int {
+        /// A sleep needs both instances watched; a look asks each of them directly.
         var ready: [bool] = []
-        const rc = pollAll(q, [false, false], millis, inout ready)
-        if rc <= 0 { return rc }
+        if millis > 0 {
+            const rc = pollAll(q, [false, false], millis, inout ready)
+            if rc <= 0 { return rc }
+        }
         const events = zeroed(64 * eventSize)
         for k of 0..2 {
-            if !ready[k] { continue }
+            if millis > 0 && !ready[k] { continue }
             const n = unsafe { linux.syscall6(sysEpollWait, q[k], rtAddrInt(events), 64, 0, 0, 8) }
             for e of 0..(n > 0 ? n : 0) {
                 var tag = 0
@@ -1062,7 +1065,8 @@ struct waiter {
     tag: int
     fd: int
     forWrite: bool
-    wake: sender<int>
+    /// How the leader tells the task; `none` once the place is free, so that the channel goes with the wait.
+    wake: sender<int>?
 }
 
 const woken = 1
@@ -1089,9 +1093,13 @@ var waiting: lock<waiters> = lock(
 //~ The tasks that wait are parked, and one of them, the leader, asks the system about all their sockets in one
 //~ call (epoll on Linux, kqueue on macOS, `WSAPoll` on Windows) and wakes the ones that can go on.
 pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
-    const at_once = poll(fd, forWrite, 0)
-    if at_once > 0 { return 0 }
-    if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
+    /// `WSAPoll` learns of a new socket only at its next call, so one that is ready already is asked first. The
+    /// other systems report it as soon as it is registered.
+    meta if target.os == windows {
+        const at_once = poll(fd, forWrite, 0)
+        if at_once > 0 { return 0 }
+        if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
+    }
     var tag = 0
     var leads = false
     var failed = 0
@@ -1131,14 +1139,27 @@ pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
     watch(tag, deadline)
 }
 
+/// Gives a place back (the table is locked).
+fn free(inout w: waiters, at: int) {
+    w.slots[at].tag = 0
+    w.slots[at].wake = none
+    w.free.push!(at)
+}
+
+/// Tells the task in a place something (the table is locked).
+fn tell(inout w: waiters, at: int, what: int) {
+    if w.slots[at].wake is some(tx) {
+        const _ = tx.send(what)
+    }
+}
+
 /// Frees the place of a wait; false when it is free already.
 fn remove(tag: int) -> bool {
     var found = false
     waiting.with([inout found] (inout w) ~> {
         const at = tag & 4294967295
         if at < w.slots.len() && w.slots[at].tag == tag {
-            w.slots[at].tag = 0
-            w.free.push!(at)
+            free(w!, at)
             found = true
         }
     })
@@ -1200,14 +1221,13 @@ fn watch(own: int, deadline: int) -> int {
             for k of 0..tags.len() {
                 const at = tags[k] & 4294967295
                 /// News of a wait that has ended is dropped.
-                if w.slots[at].tag != tags[k] { continue }
+                if at >= w.slots.len() || w.slots[at].tag != tags[k] { continue }
                 if tags[k] == own {
                     done = true
                 } else {
-                    const _ = w.slots[at].wake.send(woken)
+                    tell(w!, at, woken)
                 }
-                w.slots[at].tag = 0
-                w.free.push!(at)
+                free(w!, at)
             }
         })
         if !done && cancelled() {
@@ -1228,9 +1248,12 @@ fn watch(own: int, deadline: int) -> int {
         var i = 0
         while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
         if i == w.slots.len() {
+            /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
             w.led = false
+            w.slots = []
+            w.free = []
         } else {
-            const _ = w.slots[i].wake.send(lead)
+            tell(w!, i, lead)
         }
     })
     result

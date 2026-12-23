@@ -1652,7 +1652,17 @@ fn foreign_signatures_use_c_types() {
     clean("ext \"C\" fn c_exit(code: int32) -> never");
     flagged("ext \"C\" fn f(s: string)", "C cannot take or give this");
     flagged("ext \"C\" fn f() -> string", "C cannot take or give this");
-    flagged("ext \"C\" fn f(x: int128)", "C cannot take or give this");
+    flagged("ext \"C\" fn f(x: int256)", "C cannot take or give this");
+    flagged("ext \"C\" fn f(x: float16)", "C cannot take or give this");
+    flagged(
+        "@vector struct v { x: float32, y: float32, z: float32 }",
+        "a `@vector struct` is 8 or 16 bytes",
+    );
+    flagged(
+        "@vector struct v { x: float32, y: int32 }",
+        "a `@vector struct` is 8 or 16 bytes",
+    );
+    flagged("@c struct s { x: int128 }", "C cannot lay this out");
     flagged("ext \"C\" fn f(x: [int])", "C cannot take or give this");
     // `inout` is C's pointer to a copy; `sink` has no C meaning.
     clean("ext \"C\" fn f(inout x: int32)");

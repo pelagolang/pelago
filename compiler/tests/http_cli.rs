@@ -125,6 +125,24 @@ fn run2(sink srv: http.server) -> bool {
     s.serve!(route, 2).isOk()
 }
 
+/// A server with no connection count ends when stopped, though a client still holds a connection.
+fn stopped() -> void ! error {
+    var srv = http.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = "http://#(srv.local()?)/"
+    const stop = srv.stopper()
+    const task = spawn([sink srv] () ~> run3(srv!!))
+    const c = http.newClient()
+    const r = c.get(at)?
+    print(r.status)
+    stop.stop()
+    print(task.join!!())
+}
+
+fn run3(sink srv: http.server) -> bool {
+    var s = srv
+    s.serve!(route, 0).isOk()
+}
+
 fn main() -> void ! error {
     var srv = http.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
     const where = srv.local()?
@@ -134,6 +152,7 @@ fn main() -> void ! error {
     hostile(where)?
     print(task.join!!())
     capped()?
+    stopped()?
     print("done")
 }
 "##;
@@ -154,6 +173,8 @@ HTTP/1.1 413 Content Too Large
 HTTP/1.1 201 Created
 true
 20
+true
+200
 true
 done
 ";
