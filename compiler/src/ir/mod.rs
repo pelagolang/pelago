@@ -453,10 +453,12 @@ pub enum OsKind {
     LibraryEnter,
     /// `()`: give it back; output is written when the outermost call leaves.
     LibraryLeave,
+    /// The end of a function C called: a thread that C made gives its cached blocks back.
+    CallbackLeave,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 30] = [
+    pub const ALL: [OsKind; 31] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -487,6 +489,7 @@ impl OsKind {
         OsKind::Syscall,
         OsKind::LibraryEnter,
         OsKind::LibraryLeave,
+        OsKind::CallbackLeave,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -541,6 +544,7 @@ impl OsKind {
             OsKind::Syscall => "os_syscall",
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
+            OsKind::CallbackLeave => "callback_leave",
         }
     }
 
@@ -551,7 +555,8 @@ impl OsKind {
             | OsKind::State
             | OsKind::ThreadWord
             | OsKind::LibraryEnter
-            | OsKind::LibraryLeave => 0,
+            | OsKind::LibraryLeave
+            | OsKind::CallbackLeave => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release

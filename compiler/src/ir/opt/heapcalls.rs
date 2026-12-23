@@ -30,13 +30,18 @@ pub fn expand_heap(m: &mut Module) -> bool {
     let on = find(m, "heap_threads_on");
     // A program that starts no thread needs no lock: it calls the routines under the three entry points, and the
     // entry points and their lock are pruned.
-    let threaded = m.funcs.iter().any(|f| {
-        f.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|&i| matches!(f.insts[i].op, Op::Os(OsKind::ThreadStart, ..)))
+    let uses = |kind: OsKind| {
+        m.funcs.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|&i| matches!(f.insts[i].op, Op::Os(k, ..) if k == kind))
+            })
         })
-    });
+    };
+    // C may call a program back on a thread of its own: the heap is shared from the start.
+    let callbacks = uses(OsKind::CallbackLeave);
+    let threaded = callbacks || uses(OsKind::ThreadStart);
     let mut dirty = find(m, "heap_alloc_dirty");
     // A block of known size goes straight to its lane. With threads the lists belong to a shard: the general way.
     let mut sized = None;
@@ -59,6 +64,13 @@ pub fn expand_heap(m: &mut Module) -> bool {
             continue;
         }
         changed |= expand_func(f, alloc, dirty, free, sized, realloc, on);
+    }
+    if let (true, Some(on), Some(main)) = (callbacks, on, find(m, "main")) {
+        let f = &mut m.funcs[main.0 as usize];
+        let call = push(f, None, Op::Call(on, Vec::new()), Span::new(0, 0));
+        let entry = f.entry().0 as usize;
+        f.blocks[entry].insts.insert(0, call);
+        changed = true;
     }
     changed
 }
