@@ -22,6 +22,8 @@ import { coder, compress_error, compress_kind, decompressWith, progress, readerO
 const magic = 0xfd2fb528
 const skippableMagic = 0x184d2a50
 const blockMost = 131072
+/// Room kept past a block and its literals for the copies in `sequences`.
+const slack = 8
 const defaultWindow = 8388608
 const mostWindow = 134217728
 
@@ -109,8 +111,20 @@ fn openBackward(data: [byte..], start: int, end: int) -> backward ! compress_err
 }
 
 impl backward {
+    /// Fills `acc` to at least 56 bits.
     fn refill(inout self, data: [byte..]) {
-        while self.cnt <= 48 {
+        if self.next - 7 >= self.start && self.cnt < 56 {
+            /// The eight bytes up to `next` at once (every target is little-endian): as a number, `next` is highest.
+            const _last = data[self.next]
+            const word = rtLoadInt(rtOffset(rtHdrData(rtAddrOf(data)), self.next - 7))
+            const take = (63 - self.cnt) >> 3
+            const bits = 8 * take
+            self.acc = ((self.acc & ((1 << self.cnt) - 1)) << bits) | ((word >> (64 - bits)) & ((1 << bits) - 1))
+            self.cnt += bits
+            self.next -= take
+            return
+        }
+        while self.cnt <= 55 {
             var byte = 0
             if self.next >= self.start {
                 byte = data[self.next] to int
@@ -127,6 +141,12 @@ impl backward {
     fn peek(inout self, data: [byte..], n: int) -> int {
         if self.cnt < n { self.refill!(data) }
         (self.acc >> (self.cnt - n)) & ((1 << n) - 1)
+    }
+
+    /// `read` when the bits are known to be there already.
+    fn taken(inout self, n: int) -> int {
+        self.cnt -= n
+        (self.acc >> self.cnt) & ((1 << n) - 1)
     }
 
     fn skip(inout self, n: int) {
@@ -362,10 +382,13 @@ impl decoder {
                 self.state = atEnd
                 continue
             }
-            while self.held.len() < self.need && ip < src.len() {
-                self.held.push!(src[ip])
-                ip += 1
-                self.total += 1
+            const have = self.held.len()
+            const n = min(self.need - have, src.len() - ip)
+            if n > 0 {
+                resize(self.held!, have + n)
+                copyBytes(src[ip..(ip + n)], self.held[have..(have + n)]!)
+                ip += n
+                self.total += n
             }
             if self.held.len() < self.need { break }
             switch self.step!() {
@@ -397,7 +420,7 @@ impl decoder {
 
     fn nextFrame(inout self) {
         self.state = inMagic
-        self.held.truncate!(0)
+        resize(self.held!, 0)
         self.need = 4
         self.end = 0
         self.given = 0
@@ -416,7 +439,7 @@ impl decoder {
     fn expect(inout self, state: int, need: int) {
         self.state = state
         self.need = need
-        self.held.truncate!(0)
+        resize(self.held!, 0)
     }
 
     /// Acts on the unit that `held` now has all of.
@@ -513,7 +536,7 @@ impl decoder {
             self.end = self.window
             self.given = self.window
         }
-        while self.out.len() < self.end + n { self.out.push!(0) }
+        if self.out.len() < self.end + n { resize(self.out!, self.end + n) }
     }
 
     fn block(inout self) -> void ! compress_error {
@@ -582,8 +605,7 @@ impl decoder {
         }
         if regen > most { return err(corrupt("more literals than a block may hold")) }
         if head + packed > size { return err(corrupt("literals run past the block")) }
-        self.literals.truncate!(0)
-        for i of 0..regen { self.literals.push!(0) }
+        resize(self.literals!, regen)
         if kind == 0 {
             for k of 0..regen { self.literals[k] = self.held[head + k] }
         } else if kind == 1 {
@@ -730,7 +752,8 @@ impl decoder {
         const lits = self.literals.len()
         var taken = 0
         var made = 0
-        self.room!(most)
+        self.room!(most + slack)
+        resize(self.literals!, lits + slack)
         const start = self.end
         if count > 0 {
             if p >= size { return err(corrupt("a cut sequences header")) }
@@ -760,9 +783,14 @@ impl decoder {
                 const ofCode = oe & 0xffff
                 const mlCode = me & 0xffff
                 const llCode = le & 0xffff
-                const value = (1 << ofCode) + bits.read!(self.held[..], ofCode)
-                const length = mlBases[mlCode] + bits.read!(self.held[..], mlExtras[mlCode])
-                const run = llBases[llCode] + bits.read!(self.held[..], llExtras[llCode])
+                /// A refill leaves at least 56 bits, so most sequences need one.
+                if bits.cnt < 56 { bits.refill!(self.held[..]) }
+                const value = (1 << ofCode) + bits.taken!(ofCode)
+                const mlExtra = mlExtras[mlCode]
+                const llExtra = llExtras[llCode]
+                if bits.cnt < mlExtra + llExtra { bits.refill!(self.held[..]) }
+                const length = mlBases[mlCode] + bits.taken!(mlExtra)
+                const run = llBases[llCode] + bits.taken!(llExtra)
                 var distance = 0
                 if value > 3 {
                     distance = value - 3
@@ -785,25 +813,27 @@ impl decoder {
                 }
                 var to = start + made
                 /// `run` was checked against both lists above, and `room` made space for `most` bytes.
-                copyBytes(self.literals[taken..(taken + run)], self.out[to..(to + run)]!)
+                /// Copies go eight bytes at a time and may run up to seven past their end: `run` and `length` were
+                /// checked, and both lists have `slack` bytes beyond what these reach.
+                const out = rtHdrData(rtAddrOf(self.out))
+                if run > 0 { wild(rtOffset(out, to), rtOffset(rtHdrData(rtAddrOf(self.literals)), taken), run) }
                 to += run
                 taken += run
                 if distance <= 0 || distance > self.window || distance > self.made + made + run {
                     return err(corrupt("distance reaches before the start"))
                 }
-                if distance >= length {
-                    /// Both ends are in the list: `distance` was checked above, and the last place here.
-                    const _last = self.out[to + length - 1]
-                    const p = rtHdrData(rtAddrOf(self.out))
-                    rtCopy(rtOffset(p, to), rtOffset(p, to - distance), length)
+                if distance >= 8 {
+                    wild(rtOffset(out, to), rtOffset(out, to - distance), length)
                 } else {
                     for k of to..(to + length) { self.out[k] = self.out[k - distance] }
                 }
                 made += run + length
                 if n + 1 < count {
-                    llState = (le >> 24) + bits.read!(self.held[..], (le >> 16) & 255)
-                    mlState = (me >> 24) + bits.read!(self.held[..], (me >> 16) & 255)
-                    ofState = (oe >> 24) + bits.read!(self.held[..], (oe >> 16) & 255)
+                    /// At most 9, 9 and 8 bits.
+                    if bits.cnt < 26 { bits.refill!(self.held[..]) }
+                    llState = (le >> 24) + bits.taken!((le >> 16) & 255)
+                    mlState = (me >> 24) + bits.taken!((me >> 16) & 255)
+                    ofState = (oe >> 24) + bits.taken!((oe >> 16) & 255)
                 }
             }
             if !bits.exhausted() { return err(corrupt("a sequence stream of the wrong length")) }
@@ -823,6 +853,24 @@ fn copyBytes(from: [byte..], to!: [byte..]) {
     if n == 0 { return }
     const _last = to[n - 1]
     rtCopy(rtHdrData(rtAddrOf(to)), rtHdrData(rtAddrOf(from)), n)
+}
+
+/// Makes `list` `n` long without clearing what is new: every byte is written before it is read, and the slack at
+/// the end is only copied onwards into places that are written again.
+fn resize(inout list: [byte], n: int) {
+    const h = rtAddrOf(list)
+    rtGrow(h, 1, n)
+    rtHdrSetLen(h, n)
+}
+
+/// Copies `n` bytes (at least one) in words of eight, so up to seven more are read and written. The source is
+/// apart from the target or at least eight bytes behind it.
+fn wild(to: ptr, from: ptr, n: int) {
+    var k = 0
+    while k < n {
+        rtStoreInt(rtOffset(to, k), rtLoadInt(rtOffset(from, k)))
+        k += 8
+    }
 }
 
 /// Gets one of the three sequence tables ready in the way `mode` says, and gives the bytes used.

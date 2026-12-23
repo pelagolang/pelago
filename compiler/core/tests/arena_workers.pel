@@ -1,0 +1,30 @@
+/// Arenas made by several workers at once each get an epoch of their own: two first values, at the same place in
+/// their arenas, never have equal handles.
+fn main() {
+    const w = workers(4)
+    const (tx, rx) = chan<[aref<int>]>()
+    scope s {
+        for _ of 0..4 {
+            const out = copy tx
+            s.spawn([sink out] () ~> {
+                var got: [aref<int>] = []
+                for i of 0..500 {
+                    var a = arena()
+                    got.push!(a.new!(i))
+                }
+                out.send(sink got)
+            })
+        }
+    }
+    var all: [aref<int>] = []
+    for _ of 0..4 {
+        for r of rx.recv() ?? [] { all.push!(r) }
+    }
+    var same = 0
+    for i of 0..all.len() {
+        for j of 0..i {
+            if all[i] == all[j] { same += 1 }
+        }
+    }
+    print(all.len(), same)
+}

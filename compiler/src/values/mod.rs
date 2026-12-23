@@ -18,6 +18,8 @@
 //! - **Views follow their text.** A name that holds a `str` view (`const w = s[0..3]`, `s.trim()`) is unusable
 //!   once the text it points into is reassigned, changed in place or moved: `s = ...`, `s.clear!()`, `take(sink s)`.
 //!   Use the view before that, or keep a `string`. Views returned by ordinary calls are not tracked yet.
+//!   A `strand` follows its braid the same way, but only a move leaves it behind: writing the braid's slots
+//!   is writing what the strand reads.
 //! - **Closures** change outer variables only when they capture them with `inout`.
 //!
 //! Moves are tracked through branches and loops: after an `if`, a variable is moved when either
@@ -33,11 +35,18 @@ use crate::types::{Ty, TyKind};
 use crate::visit::{self, Visitor};
 use std::collections::{HashMap, HashSet};
 
+mod shared;
 #[cfg(test)]
 mod tests;
 
 /// Checks moves, exclusive access and `const` depth in every module.
 pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
+    let mut found = check_modules(program, res, typed);
+    found.extend(shared::check(program, res, typed));
+    found
+}
+
+fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
     let module = |i: usize| {
         let m = &program.modules[i];
         let mut w = Walker::new(program, res, typed, m.id);
@@ -217,6 +226,9 @@ struct Walker<'a> {
     binds: HashMap<DefId, Bind>,
     /// Names that hold a `str` view, with the place the text belongs to.
     views: HashMap<DefId, PlaceKey>,
+    /// The views that are strands of a braid. A strand reads the braid's own slots, so writing them is
+    /// fine; only moving the braid away leaves it behind.
+    strand_views: HashSet<DefId>,
     /// What each variable points into: the locals that must live at least as long as it does.
     borrows: HashMap<DefId, HashSet<DefId>>,
     /// The same for each closure expression, by where it starts.
@@ -260,6 +272,7 @@ impl<'a> Walker<'a> {
             seen: HashSet::new(),
             binds: HashMap::new(),
             views: HashMap::new(),
+            strand_views: HashSet::new(),
             borrows: HashMap::new(),
             closure_borrows: HashMap::new(),
             walked: Vec::new(),
@@ -1038,7 +1051,7 @@ impl<'a> Walker<'a> {
             self.report(
                 span,
                 "stale",
-                format!("`{n}` points into `{src}`, which was changed or moved on line {line}; use `{n}` before that, or keep a `string` (`... to string`)"),
+                format!("`{n}` points into `{src}`, which was changed or moved on line {line}; use `{n}` before that, or keep a copy of your own (`to string` for text, `.toList()` for a strand)"),
             );
             return;
         }
@@ -1078,13 +1091,15 @@ impl<'a> Walker<'a> {
     fn track_view(&mut self, name: DefId, init: &Expr) {
         self.views.remove(&name);
         self.state.stale.remove(&name);
-        let is_str = self
+        self.strand_views.remove(&name);
+        let ty = self
             .typed
             .tys
             .get(&(self.file, init.span.start, init.span.end))
-            .map(|t| self.typed.types.kind_of(*t))
-            .is_some_and(|k| matches!(k, TyKind::Str));
-        if !is_str {
+            .map(|t| self.typed.types.kind_of(*t));
+        let is_str = matches!(ty, Some(TyKind::Str));
+        let is_strand = matches!(ty, Some(TyKind::Adt(d, _)) if matches!(self.res.def(*d).name.as_str(), "strand" | "strand_mut"));
+        if !is_str && !is_strand {
             return;
         }
         let Some(origin) = self.origin_place(init) else {
@@ -1100,6 +1115,9 @@ impl<'a> Walker<'a> {
             return;
         }
         self.views.insert(name, origin);
+        if is_strand {
+            self.strand_views.insert(name);
+        }
     }
 
     /// `changed` is about to be changed or moved. A `for` loop holds its place in what it walks, so that
@@ -1212,10 +1230,18 @@ impl<'a> Walker<'a> {
 
     /// The text at `changed` is being changed or moved: views of it are no longer safe to use.
     fn invalidate(&mut self, changed: &PlaceKey, span: Span) {
+        self.invalidate_views(changed, span, false);
+    }
+
+    fn invalidate_views(&mut self, changed: &PlaceKey, span: Span, moved: bool) {
         let hit: Vec<DefId> = self
             .views
             .iter()
-            .filter(|(v, o)| **v != changed.root && overlap(o, changed))
+            .filter(|(v, o)| {
+                **v != changed.root
+                    && overlap(o, changed)
+                    && (moved || !self.strand_views.contains(v))
+            })
             .map(|(v, _)| *v)
             .collect();
         for v in hit {
@@ -1362,7 +1388,7 @@ impl<'a> Walker<'a> {
                         segs: Vec::new(),
                     };
                     self.check_walked(&whole, span, true);
-                    self.invalidate(&whole, span);
+                    self.invalidate_views(&whole, span, true);
                     self.state.moved.insert(d, span);
                     self.state.held.remove(&d);
                 }

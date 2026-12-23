@@ -609,7 +609,9 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn global_value(&mut self, e: &'a Expr, def: DefId) -> Res {
         match self.res.def(def).kind {
             DefKind::Variant => self.rvalue_expr(e),
-            DefKind::Var if self.globals.contains_key(&def) => {
+            DefKind::Var | DefKind::Const
+                if self.globals.contains_key(&def) && self.stored_once(def) =>
+            {
                 let Some(p) = self.global_place(def) else {
                     return Res::Never;
                 };
@@ -660,6 +662,25 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether a module-level name is one stored value: every `var`, and a `const` that holds a lock,
+    /// an atomic or the like, which every use must share (other constants are evaluated where used).
+    pub(crate) fn stored_once(&mut self, def: DefId) -> bool {
+        match self.res.def(def).kind {
+            DefKind::Var => true,
+            DefKind::Const => {
+                let Some(init) = self.globals.get(&def).map(|g| (g.file, g.init)) else {
+                    return false;
+                };
+                let saved = self.f.file;
+                self.f.file = init.0;
+                let t = self.ty_of(init.1);
+                self.f.file = saved;
+                t.is_some_and(|t| self.typed.holds_sync(self.res, self.program, t))
+            }
+            _ => false,
+        }
+    }
+
     /// The address of a module-level `var`, initialized the first time it is reached.
     pub(crate) fn global_place(&mut self, def: DefId) -> Option<Value> {
         let g = self.globals.get(&def)?;
@@ -667,33 +688,64 @@ impl<'a> Lowerer<'a> {
         let saved = self.f.file;
         self.f.file = file;
         let t = self.ty_of(init);
+        // Several threads can reach a module value for the first time together: one makes it and the
+        // others wait. The `core` library's own are what the scheduler is made of, so they cannot wait
+        // through it; they are set by constants before any thread starts.
+        let package = self.program.module(file).package;
+        let claimed = self.program.package(package).name != "core";
         let result = (|| {
             let t = t?;
             let size = self.layout(t).size as usize;
             let idx = match self.global_data.get(&def) {
                 Some(i) => *i,
                 None => {
-                    let i = self.module.add_zeroed_data(size + 1);
+                    // A claimed value's state is a whole word, for the atomic operations on it.
+                    let bytes = if claimed {
+                        size.next_multiple_of(8) + 8
+                    } else {
+                        size + 1
+                    };
+                    let i = self.module.add_zeroed_data(bytes);
                     self.global_data.insert(def, i);
                     i
                 }
             };
             let sp = init.span;
             let p = self.emit(Op::DataAddr(idx), Some(IrTy::Ptr), sp)?;
-            let flag = self.addr(p, size as u32);
-            let set = self.load_at(flag, 0, IrTy::Bool);
             let go = self.new_block(&[]);
             let join = self.new_block(&[]);
-            self.branch(set, join, go);
-            self.start(go);
-            let one = self.konst(IrTy::Bool, Const::Bool(true), sp);
-            self.emit(Op::Store(flag, one), None, sp);
+            let state = claimed.then(|| self.addr(p, size.next_multiple_of(8) as u32));
+            if let Some(state) = state {
+                // x86 keeps the order of loads, so a made value can be seen with a plain one. Other
+                // processors ask through the atomic operation each time.
+                if self.program.target.arch == "x86_64" {
+                    let now = self.load_at(state, 0, IrTy::Int(64));
+                    let made = self.konst(IrTy::Int(64), Const::Int(2), sp);
+                    let seen = self.emit(Op::Cmp(CmpOp::Eq, now, made), Some(IrTy::Bool), sp)?;
+                    let ask = self.new_block(&[]);
+                    self.branch(seen, join, ask);
+                    self.start(ask);
+                }
+                let mine = self.call_core("rtGlobalClaim", vec![state])?;
+                self.branch(mine, go, join);
+                self.start(go);
+            } else {
+                let flag = self.addr(p, size as u32);
+                let set = self.load_at(flag, 0, IrTy::Bool);
+                self.branch(set, join, go);
+                self.start(go);
+                let one = self.konst(IrTy::Bool, Const::Bool(true), sp);
+                self.emit(Op::Store(flag, one), None, sp);
+            }
             self.push_scope();
             let r = self.into(init, p, t);
             if matches!(r, Res::Never) {
                 self.f.scopes.pop();
             } else {
                 self.pop_scope();
+                if let Some(state) = state {
+                    self.call_core("rtGlobalReady", vec![state]);
+                }
                 self.jump(join, vec![]);
             }
             self.start(join);
