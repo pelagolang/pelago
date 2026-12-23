@@ -441,6 +441,7 @@ pub mod elf;
 pub mod exec;
 pub mod gen;
 pub mod gen_a64;
+pub mod implib;
 #[cfg(any(
     all(
         target_os = "linux",

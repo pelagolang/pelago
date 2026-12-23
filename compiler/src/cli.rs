@@ -954,6 +954,24 @@ fn native_build(
         }
         println!("wrote {} ({} bytes)", target.display(), image.len());
         println!("wrote {}", header.display());
+        // Microsoft's linker takes a DLL through its import library.
+        if os == crate::native::Os::Windows {
+            let file = target.with_file_name(format!("{stem}.lib"));
+            let symbols: Vec<&str> = module.exports.iter().map(|e| e.symbol.as_str()).collect();
+            let machine = match arch {
+                crate::native::Arch::X86_64 => crate::native::implib::MACHINE_X86_64,
+                crate::native::Arch::Aarch64 => crate::native::implib::MACHINE_ARM64,
+            };
+            let dll = target
+                .file_name()
+                .map_or(name.clone(), |n| n.to_string_lossy().into_owned());
+            let bytes = crate::native::implib::import_library(&dll, &symbols, machine);
+            if let Err(e) = std::fs::write(&file, bytes) {
+                eprintln!("cannot write `{}`: {e}", file.display());
+                std::process::exit(2);
+            }
+            println!("wrote {}", file.display());
+        }
         return;
     }
     if build {
