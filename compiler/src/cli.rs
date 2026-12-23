@@ -966,8 +966,8 @@ fn native_build(
         }
         println!("wrote {} ({} bytes)", target.display(), image.len());
         println!("wrote {}", header.display());
-        // Microsoft's linker takes a DLL through its import library.
-        if os == crate::native::Os::Windows {
+        // Microsoft's linker takes a DLL through its import library. A static library is its own `.lib`.
+        if os == crate::native::Os::Windows && !opts.static_lib {
             let file = target.with_file_name(format!("{stem}.lib"));
             let symbols: Vec<&str> = module.exports.iter().map(|e| e.symbol.as_str()).collect();
             let machine = match arch {

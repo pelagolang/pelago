@@ -149,3 +149,18 @@ fn a_library_of_another_kind_is_refused() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+/// A Windows static library is its own `.lib`: the import library of a DLL must not be written over it.
+#[test]
+fn a_windows_static_library_is_not_an_import_library() {
+    let dir = scratch("winstatic");
+    std::fs::write(dir.join("calc.pel"), CALC).unwrap();
+    succeed(
+        Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib=static", "--target=windows", "calc.pel"])
+            .current_dir(&dir),
+    );
+    let bytes = std::fs::read(dir.join("calc.lib")).unwrap();
+    let marker = b"__IMPORT_DESCRIPTOR";
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+}
