@@ -54,9 +54,16 @@ pub(crate) enum ScopeItem<'a> {
     Defer(&'a Expr),
     /// A library function to call when the scope ends (`rtRunPending` at the end of `main`).
     CoreCall(&'static str),
+    /// The end of a `scope` block: wait for its tasks. Runs before anything else of the scopes
+    /// being left is destroyed, since the tasks may still use it.
+    Join(Value),
 }
 
 pub(crate) struct FnState<'a> {
+    /// The branch whose error is being passed on, while its own value is lowered.
+    pub passing: Option<(ModuleId, u32, u32)>,
+    /// The handle of the `scope` whose body is the next block to be lowered.
+    pub join_next: Option<Value>,
     /// Printing in the `#(x:?)` form.
     pub debug: bool,
     /// Names of the `scope s { ... }` blocks being lowered.
@@ -122,6 +129,8 @@ impl<'a> FnState<'a> {
             sink: None,
             parked: Vec::new(),
             inlining: Vec::new(),
+            join_next: None,
+            passing: None,
             stack_env: None,
             item: None,
             borrow_source: None,
@@ -397,6 +406,11 @@ impl<'a> Lowerer<'a> {
             return;
         };
         if self.f.cur.is_some() {
+            for item in items.iter().rev() {
+                if let ScopeItem::Join(ptr) = item {
+                    self.join_scope(*ptr);
+                }
+            }
             self.run_scope_items(&items);
         }
     }
@@ -415,6 +429,8 @@ impl<'a> Lowerer<'a> {
                 ScopeItem::CoreCall(name) => {
                     self.call_core(name, vec![]);
                 }
+                // Already run, ahead of the others.
+                ScopeItem::Join(_) => {}
             }
         }
     }
@@ -422,6 +438,21 @@ impl<'a> Lowerer<'a> {
     /// Runs the drops of every scope above `depth` without ending them (for `return`, `break`, `?`).
     pub(crate) fn exit_scopes(&mut self, depth: usize) {
         let n = self.f.scopes.len();
+        for i in (depth..n).rev() {
+            let joins: Vec<Value> = self.f.scopes[i]
+                .iter()
+                .rev()
+                .filter_map(|it| match it {
+                    ScopeItem::Join(ptr) => Some(*ptr),
+                    _ => None,
+                })
+                .collect();
+            for ptr in joins {
+                if self.f.cur.is_some() {
+                    self.join_scope(ptr);
+                }
+            }
+        }
         for i in (depth..n).rev() {
             if self.f.cur.is_none() {
                 break;
@@ -436,6 +467,7 @@ impl<'a> Lowerer<'a> {
                     },
                     ScopeItem::Defer(e) => ScopeItem::Defer(e),
                     ScopeItem::CoreCall(n) => ScopeItem::CoreCall(n),
+                    ScopeItem::Join(p) => ScopeItem::Join(*p),
                 })
                 .collect();
             // A scope of a generator whose loop body is being lowered: its `defer`s read its names.
@@ -446,6 +478,11 @@ impl<'a> Lowerer<'a> {
                 self.swap_parked(k);
             }
         }
+    }
+
+    fn join_scope(&mut self, handle: Value) {
+        let id = self.load_at(handle, 0, IrTy::Int(64));
+        self.call_core("rtScopeLeave", vec![id]);
     }
 
     /// Registers a value to be dropped at the end of the current scope. Gives its flag: a byte that

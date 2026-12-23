@@ -131,7 +131,15 @@ impl<'a> Lowerer<'a> {
         // What stops inside this expression says where it is; the outer expression's place comes back after.
         let saved = self.f.loc;
         self.f.loc = self.loc_of(e.span);
-        let r = self.expr_kind(e);
+        let key = (self.f.file, e.span.start, e.span.end);
+        let r = if self.typed.passed_errors.contains(&key) && self.f.passing != Some(key) {
+            let outer = self.f.passing.replace(key);
+            let r = self.try_expr(e, e, None);
+            self.f.passing = outer;
+            r
+        } else {
+            self.expr_kind(e)
+        };
         self.f.loc = saved;
         r
     }
@@ -210,15 +218,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let void = self.types.void;
-                let r = self.block(body, None, void);
-                // Every task started in the scope is finished when it ends.
-                if !matches!(r, Res::Never) {
-                    if let Some(ptr) = handle {
-                        let id = self.load_at(ptr, 0, IrTy::Int(64));
-                        self.call_core("rtScopeLeave", vec![id]);
-                    }
-                }
-                r
+                // Every task started in the scope is finished when it ends, however it ends.
+                self.f.join_next = handle;
+                self.block(body, None, void)
             }
             ExprKind::Defer(inner) => {
                 if let Some(s) = self.f.scopes.last_mut() {
@@ -1719,6 +1721,11 @@ impl<'a> Lowerer<'a> {
     /// A block. A memory value is written to `dst`; a scalar is returned.
     pub(crate) fn block(&mut self, b: &'a Block, dst: Option<Value>, want: Ty) -> Res {
         self.push_scope();
+        if let Some(handle) = self.f.join_next.take() {
+            if let Some(s) = self.f.scopes.last_mut() {
+                s.push(ScopeItem::Join(handle));
+            }
+        }
         // Local functions are visible in the whole block.
         for s in &b.stmts {
             if let StmtKind::Item(it) = &s.kind {

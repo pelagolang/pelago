@@ -229,6 +229,11 @@ impl decoder {
             if state == atSymbol && ip + 16 <= inLen && op + 274 <= room {
                 /// The fast way, while there is surely input and room for a whole match: a symbol, its extra bits
                 /// and its distance are taken in one go.
+                /// The tables are copied here once: a `const` array is built again wherever it is used.
+                const lenBases = lengthBase
+                const lenExtras = lengthExtra
+                const distBases = distBase
+                const distExtras = distExtra
                 while ip + 16 <= inLen && op + 274 <= room {
                     if nbits < 48 {
                         const more = (63 - nbits) >> 3
@@ -251,24 +256,28 @@ impl decoder {
                     }
                     /// The end of the block and anything odd are left to the careful way below.
                     if sym == 256 || sym > 285 { break }
-                    const le = lengthExtra[sym - 257]
+                    const le = lenExtras[sym - 257]
                     var b = bits >> used
-                    const len = lengthBase[sym - 257] + (b & ((1 << le) - 1))
+                    const len = lenBases[sym - 257] + (b & ((1 << le) - 1))
                     b = b >> le
                     const de = lookup(self.dist, distRoot, b)
                     const dused = de & 255
                     const dsym = de >> 16
                     if dused == 0 || dsym > 29 { break }
                     b = b >> dused
-                    const dx = distExtra[dsym]
-                    const d = distBase[dsym] + (b & ((1 << dx) - 1))
+                    const dx = distExtras[dsym]
+                    const d = distBases[dsym] + (b & ((1 << dx) - 1))
                     if d > op + self.windowHave { break }
                     bits = b >> dx
                     nbits -= used + le + dused + dx
-                    for k of op..(op + len) {
-                        dst[k] = d <= k ? dst[k - d] : self.window[(self.windowAt - (d - k)) & (windowSize - 1)]
+                    const last = op + len
+                    /// First what reaches back into the window, then what is all in `dst`.
+                    while op < d && op < last {
+                        dst[op] = self.window[(self.windowAt - (d - op)) & (windowSize - 1)]
+                        op += 1
                     }
-                    op += len
+                    for k of op..last { dst[k] = dst[k - d] }
+                    op = last
                 }
             }
             if state == atSymbol {
@@ -652,6 +661,43 @@ fn distCode(dist: int) -> int {
     2 * n + (v >> n)
 }
 
+/// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
+/// none is longer than `over`.
+fn longest(
+    buf: [byte..],
+    prev: [int..],
+    have: int,
+    at: int,
+    from: int,
+    over: int,
+    tries: int,
+    enough: int,
+) -> int {
+    const most = min(258, have - at)
+    var best = max(over, 2)
+    var found = 0
+    var cand = from
+    var left = tries
+    while cand >= 0 && left > 0 && best < most {
+        const d = at - cand
+        if d > 32768 { break }
+        if buf[cand + best] == buf[at + best] {
+            var n = 0
+            while n < most && buf[cand + n] == buf[at + n] { n += 1 }
+            if n > best && !(n == 3 && d > tooFar) {
+                best = n
+                found = (n << 16) | d
+                if n >= enough { break }
+            }
+        }
+        const next = prev[cand & 32767] - 1
+        if next >= cand { break }
+        cand = next
+        left -= 1
+    }
+    found
+}
+
 /// The code lengths of a Huffman code for `freq`, none longer than `limit`. At least two symbols get a code, so the
 /// code is complete.
 fn codeLengths(freq: [int], limit: int) -> [int] {
@@ -775,6 +821,10 @@ impl encoder {
     fn body(inout self, litLen: [int], distLen: [int]) {
         const lit = codesFor(litLen)
         const dist = codesFor(distLen)
+        const lenBases = lengthBase
+        const lenExtras = lengthExtra
+        const distBases = distBase
+        const distExtras = distExtra
         for t of 0..self.tokens.len() {
             const token = self.tokens[t]
             if token < 256 {
@@ -783,15 +833,15 @@ impl encoder {
                 const len = token >> 16
                 const d = token & 0xffff
                 const lc = lengthCode(len)
-                const extra = lengthExtra[lc]
+                const extra = lenExtras[lc]
                 self.put!(
-                    lit[257 + lc] | ((len - lengthBase[lc]) << litLen[257 + lc]),
+                    lit[257 + lc] | ((len - lenBases[lc]) << litLen[257 + lc]),
                     litLen[257 + lc] + extra,
                 )
                 const dc = distCode(d)
                 self.put!(
-                    dist[dc] | ((d - distBase[dc]) << distLen[dc]),
-                    distLen[dc] + distExtra[dc],
+                    dist[dc] | ((d - distBases[dc]) << distLen[dc]),
+                    distLen[dc] + distExtras[dc],
                 )
             }
         }
@@ -922,39 +972,12 @@ impl encoder {
         old
     }
 
-    /// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
-    /// none is longer than `over`.
-    fn longest(self, at: int, from: int, over: int, tries: int, enough: int) -> int {
-        const most = min(258, self.have - at)
-        var best = max(over, 2)
-        var found = 0
-        var cand = from
-        var left = tries
-        while cand >= 0 && left > 0 && best < most {
-            const d = at - cand
-            if d > 32768 { break }
-            if self.buf[cand + best] == self.buf[at + best] {
-                var n = 0
-                while n < most && self.buf[cand + n] == self.buf[at + n] { n += 1 }
-                if n > best && !(n == 3 && d > tooFar) {
-                    best = n
-                    found = (n << 16) | d
-                    if n >= enough { break }
-                }
-            }
-            const next = self.prev[cand & 32767] - 1
-            if next >= cand { break }
-            cand = next
-            left -= 1
-        }
-        found
-    }
-
     /// Turns input into tokens while there is enough ahead (all of it when `all`) and room in the block.
     fn work(inout self, all: bool) {
         const lazy = self.level == level.balanced || self.level == level.best
         const tries = self.level == level.fast ? 4 : self.level == level.balanced ? 128 : 4096
         const enough = self.level == level.fast ? 8 : self.level == level.balanced ? 128 : 258
+        const lazyUpTo = self.level == level.balanced ? 16 : enough
         while self.tokens.len() < maxTokens {
             const ahead = self.have - self.at
             if ahead == 0 || (ahead < minAhead && !all) { break }
@@ -965,10 +988,20 @@ impl encoder {
             }
             const from = self.insert!(self.at)
             var found = 0
-            if from >= 0 && self.lastLen < enough {
+            /// Past `lazyUpTo` a match in hand is taken without looking for a better one.
+            if from >= 0 && self.lastLen < lazyUpTo {
                 /// A good match in hand is worth less searching to beat.
                 const depth = self.lastLen >= 8 ? tries >> 2 : tries
-                found = self.longest(self.at, from, self.lastLen, depth, enough)
+                found = longest(
+                    self.buf[..],
+                    self.prev[..],
+                    self.have,
+                    self.at,
+                    from,
+                    self.lastLen,
+                    depth,
+                    enough,
+                )
             }
             const len = found >> 16
             if !lazy {

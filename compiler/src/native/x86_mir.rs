@@ -190,7 +190,8 @@ pub mod op {
     pub const CALLGOT: u16 = B + 64;
     /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `rax` and `xmm13` to `xmm15`.
     pub const SCAN: u16 = B + 65;
-    pub const COUNT: u16 = B + 66;
+    pub const SCANSET: u16 = B + 66;
+    pub const COUNT: u16 = B + 67;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.
