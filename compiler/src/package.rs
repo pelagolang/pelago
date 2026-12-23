@@ -329,6 +329,9 @@ pub struct Package {
     /// A second major of a dependency, by the first two segments: `("json", "v2")` is what
     /// `import json.v2.decode` reaches.
     pub majors: BTreeMap<(String, String), PackageId>,
+    /// Installed code the program uses, as opposed to the program's own (the project, and the other
+    /// members of its repository).
+    pub dependency: bool,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -481,6 +484,7 @@ impl Program {
             roots: Vec::new(),
             imports: BTreeMap::new(),
             majors: BTreeMap::new(),
+            dependency: false,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
