@@ -122,7 +122,9 @@ fn class_of(t: IrTy) -> Class {
 /// Can the selector do this function? Not yet: vectors, and a select that moves floats.
 fn supported(f: &Func) -> bool {
     let vec = |t: IrTy| t == IrTy::V2I64;
-    if vec(f.ret) || f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p))) {
+    // A function that C calls may take vectors; our own convention has none.
+    let entry_vec = f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p)));
+    if vec(f.ret) || f.c_abi.is_none() && entry_vec {
         return false;
     }
     f.blocks
@@ -426,7 +428,9 @@ impl<'m> Sel<'m> {
                         self.emit(MInst::new(op::LOAD, vec![Operand::def(r), m, width]));
                     }
                 }
-                AbiLoc::Dest | AbiLoc::Target => unreachable!("not where a parameter is"),
+                AbiLoc::X87 | AbiLoc::Dest | AbiLoc::Target => {
+                    unreachable!("not where a parameter is")
+                }
             }
         }
         self.copies(copies);
@@ -596,7 +600,10 @@ impl<'m> Sel<'m> {
                         AbiLoc::Int(i) => x::x(i),
                         _ => unreachable!("results come back in registers"),
                     };
-                    if t.is_float() {
+                    if t == IrTy::V2I64 {
+                        let q = Operand::Imm(2);
+                        self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, q]));
+                    } else if t.is_float() {
                         let dbl = Operand::Imm(i64::from(t == IrTy::F64));
                         self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, dbl]));
                     } else {
@@ -1412,6 +1419,7 @@ impl<'m> Sel<'m> {
                         self.emit(MInst::new(op::STORE, vec![m, s, width]));
                     }
                 }
+                AbiLoc::X87 => unreachable!("an x86-64 register"),
                 AbiLoc::Dest => ret_addr = Some(*a),
                 AbiLoc::Target => {
                     indirect = true;
@@ -1446,12 +1454,7 @@ impl<'m> Sel<'m> {
                 .iter()
                 .zip(ret_phys)
                 .map(|((_, _, t), p)| {
-                    let class = if t.is_float() {
-                        Class::Float
-                    } else {
-                        Class::Int
-                    };
-                    let v = self.mf.new_vreg(class);
+                    let v = self.new_vreg_for(*t);
                     self.emit(MInst::copy(v, Operand::use_(Reg::Phys(p))));
                     v
                 })
@@ -1463,8 +1466,11 @@ impl<'m> Sel<'m> {
                     index: None,
                     disp: off as i32,
                 };
-                if t.is_float() {
-                    let dbl = Operand::Imm(i64::from(t == IrTy::F64));
+                if t.is_float() || t == IrTy::V2I64 {
+                    let dbl = Operand::Imm(match t {
+                        IrTy::V2I64 => 2,
+                        t => i64::from(t == IrTy::F64),
+                    });
                     self.emit(MInst::new(op::FST, vec![m, Operand::use_(v), dbl]));
                 } else {
                     let width = Operand::Imm(8);

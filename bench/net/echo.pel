@@ -1,0 +1,23 @@
+import std.io
+import std.net.ip
+import std.net.tcp
+
+fn serve(sink c: tcp.stream) -> void ! io_error {
+    var buf: [byte; 4096] = [0; 4096]
+    var n = 1
+    while n > 0 {
+        n = c.read!(buf[..]!)?
+        if n > 0 { io.writeAll!(c!, buf[0..n])? }
+    }
+}
+
+fn main() -> void ! io_error {
+    print(workers(4))
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 7001 })?
+    var tasks: [task<bool>] = []
+    while true {
+        var c = server.accept!()?
+        c.nodelay!(true)?
+        tasks.push!(spawn([sink c] () ~> serve(c!!).isOk()))
+    }
+}
