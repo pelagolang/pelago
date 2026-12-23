@@ -92,6 +92,15 @@ pub fn rtUnlock() {
     rtRelease(rtCast<int, ptr>(rtSched))
 }
 
+//~ One thread at a time reads standard input: its buffer is shared. The word is in the scheduler's block.
+pub fn rtStdinLock() {
+    if rtWorkers > 1 { rtAcquire(rtOffset(rtCast<int, ptr>(rtSched), 56)) }
+}
+
+pub fn rtStdinUnlock() {
+    if rtWorkers > 1 { rtRelease(rtOffset(rtCast<int, ptr>(rtSched), 56)) }
+}
+
 //~ A futex lock on the word at `l`: 0 free, 1 held, 2 held with a thread asleep on it.
 fn rtAcquire(l: ptr) {
     var c = rtAtomicCas(l, 0, 1)

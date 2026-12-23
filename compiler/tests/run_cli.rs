@@ -1307,3 +1307,15 @@ fn a_module_const_lock_is_one_value() {
         assert_eq!(code, 0, "{flags:?}");
     }
 }
+
+/// Threads changing the environment and reading standard input at once do not tear either.
+#[test]
+fn the_environment_and_stdin_hold_up_to_threads() {
+    let src = "import std.env\nimport std.io\n\nfn churn(k: int) {\n    for i in 0..600 {\n        const r = env.set(\"V#(k)_#(i % 40)\", \"value #(i)\")\n        const x = env.get(\"V#(k)_1\") ?? \"\"\n        if i % 500 == 0 { const n = env.vars().len() }\n    }\n}\n\nfn main() {\n    workers(4)\n    scope s {\n        for k in 0..4 {\n            s.spawn(() ~> churn(k))\n        }\n        for k in 0..3 {\n            s.spawn(() ~> {\n                while io.readLine() is ok(some(line)) {\n                    if line.len() != 20 { print(\"torn\", line.len()) }\n                }\n            })\n        }\n    }\n    print(env.get(\"V0_1\") ?? \"?\")\n}\n";
+    let input = "abcdefghij0123456789\n".repeat(5000);
+    for flags in args_modes() {
+        let (out, err, code) = run_with(flags, src, &[], &input);
+        assert_eq!(out, "value 561\n", "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
+}
