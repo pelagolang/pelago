@@ -3,8 +3,9 @@ import std.os
 
 fn main(args: [string]) {
     const again = os.args()
-    print(again.len() == args.len(), again[0] == args[0])
-    print(os.args()[0] == args[0])
+    /// A program started with no arguments at all (as the compiler's own tests do) has an empty list.
+    print(again.len() == args.len(), args.len() == 0 || again[0] == args[0])
+    print(os.args().len() == args.len())
     print(os.name == "linux" || os.name == "macos" || os.name == "windows")
     print(os.arch == "x86_64" || os.arch == "aarch64")
     print(os.pathSeparator == (os.name == "windows" ? "\\" : "/"), os.lineEnding.len() > 0)
