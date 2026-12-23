@@ -1,0 +1,22 @@
+gzip   8544   1916120475   true
+zlib   8532   633239188   true
+empty   5   1164233810   true
+gzip   1085   4139899281   true
+zlib   1073   1937953948   true
+empty   2   1794392380   true
+gzip   1009   164336692   true
+zlib   997   1154479673   true
+empty   2   1794392380   true
+gzip   1006   2247266014   true
+zlib   994   22767539   true
+empty   2   1794392380   true
+true
+true
+after a flush:  12   true   true
+a second flush adds nothing:  true
+23
+4   24
+true   true
+67305985   some([97, 46, 116, 120, 116])   [1, 2]   3
+true
+true

@@ -173,7 +173,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip and zlib decompression",
+        "DEFLATE, gzip and zlib compression",
         &[
             "compress",
             "compress.flate",

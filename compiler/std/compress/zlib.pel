@@ -3,7 +3,7 @@
 ///
 /// ```
 /// import std.compress.zlib
-/// import { compress_error } = std.compress
+/// import { compress_error, stream_reader, stream_writer, readerOf, writerOf, decompressWith, compressWith, level, flush, squeezer} = std.compress
 ///
 /// fn main() -> void ! compress_error {
 ///     const packed: [byte] = [120, 156, 203, 72, 205, 201, 201, 7, 0, 6, 44, 2, 21]
@@ -12,11 +12,10 @@
 /// ```
 
 import std.checksum
-import std.compress
 import std.compress.flate
 import std.io
 import { adler32 } = std.checksum
-import { coder, compress_error, compress_kind, progress, status } = std.compress
+import { coder, compressWith, compress_error, compress_kind, decompressWith, flush, level, progress, readerOf, squeezer, status, stream_reader, stream_writer, writerOf } = std.compress
 
 const inHead = 0
 const inDictionaryId = 1
@@ -157,7 +156,7 @@ impl coder for decoder {
 }
 
 //~ Reads the plain bytes of a zlib stream from `inner`.
-pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = compress.readerOf(
+pub fn reader<R: io.reader>(sink inner: R) -> stream_reader<R, decoder> = readerOf(
     inner,
     decoder(),
 )
@@ -165,5 +164,110 @@ pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = comp
 //~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
 pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
     var d = decoder()
-    compress.decompressWith(d!, data, maxOutput)
+    decompressWith(d!, data, maxOutput)
+}
+
+//~ Compresses one zlib stream, with no I/O.
+pub struct encoder {
+    body: flate.encoder
+    sum: adler32
+    level: level
+    length: int
+    /// The header or trailer bytes still to be handed out.
+    frame: [byte]
+    frameAt: int
+    started: bool
+    ended: bool
+
+    //~ An encoder at the start of a stream.
+    init(level: level) {
+        self.body = flate.encoder(level)
+        self.sum = adler32.new()
+        self.level = level
+        self.length = 0
+        self.frame = []
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl encoder {
+    fn head(inout self) {
+        const check: byte = self.level == level.best ? 218 : self.level == level.balanced ? 156 : 1
+        self.frame = [120, check]
+    }
+
+    fn tail(inout self) {
+        const v = self.sum.value()
+        for i of 0..4 { self.frame.push!(((v >> (24 - 8 * i)) & 255).wrapToByte()) }
+    }
+
+    //~ Compresses from `src` into `dst`, as `flate.encoder.advance!` does.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress {
+        if !self.started {
+            self.started = true
+            self.head!()
+        }
+        var ip = 0
+        var op = 0
+        var why = status.needOutput
+        while true {
+            while self.frameAt < self.frame.len() && op < dst.len() {
+                dst[op] = self.frame[self.frameAt]
+                op += 1
+                self.frameAt += 1
+            }
+            if self.frameAt < self.frame.len() { break }
+            if self.ended {
+                why = status.done
+                break
+            }
+            const p = self.body.advance!(src[ip..], dst[op..]!, mode)
+            self.sum.feed!(src[ip..ip + p.consumed])
+            self.length += p.consumed
+            ip += p.consumed
+            op += p.produced
+            if p.status != status.done {
+                why = p.status
+                break
+            }
+            self.ended = true
+            self.frame.truncate!(0)
+            self.frameAt = 0
+            self.tail!()
+        }
+        progress { consumed: ip, produced: op, status: why }
+    }
+
+    //~ Starts another stream.
+    pub fn reset(inout self) {
+        self.body.reset!()
+        self.sum = adler32.new()
+        self.length = 0
+        self.frame.truncate!(0)
+        self.frameAt = 0
+        self.started = false
+        self.ended = false
+    }
+}
+
+impl squeezer for encoder {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress = self.advance!(
+        src,
+        dst!,
+        mode,
+    )
+}
+
+//~ Takes plain bytes and writes them to `inner` as zlib stream.
+pub fn writer<W: io.writer>(sink inner: W, level: level) -> stream_writer<W, encoder> = writerOf(
+    inner,
+    encoder(level),
+)
+
+//~ Compresses a whole buffer.
+pub fn compress(data: [byte..], level: level) -> [byte] {
+    var e = encoder(level)
+    compressWith(e!, data)
 }
