@@ -1,0 +1,123 @@
+/// The encoders of `std.compress`: every format and level goes there and back, a flush makes what was written so far
+/// readable, and the writers give the same stream however the input is cut. The CRC-32 of each output is pinned, so
+/// a change to what is written shows here (the streams were checked against Python's `zlib` when they were made).
+import std.checksum
+import std.compress.flate
+import std.compress.gzip
+import std.compress.zlib
+import std.io
+import { crc } = std.checksum
+import { compress_error, flush, level, status } = std.compress
+
+fn sum(data: [byte]) -> uint64 {
+    var c = crc.crc32()
+    c.update!(data)
+    c.value()
+}
+
+/// Text with repeats near and far, a long run and a stretch that does not compress.
+fn sample() -> [byte] {
+    var out: [byte] = []
+    for i of 0..120 {
+        const line = "line #(i % 37): the quick brown fox jumps over the lazy dog\n"
+        for b of line.bytes().toList() { out.push!(b) }
+    }
+    for i of 0..1000 { out.push!(65) }
+    var x = 12345
+    for i of 0..700 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push!(((x >> 16) & 255).wrapToByte())
+    }
+    for i of 0..500 { out.push!(out[i]) }
+    out
+}
+
+fn there(name: str, data: [byte], packed: [byte], back: [byte] ! compress_error) {
+    switch back {
+        case ok(out): print(name, " ", packed.len(), " ", sum(packed), " ", out == data)
+        case err(e): print(name, " ", e)
+    }
+}
+
+fn pieces(data: [byte], chunk: int) -> [byte] ! io_error {
+    var w = zlib.writer(io.cursorNew(), level.balanced)
+    var at = 0
+    while at < data.len() {
+        const end = min(at + chunk, data.len())
+        io.writeAll(w!, data[at..end])?
+        at = end
+    }
+    w.finish!()?
+    ok(w.inner.bytes())
+}
+
+fn flushed() -> void ! error {
+    var w = flate.writer(io.cursorNew(), level.balanced)
+    io.writeAll(w!, "first part, ".bytes().toList()[..])?
+    w.flush!()?
+    const sofar = w.inner.bytes()
+    var d = flate.decoder()
+    var room: [byte; 100] = [0; 100]
+    const p = d.advance!(sofar[..], room[..]!)?
+    print(
+        "after a flush: ",
+        p.produced,
+        " ",
+        p.consumed == sofar.len(),
+        " ",
+        p.status == status.needInput,
+    )
+    w.flush!()?
+    print("a second flush adds nothing: ", w.inner.bytes().len() == sofar.len())
+    io.writeAll(w!, "second part".bytes().toList()[..])?
+    w.finish!()?
+    const all = flate.decompress(w.inner.bytes(), 100)?
+    print(all.len())
+    switch io.writeAll(w!, "more".bytes().toList()[..]) {
+        case ok(_): print("accepted")
+        case err(e): print(e)
+    }
+}
+
+fn main() -> void ! error {
+    const data = sample()
+    const small: [byte] = []
+    for l of [level.store, level.fast, level.balanced, level.best] {
+        const g = gzip.compress(data, l)
+        there("gzip", data, g, gzip.decompress(g, 1 << 20))
+        const z = zlib.compress(data, l)
+        there("zlib", data, z, zlib.decompress(z, 1 << 20))
+        const f = flate.compress(small, l)
+        there("empty", small, f, flate.decompress(f, 10))
+    }
+    const whole = zlib.compress(data, level.balanced)
+    for chunk of [7, 100000] { print(pieces(data, chunk)? == whole) }
+    flushed()?
+
+    var w = gzip.writerWith(io.cursorNew(), level.fast,
+        gzip.header { modified: 67305985, name: "a.txt".bytes().toList(), comment: none, extra: [1, 2], os: 3 })
+    io.writeAll(w!, data[..])?
+    w.finish!()?
+    var d = gzip.decoder()
+    var room: [byte] = [0; 65536].toList()
+    const packed = w.inner.bytes()
+    const p = d.advance!(packed[..], room[..]!)?
+    print(p.produced == data.len(), " ", p.status == status.done)
+    if d.header() is some(h) { print(h.modified, " ", h.name, " ", h.extra, " ", h.os) }
+
+    /// One byte of room at a time, and `reset!` for a second stream.
+    var e = flate.encoder(level.best)
+    for round of 0..2 {
+        var out: [byte] = []
+        var one: [byte; 1] = [0]
+        var at = 0
+        while true {
+            const step = e.advance!(data[at..], one[..]!, flush.finish)
+            at += step.consumed
+            if step.produced == 1 { out.push!(one[0]) }
+            if step.status == status.done { break }
+        }
+        print(out == flate.compress(data, level.best))
+        e.reset!()
+    }
+}

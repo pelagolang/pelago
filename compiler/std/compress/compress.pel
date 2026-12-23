@@ -120,7 +120,7 @@ fn readError(e: compress_error) -> io_error {
 
 //~ The plain bytes of a compressed stream, as an `io.reader`. Made by `gzip.reader`, `zlib.reader` and
 //~ `flate.reader`. The inner reader must end where the stream does.
-pub struct reader<R: io.reader, D: coder> {
+pub struct stream_reader<R: io.reader, D: coder> {
     inner: R
     pub decoder: D
     buf: [byte]
@@ -154,9 +154,12 @@ pub struct reader<R: io.reader, D: coder> {
 }
 
 //~ A reader over `inner` that decodes with `d`.
-pub fn readerOf<R: io.reader, D: coder>(sink inner: R, sink d: D) -> reader<R, D> = reader(inner, d)
+pub fn readerOf<R: io.reader, D: coder>(
+    sink inner: R,
+    sink d: D,
+) -> stream_reader<R, D> = stream_reader(inner, d)
 
-impl<R: io.reader, D: coder> reader<R, D> {
+impl<R: io.reader, D: coder> stream_reader<R, D> {
     //~ Refuses to give more than `maxOutput` bytes. There is no limit otherwise: a stream is read in the caller's
     //~ own pieces.
     pub fn limit(inout self, maxOutput: int) {
@@ -174,7 +177,7 @@ impl<R: io.reader, D: coder> reader<R, D> {
     }
 }
 
-impl<R: io.reader, D: coder> io.reader for reader<R, D> {
+impl<R: io.reader, D: coder> io.reader for stream_reader<R, D> {
     fn read(inout self, buf!: [byte..]) -> int ! io_error {
         if self.failed is some(e) { return err(readError(e)) }
         if buf.len() == 0 || self.over { return ok(0) }
@@ -228,5 +231,104 @@ impl<R: io.reader, D: coder> io.reader for reader<R, D> {
             if p.produced > 0 { return ok(p.produced) }
         }
         ok(0)
+    }
+}
+
+//~ How hard an encoder looks for repeats. `store` does not compress.
+pub enum level {
+    store
+    fast
+    balanced
+    best
+}
+
+//~ What an encoder's `advance!` is to do once the input given is used: wait for `more`, make all of it decodable
+//~ (`sync`), or end the stream (`finish`).
+pub enum flush {
+    more
+    sync
+    finish
+}
+
+//~ What `writer` and `compressWith` need of an encoder.
+pub interface squeezer {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress
+}
+
+//~ Runs `e` over all of `data` to the end of the stream. The `compress` of each format.
+pub fn compressWith<E: squeezer>(inout e: E, data: [byte..]) -> [byte] {
+    var out: [byte] = []
+    var room = zeros(32768)
+    var at = 0
+    while true {
+        const p = e.squeeze!(data[at..], room[..]!, flush.finish)
+        at += p.consumed
+        append(out!, room[..p.produced])
+        if p.status == status.done { break }
+    }
+    out
+}
+
+//~ Compresses what is written to it into `inner`, as an `io.writer`. Made by `gzip.writer`, `zlib.writer` and
+//~ `flate.writer`. Call `finish!` at the end: a writer dropped without it leaves the stream visibly cut short.
+pub struct stream_writer<W: io.writer, E: squeezer> {
+    pub inner: W
+    encoder: E
+    room: [byte]
+    over: bool
+
+    init(sink inner: W, sink encoder: E) {
+        self.inner = inner
+        self.encoder = encoder
+        self.room = []
+        for i of 0..16384 { self.room.push!(0) }
+        self.over = false
+    }
+}
+
+//~ A writer into `inner` that encodes with `e`.
+pub fn writerOf<W: io.writer, E: squeezer>(
+    sink inner: W,
+    sink e: E,
+) -> stream_writer<W, E> = stream_writer(inner, e)
+
+impl<W: io.writer, E: squeezer> stream_writer<W, E> {
+    /// Gives `data` to the encoder and everything it makes to the inner writer.
+    fn send(inout self, data: [byte..], mode: flush) -> void ! io_error {
+        var at = 0
+        while true {
+            const p = self.encoder.squeeze!(data[at..], self.room[..]!, mode)
+            at += p.consumed
+            io.writeAll(self.inner!, self.room[..p.produced])?
+            if p.status != status.needOutput && at == data.len() { break }
+        }
+    }
+
+    //~ Writes the end of the stream and flushes `inner`. Nothing can be written afterwards.
+    pub fn finish(inout self) -> void ! io_error {
+        if !self.over {
+            const nothing: [byte] = []
+            self.send!(nothing[..], flush.finish)?
+            self.over = true
+        }
+        self.inner.flush!()?
+    }
+}
+
+impl<W: io.writer, E: squeezer> io.writer for stream_writer<W, E> {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        if self.over {
+            return err(io_error { kind: io_kind.invalid, code: 0, message: "writing to a finished stream" })
+        }
+        self.send!(data, flush.more)?
+        ok(data.len())
+    }
+
+    fn flush(inout self) -> void ! io_error {
+        if !self.over {
+            const nothing: [byte] = []
+            self.send!(nothing[..], flush.sync)?
+        }
+        self.inner.flush!()?
     }
 }
