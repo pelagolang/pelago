@@ -19,11 +19,13 @@ pub(crate) enum PatCtor {
     Err,
 }
 
+#[derive(Clone)]
 pub(crate) enum MatchKind {
     Switch,
     Binding,
 }
 
+#[derive(Clone)]
 pub(crate) struct PendingMatch<'p> {
     pub file: ModuleId,
     pub span: Span,
@@ -37,6 +39,7 @@ pub(crate) struct PendingMatch<'p> {
     pub arms: Vec<ArmInfo<'p>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ArmInfo<'p> {
     pub pats: Vec<&'p Pattern>,
     pub guarded: bool,
