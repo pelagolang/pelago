@@ -146,9 +146,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         // in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
         // of the four (the worst of them is 25 percent slower on `fib`).
         // A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
+        // A tiny one with no loop and no call has no hot spot to place: it only has to stay in one line.
+        let mf = mfuncs[i].take().expect("every function is prepared");
         if !(f.name.ends_with("Slow") || f.name.ends_with("_slow")) {
-            g.a.align(64, 63);
-            g.a.nops(48);
+            if is_tiny_leaf(&mf) {
+                g.a.align(32, 31);
+            } else {
+                g.a.align(64, 63);
+                g.a.nops(48);
+            }
         }
         let start = g.a.here();
         // On Windows C's convention is not the one our functions use: a callback gets an entry that
@@ -158,7 +164,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             g.funcs[i] = g.a.new_label();
             g.callback_entry(public, g.funcs[i], &f.params);
         }
-        g.function(i, mfuncs[i].take().expect("every function is prepared"));
+        g.function(i, mf);
         g.funcs[i] = public;
         syms.push(Symbol {
             name: f.name.clone(),
@@ -218,6 +224,18 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     )?;
     write(&g)
 }
+
+/// Whether `f` is a few instructions with no call and no jump backwards.
+fn is_tiny_leaf(f: &super::mir::MFunc) -> bool {
+    let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+    size <= TINY_INSTS
+        && (0..f.blocks.len()).all(|b| {
+            super::mir::successors(f, b).iter().all(|&s| s > b)
+                && f.blocks[b].insts.iter().all(|i| i.clobbers.is_empty())
+        })
+}
+
+const TINY_INSTS: usize = 24;
 
 pub(super) struct Gen<'m> {
     pub(super) m: &'m Module,
