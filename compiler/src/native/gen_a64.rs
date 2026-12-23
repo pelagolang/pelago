@@ -22,15 +22,21 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
-    let main_fn = m
-        .funcs
-        .iter()
-        .position(|f| f.name == entry)
-        .ok_or_else(|| format!("no function `{entry}`"))?;
+    let library = opts.lib.is_some();
+    if library {
+        super::check_library(m)?;
+    }
+    let main_fn = m.funcs.iter().position(|f| f.name == entry);
+    if main_fn.is_none() && !library {
+        return Err(format!("no function `{entry}`"));
+    }
     let mut g = Gen::new(m);
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.os = opts.target;
-    let main_label = g.funcs[main_fn];
+    let main_label = main_fn.map(|i| g.funcs[i]);
+    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut uses = super::Uses::of_for(m, opts.target);
+    uses.library = library;
     let rt = rt_a64::emit_for(
         &mut g.a,
         &mut g.ro,
@@ -38,7 +44,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         main_label,
         opts.leak_check,
         opts.target,
-        super::Uses::of_for(m, opts.target),
+        uses,
         &super::gen::used_files(m),
     );
     g.rt = Some(rt);
@@ -72,6 +78,43 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             offset: start as u64,
             size: (g.a.here() - start) as u64,
         });
+    }
+    if let Some(name) = &opts.lib {
+        let mut exported = Vec::new();
+        for e in &m.exports {
+            let body = m.funcs.iter().position(|f| f.name == e.func);
+            let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
+            exported.push((e.symbol.clone(), syms[body].offset));
+        }
+        if opts.target == Os::Windows {
+            let dll = super::pe::Dll {
+                name: name.clone(),
+                exports: exported,
+            };
+            let imports = super::windows_imports(m);
+            return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+        }
+        if opts.target == Os::MacOs {
+            let dylib = super::macho::Dylib {
+                name: name.clone(),
+                exports: exported,
+            };
+            return super::macho::write_a64_dylib(
+                &g.a,
+                &g.ro,
+                &g.data,
+                0,
+                &super::macos_imports(m),
+                &super::search_dirs(m, Os::MacOs, &opts.lib_path, true),
+                &dylib,
+            );
+        }
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported,
+        };
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        return elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
     }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;

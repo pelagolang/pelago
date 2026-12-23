@@ -210,15 +210,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let void = self.types.void;
-                let r = self.block(body, None, void);
-                // Every task started in the scope is finished when it ends.
-                if !matches!(r, Res::Never) {
-                    if let Some(ptr) = handle {
-                        let id = self.load_at(ptr, 0, IrTy::Int(64));
-                        self.call_core("rtScopeLeave", vec![id]);
-                    }
-                }
-                r
+                // Every task started in the scope is finished when it ends, however it ends.
+                self.f.join_next = handle;
+                self.block(body, None, void)
             }
             ExprKind::Defer(inner) => {
                 if let Some(s) = self.f.scopes.last_mut() {
@@ -285,6 +279,33 @@ impl<'a> Lowerer<'a> {
         self.into_exact(e, dst, have)
     }
 
+    /// The address of `e`'s value for a use that only reads it (a lookup key). A value that stays where
+    /// it is (a variable, a field, an element) is not moved out of it: nothing here may drop it, or it
+    /// would be dropped twice. Anything else is a temporary, which the current scope owns.
+    pub(crate) fn borrowed(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
+        let want = self.conc(want);
+        if is_place(e) && self.ty_of(e).map(|t| self.conc(t)) == Some(want) {
+            if matches!(self.repr(want), Repr::Scalar(_)) {
+                let v = self.scalar(e)?;
+                let slot = self.slot_for(want);
+                self.store_scalar_ty(slot, v);
+                return Some(slot);
+            }
+            if let Some(p) = self.place(e) {
+                return Some(p);
+            }
+            if self.failed() {
+                return None;
+            }
+        }
+        let slot = self.slot_for(want);
+        if let Res::Never = self.into(e, slot, want) {
+            return None;
+        }
+        self.own(slot, want, false);
+        Some(slot)
+    }
+
     /// `into` when the destination holds exactly the expression's type.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn into_exact(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
@@ -332,7 +353,7 @@ impl<'a> Lowerer<'a> {
         // A branch's result is dropped by whoever takes it, so unless the name is given away it is a copy.
         let at = (self.f.file, e.span.start, e.span.end);
         if self.branch_places.contains(&at)
-            && !self.typed.moved_names.borrow().contains(&at)
+            && !self.typed.moved_names.lock().is_ok_and(|m| m.contains(&at))
             && self.needs_drop(t)
             && !self.one_owner(t, 0)
         {
@@ -963,11 +984,7 @@ impl<'a> Lowerer<'a> {
                         _ => return None,
                     },
                 };
-                let ks = self.slot_for(k);
-                if let Res::Never = self.into(index, ks, k) {
-                    return None;
-                }
-                self.own(ks, k, false);
+                let ks = self.borrowed(index, k)?;
                 self.call_core_g("rtMapAt", &[k, v], vec![hdr, ks])
             }
             _ => {
@@ -1696,6 +1713,11 @@ impl<'a> Lowerer<'a> {
     /// A block. A memory value is written to `dst`; a scalar is returned.
     pub(crate) fn block(&mut self, b: &'a Block, dst: Option<Value>, want: Ty) -> Res {
         self.push_scope();
+        if let Some(handle) = self.f.join_next.take() {
+            if let Some(s) = self.f.scopes.last_mut() {
+                s.push(ScopeItem::Join(handle));
+            }
+        }
         // Local functions are visible in the whole block.
         for s in &b.stmts {
             if let StmtKind::Item(it) = &s.kind {
@@ -1781,8 +1803,9 @@ impl<'a> Lowerer<'a> {
         match &s.kind {
             StmtKind::Decl(d) => self.decl(d),
             // `defer` registers with the enclosing block, not with the statement's own temporary
-            // scope (which ends at once and would run the deferred code on the spot).
-            StmtKind::Expr(e) if matches!(e.kind, ExprKind::Defer(_)) => {
+            // scope (which ends at once and would run the deferred code on the spot). So does
+            // `guard`: the names its condition binds live on, and so must what they view.
+            StmtKind::Expr(e) if matches!(e.kind, ExprKind::Defer(_) | ExprKind::Guard { .. }) => {
                 self.expr(e);
             }
             StmtKind::Expr(e) => {

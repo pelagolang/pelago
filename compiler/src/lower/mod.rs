@@ -23,6 +23,7 @@ mod cmp;
 mod coll;
 mod consume;
 mod ctl;
+mod export;
 mod expr;
 mod foreign;
 mod func;
@@ -284,6 +285,8 @@ fn lower_inner(
     for d in roots {
         lw.request_fn(d, &HashMap::new());
     }
+    lw.run_jobs();
+    lw.exports();
     lw.run_jobs();
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
@@ -951,10 +954,15 @@ impl<'a> Lowerer<'a> {
                 self.write_ok_value(sig.ret, tmp, st);
             }
         }
-        // An expression body writes its `void ! E` value straight into the place of the result.
-        // A generator's list is already in place.
+        // A body that ends in a `void ! E` value writes it straight into the place of the result, as
+        // an expression body does. A generator's list is already in place.
         self.body_placed = generated.is_some()
-            || (matches!(decl.body, FnBody::Expr(_)) && sig.ret_pass == RetPass::Sret);
+            || (sig.ret_pass == RetPass::Sret
+                && match &decl.body {
+                    FnBody::Expr(_) => true,
+                    FnBody::Block(b) => b.tail.as_ref().is_some_and(|t| self.is_result(t)),
+                    FnBody::None => false,
+                });
         self.finish_return(body_res, sig, decl.name.span);
         self.body_placed = false;
         if self.f.fail.is_some() {
@@ -1033,6 +1041,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The end of a function: the scope of the parameters ends, then the value is returned.
+    /// Is `e`'s value a `result`? Such a value already says whether it is `ok`.
+    pub(crate) fn is_result(&mut self, e: &Expr) -> bool {
+        self.ty_of(e)
+            .map(|t| self.conc(t))
+            .is_some_and(|t| matches!(self.kind(t), TyKind::Result(..)))
+    }
+
     fn finish_return(&mut self, r: Res, sig: &Sig, span: Span) {
         if self.f.cur.is_none() {
             self.f.scopes.pop();

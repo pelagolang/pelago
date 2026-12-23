@@ -682,3 +682,44 @@ fn a_pattern_name_goes_stale_when_its_source_is_replaced() {
     clean("fn t() { var v: string? = \"a\" + \"1\"\n if v is some(s) { print(s) }\n v = none\n print(v ?? \"\") }");
     clean("fn t() { var v: int? = 1\n if v is some(n) { v = none\n print(n) } }");
 }
+
+#[test]
+fn a_part_of_a_value_dropped_as_a_whole_cannot_be_moved_out() {
+    const S: &str = "struct s {\n a: [int]\n deinit { print(1) }\n }\n";
+    flagged(
+        &format!("{S}fn t() {{ var keep: [[int]] = []\n const s {{ a }} = s {{ a: [1] }}\n keep.push!(sink a) }}"),
+        "part of another value",
+    );
+    flagged(
+        "struct s {\n a: [int]\n }\nfn t() { var keep: [[int]] = []\n const [s { a }] = [s { a: [1] }]\n keep.push!(sink a) }",
+        "part of another value",
+    );
+    clean("struct s {\n a: [int]\n }\nfn t() { var keep: [[int]] = []\n const s { a } = s { a: [1] }\n keep.push!(sink a) }");
+    clean("fn t() { var keep: [[int]] = []\n const (a, (b, c)) = ([1], ([2], [3]))\n keep.push!(sink b) }");
+}
+
+#[test]
+fn a_value_made_each_round_can_be_given_to_its_own_task() {
+    const E: &str = "fn eat(sink r: string) {}\n";
+    clean(&format!(
+        "{E}fn t() {{ scope s {{ for i in 0..3 {{ const p = \"a\" + \"b\"\n s.spawn([sink p] () ~> eat(sink p)) }} }} }}"
+    ));
+    flagged(
+        &format!("{E}fn t() {{ const p = \"a\" + \"b\"\n scope s {{ for i in 0..3 {{ s.spawn([sink p] () ~> eat(sink p)) }} }} }}"),
+        "`p`",
+    );
+}
+
+#[test]
+fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
+    clean("fn t() { scope s { const n = \"a\" + \"b\"\n s.spawn(() ~> print(n)) } }");
+    clean("fn t() { scope s { for i in 0..3 { s.spawn(() ~> print(i)) } } }");
+    flagged(
+        "fn t() { scope s { for i in 0..3 { const n = \"a\" + \"b\"\n s.spawn(() ~> print(n, i)) } } }",
+        "gone when its block ends",
+    );
+    flagged(
+        "fn t() { scope s { if true { var x = 1\n s.spawn([inout x] () ~> { x += 1 }) } } }",
+        "gone when its block ends",
+    );
+}

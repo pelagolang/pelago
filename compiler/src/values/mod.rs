@@ -38,13 +38,48 @@ mod tests;
 
 /// Checks moves, exclusive access and `const` depth in every module.
 pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    for m in &program.modules {
+    let module = |i: usize| {
+        let m = &program.modules[i];
         let mut w = Walker::new(program, res, typed, m.id);
         w.top(&m.file.stmts);
-        diags.extend(w.diags);
+        w.diags
+    };
+    // Each module is checked on its own, so several threads may take them; the results keep module order.
+    let count = program.modules.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(count)
+        .min(8);
+    if threads < 2 || program.modules.iter().map(|m| m.src.len()).sum::<usize>() < 64 << 10 {
+        return (0..count).flat_map(module).collect();
     }
-    diags
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<std::sync::Mutex<Vec<Diagnostic>>> =
+        (0..count).map(|_| Default::default()).collect();
+    let work = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= count {
+            break;
+        }
+        let diags = module(i);
+        *found[i].lock().expect("no checker panicked") = diags;
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // As deep a stack as the compiler's own thread has: nesting is bounded by the source.
+            let started = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(scope, work);
+            if started.is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    found
+        .into_iter()
+        .flat_map(|d| d.into_inner().expect("no checker panicked"))
+        .collect()
 }
 
 /// How a name was introduced, which decides what may be done with it.
@@ -162,6 +197,16 @@ struct Access {
     span: Span,
 }
 
+/// A `scope s { ... }` whose body is being checked.
+struct TaskScope {
+    handle: DefId,
+    /// Variables some task changes or has consumed.
+    taken: Vec<DefId>,
+    body: Span,
+    /// The patterns of the variables declared directly in the body.
+    direct: Vec<Span>,
+}
+
 struct Walker<'a> {
     program: &'a Program,
     res: &'a Resolved,
@@ -186,11 +231,17 @@ struct Walker<'a> {
     changers: HashMap<DefId, Vec<DefId>>,
     /// The same for each closure expression, by where it starts.
     closure_changes: HashMap<u32, Vec<DefId>>,
+    /// Names of a `const` / `var` pattern that view a part of a value which is dropped as a whole (under a
+    /// list, a case, an `obj` or a type with `deinit`), so they cannot be moved out.
+    viewed_parts: HashSet<DefId>,
     state: State,
     loops: Vec<LoopFrame>,
     closures: Vec<ClosureFrame>,
     /// The open `scope` handles, with the variables their tasks have captured to change or consume.
-    task_scopes: Vec<(DefId, Vec<DefId>)>,
+    task_scopes: Vec<TaskScope>,
+    /// Variables a task of a `scope` took with `sink`. Declaring one again (the next round of a loop)
+    /// makes a new value, which another task may take.
+    sunk_into_task: HashSet<DefId>,
     pending_label: Option<String>,
     /// Variables introduced in each open block, to check `linear` values at its end.
     scopes: Vec<Vec<DefId>>,
@@ -216,10 +267,12 @@ impl<'a> Walker<'a> {
             closure_changes: HashMap::new(),
             depths: HashMap::new(),
             elements: HashSet::new(),
+            viewed_parts: HashSet::new(),
             state: State::default(),
             loops: Vec::new(),
             closures: Vec::new(),
             task_scopes: Vec::new(),
+            sunk_into_task: HashSet::new(),
             pending_label: None,
             scopes: Vec::new(),
             defers: 0,
@@ -792,6 +845,12 @@ impl<'a> Walker<'a> {
             DeclKind::Const => Bind::Const,
         };
         self.bind_pattern(&d.pattern, kind);
+        let whole = d
+            .init
+            .as_ref()
+            .and_then(|i| self.typed.tys.get(&(self.file, i.span.start, i.span.end)))
+            .copied();
+        self.note_viewed_parts(&d.pattern, whole);
         if let (PatternKind::Binding { name, .. }, Some(init)) = (&d.pattern.kind, &d.init) {
             if let Some(&def) = self.res.decls.get(&(self.file, name.span.start)) {
                 self.track_view(def, init);
@@ -800,6 +859,42 @@ impl<'a> Walker<'a> {
                 if let Some(c) = self.closure_changes.get(&Self::strip(init).span.start) {
                     self.changers.insert(def, c.clone());
                 }
+            }
+        }
+    }
+
+    /// A tuple or a plain struct is taken apart, so each name owns its part (`lower`'s `take_apart` does
+    /// the same split). Anything else is dropped as one value and its names only view it.
+    fn note_viewed_parts(&mut self, p: &Pattern, t: Option<Ty>) {
+        let kind = t.map(|t| self.typed.types.kind_of(t).clone());
+        match (&p.kind, kind) {
+            (PatternKind::Binding { .. } | PatternKind::Wildcard, _) => {}
+            (PatternKind::Tuple(ps), Some(TyKind::Tuple(ts))) if ps.len() == ts.len() => {
+                for (s, t) in ps.iter().zip(ts) {
+                    self.note_viewed_parts(s, Some(t));
+                }
+            }
+            (PatternKind::Struct { fields, .. }, Some(TyKind::Adt(d, _)))
+                if self.res.def(d).kind == DefKind::Struct
+                    && self.res.member(d, "deinit").is_none() =>
+            {
+                let typed = self.typed;
+                for f in fields {
+                    let Some(s) = &f.pattern else { continue };
+                    let name = self.text(f.name.span);
+                    let ft = typed.adts.get(&d).and_then(|a| {
+                        a.fields
+                            .iter()
+                            .find(|(fd, _)| self.res.def(*fd).name == name)
+                            .map(|(_, t)| *t)
+                    });
+                    self.note_viewed_parts(s, ft);
+                }
+            }
+            _ => {
+                let mut names = Vec::new();
+                self.pattern_defs(p, &mut names);
+                self.viewed_parts.extend(names);
             }
         }
     }
@@ -871,6 +966,11 @@ impl<'a> Walker<'a> {
             (Some(Mode::Inout), _) => Bind::ViewInout,
             _ => default,
         };
+        if self.sunk_into_task.remove(&d) {
+            for s in &mut self.task_scopes {
+                s.taken.retain(|t| *t != d);
+            }
+        }
         self.binds.insert(d, b);
         self.depths.insert(d, self.scopes.len());
         self.state.moved.remove(&d);
@@ -901,7 +1001,8 @@ impl<'a> Walker<'a> {
         if owning && matches!(ctx, Ctx::Consume) {
             self.typed
                 .moved_names
-                .borrow_mut()
+                .lock()
+                .expect("no checker panicked")
                 .insert((self.file, span.start, span.end));
         }
         let at = self.res.def(d).span;
@@ -1095,6 +1196,16 @@ impl<'a> Walker<'a> {
                     self.pattern_defs(&a.pattern, out);
                 }
             }
+            PatternKind::Struct { fields, .. } => {
+                for f in fields {
+                    match &f.pattern {
+                        Some(s) => self.pattern_defs(s, out),
+                        None => {
+                            out.extend(self.res.decls.get(&(self.file, f.name.span.start)).copied())
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1205,6 +1316,16 @@ impl<'a> Walker<'a> {
         let n = self.name_of(d);
         if self.elements.contains(&d) {
             self.report_element(d, span);
+            return;
+        }
+        if self.viewed_parts.contains(&d) {
+            self.report(
+                span,
+                "take",
+                format!(
+                    "`{n}` is part of another value, so it cannot be moved out; write `copy {n}`"
+                ),
+            );
             return;
         }
         match bind {
@@ -1484,7 +1605,16 @@ impl<'a> Walker<'a> {
             ExprKind::Scope { name, body } => {
                 let handle = self.res.decls.get(&(self.file, name.span.start)).copied();
                 if let Some(h) = handle {
-                    self.task_scopes.push((h, Vec::new()));
+                    let direct = body.stmts.iter().filter_map(|s| match &s.kind {
+                        StmtKind::Decl(d) => Some(d.pattern.span),
+                        _ => None,
+                    });
+                    self.task_scopes.push(TaskScope {
+                        handle: h,
+                        taken: Vec::new(),
+                        body: body.span,
+                        direct: direct.collect(),
+                    });
                 }
                 self.block(body, Ctx::Read);
                 if handle.is_some() {
@@ -2122,13 +2252,14 @@ impl<'a> Walker<'a> {
         let Some(h) = self.def_at_use(id.span.start) else {
             return;
         };
-        let Some(idx) = self.task_scopes.iter().position(|(d, _)| *d == h) else {
+        let Some(idx) = self.task_scopes.iter().position(|s| s.handle == h) else {
             return;
         };
         for a in args {
             let ExprKind::Closure(c) = &Self::strip(&a.value).kind else {
                 continue;
             };
+            self.check_task_borrows(idx, a.value.span, c);
             for cap in &c.captures {
                 if !matches!(cap.mode, Some(Mode::Inout | Mode::Sink)) {
                     continue;
@@ -2136,7 +2267,7 @@ impl<'a> Walker<'a> {
                 let Some(d) = self.def_at_use(cap.name.span.start) else {
                     continue;
                 };
-                if self.task_scopes[idx].1.contains(&d) {
+                if self.task_scopes[idx].taken.contains(&d) {
                     let n = self.name_of(d);
                     self.report(
                         cap.name.span,
@@ -2144,9 +2275,59 @@ impl<'a> Walker<'a> {
                         format!("`{n}` is captured by two tasks, and at least one of them changes or consumes it"),
                     );
                 } else {
-                    self.task_scopes[idx].1.push(d);
+                    self.task_scopes[idx].taken.push(d);
+                    if cap.mode == Some(Mode::Sink) {
+                        self.sunk_into_task.insert(d);
+                    }
                 }
             }
+        }
+    }
+
+    /// The end of a `scope` waits for its tasks before the scope's own variables go. A variable of
+    /// a block inside it (a loop body, an `if`) is gone sooner, so a task may only have it by `sink`
+    /// unless it is a plain number that is copied.
+    fn check_task_borrows(&mut self, idx: usize, closure: Span, c: &Closure) {
+        let mut found = Used { starts: Vec::new() };
+        found.visit_expr(&c.body);
+        let mut seen: Vec<DefId> = Vec::new();
+        for start in found.starts {
+            let Some(d) = self.def_at_use(start) else {
+                continue;
+            };
+            if seen.contains(&d) || !self.binds.contains_key(&d) {
+                continue;
+            }
+            seen.push(d);
+            let at = self.res.def(d).span.start;
+            let within = |s: Span| at >= s.start && at < s.end;
+            let scope = &self.task_scopes[idx];
+            if !within(scope.body) || within(closure) || scope.direct.iter().any(|s| within(*s)) {
+                continue;
+            }
+            let mode = c
+                .captures
+                .iter()
+                .find(|cap| self.def_at_use(cap.name.span.start) == Some(d))
+                .and_then(|cap| cap.mode);
+            if mode == Some(Mode::Sink) {
+                continue;
+            }
+            let plain = self.typed.local_tys.get(&d).is_some_and(|t| {
+                matches!(
+                    self.typed.types.kind_of(*t),
+                    TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+                )
+            });
+            if plain && mode != Some(Mode::Inout) {
+                continue;
+            }
+            let n = self.name_of(d);
+            self.report(
+                closure,
+                "spawn",
+                format!("`{n}` is gone when its block ends, but the task may still be running: move it in with `[sink {n}]` (`copy` it first to keep your own), or declare it directly in the `scope` block"),
+            );
         }
     }
 

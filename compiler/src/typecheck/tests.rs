@@ -1686,18 +1686,42 @@ fn c_structs_may_cross_a_foreign_call() {
 }
 
 #[test]
+fn c_function_pointers() {
+    let t = "ext \"C\" fn(int32) -> int32";
+    let one = "fn one(a: int32) -> int32 = a\n";
+    clean(&format!(
+        "@c\nstruct s {{ f: {t} }}\next \"C\" fn get() -> {t}"
+    ));
+    clean(&format!("{one}fn main() {{ const f: {t} = one\n const p = f to ptr\n unsafe {{ f(1)\n (p to {t})(2) }} }}"));
+    clean(&format!("{one}fn main() {{ const p = one to {t} }}"));
+    flagged(
+        "fn main(f: ext \"C\" fn(string)) {}",
+        "a C function pointer takes",
+    );
+    flagged(
+        &format!("{one}fn main() {{ const f: {t} = one\n f(1) }}"),
+        "needs `unsafe",
+    );
+    flagged(
+        &format!("fn two(a: int64) -> int32 = 2\nfn main() {{ const f: {t} = two }}"),
+        "cannot be a",
+    );
+    flagged(
+        &format!("fn main(p: ptr) {{ const f = p to {t} }}"),
+        "inside `unsafe",
+    );
+}
+
+#[test]
 fn callbacks_take_and_give_what_c_passes() {
     clean("ext \"C\" fn f(cmp: fn(ptr, ptr) -> int32)");
     clean("ext \"C\" fn f(done: fn())");
-    flagged("ext \"C\" fn f(g: fn(string))", "a callback takes at most");
+    flagged("ext \"C\" fn f(g: fn(string))", "a callback takes numbers");
     flagged(
         "ext \"C\" fn f(g: fn() -> string)",
-        "a callback takes at most",
+        "a callback takes numbers",
     );
-    flagged(
-        "ext \"C\" fn f(g: fn(int, int, int, int, int))",
-        "a callback takes at most",
-    );
+    clean("ext \"C\" fn f(g: fn(int, int, int, int, int, int, int, int, int))");
     flagged("ext \"C\" fn f() -> fn()", "C cannot take or give this");
     let f = "ext \"C\" fn f(g: fn() -> int32)\nfn one() -> int32 = 1\n";
     clean(&format!("{f}fn main() {{ unsafe {{ f(one) }} }}"));

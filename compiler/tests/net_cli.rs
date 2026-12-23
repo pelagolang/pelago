@@ -225,16 +225,97 @@ fn main() {
 const OUTPUT: &str =
     "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ndone\n";
 
-#[test]
-fn sockets_over_loopback() {
-    let dir = std::env::temp_dir().join(format!("pelago-net-{}", std::process::id()));
+/// 500 round trips while 200 other tasks wait for their sockets: each wait must not slow the others down.
+const MANY_WAITERS: &str = r#"
+import std.io
+import std.net.tcp
+import std.net.ip
+
+fn main() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.v4(127, 0, 0, 1), port: 0 })?
+    const at = server.local()?
+    var idle: [task<int>] = []
+    for _ of 0..200 {
+        idle.push!(spawn([sink at] () ~> {
+            var s = switch tcp.connect(at) {
+                case ok(c): c
+                case err(_): return 0
+            }
+            var buf: [byte] = [0, 0, 0, 0]
+            switch s.read!(buf[..]!) {
+                case ok(_): return 1
+                case err(_): return 0
+            }
+        }))
+    }
+    var held: [tcp.stream] = []
+    for _ of 0..200 { held.push!(server.accept!()?) }
+    const echo = spawn([sink at] () ~> {
+        var s = switch tcp.connect(at) {
+            case ok(c): c
+            case err(_): return 0
+        }
+        var buf: [byte] = [0, 0, 0, 0]
+        var n = 0
+        while true {
+            switch s.read!(buf[..]!) {
+                case ok(got): {
+                    if got == 0 { return n }
+                    switch s.write!(buf[..got]) {
+                        case ok(_): n += 1
+                        case err(_): return n
+                    }
+                }
+                case err(_): return n
+            }
+        }
+        unreachable()
+    })
+    var peer = server.accept!()?
+    var buf: [byte] = [1, 2, 3, 4]
+    for _ of 0..500 {
+        peer.write!(buf)?
+        const _ = peer.read!(buf[..]!)?
+    }
+    peer.finish!()?
+    print(echo.join!!())
+    while held.len() > 0 {
+        var s = held.pop!() ?? break
+        s.finish!()?
+    }
+    var total = 0
+    while idle.len() > 0 { total += (idle.pop!() ?? break).join!!() }
+    print(total)
+}
+"#;
+
+fn run(name: &str, program: &str) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("pelago-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("prog.pel"), PROGRAM).unwrap();
+    std::fs::write(dir.join("prog.pel"), program).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
         .args(["run", "--native", "prog.pel"])
         .current_dir(&dir)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-    assert_eq!(text, OUTPUT, "{}", String::from_utf8_lossy(&out.stderr));
+    (text, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn many_waiting_sockets() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = MANY_WAITERS.replace(
+            "fn main() -> void ! io_error {\n",
+            &format!("fn main() -> void ! io_error {{\n{workers}"),
+        );
+        let (text, errors) = run("net-waiters", &program);
+        assert!(text.ends_with("500\n200\n"), "{text}{errors}");
+    }
+}
+
+#[test]
+fn sockets_over_loopback() {
+    let (text, errors) = run("net", PROGRAM);
+    assert_eq!(text, OUTPUT, "{errors}");
 }

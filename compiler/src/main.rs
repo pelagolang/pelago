@@ -181,6 +181,7 @@ fn real_main() {
                     eprintln!("       pelago run --sandbox <path>     run untrusted code: no files, limits, a JSON outcome");
                     eprintln!("       --lib-path=<dir>                also look for the libraries of `ext \"C\"` functions here");
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
+                    eprintln!("       pelago build --lib <path>        a shared library of the `@export` functions (Linux, Windows, macOS)");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--heap=pelago|asm] [--symbols] [--target=linux|windows] [-o out] <path>");
                     eprintln!(
                         "       --heap=pelago is experimental on Linux, where the default is asm"

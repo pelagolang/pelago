@@ -69,6 +69,8 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("os.macos", include_str!("../std/os/macos.pel")),
     ("os.windows", include_str!("../std/os/windows.pel")),
     ("env", include_str!("../std/env.pel")),
+    ("process", include_str!("../std/process.pel")),
+    ("signal", include_str!("../std/signal.pel")),
     ("time", include_str!("../std/time.pel")),
     ("calendar", include_str!("../std/calendar.pel")),
     ("tzdata", include_str!("../std/tzdata.pel")),
@@ -98,10 +100,21 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("bcrypt", include_str!("../std/bcrypt.pel")),
     ("path", include_str!("../std/path.pel")),
     ("secret", include_str!("../std/secret.pel")),
+    ("base64", include_str!("../std/base64.pel")),
+    ("pem", include_str!("../std/pem.pel")),
+    ("mlkem", include_str!("../std/mlkem.pel")),
+    ("der", include_str!("../std/der.pel")),
+    ("x509", include_str!("../std/x509.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
     ("x25519", include_str!("../std/x25519.pel")),
     ("ed25519", include_str!("../std/ed25519.pel")),
+    ("montgomery", include_str!("../std/montgomery.pel")),
+    ("weierstrass", include_str!("../std/weierstrass.pel")),
+    ("p256", include_str!("../std/p256.pel")),
+    ("p384", include_str!("../std/p384.pel")),
+    ("rsa", include_str!("../std/rsa.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
+    ("ffi.library", include_str!("../std/ffi/library.pel")),
     ("net.ip", include_str!("../std/net/ip.pel")),
     ("net.sys", include_str!("../std/net/sys.pel")),
     ("net.dns", include_str!("../std/net/dns.pel")),
@@ -147,7 +160,23 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "public-key",
         "Public-key cryptography",
         "key agreement and signatures",
-        &["x25519", "ed25519", "field25519"],
+        &[
+            "x25519",
+            "ed25519",
+            "field25519",
+            "mlkem",
+            "p256",
+            "p384",
+            "rsa",
+            "montgomery",
+            "weierstrass",
+        ],
+    ),
+    (
+        "certificates",
+        "Certificates",
+        "X.509 certificates and the DER they are written in",
+        &["x509", "der"],
     ),
     (
         "ciphers",
@@ -158,7 +187,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip and zlib decompression",
+        "DEFLATE, gzip and zlib compression",
         &[
             "compress",
             "compress.flate",
@@ -194,13 +223,23 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "system",
         "System",
         "the process and its environment",
-        &["os", "os.linux", "os.macos", "os.windows", "env", "ffi"],
+        &[
+            "os",
+            "os.linux",
+            "os.macos",
+            "os.windows",
+            "env",
+            "process",
+            "signal",
+            "ffi",
+            "ffi.library",
+        ],
     ),
     (
         "data",
         "Text and data formats",
-        "JSON and regular expressions",
-        &["json", "regex", "regexunicode"],
+        "JSON, base64, PEM and regular expressions",
+        &["json", "base64", "pem", "regex", "regexunicode"],
     ),
     (
         "net",
@@ -254,6 +293,7 @@ pub struct Diagnostic {
     pub warning: bool,
 }
 
+#[derive(Clone)]
 pub struct Module {
     pub id: ModuleId,
     pub package: PackageId,
@@ -269,6 +309,7 @@ pub struct Module {
     pub synthetic: bool,
 }
 
+#[derive(Clone)]
 pub struct Package {
     pub id: PackageId,
     pub name: String,
@@ -284,7 +325,7 @@ pub struct Package {
 }
 
 /// Everything being compiled: the packages and all their modules.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Program {
     pub packages: Vec<Package>,
     pub modules: Vec<Module>,
@@ -292,6 +333,105 @@ pub struct Program {
     pub diagnostics: Vec<Diagnostic>,
     /// What `target` means in a `meta if`.
     pub target: crate::meta::Target,
+    /// Modules added and not parsed yet.
+    pending: Vec<ModuleId>,
+}
+
+/// What one source text parses to.
+struct Parsed {
+    /// The text, with whatever derives and patterns appended to it.
+    src: String,
+    file: crate::ast::File,
+    problems: Vec<(Span, String, bool)>,
+}
+
+/// Text below this many bytes is parsed on the calling thread.
+const PARALLEL_FROM: usize = 64 << 10;
+
+fn parse_all(sources: Vec<String>) -> Vec<Parsed> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(sources.len())
+        .min(8);
+    if threads < 2 || sources.iter().map(String::len).sum::<usize>() < PARALLEL_FROM {
+        return sources.into_iter().map(parse_one).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let jobs: Vec<_> = sources
+        .into_iter()
+        .map(|s| std::sync::Mutex::new((Some(s), None)))
+        .collect();
+    let work = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(job) = jobs.get(i) else {
+            break;
+        };
+        let src = job.lock().unwrap().0.take().unwrap_or_default();
+        let parsed = parse_one(src);
+        job.lock().unwrap().1 = Some(parsed);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // As deep a stack as the compiler's own thread has: nesting is bounded by the source.
+            let started = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(scope, work);
+            if started.is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    jobs.into_iter()
+        .map(|j| {
+            let done = j.into_inner().unwrap().1;
+            done.expect("every module is parsed")
+        })
+        .collect()
+}
+
+fn parse_one(src: String) -> Parsed {
+    let mut problems = Vec::new();
+    let (out, lex) = parse_and_check_with(&src, ParseOptions::compile());
+    for e in lex {
+        problems.push((e.span, e.kind.message().to_string(), false));
+    }
+    for e in out.errors {
+        problems.push((e.span, e.message, false));
+    }
+    let mut src = src;
+    let mut file = out.file;
+    // `@derive(fromJson)` appends the decoders it writes and the module is read again.
+    let mut derived = crate::derive::expand(&src, &file);
+    // `@regex("...")` appends the compiled pattern and its functions the same way.
+    let patterns = crate::regexgen::expand(&src, &file);
+    derived.errors.extend(patterns.errors);
+    for (span, message) in patterns.warnings {
+        problems.push((span, message, true));
+    }
+    derived.text.push_str(&patterns.text);
+    for (span, message) in derived.errors {
+        problems.push((span, message, false));
+    }
+    if !derived.text.is_empty() {
+        let original = src.len() as u32;
+        src.push('\n');
+        src.push_str(&derived.text);
+        let (again, _) = parse_and_check_with(&src, ParseOptions::compile());
+        for e in again
+            .errors
+            .into_iter()
+            .filter(|e| e.span.start >= original)
+        {
+            problems.push((e.span, e.message, false));
+        }
+        file = again.file;
+    }
+    Parsed {
+        src,
+        file,
+        problems,
+    }
 }
 
 impl Program {
@@ -345,6 +485,7 @@ impl Program {
         for (path, src) in &ordered {
             self.ensure_module(pid, path, Some(src), &mut by_path);
         }
+        self.parse_pending();
         if name != "std" && self.find_package("std").is_none() && self.imports_std(pid) {
             self.add_package("std", STD_MODULES);
         }
@@ -387,7 +528,7 @@ impl Program {
                     m.synthetic = false;
                     m.src = src.to_string();
                     let id = m.id;
-                    self.parse_into(id);
+                    self.pending.push(id);
                 }
             }
             return id;
@@ -419,76 +560,36 @@ impl Program {
             None => self.packages[pid.0 as usize].roots.push(id),
         }
         if src.is_some() {
-            self.parse_into(id);
+            self.pending.push(id);
         }
         id
     }
 
-    fn parse_into(&mut self, id: ModuleId) {
-        let src = std::mem::take(&mut self.modules[id.0 as usize].src);
-        let (out, lex) = parse_and_check_with(&src, ParseOptions::compile());
-        for e in lex {
-            self.diagnostics.push(Diagnostic {
-                module: id,
-                span: e.span,
-                message: e.kind.message().to_string(),
-                warning: false,
-            });
+    /// Parses every module still waiting, on several threads when there is enough text to pay for them.
+    /// Modules and their diagnostics end up as if parsed one after another in the order they were added.
+    fn parse_pending(&mut self) {
+        let ids = std::mem::take(&mut self.pending);
+        let sources: Vec<String> = ids
+            .iter()
+            .map(|id| std::mem::take(&mut self.modules[id.0 as usize].src))
+            .collect();
+        for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
+            let m = &mut self.modules[id.0 as usize];
+            m.src = parsed.src;
+            m.file = parsed.file;
+            self.diagnostics
+                .extend(
+                    parsed
+                        .problems
+                        .into_iter()
+                        .map(|(span, message, warning)| Diagnostic {
+                            module: id,
+                            span,
+                            message,
+                            warning,
+                        }),
+                );
         }
-        for e in out.errors {
-            self.diagnostics.push(Diagnostic {
-                module: id,
-                span: e.span,
-                message: e.message,
-                warning: false,
-            });
-        }
-        let mut src = src;
-        let mut file = out.file;
-        // `@derive(fromJson)` appends the decoders it writes and the module is read again.
-        let mut derived = crate::derive::expand(&src, &file);
-        // `@regex("...")` appends the compiled pattern and its functions the same way.
-        let patterns = crate::regexgen::expand(&src, &file);
-        derived.errors.extend(patterns.errors);
-        for (span, message) in patterns.warnings {
-            self.diagnostics.push(Diagnostic {
-                module: id,
-                span,
-                message,
-                warning: true,
-            });
-        }
-        derived.text.push_str(&patterns.text);
-        for (span, message) in derived.errors {
-            self.diagnostics.push(Diagnostic {
-                module: id,
-                span,
-                message,
-                warning: false,
-            });
-        }
-        if !derived.text.is_empty() {
-            let original = src.len() as u32;
-            src.push('\n');
-            src.push_str(&derived.text);
-            let (again, _) = parse_and_check_with(&src, ParseOptions::compile());
-            for e in again
-                .errors
-                .into_iter()
-                .filter(|e| e.span.start >= original)
-            {
-                self.diagnostics.push(Diagnostic {
-                    module: id,
-                    span: e.span,
-                    message: e.message,
-                    warning: false,
-                });
-            }
-            file = again.file;
-        }
-        let m = &mut self.modules[id.0 as usize];
-        m.file = file;
-        m.src = src;
     }
 
     /// Reads a package from disk. `root` is a directory (every `.pel` file below it is a module)

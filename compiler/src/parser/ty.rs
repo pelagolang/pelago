@@ -99,6 +99,30 @@ impl Parser<'_> {
             {
                 self.parse_fn_type(true)
             }
+            TokenKind::Ident
+                if self.text(t) == "ext" && self.peek_sig(1).kind == TokenKind::Str =>
+            {
+                self.bump();
+                let abi_token = self.tok();
+                let is_c = self.text(abi_token).trim_matches('"') == "C";
+                let abi = self.bump().span;
+                if !is_c {
+                    self.error(abi, "the only foreign calling convention is `\"C\"`");
+                }
+                if !self.at_kw(Keyword::Fn) {
+                    self.error_expected("`fn`, as in `ext \"C\" fn(int32) -> int32`");
+                    return Type {
+                        kind: TypeKind::Error,
+                        span: t.span.to(abi),
+                    };
+                }
+                let mut ty = self.parse_fn_type(false);
+                if let TypeKind::Fn { c_abi, .. } = &mut ty.kind {
+                    *c_abi = true;
+                }
+                ty.span = t.span.to(ty.span);
+                ty
+            }
             TokenKind::Ident => {
                 if self.text(t) == "any" && self.is_type_start_token(self.peek_sig(1).kind) {
                     self.bump();
@@ -247,7 +271,12 @@ impl Parser<'_> {
             None
         };
         Type {
-            kind: TypeKind::Fn { once, params, ret },
+            kind: TypeKind::Fn {
+                once,
+                c_abi: false,
+                params,
+                ret,
+            },
             span: Span::new(start.start, end.max(start.end)),
         }
     }

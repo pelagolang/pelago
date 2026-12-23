@@ -1,0 +1,33 @@
+//~ A body that ends in a `void ! E` value hands it on, error or not.
+fn fails() -> void ! error {
+    const v = "no".parseInt()?
+}
+
+fn block() -> void ! error {
+    print("in block")
+    fails()
+}
+
+fn tried() -> void ! error {
+    fails()?
+}
+
+fn show(h: fn() -> void ! error) {
+    switch h() {
+        case ok(_): print("ok")
+        case err(_): print("err")
+    }
+}
+
+fn main() {
+    show(block)
+    show(tried)
+    show(() ~> fails())
+    show(() ~> { fails() })
+    show(() ~> {
+        print("in closure")
+        fails()
+    })
+    show(() ~> (fails()))
+    show(() ~> true ? fails() : fails())
+}

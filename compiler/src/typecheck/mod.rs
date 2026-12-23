@@ -36,6 +36,8 @@ use crate::token::Punct;
 use crate::types::*;
 use std::collections::HashMap;
 
+const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
+
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
@@ -100,6 +102,8 @@ pub struct Typed {
     /// The type of each local, parameter, constant, field and so on.
     pub local_tys: HashMap<DefId, Ty>,
     pub types: TypeTable,
+    /// The structs written `@c struct`.
+    pub c_structs: std::collections::HashSet<DefId>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -111,7 +115,7 @@ pub struct Typed {
     pub given: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
     /// lowering then copies where it could have moved.
-    pub moved_names: std::cell::RefCell<std::collections::HashSet<(ModuleId, u32, u32)>>,
+    pub moved_names: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -740,6 +744,7 @@ impl<'p> Checker<'p> {
             local_tys,
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
             types: self.tt,
+            c_structs: self.c_structs,
             diagnostics,
         }
     }
@@ -1362,7 +1367,7 @@ impl<'p> Checker<'p> {
             TyKind::Adt(d, _) => self.c_structs.contains(d),
             TyKind::Int(k) => k.bits() <= 64,
             TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
-            TyKind::Bool | TyKind::Char | TyKind::Ptr => true,
+            TyKind::Bool | TyKind::Char | TyKind::Ptr | TyKind::CFn(..) => true,
             TyKind::Void | TyKind::Never => result,
             TyKind::Unknown | TyKind::Error => true,
             _ => false,
@@ -1389,20 +1394,15 @@ impl<'p> Checker<'p> {
             }
             let at = p.ty.as_ref().map_or(p.name.span, |t| t.span);
             if let TyKind::Fn(ps, r, once) = self.tt.kind_of(sp.ty).clone() {
-                let scalar = |t: Ty| {
-                    self.ffi_type_ok(t, false) && !matches!(self.tt.kind_of(t), TyKind::Adt(..))
-                };
                 let params_ok = !once
-                    && ps.len() <= 4
-                    && ps
-                        .iter()
-                        .all(|p| matches!(p.mode, None | Some(Mode::Let)) && scalar(p.ty));
-                let ret_ok =
-                    scalar(r) || matches!(self.tt.kind_of(r), TyKind::Void | TyKind::Never);
+                    && ps.iter().all(|p| {
+                        matches!(p.mode, None | Some(Mode::Let)) && self.ffi_type_ok(p.ty, false)
+                    });
+                let ret_ok = self.ffi_type_ok(r, true);
                 if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
                     self.err(
                         at,
-                        "a callback takes at most four numbers, `bool`s, `char`s or `ptr`s by value and gives one of these or nothing",
+                        "a callback takes numbers, `bool`s, `char`s, `ptr`s or `@c struct`s by value and gives one of these or nothing",
                     );
                 }
             } else if !self.ffi_type_ok(sp.ty, false) {
@@ -1686,7 +1686,35 @@ impl<'p> Checker<'p> {
                 let b = self.lower_type(b);
                 self.tt.result(a, b)
             }
-            TypeKind::Fn { once, params, ret } => {
+            TypeKind::Fn {
+                c_abi: true,
+                params,
+                ret,
+                ..
+            } => {
+                let mut ps = Vec::new();
+                for p in params {
+                    let t = self.lower_type(&p.ty);
+                    if p.mode.is_some() || !self.ffi_type_ok(t, false) {
+                        self.err(p.ty.span, C_FN_TYPES);
+                    }
+                    ps.push(t);
+                }
+                let r = match ret {
+                    Some(r) => {
+                        let t = self.lower_type(r);
+                        if !self.ffi_type_ok(t, true) {
+                            self.err(r.span, C_FN_TYPES);
+                        }
+                        t
+                    }
+                    None => self.tt.void,
+                };
+                self.tt.mk(TyKind::CFn(ps, r))
+            }
+            TypeKind::Fn {
+                once, params, ret, ..
+            } => {
                 let ps: Vec<ParamTy> = params
                     .iter()
                     .map(|p| ParamTy {

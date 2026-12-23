@@ -1,0 +1,218 @@
+/// Arithmetic modulo an odd number of any fixed size, under `std.p256`, `std.p384` and `std.rsa`. Programs want
+/// those three.
+///
+/// A number is a list of 32-bit limbs in `uint64`s, least first, as long as the modulus. Nothing here branches
+/// or indexes on the value of a number, a modulus or an exponent, so secret primes and keys can be used. The
+/// sizes are not secret. `powPublic` is the one exception and takes its exponent as public.
+
+//~ An odd modulus with what multiplication needs.
+pub struct modulus {
+    n: [uint64]
+    n0: uint64
+    rr: [uint64]
+    k: int
+}
+
+fn low(x: uint64) -> uint64 = x & 0xffffffff
+
+//~ The big-endian `bytes` as `k` limbs. Bytes past `k` limbs must be zero and are ignored.
+pub fn fromBytes(bytes: [byte], k: int) -> [uint64] {
+    var out: [uint64] = [0; k]
+    const len = bytes.len()
+    for i of 0..len {
+        const j = len - 1 - i
+        if j / 4 < k { out[j / 4] = out[j / 4] | ((bytes[i] to uint64) << ((j % 4) * 8)) }
+    }
+    out
+}
+
+//~ The number as `len` big-endian bytes.
+pub fn toBytes(a: [uint64], len: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..len {
+        const j = len - 1 - i
+        const limb: uint64 = j / 4 < a.len() ? a[j / 4] : 0
+        out.push!(rtCast<uint64, int>((limb >> ((j % 4) * 8)) & 255).wrapToByte())
+    }
+    out
+}
+
+//~ All ones when `x` (below `2^63`) is zero, else zero.
+pub fn zeroMask(x: uint64) -> uint64 = 0 -% ((x -% 1) >> 63)
+
+//~ 1 when every limb is zero, else 0.
+pub fn isZero(a: [uint64]) -> int {
+    var any: uint64 = 0
+    for i of 0..a.len() { any = any | a[i] }
+    rtCast<uint64, int>(zeroMask(any) & 1)
+}
+
+//~ 1 when `a < b`, else 0; both the same length.
+pub fn less(a: [uint64], b: [uint64]) -> int {
+    var borrow: uint64 = 0
+    for i of 0..a.len() { borrow = (a[i] -% b[i] -% borrow) >> 63 }
+    rtCast<uint64, int>(borrow)
+}
+
+//~ 1 when the two numbers of the same length are the same, else 0.
+pub fn equal(a: [uint64], b: [uint64]) -> int {
+    var any: uint64 = 0
+    for i of 0..a.len() { any = any | (a[i] ^ b[i]) }
+    rtCast<uint64, int>(zeroMask(any) & 1)
+}
+
+//~ `a` when `bit` is 0 and `b` when it is 1.
+pub fn select(a: [uint64], b: [uint64], bit: int) -> [uint64] {
+    const mask = 0 -% rtCast<int, uint64>(bit)
+    var out: [uint64] = [0; a.len()]
+    for i of 0..a.len() { out[i] = a[i] ^ (mask & (a[i] ^ b[i])) }
+    out
+}
+
+//~ Takes `n` from the number `top:t` once if it is not smaller than `n`; it must be below twice `n`.
+fn reduceOnce(t: [uint64], top: uint64, n: [uint64]) -> [uint64] {
+    const k = n.len()
+    var d: [uint64] = [0; k]
+    var borrow: uint64 = 0
+    for i of 0..k {
+        const v = t[i] -% n[i] -% borrow
+        borrow = v >> 63
+        d[i] = low(v)
+    }
+    /// Keep `t` only when the subtraction borrowed and there was nothing above to borrow from.
+    const keep = 0 -% (borrow & (top ^ 1))
+    for i of 0..k { d[i] = d[i] ^ (keep & (d[i] ^ t[i])) }
+    d
+}
+
+//~ `(a + b) mod n`, for `a` and `b` below `n`.
+pub fn add(m: modulus, a: [uint64], b: [uint64]) -> [uint64] {
+    var t: [uint64] = [0; m.k]
+    var c: uint64 = 0
+    for i of 0..m.k {
+        const s = a[i] +% b[i] +% c
+        t[i] = low(s)
+        c = s >> 32
+    }
+    reduceOnce(t, c, m.n)
+}
+
+//~ `(a - b) mod n`, for `a` and `b` below `n`.
+pub fn sub(m: modulus, a: [uint64], b: [uint64]) -> [uint64] {
+    var t: [uint64] = [0; m.k]
+    var borrow: uint64 = 0
+    for i of 0..m.k {
+        const v = a[i] -% b[i] -% borrow
+        borrow = v >> 63
+        t[i] = low(v)
+    }
+    const mask = 0 -% borrow
+    var c: uint64 = 0
+    for i of 0..m.k {
+        const s = t[i] +% (m.n[i] & mask) +% c
+        t[i] = low(s)
+        c = s >> 32
+    }
+    t
+}
+
+//~ `a * b / R mod n`, where `R` is `2^(32k)`; `b` below `n` and `a` any `k` limbs.
+pub fn mul(m: modulus, a: [uint64], b: [uint64]) -> [uint64] {
+    const k = m.k
+    assert(a.len() == k && b.len() == k)
+    var t: [uint64] = [0; k + 2]
+    for i of 0..k {
+        const bi = b[i]
+        var c: uint64 = 0
+        for j of 0..k {
+            const s = t[j] +% a[j] *% bi +% c
+            t[j] = low(s)
+            c = s >> 32
+        }
+        var s = t[k] +% c
+        t[k] = low(s)
+        t[k + 1] = s >> 32
+        const f = low(t[0] *% m.n0)
+        c = (t[0] +% f *% m.n[0]) >> 32
+        for j of 1..k {
+            const u = t[j] +% f *% m.n[j] +% c
+            t[j - 1] = low(u)
+            c = u >> 32
+        }
+        s = t[k] +% c
+        t[k - 1] = low(s)
+        t[k] = t[k + 1] +% (s >> 32)
+    }
+    reduceOnce(t, t[k], m.n)
+}
+
+//~ The modulus `bytes` (big-endian, odd, above 1, no leading zero byte).
+pub fn new(bytes: [byte]) -> modulus {
+    const k = (bytes.len() + 3) / 4
+    const n = fromBytes(bytes, k)
+    assert(k > 0)
+    /// Newton's iteration doubles the correct low bits of `1 / n[0]`, starting from three.
+    var inv = n[0]
+    for i of 0..4 { inv = low(inv *% (2 -% n[0] *% inv)) }
+    var rr: [uint64] = [0; k]
+    rr[0] = 1
+    var m = modulus { n: n, n0: low(0 -% inv), rr: [0; k], k: k }
+    for i of 0..64 * k { rr = add(m, rr, rr) }
+    m.rr = rr
+    m
+}
+
+//~ The number of limbs.
+pub fn size(m: modulus) -> int = m.k
+
+//~ The modulus as limbs.
+pub fn value(m: modulus) -> [uint64] = copy m.n
+
+//~ The number 1, as plain limbs.
+pub fn unit(m: modulus) -> [uint64] {
+    var o: [uint64] = [0; m.k]
+    o[0] = 1
+    o
+}
+
+//~ `a * R mod n`, the form `mul` and `pow` work in; `a` any `k` limbs.
+pub fn enter(m: modulus, a: [uint64]) -> [uint64] = mul(m, a, m.rr)
+
+//~ Back from that form.
+pub fn leave(m: modulus, a: [uint64]) -> [uint64] = mul(m, a, unit(m))
+
+//~ `a mod n`, for any `k` limbs.
+pub fn reduce(m: modulus, a: [uint64]) -> [uint64] = leave(m, enter(m, a))
+
+//~ `a` (entered) to the power of the big-endian `exponent`, entered. Four bits at a time, and the whole table
+//~ is read for each, so the exponent may be secret; only its length shows.
+pub fn pow(m: modulus, a: [uint64], exponent: [byte]) -> [uint64] {
+    var table: [[uint64]] = [enter(m, unit(m))]
+    for i of 1..16 { table.push!(mul(m, table[i - 1], a)) }
+    var acc = enter(m, unit(m))
+    for i of 0..exponent.len() * 2 {
+        const e = exponent[i / 2] to int
+        const w = i % 2 == 0 ? e >> 4 : e & 15
+        for s of 0..4 { acc = mul(m, acc, acc) }
+        var chosen: [uint64] = [0; m.k]
+        for j of 0..16 {
+            const mask = zeroMask(rtCast<int, uint64>(j ^ w))
+            for l of 0..m.k { chosen[l] = chosen[l] | (table[j][l] & mask) }
+        }
+        acc = mul(m, acc, chosen)
+    }
+    acc
+}
+
+//~ `a` (entered) to the power of a public `exponent` above 0, entered. The time depends on the exponent.
+pub fn powPublic(m: modulus, a: [uint64], exponent: [byte]) -> [uint64] {
+    var acc = enter(m, unit(m))
+    for byteOf of exponent {
+        const e = byteOf to int
+        for i of 0..8 {
+            acc = mul(m, acc, acc)
+            if (e >> (7 - i)) & 1 == 1 { acc = mul(m, acc, a) }
+        }
+    }
+    acc
+}

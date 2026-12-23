@@ -91,6 +91,9 @@ pub struct Uses {
     pub c_exit: Option<u32>,
     /// Threads are made by the C library.
     pub c_threads: Option<CThreads>,
+    /// A shared library: the start code is an initialiser that returns, and exported functions are
+    /// entered under a lock.
+    pub library: bool,
 }
 
 /// What a program that talks to its process (arguments, descriptors, exit) cannot yet be built for.
@@ -99,6 +102,30 @@ pub const PROCESS_REFUSED: &str = "the operating system layer is not built for t
 /// What a program that calls a foreign function cannot yet be built for.
 pub const FOREIGN_REFUSED: &str =
     "calling foreign functions (`ext \"C\" fn`) is not built for this target yet";
+
+/// What a library asks of the loader: the imports of its foreign functions, if it has any.
+pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynamic {
+    let mut dynamic = dynamic_imports(m, Os::Linux, &search_dirs(m, Os::Linux, lib_path, true));
+    if !uses_foreign(m) {
+        dynamic.libs.clear();
+        dynamic.syms.clear();
+    }
+    dynamic
+}
+
+/// What a shared library cannot yet be.
+pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
+    if m.exports.is_empty() {
+        return Err("a library needs at least one `@export` function".to_string());
+    }
+    if starts_threads(m) {
+        return Err("a library cannot start threads yet".to_string());
+    }
+    if crate::link::has_static(m) {
+        return Err("a library cannot link C objects or static libraries yet".to_string());
+    }
+    Ok(())
+}
 
 /// Whether the module calls a foreign function.
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
@@ -184,7 +211,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = m
         .foreign
         .iter()
-        .filter(|g| !crate::link::is_static(g))
+        .filter(|g| !is_indirect(g) && !crate::link::is_static(g))
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
@@ -276,18 +303,24 @@ pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
         Os::Windows => pe::foreign_slots(&list),
         _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
     };
-    // One per foreign function of the module (unused for one that is linked in), then the others.
+    // One per foreign function of the module (unused for one that is `@indirect` or linked in), then the
+    // extra imports.
     let mut rest = slots.into_iter();
     let mut out: Vec<u32> = m
         .foreign
         .iter()
-        .map(|g| match crate::link::is_static(g) {
+        .map(|g| match is_indirect(g) || crate::link::is_static(g) {
             true => 0,
             false => rest.next().expect("one slot per import"),
         })
         .collect();
     out.extend(rest);
     out
+}
+
+/// A foreign entry whose address the program gives at the call (`@indirect`).
+fn is_indirect(g: &crate::ir::ForeignFn) -> bool {
+    g.locs.contains(&crate::ir::AbiLoc::Target)
 }
 
 /// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
@@ -339,6 +372,7 @@ impl Uses {
         state: true,
         c_exit: None,
         c_threads: None,
+        library: false,
     };
 
     /// The same, and for a program that calls foreign functions the place of the C library's `exit`.
