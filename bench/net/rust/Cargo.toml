@@ -1,0 +1,13 @@
+# A benchmark of its own, outside the compiler's crate: Tokio is used here and nowhere else.
+[workspace]
+
+[package]
+name = "tkecho"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.55", features = ["full"] }
+
+[profile.release]
+debug = false
