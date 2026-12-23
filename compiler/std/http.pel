@@ -1,0 +1,982 @@
+/// HTTP/1.1 (RFC 9110 and 9112), client and server, over cleartext TCP.
+///
+/// Messages are read strictly: lines end in CR LF, a message with both `content-length` and
+/// `transfer-encoding`, or two lengths, is refused, and the only transfer coding is `chunked`.
+
+import std.io
+import std.net.dns
+import std.net.ip
+import std.net.tcp
+import std.time
+import std.url
+
+/// ---- Errors -----------------------------------------------------------------------------------
+
+pub enum http_kind {
+    badUrl
+    unsupportedScheme
+    tlsUnavailable
+    connect
+    timeout
+    closed
+    io
+    badMessage
+    headTooLarge
+    bodyTooLarge
+    badHeader
+    alreadySent
+    lengthMismatch
+}
+
+//~ What went wrong. `sent` says whether any request byte may have reached the server.
+pub struct http_error {
+    pub kind: http_kind
+    pub message: string
+    pub sent: bool
+}
+
+impl show for http_error {
+    fn show(self) -> string = "#(self.message)"
+}
+
+fn fault(
+    kind: http_kind,
+    message: str,
+) -> http_error = http_error { kind: kind, message: "#message", sent: false }
+
+fn fromIo(e: io_error, doing: str) -> http_error {
+    const kind = e.kind == io_kind.timedOut ? http_kind.timeout : http_kind.io
+    fault(kind, "#doing: #e")
+}
+
+/// ---- Headers ----------------------------------------------------------------------------------
+
+fn isTokenByte(b: int) -> bool {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return true }
+    b == 33 ||
+        (b >= 35 && b <= 39) ||
+        b == 42 ||
+        b == 43 ||
+        b == 45 ||
+        b == 46 ||
+        (b >= 94 && b <= 96) ||
+        b == 124 ||
+        b == 126
+}
+
+fn isToken(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        if !isTokenByte(text.byteAt(i) to int) { return false }
+    }
+    true
+}
+
+fn isFieldValue(text: str) -> bool {
+    for i in 0..text.len() {
+        const b = text.byteAt(i) to int
+        if b == 13 || b == 10 || b == 0 { return false }
+    }
+    true
+}
+
+//~ Header fields in the order they were added; names compare without case (they are kept in lower case).
+pub struct headers {
+    names: [string]
+    values: [string]
+}
+
+//~ No fields.
+pub fn noHeaders() -> headers = headers { names: [], values: [] }
+
+impl headers {
+    pub fn len(self) -> int = self.names.len()
+
+    //~ The first value of a field.
+    pub fn get(self, name: str) -> string? {
+        const key = name.toLower()
+        for i in 0..self.names.len() {
+            if self.names[i] == key { return copy self.values[i] }
+        }
+        none
+    }
+
+    //~ Every value of a field.
+    pub fn all(self, name: str) -> [string] {
+        const key = name.toLower()
+        var out: [string] = []
+        for i in 0..self.names.len() {
+            if self.names[i] == key { out.push!(copy self.values[i]) }
+        }
+        out
+    }
+
+    //~ Adds a field. A name that is not a token, or a value holding CR, LF or NUL, is refused.
+    pub fn add(inout self, name: str, value: str) -> void ! http_error {
+        if !isToken(name) || !isFieldValue(value) {
+            return err(fault(http_kind.badHeader, "a header name or value is not allowed"))
+        }
+        var k = name.toLower()
+        var v = "#value"
+        self.names.push!(sink k)
+        self.values.push!(sink v)
+    }
+
+    //~ Replaces every value of a field.
+    pub fn set(inout self, name: str, value: str) -> void ! http_error {
+        self.remove!(name)
+        self.add!(name, value)?
+    }
+
+    pub fn remove(inout self, name: str) {
+        const key = name.toLower()
+        var i = 0
+        while i < self.names.len() {
+            if self.names[i] == key {
+                const a = self.names.remove!(i)
+                const b = self.values.remove!(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// The fields as they go on the wire.
+    fn write(self, inout out: string) {
+        for i in 0..self.names.len() {
+            out.pushStr!(self.names[i])
+            out.pushStr!(": ")
+            out.pushStr!(self.values[i])
+            out.pushStr!("\r\n")
+        }
+    }
+
+    /// Whether a comma list in the field holds the word.
+    fn lists(self, name: str, word: str) -> bool {
+        for v of self.all(name) {
+            for part of v.split(",") {
+                if part.trim().toLower() == word { return true }
+            }
+        }
+        false
+    }
+}
+
+//~ The words that go with a status code.
+pub fn reason(status: int) -> str {
+    switch status {
+        case 100: "Continue"
+        case 101: "Switching Protocols"
+        case 200: "OK"
+        case 201: "Created"
+        case 202: "Accepted"
+        case 204: "No Content"
+        case 206: "Partial Content"
+        case 301: "Moved Permanently"
+        case 302: "Found"
+        case 303: "See Other"
+        case 304: "Not Modified"
+        case 307: "Temporary Redirect"
+        case 308: "Permanent Redirect"
+        case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 403: "Forbidden"
+        case 404: "Not Found"
+        case 405: "Method Not Allowed"
+        case 408: "Request Timeout"
+        case 409: "Conflict"
+        case 413: "Content Too Large"
+        case 414: "URI Too Long"
+        case 415: "Unsupported Media Type"
+        case 417: "Expectation Failed"
+        case 429: "Too Many Requests"
+        case 431: "Request Header Fields Too Large"
+        case 500: "Internal Server Error"
+        case 501: "Not Implemented"
+        case 502: "Bad Gateway"
+        case 503: "Service Unavailable"
+        case 504: "Gateway Timeout"
+        case 505: "HTTP Version Not Supported"
+        default: "Status"
+    }
+}
+
+/// ---- The wire ---------------------------------------------------------------------------------
+
+/// A connection with what has been read from it and not yet used.
+struct wire {
+    s: tcp.stream
+    buf: [byte]
+    start: int
+    end: int
+
+    init(sink s: tcp.stream) {
+        self.s = s
+        self.buf = []
+        self.start = 0
+        self.end = 0
+        for _ of 0..8192 { self.buf.push!(0.wrapToByte()) }
+    }
+}
+
+impl wire {
+    /// Reads more into the buffer, moving what is unused to the front first. 0 is the end of the stream.
+    fn fill(inout self) -> int ! http_error {
+        if self.start > 0 {
+            const have = self.end - self.start
+            for i in 0..have { self.buf[i] = self.buf[self.start + i] }
+            self.start = 0
+            self.end = have
+        }
+        if self.end == self.buf.len() {
+            for _ of 0..self.buf.len() { self.buf.push!(0.wrapToByte()) }
+        }
+        switch self.s.read!(self.buf[self.end..self.buf.len()]!) {
+            case ok(n):
+                self.end += n
+                ok(n)
+            case err(e): err(fromIo(e, "reading"))
+        }
+    }
+
+    /// The next line without its CR LF, refusing a bare CR or LF and a line longer than `limit`.
+    fn line(inout self, limit: int) -> string ! http_error {
+        var seen = 0
+        while true {
+            while self.start + seen < self.end {
+                const b = self.buf[self.start + seen] to int
+                if b == 10 {
+                    if seen == 0 || (self.buf[self.start + seen - 1] to int) != 13 {
+                        return err(fault(http_kind.badMessage, "a line ends in a bare LF"))
+                    }
+                    var out = ""
+                    for i in 0..seen - 1 {
+                        const c = self.buf[self.start + i]
+                        if (c to int) == 13 || (c to int) == 0 {
+                            return err(fault(http_kind.badMessage, "a CR or NUL inside a line"))
+                        }
+                        out.pushByte!(c)
+                    }
+                    self.start += seen + 1
+                    return ok(out)
+                }
+                seen += 1
+                if seen > limit { return err(fault(http_kind.headTooLarge, "a line is too long")) }
+            }
+            if self.fill!()? == 0 {
+                const what = seen == 0 ? http_kind.closed : http_kind.badMessage
+                return err(fault(what, "the connection ended inside a message"))
+            }
+        }
+        err(fault(http_kind.badMessage, "unreachable"))
+    }
+
+    /// Up to `limit` bytes appended to `out`; 0 at the end of the stream.
+    fn take(inout self, inout out: [byte], limit: int) -> int ! http_error {
+        if self.start == self.end {
+            if self.fill!()? == 0 { return ok(0) }
+        }
+        var n = self.end - self.start
+        if n > limit { n = limit }
+        for i in 0..n { out.push!(self.buf[self.start + i]) }
+        self.start += n
+        ok(n)
+    }
+
+    fn send(inout self, data: [byte]) -> void ! http_error {
+        switch io.writeAll(inout self.s, data[..]) {
+            case ok(_):
+            case err(e): return err(fromIo(e, "writing"))
+        }
+    }
+}
+
+/// The fields up to the empty line.
+fn readFields(inout w: wire, limit: int) -> headers ! http_error {
+    var out = noHeaders()
+    var left = limit
+    while true {
+        const line = w.line!(left)?
+        if line.len() == 0 { return ok(out) }
+        left -= line.len() + 2
+        if left <= 0 ||
+            out.len() >= 100 { return err(fault(http_kind.headTooLarge, "the head is too large")) }
+        const (
+            name,
+            value,
+        ) = line.splitOnce(":") ?? return err(fault(http_kind.badMessage, "a header without `:`"))
+        if !isToken(name) { return err(fault(http_kind.badMessage, "a header name is not allowed")) }
+        out.add!(name, value.trim())?
+    }
+    err(fault(http_kind.badMessage, "unreachable"))
+}
+
+/// How the body of a message ends: -1 chunked, -2 at the close, else its length.
+fn framing(fields: headers) -> int ! http_error {
+    const codings = fields.all("transfer-encoding")
+    const lengths = fields.all("content-length")
+    if codings.len() > 0 {
+        if lengths.len() > 0 || codings.len() > 1 || codings[0].toLower() != "chunked" {
+            return err(fault(http_kind.badMessage, "ambiguous body framing"))
+        }
+        return ok(-1)
+    }
+    if lengths.len() == 0 { return ok(-2) }
+    if lengths.len() > 1 { return err(fault(http_kind.badMessage, "two content lengths")) }
+    const text = copy lengths[0]
+    if text.len() == 0 ||
+        text.len() > 18 { return err(fault(http_kind.badMessage, "a bad content length")) }
+    var n = 0
+    for i in 0..text.len() {
+        const b = text.byteAt(i) to int
+        if b < 48 || b > 57 { return err(fault(http_kind.badMessage, "a bad content length")) }
+        n = n * 10 + b - 48
+    }
+    ok(n)
+}
+
+fn chunkSize(line: str) -> int ! http_error {
+    var n = 0
+    var digits = 0
+    for i in 0..line.len() {
+        const b = line.byteAt(i) to int
+        var d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        if b >= 65 && b <= 70 { d = b - 55 }
+        if b >= 97 && b <= 102 { d = b - 87 }
+        if d < 0 {
+            if b == 59 && digits > 0 { return ok(n) }
+            return err(fault(http_kind.badMessage, "a bad chunk size"))
+        }
+        digits += 1
+        if digits > 15 { return err(fault(http_kind.bodyTooLarge, "a chunk is too large")) }
+        n = n * 16 + d
+    }
+    if digits == 0 { return err(fault(http_kind.badMessage, "a bad chunk size")) }
+    ok(n)
+}
+
+/// Reads a whole body of the framing given, at most `limit` bytes.
+fn readBody(inout w: wire, how: int, limit: int) -> [byte] ! http_error {
+    var out: [byte] = []
+    if how >= 0 {
+        if how > limit { return err(fault(http_kind.bodyTooLarge, "the body is too large")) }
+        while out.len() < how {
+            if w.take!(inout out, how - out.len())? == 0 {
+                return err(fault(http_kind.badMessage, "the body ended early"))
+            }
+        }
+    } else if how == -1 {
+        while true {
+            const size = chunkSize(w.line!(256)?)?
+            if size == 0 { break }
+            if size > limit -
+                out.len() { return err(fault(http_kind.bodyTooLarge, "the body is too large")) }
+            var got = 0
+            while got < size {
+                const n = w.take!(inout out, size - got)?
+                if n == 0 { return err(fault(http_kind.badMessage, "the body ended early")) }
+                got += n
+            }
+            const after = w.line!(2)?
+            if after.len() != 0 { return err(fault(http_kind.badMessage, "a chunk ends wrongly")) }
+        }
+        const trailers = readFields(inout w, 8192)?
+    } else {
+        while true {
+            if w.take!(inout out, 65536)? == 0 { break }
+            if out.len() > limit { return err(fault(http_kind.bodyTooLarge, "the body is too large")) }
+        }
+    }
+    ok(out)
+}
+
+fn joined(head: str, body: [byte]) -> [byte] {
+    var out: [byte] = head.bytes().toList()
+    for b of body { out.push!(b) }
+    out
+}
+
+fn textFrom(bytes: [byte]) -> string ! http_error {
+    var c = io.cursorOf(bytes)
+    switch io.readText(inout c) {
+        case ok(s): ok(s)
+        case err(_): err(fault(http_kind.badMessage, "the body is not UTF-8"))
+    }
+}
+
+/// ---- Server -----------------------------------------------------------------------------------
+
+pub struct server_options {
+    pub headTimeout: time.duration
+    pub idleTimeout: time.duration
+    pub stallTimeout: time.duration
+    pub maxHeaderBytes: int
+    pub maxBody: int
+}
+
+pub fn serverDefaults() -> server_options = server_options {
+    headTimeout: time.seconds(10),
+    idleTimeout: time.seconds(60),
+    stallTimeout: time.seconds(30),
+    maxHeaderBytes: 65536,
+    maxBody: 1048576,
+}
+
+//~ One request and its response.
+pub struct exchange {
+    pub method: string
+    pub target: string
+    pub path: string
+    pub query: string
+    pub headers: headers
+    pub response: headers
+    w: wire
+    framing: int
+    maxBody: int
+    bodyRead: bool
+    sent: bool
+    close: bool
+    old: bool
+}
+
+impl exchange {
+    //~ The segments of the path, decoded.
+    pub fn pathSegments(self) -> [string] {
+        switch url.segmentsOf(self.path) {
+            case ok(parts): parts
+            case err(_): []
+        }
+    }
+
+    //~ The pairs of the query, decoded.
+    pub fn queryPairs(self) -> [(string, string)] {
+        switch url.pairsOf(self.query) {
+            case ok(pairs): pairs
+            case err(_): []
+        }
+    }
+
+    //~ The whole request body.
+    pub fn readAll(inout self) -> [byte] ! http_error {
+        if self.bodyRead { return ok([]) }
+        if self.headers.lists("expect", "100-continue") {
+            self.w.send!("HTTP/1.1 100 Continue\r\n\r\n".bytes().toList())?
+        }
+        self.bodyRead = true
+        readBody(inout self.w, self.framing == -2 ? 0 : self.framing, self.maxBody)
+    }
+
+    //~ Sends the whole response.
+    pub fn send(inout self, status: int, contentType: str, body: [byte]) -> void ! http_error {
+        if self.sent { return err(fault(http_kind.alreadySent, "the response was already sent")) }
+        self.sent = true
+        if !self.bodyRead && (self.framing > 0 || self.framing == -1) { self.close = true }
+        var head = "HTTP/1.1 #status #(reason(status))\r\n"
+        if contentType.len() > 0 { self.response.set!("content-type", contentType)? }
+        self.response.remove!("content-length")
+        self.response.remove!("transfer-encoding")
+        if self.response.lists("connection", "close") { self.close = true }
+        self.response.remove!("connection")
+        self.response.write(inout head)
+        const empty = status == 204 || status == 304 || status < 200
+        if !empty { head.pushStr!("content-length: #(body.len())\r\n") }
+        if self.close {
+            head.pushStr!("connection: close\r\n")
+        } else if self.old {
+            head.pushStr!("connection: keep-alive\r\n")
+        }
+        head.pushStr!("\r\n")
+        if empty || self.method == "HEAD" {
+            self.w.send!(head.bytes().toList())
+        } else {
+            self.w.send!(joined(head, body))
+        }
+    }
+
+    //~ Sends a text response.
+    pub fn text(inout self, status: int, body: str) -> void ! http_error = self.send!(
+        status,
+        "text/plain; charset=utf-8",
+        body.bytes().toList(),
+    )
+}
+
+pub struct server {
+    l: tcp.listener
+    options: server_options
+
+    init(sink l: tcp.listener, options: server_options) {
+        self.l = l
+        self.options = copy options
+    }
+}
+
+//~ Listens on the address (port 0: one the system picks).
+pub fn listen(at: ip.endpoint) -> server ! http_error = listenWith(at, serverDefaults())
+
+pub fn listenWith(at: ip.endpoint, options: server_options) -> server ! http_error {
+    switch tcp.listen(at) {
+        case ok(l): ok(server(sink l, options))
+        case err(e): err(fromIo(e, "listening"))
+    }
+}
+
+fn refuse(inout w: wire, status: int) {
+    const text = "HTTP/1.1 #status #(reason(status))\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    const done = w.send!(text.bytes().toList())
+}
+
+fn soon(after: time.duration) -> time.instant? {
+    switch time.deadline(after) {
+        case ok(at): at
+        case err(_): none
+    }
+}
+
+/// Reads the next request head into the exchange; `false` when the connection is finished with.
+fn nextRequest(inout x: exchange, options: server_options) -> bool {
+    x.w.s.deadline!(soon(options.idleTimeout))
+    if x.w.start == x.w.end {
+        switch x.w.fill!() {
+            case ok(n): if n == 0 { return false }
+            case err(_): return false
+        }
+    }
+    x.w.s.deadline!(soon(options.headTimeout))
+    const line = switch x.w.line!(8192) {
+        case ok(l): l
+        case err(e):
+            if e.kind == http_kind.headTooLarge { refuse(inout x.w, 414) }
+            if e.kind == http_kind.badMessage { refuse(inout x.w, 400) }
+            if e.kind == http_kind.timeout { refuse(inout x.w, 408) }
+            return false
+    }
+    var method = ""
+    var target = ""
+    var version = ""
+    var k = 0
+    for part of line.split(" ") {
+        if k == 0 { method = "#part" }
+        if k == 1 { target = "#part" }
+        if k == 2 { version = "#part" }
+        k += 1
+    }
+    if k != 3 || !isToken(method) || !target.startsWith("/") {
+        refuse(inout x.w, 400)
+        return false
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        refuse(inout x.w, 505)
+        return false
+    }
+    const fields = switch readFields(inout x.w, options.maxHeaderBytes) {
+        case ok(f): f
+        case err(e):
+            refuse(
+                inout x.w,
+                e.kind == http_kind.headTooLarge ? 431 : (e.kind == http_kind.timeout ? 408 : 400),
+            )
+            return false
+    }
+    const old = version == "HTTP/1.0"
+    var how = switch framing(fields) {
+        case ok(n): n
+        case err(_):
+            refuse(inout x.w, 400)
+            return false
+    }
+    if how == -2 { how = 0 }
+    if (old && how == -1) || (!old && fields.all("host").len() != 1) {
+        refuse(inout x.w, 400)
+        return false
+    }
+    if how > options.maxBody {
+        refuse(inout x.w, 413)
+        return false
+    }
+    var path = copy target
+    var query = ""
+    switch target.splitOnce("?") {
+        case some((p, q)):
+            path = "#p"
+            query = "#q"
+        case none:
+    }
+    const close = old ? !fields.lists("connection", "keep-alive") : fields.lists(
+        "connection",
+        "close",
+    )
+    x.w.s.deadline!(soon(options.stallTimeout))
+    x.method = method
+    x.target = target
+    x.path = path
+    x.query = query
+    x.headers = fields
+    x.response = noHeaders()
+    x.framing = how
+    x.maxBody = options.maxBody
+    x.bodyRead = how == 0
+    x.sent = false
+    x.close = close
+    x.old = old
+    true
+}
+
+fn serveConnection(
+    sink s: tcp.stream,
+    options: server_options,
+    handler: fn(exchange!) -> void ! error,
+) {
+    var x = exchange {
+        method: "",
+        target: "",
+        path: "",
+        query: "",
+        headers: noHeaders(),
+        response: noHeaders(),
+        w: wire(sink s),
+        framing: 0,
+        maxBody: 0,
+        bodyRead: true,
+        sent: false,
+        close: false,
+        old: false,
+    }
+    while nextRequest(inout x, options) {
+        switch handler(x!) {
+            case ok(_):
+                if !x.sent {
+                    const done = x.send!(200, "", [])
+                }
+            case err(_):
+                if x.sent { return }
+                x.close = true
+                const done = x.send!(500, "", [])
+        }
+        if x.close { return }
+    }
+}
+
+/// The task for one connection (in a function of its own, so that each owns its stream).
+fn start(
+    inout s: scope_handle,
+    sink peer: tcp.stream,
+    options: server_options,
+    handler: fn(exchange!) -> void ! error,
+) {
+    const mine = copy options
+    s.spawn([sink peer, sink mine] () ~> serveConnection(peer!!, mine, handler))
+}
+
+impl server {
+    //~ The address listened on.
+    pub fn local(self) -> ip.endpoint ! http_error {
+        switch self.l.local() {
+            case ok(at): ok(at)
+            case err(e): err(fromIo(e, "reading the address"))
+        }
+    }
+
+    //~ Takes connections, one task each, until accepting fails; `count` above 0 stops after that many
+    //~ connections have been taken and served.
+    pub fn serve(
+        inout self,
+        handler: fn(exchange!) -> void ! error,
+        count: int,
+    ) -> void ! http_error {
+        const options = copy self.options
+        var taken = 0
+        var failure: http_error? = none
+        scope s {
+            while count <= 0 || taken < count {
+                const peer = switch self.l.accept!() {
+                    case ok(p): p
+                    case err(e):
+                        failure = fromIo(e, "accepting")
+                        break
+                }
+                taken += 1
+                start(inout s, peer, options, handler)
+            }
+        }
+        switch failure {
+            case some(e): return err(copy e)
+            case none:
+        }
+    }
+}
+
+/// ---- Client -----------------------------------------------------------------------------------
+
+pub struct response {
+    pub status: int
+    pub headers: headers
+    pub body: [byte]
+}
+
+impl response {
+    //~ The body as text.
+    pub fn text(self) -> string ! http_error = textFrom(self.body)
+}
+
+pub struct client_options {
+    pub connectTimeout: time.duration
+    pub headTimeout: time.duration
+    pub maxBody: int
+    pub maxHeaderBytes: int
+    pub idlePerHost: int
+    pub maxPerHost: int
+    pub userAgent: string
+}
+
+pub fn clientDefaults() -> client_options = client_options {
+    connectTimeout: time.seconds(10),
+    headTimeout: time.seconds(30),
+    maxBody: 16777216,
+    maxHeaderBytes: 65536,
+    idlePerHost: 8,
+    maxPerHost: 64,
+    userAgent: "pelago",
+}
+
+/// The connections of one client: those resting, and how many each host has in use or resting.
+struct pool {
+    keys: [string]
+    idle: [wire]
+    hosts: [string]
+    live: [int]
+}
+
+pub struct client {
+    options: client_options
+    pool: lock<pool>
+}
+
+pub fn newClient() -> client = clientWith(clientDefaults())
+
+pub fn clientWith(options: client_options) -> client = client {
+    options: copy options,
+    pool: lock(pool { keys: [], idle: [], hosts: [], live: [] }),
+}
+
+fn count(inout p: pool, host: str, by: int) -> int {
+    for i in 0..p.hosts.len() {
+        if p.hosts[i] == host {
+            p.live[i] += by
+            return p.live[i]
+        }
+    }
+    var h = "#host"
+    p.hosts.push!(sink h)
+    p.live.push!(by)
+    by
+}
+
+enum turn {
+    reuse(at: int)
+    open
+    full
+}
+
+impl client {
+    /// A connection for the host: a resting one, or a new one once fewer than `maxPerHost` are live.
+    fn take(self, host: str, at: url.url, deadline: time.instant) -> (wire, bool) ! http_error {
+        const max = self.options.maxPerHost
+        if max <= 0 { return err(fault(http_kind.connect, "maxPerHost must be above 0")) }
+        while true {
+            var found: [wire] = []
+            var open = false
+            self.pool.with([inout found, inout open] (p!) ~> {
+                var i = p.keys.len() - 1
+                while i >= 0 && found.isEmpty() {
+                    if p.keys[i] == host {
+                        const key = p.keys.remove!(i)
+                        var w = p.idle.remove!(i)
+                        if w.s.isIdle() {
+                            found.push!(sink w)
+                        } else {
+                            const n = count(inout p, host, -1)
+                        }
+                    }
+                    i -= 1
+                }
+                if found.isEmpty() && count(inout p, host, 0) < max {
+                    const n = count(inout p, host, 1)
+                    open = true
+                }
+            })
+            switch found.pop!() {
+                case some(w): return ok((w, true))
+                case none:
+            }
+            if open {
+                switch dns.connectBy(at.host, at.portOrDefault().wrapToUint16(), deadline) {
+                    case ok(s): return ok((wire(sink s), false))
+                    case err(e):
+                        self.release(host)
+                        const kind = e.kind == io_kind.timedOut ? http_kind.timeout : http_kind.connect
+                        return err(fault(kind, "connecting to #(at.authority()): #e"))
+                }
+            }
+            /// Every place is taken: wait for one.
+            const now = switch time.now() {
+                case ok(t): t
+                case err(e): return err(fromIo(e, "reading the clock"))
+            }
+            if deadline.since(now).asNanos() <= 0 {
+                return err(fault(http_kind.timeout, "no free connection to #(at.authority())"))
+            }
+            time.sleep(time.millis(2))
+        }
+        err(fault(http_kind.connect, "unreachable"))
+    }
+
+    fn release(self, host: str) {
+        self.pool.with((p!) ~> {
+            const n = count(inout p, host, -1)
+        })
+    }
+
+    fn keep(self, host: str, sink w: wire) {
+        const limit = self.options.idlePerHost
+        var one: [wire] = []
+        one.push!(sink w)
+        self.pool.with([inout one] (p!) ~> {
+            var resting = 0
+            for k of p.keys {
+                if k == host { resting += 1 }
+            }
+            if resting < limit {
+                var key = "#host"
+                p.keys.push!(sink key)
+                const back = one.pop!() ?? return
+                p.idle.push!(sink back)
+            } else {
+                const n = count(inout p, host, -1)
+            }
+        })
+    }
+
+    //~ Sends one request and reads the whole response. A status such as 404 is a response, not an error.
+    pub fn send(
+        self,
+        method: str,
+        address: str,
+        fields: headers,
+        body: [byte],
+    ) -> response ! http_error {
+        const at = switch url.parse(address) {
+            case ok(u): u
+            case err(e): return err(fault(http_kind.badUrl, "#e"))
+        }
+        if at.scheme == "https" { return err(fault(http_kind.tlsUnavailable, "https needs TLS, which is not built")) }
+        if !isToken(method) { return err(fault(http_kind.badHeader, "the method is not allowed")) }
+        var head = "#method #(at.target()) HTTP/1.1\r\nhost: #(at.authority())\r\n"
+        if fields.get("user-agent").isNone() { head.pushStr!("user-agent: #(self.options.userAgent)\r\n") }
+        fields.write(inout head)
+        if body.len() > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+            head.pushStr!("content-length: #(body.len())\r\n")
+        }
+        head.pushStr!("\r\n")
+        const host = "#(at.host):#(at.portOrDefault())"
+        const message = joined(head, body)
+        const idempotent = method == "GET" ||
+            method == "HEAD" ||
+            method == "OPTIONS" ||
+            method == "PUT" ||
+            method == "DELETE"
+        var again = true
+        while true {
+            const connectBy = soon(self.options.connectTimeout) ??
+                return err(fault(http_kind.io, "no clock"))
+            var (w, reused) = self.take(host, at, connectBy)?
+            w.s.deadline!(soon(self.options.headTimeout))
+            switch self.roundTrip(inout w, method, message) {
+                case ok((r, keep)):
+                    if keep {
+                        self.keep(host, w!!)
+                    } else {
+                        self.release(host)
+                    }
+                    return ok(r)
+                case err(e):
+                    self.release(host)
+                    /// A resting connection the server had just closed: once more, on a new one.
+                    if reused && again && idempotent && e.kind == http_kind.closed {
+                        again = false
+                        continue
+                    }
+                    var out = copy e
+                    out.sent = true
+                    return err(out)
+            }
+        }
+        err(fault(http_kind.io, "unreachable"))
+    }
+
+    fn roundTrip(self, inout w: wire, method: str, message: [byte]) -> (
+        response,
+        bool,
+    ) ! http_error {
+        w.send!(message)?
+        var status = 0
+        var fields = noHeaders()
+        var old = false
+        var informational = 0
+        while true {
+            const line = w.line!(8192)?
+            const (
+                version,
+                rest,
+            ) = line.splitOnce(" ") ?? return err(fault(http_kind.badMessage, "a bad status line"))
+            if version != "HTTP/1.1" && version != "HTTP/1.0" {
+                return err(fault(http_kind.badMessage, "a bad status line"))
+            }
+            old = version == "HTTP/1.0"
+            if rest.len() < 3 || (rest.len() > 3 && (rest.byteAt(3) to int) != 32) {
+                return err(fault(http_kind.badMessage, "a bad status line"))
+            }
+            status = 0
+            for i in 0..3 {
+                const d = (rest.byteAt(i) to int) - 48
+                if d < 0 || d > 9 { return err(fault(http_kind.badMessage, "a bad status line")) }
+                status = status * 10 + d
+            }
+            fields = readFields(inout w, self.options.maxHeaderBytes)?
+            if status >= 200 || status == 101 { break }
+            informational += 1
+            if informational > 8 { return err(fault(http_kind.badMessage, "too many informational responses")) }
+        }
+        var how = framing(fields)?
+        if method == "HEAD" || status == 204 || status == 304 || status == 101 { how = 0 }
+        const body = readBody(inout w, how, self.options.maxBody)?
+        var keep = how != -2 && status != 101 && w.start == w.end
+        if old {
+            keep = keep && fields.lists("connection", "keep-alive")
+        } else {
+            keep = keep && !fields.lists("connection", "close")
+        }
+        ok((response { status: status, headers: fields, body: body }, keep))
+    }
+
+    pub fn get(self, address: str) -> response ! http_error = self.send(
+        "GET",
+        address,
+        noHeaders(),
+        [],
+    )
+
+    pub fn head(self, address: str) -> response ! http_error = self.send(
+        "HEAD",
+        address,
+        noHeaders(),
+        [],
+    )
+
+    pub fn post(self, address: str, contentType: str, body: [byte]) -> response ! http_error {
+        var fields = noHeaders()
+        fields.set!("content-type", contentType)?
+        self.send("POST", address, fields, body)
+    }
+}

@@ -64,7 +64,10 @@ fn tidy(path: str) -> string {
         trailing = false
         if part == "." || part == "%2e" || part == "%2E" {
             trailing = true
-        } else if part == ".." || part.toLower() == "%2e%2e" || part.toLower() == ".%2e" || part.toLower() == "%2e." {
+        } else if part == ".." ||
+            part.toLower() == "%2e%2e" ||
+            part.toLower() == ".%2e" ||
+            part.toLower() == "%2e." {
             if kept.len() > 1 { const gone = kept.pop!() }
             trailing = true
         } else {
@@ -93,7 +96,8 @@ pub fn parse(text: str) -> url ! url_error {
     if !printable(text) { return err(bad("an address cannot hold spaces or control characters")) }
     const (scheme, rest) = text.splitOnce("://") ?? return err(bad("not an absolute address"))
     const kind = scheme.toLower()
-    if kind != "http" && kind != "https" { return err(bad("only http and https addresses are read")) }
+    if kind != "http" &&
+        kind != "https" { return err(bad("only http and https addresses are read")) }
     const end = authorityEnd(rest)
     const authority = rest[0..end]
     if authority.contains("@") { return err(bad("an address cannot hold a user name")) }
@@ -192,7 +196,9 @@ pub fn segmentsOf(path: str) -> [string] ! url_error {
     for part of path.split("/") {
         if part.len() == 0 { continue }
         const s = unescape(part, false)?
-        if s.contains("/") || s == "." || s == ".." { return err(bad("a path segment hides `/` or `..`")) }
+        if s.contains("/") ||
+            s == "." ||
+            s == ".." { return err(bad("a path segment hides `/` or `..`")) }
         out.push!(sink s)
     }
     ok(out)

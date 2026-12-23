@@ -231,7 +231,9 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "net",
         "Networking",
         "addresses, sockets, host names, HTTP",
-        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys", "url", "http"],
+        &[
+            "net.ip", "net.tcp", "net.udp", "net.dns", "net.sys", "url", "http",
+        ],
     ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
