@@ -843,15 +843,17 @@ pub fn rtSleepNanos(n: int) {
 pub fn rtSelectWait(deadline: int) -> bool {
     if deadline != 0 && rtNow() >= deadline { return false }
     rtLock()
-    if rtTasks.len() <= 1 && deadline == 0 {
-        rtUnlock()
-        return false
-    }
     var seen = 0
     if rtWorkers > 1 {
         const cur = rtOffset(rtCast<int, ptr>(rtCurGet()), 88)
         seen = rtLoadInt(cur)
         rtStoreInt(cur, 0)
+    }
+    if rtTasks.len() <= 1 && deadline == 0 {
+        /// The last tasks may have sent and ended since the look: look again before calling it a deadlock.
+        const missed = seen != 0 && rtEventsNow() != seen - 1
+        rtUnlock()
+        return missed
     }
     const ok = rtParkAt(RT_ANY, deadline, seen)
     rtUnlock()
