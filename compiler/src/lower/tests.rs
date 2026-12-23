@@ -4731,3 +4731,10 @@ fn wiping_a_secret_that_is_about_to_be_freed_is_not_optimised_away() {
     assert!(zero_byte_stores(secret) > 0, "the wipe is gone");
     assert_eq!(zero_byte_stores(plain), 0, "the check cannot tell");
 }
+
+#[test]
+fn a_multiple_test_agrees_with_the_remainder() {
+    // Odd and even divisors, both signs of the dividend, and narrow and unsigned types.
+    let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
+    agree(src);
+}

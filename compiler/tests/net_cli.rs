@@ -1,0 +1,240 @@
+//! `std.net` sockets through the real binary, over the loopback interface: the interpreter has no sockets, so the
+//! programs are built and run.
+
+use std::process::Command;
+
+const PROGRAM: &str = r#"
+import std.io
+import std.net.dns
+import std.net.ip
+import std.net.tcp
+import std.net.udp
+import std.time
+
+fn anyPort() -> ip.endpoint = ip.endpoint { address: ip.localhost(), port: 0 }
+
+fn serve(sink server: tcp.listener, clients: int) -> void ! io_error {
+    var s = server
+    for _ of 0..clients {
+        var peer = s.accept!()?
+        var got: [byte; 5] = [0; 5]
+        io.readExact(inout peer, got[..]!)?
+        io.writeAll(inout peer, got[..])?
+    }
+}
+
+fn stream() -> void ! io_error {
+    const server = tcp.listen(anyPort())?
+    const at = server.local()?
+    const task = spawn([sink server] () ~> serve(server!!, 3).isOk())
+    for _ of 0..3 {
+        var c = tcp.connect(at)?
+        io.writeAll(inout c, "hello".bytes().toList())?
+        var back: [byte; 5] = [0; 5]
+        io.readExact(inout c, back[..]!)?
+        print(back[0], back[4], c.peer()? == at)
+    }
+    print(task.join!!())
+}
+
+/// Far more than the system buffers, so both sides have to wait for each other.
+fn bulk() -> void ! io_error {
+    const total = 8388608
+    var server = tcp.listen(anyPort())?
+    const at = server.local()?
+    const task = spawn([sink at] () ~> send(at, total).isOk())
+    var peer = server.accept!()?
+    var buf: [byte; 4096] = [0; 4096]
+    var seen = 0
+    while true {
+        const n = peer.read!(buf[..]!)?
+        if n == 0 { break }
+        seen += n
+    }
+    print(seen, task.join!!())
+}
+
+fn send(at: ip.endpoint, total: int) -> void ! io_error {
+    var c = tcp.connect(at)?
+    var block: [byte] = []
+    for _ of 0..65536 { block.push!(7) }
+    for _ of 0..total / 65536 { io.writeAll(inout c, block)? }
+    c.finish!()?
+}
+
+fn datagrams() -> void ! io_error {
+    var a = udp.bind(anyPort())?
+    var b = udp.bind(anyPort())?
+    a.sendTo!("ping".bytes().toList(), b.local()?)?
+    var buf: [byte; 64] = [0; 64]
+    const (n, from) = b.receiveFrom!(buf[..]!)?
+    print(n, from == a.local()?)
+    b.deadline!(time.deadline(time.millis(50))?)
+    switch b.receiveFrom!(buf[..]!) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.timedOut)
+    }
+}
+
+fn refused() {
+    switch tcp.connect(ip.endpoint { address: ip.localhost(), port: 1 }) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.connectionRefused)
+    }
+}
+
+/// A passed deadline, a taken port, options, and one IPv6 listener serving IPv4.
+fn extras() -> void ! io_error {
+    /// A machine without IPv6 runs the rest over IPv4.
+    const six = tcp.listen(ip.endpoint { address: ip.any6(), port: 0 }).isOk()
+    const every = six ? ip.any6() : ip.any()
+    var server = tcp.listen(ip.endpoint { address: every, port: 0 })?
+    const bound = server.local()?
+    const port = bound.port
+    server.deadline!(time.deadline(time.millis(30))?)
+    switch server.accept!() {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.timedOut)
+    }
+    server.deadline!(none)
+    switch tcp.listen(ip.endpoint { address: every, port: port }) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.addressInUse)
+    }
+    var four = tcp.connect(ip.endpoint { address: ip.localhost(), port: port })?
+    var peer = server.accept!()?
+    const first = peer.peer()?
+    print(first.address.unmapped() == ip.localhost())
+    four.nodelay!(true)?
+    four.keepAlive!(time.seconds(30))?
+    if six {
+        var c = tcp.connect(ip.endpoint { address: ip.localhost6(), port: port })?
+        var other = server.accept!()?
+        const second = other.peer()?
+        print(second.address == ip.localhost6())
+    } else {
+        print(true)
+    }
+    four.deadline!(time.deadline(time.millis(30))?)
+    var buf: [byte; 4] = [0; 4]
+    switch four.read!(buf[..]!) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.timedOut)
+    }
+}
+
+/// A DNS server that knows one name: `box.test` is 10.1.2.3 and ::2; everything else does not exist.
+fn nameServer(sink socket: udp.socket) -> void ! io_error {
+    var s = socket
+    for _ of 0..3 {
+        var buf: [byte; 512] = [0; 512]
+        const (n, from) = s.receiveFrom!(buf[..]!)?
+        var out: [byte] = []
+        for i of 0..n { out.push!(buf[i]) }
+        const known = buf[13] == 98
+        const kind = buf[n - 3]
+        out[2] = 129
+        out[3] = known ? 128 : 131
+        if known {
+            out[7] = 1
+            for b of [192, 12, 0, 0, 0, 1, 0, 0, 0, 60, 0, 0] { out.push!(b.wrapToByte()) }
+            out[n + 3] = kind
+            if kind == 1 {
+                out[n + 11] = 4
+                for b of [10, 1, 2, 3] { out.push!(b.wrapToByte()) }
+            } else {
+                out[n + 11] = 16
+                for i of 0..16 { out.push!((i == 15 ? 2 : 0).wrapToByte()) }
+            }
+        }
+        s.sendTo!(out, from)?
+    }
+}
+
+fn names() -> void ! io_error {
+    const socket = udp.bind(anyPort())?
+    const at = socket.local()?
+    const task = spawn([sink socket] () ~> nameServer(socket!!).isOk())
+    print(dns.lookupAt("box.test", at)?)
+    switch dns.lookupAt("nope.test", at) {
+        case ok(_): print("unexpected")
+        case err(e): print(e.kind == io_kind.notFound)
+    }
+    print(task.join!!())
+    print(dns.lookup("127.0.0.1")?)
+    const own = dns.lookup("localhost")?
+    print(own.len() > 0)
+}
+
+/// Both halves of a connection in two tasks, gathered writes larger than the buffers, and waiting idle.
+fn halves() -> void ! io_error {
+    var server = tcp.listen(anyPort())?
+    const at = server.local()?
+    var client = tcp.connect(at)?
+    var peer = server.accept!()?
+    print(client.isIdle())
+    peer.writeParts!(["ab".bytes().toList(), [], "cd".bytes().toList()])?
+    client.readable!()?
+    print(client.isIdle())
+    var four: [byte; 4] = [0; 4]
+    io.readExact(inout client, four[..]!)?
+    print(four[0], four[3])
+    const (from, into) = client.split!!()
+    const task = spawn([sink into] () ~> big(into!!).isOk())
+    var buf: [byte; 4096] = [0; 4096]
+    var seen = 0
+    var sum = 0
+    while seen < 3000003 {
+        const n = peer.read!(buf[..]!)?
+        for i of 0..n { sum += buf[i] to int }
+        seen += n
+    }
+    print(seen, sum, task.join!!())
+    print(peer.read!(buf[..]!)?)
+}
+
+fn big(sink into: tcp.write_half) -> void ! io_error {
+    var w = into
+    var head: [byte] = []
+    for _ of 0..3 { head.push!(2) }
+    var body: [byte] = []
+    for _ of 0..1000000 { body.push!(1) }
+    var tail: [byte] = []
+    for _ of 0..2000000 { tail.push!(1) }
+    w.writeParts!([head, body, tail])?
+}
+
+fn all() -> void ! io_error {
+    stream()?
+    bulk()?
+    datagrams()?
+    refused()
+    extras()?
+    names()?
+    halves()?
+}
+
+fn main() {
+    switch all() {
+        case ok(_): print("done")
+        case err(e): print(e)
+    }
+}
+"#;
+
+const OUTPUT: &str =
+    "104 111 true\n104 111 true\n104 111 true\ntrue\n8388608 true\n4 true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n[10.1.2.3, ::2]\ntrue\ntrue\n[127.0.0.1]\ntrue\ntrue\nfalse\n97 100\n3000003 3000006 true\n0\ndone\n";
+
+#[test]
+fn sockets_over_loopback() {
+    let dir = std::env::temp_dir().join(format!("pelago-net-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), PROGRAM).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["run", "--native", "prog.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(text, OUTPUT, "{}", String::from_utf8_lossy(&out.stderr));
+}

@@ -108,6 +108,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("rsa", include_str!("../std/rsa.pel")),
     ("ffi", include_str!("../std/ffi.pel")),
     ("net.ip", include_str!("../std/net/ip.pel")),
+    ("net.sys", include_str!("../std/net/sys.pel")),
+    ("net.dns", include_str!("../std/net/dns.pel")),
+    ("net.tcp", include_str!("../std/net/tcp.pel")),
+    ("net.udp", include_str!("../std/net/udp.pel")),
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
@@ -212,7 +216,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "JSON and regular expressions",
         &["json", "regex", "regexunicode"],
     ),
-    ("net", "Networking", "addresses and sockets", &["net.ip"]),
+    (
+        "net",
+        "Networking",
+        "addresses, sockets, host names",
+        &["net.ip", "net.tcp", "net.udp", "net.dns", "net.sys"],
+    ),
     ("math", "Math", "numbers beyond the machine's", &["big"]),
 ];
 
