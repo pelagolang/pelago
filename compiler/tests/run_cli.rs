@@ -1380,3 +1380,33 @@ fn a_tiered_executable_behaves_as_a_built_one() {
     assert_eq!(ran("tiered", true), built);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// macOS: the engine runs a program that does not use arguments or files.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_tiered_executable_runs_on_macos() {
+    let dir = std::env::temp_dir().join(format!("pelago-tiered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "fn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main() {\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n}\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--tiered", "-o", "p", "p.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let o = std::process::Command::new(dir.join("p"))
+        .env("PELAGO_TIER2_AFTER", "2")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "13483502\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
