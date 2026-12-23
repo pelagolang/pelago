@@ -1,4 +1,4 @@
-/// DEFLATE decompression (RFC 1951), written in Pelago. **Provisional**: names and shapes may still change.
+/// DEFLATE (RFC 1951), written in Pelago. **Provisional**: names and shapes may still change.
 ///
 /// A `decoder` is a coder with no I/O: it is handed input and room for output, as often as it takes.
 ///
@@ -14,12 +14,11 @@
 /// A decoder is a plain value, so `copy` of it is a checkpoint. No input stops the program: every code, length and
 /// distance is checked before use.
 
-import std.compress
 import std.io
-import { coder, compress_error, compress_kind, progress, status } = std.compress
+import { coder, compressWith, compress_error, compress_kind, decompressWith, flush, level, progress, readerOf, squeezer, status, stream_reader, stream_writer, writerOf} = std.compress
 
 //~ Reads the plain bytes of a raw DEFLATE stream from `inner`.
-pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = compress.readerOf(
+pub fn reader<R: io.reader>(sink inner: R) -> stream_reader<R, decoder> = readerOf(
     inner,
     decoder(),
 )
@@ -27,7 +26,7 @@ pub fn reader<R: io.reader>(sink inner: R) -> compress.reader<R, decoder> = comp
 //~ Decompresses a whole stream held in memory, refusing to give more than `maxOutput` bytes.
 pub fn decompress(data: [byte..], maxOutput: int) -> [byte] ! compress_error {
     var d = decoder()
-    compress.decompressWith(d!, data, maxOutput)
+    decompressWith(d!, data, maxOutput)
 }
 
 /// Where the decoder is between two calls.
@@ -230,6 +229,11 @@ impl decoder {
             if state == atSymbol && ip + 16 <= inLen && op + 274 <= room {
                 /// The fast way, while there is surely input and room for a whole match: a symbol, its extra bits
                 /// and its distance are taken in one go.
+                /// The tables are copied here once: a `const` array is built again wherever it is used.
+                const lenBases = lengthBase
+                const lenExtras = lengthExtra
+                const distBases = distBase
+                const distExtras = distExtra
                 while ip + 16 <= inLen && op + 274 <= room {
                     if nbits < 48 {
                         const more = (63 - nbits) >> 3
@@ -252,24 +256,28 @@ impl decoder {
                     }
                     /// The end of the block and anything odd are left to the careful way below.
                     if sym == 256 || sym > 285 { break }
-                    const le = lengthExtra[sym - 257]
+                    const le = lenExtras[sym - 257]
                     var b = bits >> used
-                    const len = lengthBase[sym - 257] + (b & ((1 << le) - 1))
+                    const len = lenBases[sym - 257] + (b & ((1 << le) - 1))
                     b = b >> le
                     const de = lookup(self.dist, distRoot, b)
                     const dused = de & 255
                     const dsym = de >> 16
                     if dused == 0 || dsym > 29 { break }
                     b = b >> dused
-                    const dx = distExtra[dsym]
-                    const d = distBase[dsym] + (b & ((1 << dx) - 1))
+                    const dx = distExtras[dsym]
+                    const d = distBases[dsym] + (b & ((1 << dx) - 1))
                     if d > op + self.windowHave { break }
                     bits = b >> dx
                     nbits -= used + le + dused + dx
-                    for k of op..(op + len) {
-                        dst[k] = d <= k ? dst[k - d] : self.window[(self.windowAt - (d - k)) & (windowSize - 1)]
+                    const last = op + len
+                    /// First what reaches back into the window, then what is all in `dst`.
+                    while op < d && op < last {
+                        dst[op] = self.window[(self.windowAt - (d - op)) & (windowSize - 1)]
+                        op += 1
                     }
-                    op += len
+                    for k of op..last { dst[k] = dst[k - d] }
+                    op = last
                 }
             }
             if state == atSymbol {
@@ -567,4 +575,614 @@ impl coder for decoder {
     )
     fn finished(self) -> void ! compress_error = self.end()
     fn nextMember(inout self) -> bool = false
+}
+
+//~ Compresses one DEFLATE stream, with no I/O.
+pub struct encoder {
+    level: level
+    /// The input: the 32 KiB already dealt with that matches may reach into, and what is still to do.
+    buf: [byte]
+    have: int
+    at: int
+    blockStart: int
+    /// The last place each three-byte hash was seen (plus one, 0 for never), and the place before that.
+    head: [int]
+    prev: [int]
+    /// The block in hand: a byte below 256, or `length << 16 | distance`.
+    tokens: [int]
+    litFreq: [int]
+    distFreq: [int]
+    /// Lazy matching: the match found at `at - 1`, not yet taken.
+    lastLen: int
+    lastDist: int
+    waiting: bool
+    /// Output that did not fit, and the bits not yet made into bytes.
+    pending: [byte]
+    pendingAt: int
+    bits: int
+    nbits: int
+    finished: bool
+    /// Nothing has come in since the last sync or finish.
+    synced: bool
+
+    //~ An encoder at the start of a stream.
+    init(level: level) {
+        self.level = level
+        self.buf = []
+        self.have = 0
+        self.at = 0
+        self.blockStart = 0
+        self.head = []
+        self.prev = []
+        self.tokens = []
+        self.litFreq = []
+        self.distFreq = []
+        self.lastLen = 0
+        self.lastDist = 0
+        self.waiting = false
+        self.pending = []
+        self.pendingAt = 0
+        self.bits = 0
+        self.nbits = 0
+        self.finished = false
+        self.synced = false
+    }
+}
+
+const bufSize = 65536
+/// The bytes that must be ahead of a position before it is worked on, unless the input is being flushed.
+const minAhead = 262
+const maxTokens = 16384
+/// A match of three bytes further back than this costs more than the three literals.
+const tooFar = 4096
+
+/// A list of `n` zeros.
+fn blank(n: int) -> [int] {
+    var out: [int] = []
+    for i of 0..n { out.push!(0) }
+    out
+}
+
+/// The position of the length symbol, less 257, for a match of `len` bytes.
+fn lengthCode(len: int) -> int {
+    if len == 258 { return 28 }
+    const v = len - 3
+    if v < 8 { return v }
+    var n = 1
+    while (v >> n) >= 8 { n += 1 }
+    4 * n + (v >> n)
+}
+
+fn distCode(dist: int) -> int {
+    const v = dist - 1
+    if v < 4 { return v }
+    var n = 1
+    while (v >> n) >= 4 { n += 1 }
+    2 * n + (v >> n)
+}
+
+/// The longest match for `at` among the places on the chain from `from`, as `length << 16 | distance`, or 0 when
+/// none is longer than `over`.
+fn longest(
+    buf: [byte..],
+    prev: [int..],
+    have: int,
+    at: int,
+    from: int,
+    over: int,
+    tries: int,
+    enough: int,
+) -> int {
+    const most = min(258, have - at)
+    var best = max(over, 2)
+    var found = 0
+    var cand = from
+    var left = tries
+    while cand >= 0 && left > 0 && best < most {
+        const d = at - cand
+        if d > 32768 { break }
+        if buf[cand + best] == buf[at + best] {
+            var n = 0
+            while n < most && buf[cand + n] == buf[at + n] { n += 1 }
+            if n > best && !(n == 3 && d > tooFar) {
+                best = n
+                found = (n << 16) | d
+                if n >= enough { break }
+            }
+        }
+        const next = prev[cand & 32767] - 1
+        if next >= cand { break }
+        cand = next
+        left -= 1
+    }
+    found
+}
+
+/// The code lengths of a Huffman code for `freq`, none longer than `limit`. At least two symbols get a code, so the
+/// code is complete.
+fn codeLengths(freq: [int], limit: int) -> [int] {
+    const n = freq.len()
+    var counts: [int] = []
+    for i of 0..n { counts.push!(freq[i]) }
+    var used = 0
+    for i of 0..n { if counts[i] > 0 { used += 1 } }
+    var spare = 0
+    while used < 2 {
+        if counts[spare] == 0 {
+            counts[spare] = 1
+            used += 1
+        }
+        spare += 1
+    }
+    var out = blank(n)
+    while true {
+        var leaves: [int] = []
+        for i of 0..n { if counts[i] > 0 { leaves.push!((counts[i] << 10) | i) } }
+        leaves.sort!()
+        const m = leaves.len()
+        /// Leaves are nodes `0..m` in order of weight; each merge makes the next node, also in order.
+        var weight: [int] = []
+        var parent = blank(2 * m - 1)
+        for i of 0..m { weight.push!(leaves[i] >> 10) }
+        var leaf = 0
+        var inner = m
+        for k of m..(2 * m - 1) {
+            var sum = 0
+            for twice of 0..2 {
+                var take = 0
+                if leaf < m && (inner >= k || weight[leaf] <= weight[inner]) {
+                    take = leaf
+                    leaf += 1
+                } else {
+                    take = inner
+                    inner += 1
+                }
+                sum += weight[take]
+                parent[take] = k
+            }
+            weight.push!(sum)
+        }
+        var depth = blank(2 * m - 1)
+        var deepest = 0
+        var i = 2 * m - 3
+        while i >= 0 {
+            depth[i] = depth[parent[i]] + 1
+            if i < m && depth[i] > deepest { deepest = depth[i] }
+            i -= 1
+        }
+        if deepest <= limit {
+            for k of 0..m { out[leaves[k] & 1023] = depth[k] }
+            break
+        }
+        /// Too deep: flatten the weights and build again.
+        for k of 0..n { if counts[k] > 0 { counts[k] = (counts[k] + 1) >> 1 } }
+    }
+    out
+}
+
+/// The canonical code of each symbol, already reversed for a stream that sends the first bit first.
+fn codesFor(lens: [int]) -> [int] {
+    var count: [int; 16] = [0; 16]
+    for i of 0..lens.len() { count[lens[i]] += 1 }
+    var next: [int; 16] = [0; 16]
+    var code = 0
+    for bits of 1..16 {
+        code = (code + (bits > 1 ? count[bits - 1] : 0)) * 2
+        next[bits] = code
+    }
+    var out = blank(lens.len())
+    for sym of 0..lens.len() {
+        const len = lens[sym]
+        if len == 0 { continue }
+        var c = next[len]
+        next[len] += 1
+        var rev = 0
+        for k of 0..len {
+            rev = (rev << 1) | (c & 1)
+            c = c >> 1
+        }
+        out[sym] = rev
+    }
+    out
+}
+
+impl encoder {
+    /// Adds `n` bits (at most 40 at a time).
+    fn put(inout self, value: int, n: int) {
+        self.bits = self.bits | (value << self.nbits)
+        self.nbits += n
+        while self.nbits >= 8 {
+            self.pending.push!((self.bits & 255).wrapToByte())
+            self.bits = self.bits >> 8
+            self.nbits -= 8
+        }
+    }
+
+    fn align(inout self) {
+        if self.nbits > 0 { self.put!(0, 8 - self.nbits) }
+    }
+
+    fn stored(inout self, from: int, to: int, final: bool) {
+        var i = from
+        while true {
+            const n = min(to - i, 65535)
+            const isLast = final && i + n == to
+            self.put!(isLast ? 1 : 0, 3)
+            self.align!()
+            self.put!(n, 16)
+            self.put!(n ^ 0xffff, 16)
+            for k of i..(i + n) { self.pending.push!(self.buf[k]) }
+            i += n
+            if i == to { break }
+        }
+    }
+
+    /// Writes the tokens with the given codes, and the end of the block.
+    fn body(inout self, litLen: [int], distLen: [int]) {
+        const lit = codesFor(litLen)
+        const dist = codesFor(distLen)
+        const lenBases = lengthBase
+        const lenExtras = lengthExtra
+        const distBases = distBase
+        const distExtras = distExtra
+        for t of 0..self.tokens.len() {
+            const token = self.tokens[t]
+            if token < 256 {
+                self.put!(lit[token], litLen[token])
+            } else {
+                const len = token >> 16
+                const d = token & 0xffff
+                const lc = lengthCode(len)
+                const extra = lenExtras[lc]
+                self.put!(
+                    lit[257 + lc] | ((len - lenBases[lc]) << litLen[257 + lc]),
+                    litLen[257 + lc] + extra,
+                )
+                const dc = distCode(d)
+                self.put!(
+                    dist[dc] | ((d - distBases[dc]) << distLen[dc]),
+                    distLen[dc] + distExtras[dc],
+                )
+            }
+        }
+        self.put!(lit[256], litLen[256])
+    }
+
+    /// Ends the block that covers the input from `blockStart` to `to`, in whichever of the three forms is smallest.
+    fn block(inout self, to: int, final: bool) {
+        const from = self.blockStart
+        self.blockStart = to
+        if self.level == level.store {
+            self.stored!(from, to, final)
+            return
+        }
+        self.litFreq[256] += 1
+        const litLen = codeLengths(self.litFreq, 15)
+        const distLen = codeLengths(self.distFreq, 15)
+        var litCount = 286
+        while litCount > 257 && litLen[litCount - 1] == 0 { litCount -= 1 }
+        var distCount = 30
+        while distCount > 1 && distLen[distCount - 1] == 0 { distCount -= 1 }
+
+        /// The two sets of lengths are sent as one run-length coded list: `symbol | extra value << 8`.
+        var all: [int] = []
+        for i of 0..litCount { all.push!(litLen[i]) }
+        for i of 0..distCount { all.push!(distLen[i]) }
+        var runs: [int] = []
+        var runFreq = blank(19)
+        var i = 0
+        while i < all.len() {
+            const v = all[i]
+            var same = 1
+            while i + same < all.len() && all[i + same] == v { same += 1 }
+            var left = same
+            if v == 0 {
+                while left >= 11 {
+                    const n = min(left, 138)
+                    runs.push!(18 | ((n - 11) << 8))
+                    left -= n
+                }
+                if left >= 3 {
+                    runs.push!(17 | ((left - 3) << 8))
+                    left = 0
+                }
+            } else {
+                runs.push!(v)
+                left -= 1
+                while left >= 3 {
+                    const n = min(left, 6)
+                    runs.push!(16 | ((n - 3) << 8))
+                    left -= n
+                }
+            }
+            for k of 0..left { runs.push!(v) }
+            i += same
+        }
+        for r of 0..runs.len() { runFreq[runs[r] & 255] += 1 }
+        const runLen = codeLengths(runFreq, 7)
+        var runCount = 19
+        while runCount > 4 && runLen[lenOrder[runCount - 1]] == 0 { runCount -= 1 }
+
+        var extraBits = 0
+        for c of 0..29 { extraBits += self.litFreq[257 + c] * lengthExtra[c] }
+        for c of 0..30 { extraBits += self.distFreq[c] * distExtra[c] }
+        var dynamic = 14 + 3 * runCount + extraBits
+        for r of 0..runs.len() {
+            const s = runs[r] & 255
+            dynamic += runLen[s] + (s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0)
+        }
+        var fixedCost = extraBits
+        for s of 0..286 {
+            dynamic += self.litFreq[s] * litLen[s]
+            fixedCost += self.litFreq[s] * (s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8)
+        }
+        for s of 0..30 {
+            dynamic += self.distFreq[s] * distLen[s]
+            fixedCost += self.distFreq[s] * 5
+        }
+        const plain = 8 * (to - from) + 40 * ((to - from) / 65535 + 1)
+
+        if plain <= dynamic && plain <= fixedCost {
+            self.stored!(from, to, final)
+        } else if fixedCost <= dynamic {
+            self.put!(final ? 3 : 2, 3)
+            var fl: [int] = []
+            for s of 0..288 { fl.push!(s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8) }
+            var fd: [int] = []
+            for s of 0..30 { fd.push!(5) }
+            self.body!(fl, fd)
+        } else {
+            self.put!(final ? 5 : 4, 3)
+            self.put!(litCount - 257, 5)
+            self.put!(distCount - 1, 5)
+            self.put!(runCount - 4, 4)
+            for k of 0..runCount { self.put!(runLen[lenOrder[k]], 3) }
+            const runCode = codesFor(runLen)
+            for r of 0..runs.len() {
+                const s = runs[r] & 255
+                self.put!(runCode[s], runLen[s])
+                if s >= 16 { self.put!(runs[r] >> 8, s == 16 ? 2 : s == 17 ? 3 : 7) }
+            }
+            self.body!(litLen, distLen)
+        }
+        self.tokens.truncate!(0)
+        for s of 0..286 { self.litFreq[s] = 0 }
+        for s of 0..30 { self.distFreq[s] = 0 }
+    }
+
+    fn literal(inout self, at: int) {
+        const b = self.buf[at] to int
+        self.tokens.push!(b)
+        self.litFreq[b] += 1
+    }
+
+    fn matched(inout self, len: int, dist: int) {
+        self.tokens.push!((len << 16) | dist)
+        self.litFreq[257 + lengthCode(len)] += 1
+        self.distFreq[distCode(dist)] += 1
+    }
+
+    /// Records the three bytes at `at` in the hash chains and gives the last place they were seen, or -1.
+    fn insert(inout self, at: int) -> int {
+        if at + 3 > self.have { return -1 }
+        const h = (((self.buf[at] to int) << 10) ^ ((self.buf[at + 1] to int) << 5) ^ (self.buf[at + 2] to int)) & 32767
+        const old = self.head[h] - 1
+        self.prev[at & 32767] = old + 1
+        self.head[h] = at + 1
+        old
+    }
+
+    /// Turns input into tokens while there is enough ahead (all of it when `all`) and room in the block.
+    fn work(inout self, all: bool) {
+        const lazy = self.level == level.balanced || self.level == level.best
+        const tries = self.level == level.fast ? 4 : self.level == level.balanced ? 128 : 4096
+        const enough = self.level == level.fast ? 8 : self.level == level.balanced ? 128 : 258
+        const lazyUpTo = self.level == level.balanced ? 16 : enough
+        while self.tokens.len() < maxTokens {
+            const ahead = self.have - self.at
+            if ahead == 0 || (ahead < minAhead && !all) { break }
+            if self.level == level.store {
+                const n = min(ahead, 16384)
+                self.at += n
+                break
+            }
+            const from = self.insert!(self.at)
+            var found = 0
+            /// Past `lazyUpTo` a match in hand is taken without looking for a better one.
+            if from >= 0 && self.lastLen < lazyUpTo {
+                /// A good match in hand is worth less searching to beat.
+                const depth = self.lastLen >= 8 ? tries >> 2 : tries
+                found = longest(
+                    self.buf[..],
+                    self.prev[..],
+                    self.have,
+                    self.at,
+                    from,
+                    self.lastLen,
+                    depth,
+                    enough,
+                )
+            }
+            const len = found >> 16
+            if !lazy {
+                if len >= 3 {
+                    self.matched!(len, found & 0xffff)
+                    /// The places inside a long match are left out of the chains to save time.
+                    if len <= 4 { for k of 1..len { self.insert!(self.at + k) } }
+                    self.at += len
+                } else {
+                    self.literal!(self.at)
+                    self.at += 1
+                }
+            } else if self.waiting && self.lastLen >= 3 && len <= self.lastLen {
+                /// The match at the byte before is at least as good: take it.
+                self.matched!(self.lastLen, self.lastDist)
+                for k of 1..(self.lastLen - 1) { self.insert!(self.at + k) }
+                self.at += self.lastLen - 1
+                self.waiting = false
+                self.lastLen = 0
+            } else {
+                if self.waiting { self.literal!(self.at - 1) }
+                self.waiting = true
+                self.lastLen = len
+                self.lastDist = found & 0xffff
+                self.at += 1
+            }
+        }
+    }
+
+    /// Takes the match or literal that lazy matching is holding.
+    fn settle(inout self) {
+        if !self.waiting { return }
+        if self.lastLen >= 3 {
+            self.matched!(self.lastLen, self.lastDist)
+            for k of 1..(self.lastLen - 1) { self.insert!(self.at + k) }
+            self.at += self.lastLen - 1
+        } else {
+            self.literal!(self.at - 1)
+        }
+        self.waiting = false
+        self.lastLen = 0
+    }
+
+    /// Drops the oldest 32 KiB of the buffer, ending the block first if it still needs them.
+    fn slide(inout self) {
+        if self.blockStart < 32768 {
+            self.settle!()
+            self.block!(self.at, false)
+        }
+        const p = rtHdrData(rtAddrOf(self.buf))
+        rtCopy(p, rtOffset(p, 32768), self.have - 32768)
+        self.have -= 32768
+        self.at -= 32768
+        self.blockStart -= 32768
+        for i of 0..32768 {
+            const h = self.head[i]
+            self.head[i] = h > 32768 ? h - 32768 : 0
+            const q = self.prev[i]
+            self.prev[i] = q > 32768 ? q - 32768 : 0
+        }
+    }
+
+    /// Copies what is waiting into `dst` from `op` on and gives the new `op`.
+    fn drain(inout self, dst!: [byte..], op: int) -> int {
+        const n = min(self.pending.len() - self.pendingAt, dst.len() - op)
+        if n > 0 {
+            rtCopy(rtOffset(rtHdrData(rtAddrOf(dst)), op),
+                rtOffset(rtHdrData(rtAddrOf(self.pending)), self.pendingAt), n)
+            self.pendingAt += n
+        }
+        if self.pendingAt == self.pending.len() {
+            self.pending.truncate!(0)
+            self.pendingAt = 0
+        }
+        op + n
+    }
+
+    //~ Compresses from `src` into `dst`. With `flush.more`, call until it says `needInput`. With `flush.sync` or
+    //~ `flush.finish`, call with the same value until it says `needInput` or `done` with all of `src` consumed:
+    //~ everything given so far can then be decoded.
+    pub fn advance(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress {
+        if self.buf.len() == 0 {
+            for i of 0..bufSize { self.buf.push!(0) }
+            self.head = blank(32768)
+            self.prev = blank(32768)
+            self.litFreq = blank(286)
+            self.distFreq = blank(30)
+        }
+        var ip = 0
+        var op = 0
+        var why = status.needInput
+        while true {
+            op = self.drain!(dst!, op)
+            if self.pending.len() > 0 {
+                why = status.needOutput
+                break
+            }
+            if self.finished {
+                why = status.done
+                break
+            }
+            if self.have == bufSize && bufSize - self.at < minAhead { self.slide!() }
+            const n = min(src.len() - ip, bufSize - self.have)
+            if n > 0 {
+                rtCopy(
+                    rtOffset(rtHdrData(rtAddrOf(self.buf)), self.have),
+                    rtOffset(rtHdrData(rtAddrOf(src)), ip),
+                    n,
+                )
+                self.have += n
+                ip += n
+                self.synced = false
+            }
+            const all = mode != flush.more && ip == src.len()
+            self.work!(all)
+            if self.tokens.len() >= maxTokens ||
+                (self.level == level.store && self.at - self.blockStart >= 16384) {
+                self.block!(self.at - (self.waiting ? 1 : 0), false)
+                continue
+            }
+            if ip < src.len() { continue }
+            if !all { break }
+            if self.at < self.have { continue }
+            if mode == flush.finish {
+                self.settle!()
+                self.block!(self.at, true)
+                self.align!()
+                self.finished = true
+            } else if !self.synced {
+                self.settle!()
+                if self.at > self.blockStart { self.block!(self.at, false) }
+                /// An empty stored block ends on a byte boundary with everything before it.
+                self.put!(0, 3)
+                self.align!()
+                self.put!(0xffff0000, 32)
+                self.synced = true
+            } else {
+                break
+            }
+        }
+        progress { consumed: ip, produced: op, status: why }
+    }
+
+    //~ Starts another stream.
+    pub fn reset(inout self) {
+        self.have = 0
+        self.at = 0
+        self.blockStart = 0
+        for i of 0..self.head.len() {
+            self.head[i] = 0
+            self.prev[i] = 0
+        }
+        self.tokens.truncate!(0)
+        for i of 0..self.litFreq.len() { self.litFreq[i] = 0 }
+        for i of 0..self.distFreq.len() { self.distFreq[i] = 0 }
+        self.lastLen = 0
+        self.lastDist = 0
+        self.waiting = false
+        self.pending.truncate!(0)
+        self.pendingAt = 0
+        self.bits = 0
+        self.nbits = 0
+        self.finished = false
+        self.synced = false
+    }
+}
+
+impl squeezer for encoder {
+    fn squeeze(inout self, src: [byte..], dst!: [byte..], mode: flush) -> progress = self.advance!(
+        src,
+        dst!,
+        mode,
+    )
+}
+
+//~ Takes plain bytes and writes them to `inner` as raw DEFLATE.
+pub fn writer<W: io.writer>(sink inner: W, level: level) -> stream_writer<W, encoder> =
+    writerOf(inner, encoder(level))
+
+//~ Compresses a whole buffer.
+pub fn compress(data: [byte..], level: level) -> [byte] {
+    var e = encoder(level)
+    compressWith(e!, data)
 }
