@@ -1007,7 +1007,12 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
     );
     let f = cx.f;
     let mut gates = Vec::new();
-    let entry = gate(f, h, pre, &tys, width, &stored, &bases, &signs, &mut gates);
+    // A checked loop with a bound only known at run time may well be short: such a call goes
+    // straight to the original loop and pays one comparison.
+    let short = (!upward.is_empty() && bound.is_none()).then_some((n, span));
+    let entry = gate(
+        f, h, pre, &tys, width, &stored, &bases, &signs, short, &mut gates,
+    );
     // Everything that entered the loop from outside goes through the entry block.
     let preds = f.predecessors();
     for p in preds[h.0 as usize].clone() {
@@ -1042,6 +1047,7 @@ fn gate(
     stored: &[Value],
     bases: &[Value],
     signs: &[Value],
+    short: Option<(Value, i128)>,
     gates: &mut Vec<BlockId>,
 ) -> BlockId {
     let mut pairs = Vec::new();
@@ -1054,7 +1060,7 @@ fn gate(
                 .map(|&s| (d, s)),
         );
     }
-    if pairs.is_empty() && signs.is_empty() {
+    if pairs.is_empty() && signs.is_empty() && short.is_none() {
         return pre;
     }
     let t = IrTy::I64;
@@ -1072,6 +1078,14 @@ fn gate(
         |f: &mut Func, at: BlockId, c: i128| op(f, at, Op::Const(IrTy::I64, Const::Int(c)), t);
     let mut at = entry;
     gates.push(at);
+    if let Some((n, span)) = short {
+        let least = konst(f, at, span);
+        let few = op(f, at, Op::Cmp(CmpOp::Le, n, least), IrTy::Bool);
+        let next = f.new_block(&[]);
+        f.terminate(at, Term::Branch(few, to(h, &args), to(next, &[])));
+        gates.push(next);
+        at = next;
+    }
     let pass = 2 * width as i128 * ELEM;
     for (d, s) in pairs {
         let di = op(f, at, Op::Cast(CastKind::PtrToInt, d, t), t);
