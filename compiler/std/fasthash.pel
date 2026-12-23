@@ -114,11 +114,35 @@ fn xxh32Start(s: uint32) -> [uint32] = [s +% p32a +% p32b, s +% p32b, s, s -% p3
 
 fn xxh32Round(acc: uint32, x: uint32) -> uint32 = rotl32(acc +% x *% p32b, 13) *% p32a
 
-fn xxh32Stripe(inout v: [uint32], b: [byte], at: int) {
-    for k of 0..4 { v[k] = xxh32Round(v[k], word32(b, at + 4 * k)) }
+/// Takes in the whole 16-byte stripes of `b` from `at` and gives where they end. The four accumulators stay in
+/// locals for the whole run.
+fn xxh32Stripes(inout v: [uint32], b: [byte..], at: int) -> int {
+    const n = b.len()
+    if at + 16 > n { return at }
+    const p = rtHdrData(rtAddrOf(b))
+    var i = at
+    var v0 = v[0]
+    var v1 = v[1]
+    var v2 = v[2]
+    var v3 = v[3]
+    /// The condition keeps every load inside `b` (every target is little-endian).
+    while i + 16 <= n {
+        const low = rtCast<int, uint64>(rtLoadInt(rtOffset(p, i)))
+        const high = rtCast<int, uint64>(rtLoadInt(rtOffset(p, i + 8)))
+        v0 = xxh32Round(v0, rtCast<uint64, int>(low & 0xffffffff).wrapToUint32())
+        v1 = xxh32Round(v1, rtCast<uint64, int>(low >> 32).wrapToUint32())
+        v2 = xxh32Round(v2, rtCast<uint64, int>(high & 0xffffffff).wrapToUint32())
+        v3 = xxh32Round(v3, rtCast<uint64, int>(high >> 32).wrapToUint32())
+        i += 16
+    }
+    v[0] = v0
+    v[1] = v1
+    v[2] = v2
+    v[3] = v3
+    i
 }
 
-fn xxh32Absorb(inout h: xxh32, data: [byte]) {
+fn xxh32Absorb(inout h: xxh32, data: [byte..]) {
     h.total += data.len()
     var i = 0
     if h.buf.len() > 0 {
@@ -127,13 +151,10 @@ fn xxh32Absorb(inout h: xxh32, data: [byte]) {
             i += 1
         }
         if h.buf.len() < 16 { return }
-        xxh32Stripe(h.v!, h.buf, 0)
+        const _done = xxh32Stripes(h.v!, h.buf[..], 0)
         h.buf = []
     }
-    while i + 16 <= data.len() {
-        xxh32Stripe(h.v!, data, i)
-        i += 16
-    }
+    i = xxh32Stripes(h.v!, data, i)
     while i < data.len() {
         h.buf.push!(data[i])
         i += 1
@@ -141,7 +162,7 @@ fn xxh32Absorb(inout h: xxh32, data: [byte]) {
 }
 
 impl hasher for xxh32 {
-    fn update(inout self, data: [byte]) { xxh32Absorb(self!, data) }
+    fn update(inout self, data: [byte]) { xxh32Absorb(self!, data[..]) }
     fn finish(self) -> [byte] = bigEndian(self.value(), 4)
     fn reset(inout self) {
         self.v = xxh32Start(self.seed)
@@ -154,6 +175,11 @@ impl hasher for xxh32 {
 }
 
 impl xxh32 {
+    //~ `update` for a window of bytes, with no list made of them.
+    pub fn feed(inout self, data: [byte..]) {
+        xxh32Absorb(self!, data)
+    }
+
     //~ The hash as a number.
     fn value(self) -> uint64 {
         var h: uint32 = 0
