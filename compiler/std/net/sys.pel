@@ -1188,7 +1188,7 @@ meta if target.os == windows {
         const id = zeroed(16)
         put4(id, 0, 631375801)
         put4(id, 4, 1180753395)
-        put4(id, 8, -445156978)
+        put4(id, 8, -445191794)
         put4(id, 12, 1040610444)
         const found = zeroed(8)
         const returned = zeroed(8)

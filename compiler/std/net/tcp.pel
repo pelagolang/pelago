@@ -141,7 +141,7 @@ impl listener {
             if fd == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, false, self.until)
                 if rc < 0 { return err(failed(rc, "accepting on", "a socket")) }
-            } else if fd != 0 - sys.eInterrupted && fd != -103 {
+            } else if (fd != 0 - sys.eInterrupted || cancelled()) && fd != -103 {
                 /// A connection that died while it waited in the queue (-103) is passed over.
                 return err(failed(fd, "accepting on", "a socket"))
             }
@@ -268,7 +268,7 @@ fn receiveSome(fd: int, buf!: [byte..], deadline: int) -> int ! io_error {
         if n >= 0 { return ok(n) }
         if n == 0 - sys.eAgain {
             waitFor(fd, false, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "reading", "a connection"))
         }
     }
@@ -285,7 +285,7 @@ fn sendSome(fd: int, data: [byte..], deadline: int) -> int ! io_error {
         if n >= 0 { return ok(n) }
         if n == 0 - sys.eAgain {
             waitFor(fd, true, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "writing", "a connection"))
         }
     }
@@ -303,7 +303,7 @@ fn sendAllParts(fd: int, parts: [[byte]], deadline: int) -> void ! io_error {
             done += n
         } else if n == 0 - sys.eAgain {
             waitFor(fd, true, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "writing", "a connection"))
         }
     }
