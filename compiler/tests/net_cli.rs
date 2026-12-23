@@ -350,6 +350,48 @@ fn main() -> void ! io_error {
 }
 "#;
 
+/// Two tasks wait for a datagram that never comes, one leading the socket wait and one parked behind it, and a
+/// third waits for a connection with a deadline far off. Cancelling ends each wait with `interrupted`.
+const CANCELLED: &str = r##"
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.net.udp
+import std.time
+
+fn deaf() -> void ! io_error {
+    var socket = udp.bind(ip.endpoint { address: ip.localhost(), port: 0 })?
+    var buf: [byte; 8] = [0; 8]
+    switch socket.receiveFrom!(buf[..]!) {
+        case ok(_): print("a datagram")
+        case err(e): print("#(e)")
+    }
+}
+
+fn nobody() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    server.deadline!(time.deadline(time.seconds(60))?)
+    switch server.accept!() {
+        case ok(_): print("a connection")
+        case err(e): print("#(e)")
+    }
+}
+
+fn main() {
+    const first = spawn(() ~> deaf().isOk())
+    time.sleep(time.millis(20))
+    const second = spawn(() ~> deaf().isOk())
+    const third = spawn(() ~> nobody().isOk())
+    time.sleep(time.millis(20))
+    second.cancel()
+    print(second.join!!())
+    third.cancel()
+    print(third.join!!())
+    first.cancel()
+    print(first.join!!())
+}
+"##;
+
 fn run(name: &str, program: &str) -> (String, String) {
     let dir = std::env::temp_dir().join(format!("pelago-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -372,6 +414,16 @@ fn many_waiting_sockets() {
         );
         let (text, errors) = run("net-waiters", &program);
         assert!(text.ends_with("500\n200\n"), "{text}{errors}");
+    }
+}
+
+#[test]
+fn cancel_wakes_a_socket_wait() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = CANCELLED.replace("fn main() {\n", &format!("fn main() {{\n{workers}"));
+        let (text, errors) = run("net-cancel", &program);
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("interrupted")).collect();
+        assert_eq!(lines.len(), 3, "{text}{errors}");
     }
 }
 
