@@ -714,46 +714,101 @@ impl<'a> Lowerer<'a> {
         if matches!(r, Res::Never) {
             return;
         }
-        // A tuple of plain names: each name takes over its part, so a part can be moved on its own.
-        if let (PatternKind::Tuple(ps), TyKind::Tuple(_)) = (&d.pattern.kind, self.kind(t)) {
-            let simple = ps.iter().all(|p| {
-                matches!(
-                    p.kind,
-                    PatternKind::Binding { mode: None, .. } | PatternKind::Wildcard
-                )
-            });
-            let fs = self.struct_fields(t);
-            if simple && ps.len() == fs.len() {
-                for (p, f) in ps.iter().zip(fs.iter()) {
-                    let part = self.addr(slot, f.off);
-                    match &p.kind {
-                        PatternKind::Binding { name, .. } => {
-                            let own_slot = self.slot_for(f.ty);
-                            self.copy_mem(own_slot, part, f.ty);
-                            let flag = self.own(own_slot, f.ty, true);
-                            if let Some(def) = self.binding_def(name) {
-                                self.bind_local(
-                                    def,
-                                    Local::Slot {
-                                        ptr: own_slot,
-                                        ty: f.ty,
-                                        flag,
-                                    },
-                                );
-                            }
-                        }
-                        _ => {
-                            self.own(part, f.ty, false);
-                        }
-                    }
+        let mut fail = None;
+        self.take_apart(&d.pattern, slot, t, &mut fail);
+    }
+
+    /// Splits the value at `ptr`, which nothing owns yet, along a `const` / `var` pattern. A tuple or a
+    /// plain struct is taken apart and every part gets its own owner, so a name can be moved on its own
+    /// and the other parts are still dropped once. Anything else is owned as a whole and the names view
+    /// it (the checker does not let those be moved out).
+    fn take_apart(&mut self, p: &'a Pattern, ptr: Value, t: Ty, fail: &mut Option<BlockId>) {
+        match (&p.kind, self.kind(t)) {
+            (PatternKind::Wildcard, _) => {
+                self.own(ptr, t, false);
+                return;
+            }
+            (PatternKind::Binding { name, mode: None }, _) => {
+                let own_slot = self.slot_for(t);
+                self.copy_mem(own_slot, ptr, t);
+                let flag = self.own(own_slot, t, true);
+                if let Some(def) = self.binding_def(name) {
+                    self.bind_local(
+                        def,
+                        Local::Slot {
+                            ptr: own_slot,
+                            ty: t,
+                            flag,
+                        },
+                    );
                 }
                 return;
             }
+            (PatternKind::Tuple(ps), TyKind::Tuple(_)) => {
+                let fs = self.struct_fields(t);
+                if ps.len() == fs.len() {
+                    for (s, f) in ps.iter().zip(fs.iter()) {
+                        let part = self.addr(ptr, f.off);
+                        self.take_apart(s, part, f.ty, fail);
+                    }
+                    return;
+                }
+            }
+            (PatternKind::Struct { fields, .. }, TyKind::Adt(d, _))
+                if self.res.def(d).kind == DefKind::Struct
+                    && self.res.member(d, "deinit").is_none() =>
+            {
+                let typed = self.typed;
+                let names: Vec<DefId> = typed
+                    .adts
+                    .get(&d)
+                    .map(|a| a.fields.iter().map(|(f, _)| *f).collect())
+                    .unwrap_or_default();
+                let fs = self.struct_fields(t);
+                if names.len() == fs.len() {
+                    for (fd, f) in names.iter().zip(fs.iter()) {
+                        let part = self.addr(ptr, f.off);
+                        let name = &self.res.def(*fd).name;
+                        let found = fields
+                            .iter()
+                            .find(|x| self.src_text(x.name.span) == name.as_str());
+                        match found {
+                            Some(FieldPat {
+                                pattern: Some(s), ..
+                            }) => self.take_apart(s, part, f.ty, fail),
+                            Some(x) if x.mode.is_none() => {
+                                let own_slot = self.slot_for(f.ty);
+                                self.copy_mem(own_slot, part, f.ty);
+                                let flag = self.own(own_slot, f.ty, true);
+                                if let Some(def) = self.binding_def(&x.name) {
+                                    self.bind_local(
+                                        def,
+                                        Local::Slot {
+                                            ptr: own_slot,
+                                            ty: f.ty,
+                                            flag,
+                                        },
+                                    );
+                                }
+                            }
+                            Some(x) => {
+                                self.own(part, f.ty, false);
+                                self.bind_alias(&x.name, part, f.ty);
+                            }
+                            None => {
+                                self.own(part, f.ty, false);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {}
         }
-        self.own(slot, t, false);
-        let fail = self.stop_block("pattern did not match");
-        if !self.pat_test(&d.pattern, slot, t, fail) {
-            self.unsupported(d.pattern.span, "this pattern");
+        self.own(ptr, t, false);
+        let fail = *fail.get_or_insert_with(|| self.stop_block("pattern did not match"));
+        if !self.pat_test(p, ptr, t, fail) {
+            self.unsupported(p.span, "this pattern");
         }
     }
 }
