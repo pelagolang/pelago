@@ -63,6 +63,21 @@ impl W {
         n.resize(16, 0);
         self.0.extend_from_slice(&n);
     }
+    /// A `section_64` of `__TEXT`, where the file offset is the address.
+    fn section(&mut self, name: &str, at: u64, size: u64, align: u32, flags: u32) {
+        self.name(name);
+        self.name("__TEXT");
+        self.u64(at);
+        self.u64(size);
+        self.u32(at as u32);
+        self.u32(align);
+        self.u32(0); // relocations
+        self.u32(0);
+        self.u32(flags);
+        for _ in 0..3 {
+            self.u32(0);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn segment(
         &mut self,
@@ -87,6 +102,17 @@ impl W {
     }
 }
 
+/// What a dynamic library tells whoever loads or links it: the name it is known by (looked for on the
+/// run path), and each function by name with its offset in the code. The code at offset 0 is its
+/// initialiser.
+pub struct Dylib {
+    pub name: String,
+    pub exports: Vec<(String, u64)>,
+}
+
+const SECTION_SIZE: u32 = 80;
+const SYSTEM_LIBRARY: &str = "/usr/lib/libSystem.B.dylib";
+
 /// Builds the executable for the code of `asm` (the entry at offset 0), `rodata` and `data`; `bss`
 /// zeroed bytes follow `data`.
 pub fn write_a64(
@@ -97,8 +123,40 @@ pub fn write_a64(
     imports: &[(String, String)],
     rpaths: &[String],
 ) -> Result<Vec<u8>, String> {
+    write_image(asm, rodata, data, bss, imports, rpaths, None)
+}
+
+/// Builds a dynamic library (see [`Dylib`]). Its image starts at address 0, has no `__PAGEZERO`, and
+/// names its initialiser in the section `__init_offsets`.
+pub fn write_a64_dylib(
+    asm: &super::a64::Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    imports: &[(String, String)],
+    rpaths: &[String],
+    dylib: &Dylib,
+) -> Result<Vec<u8>, String> {
+    write_image(asm, rodata, data, bss, imports, rpaths, Some(dylib))
+}
+
+fn write_image(
+    asm: &super::a64::Asm,
+    rodata: &Blob,
+    data: &Blob,
+    bss: usize,
+    imports: &[(String, String)],
+    rpaths: &[String],
+    dylib: Option<&Dylib>,
+) -> Result<Vec<u8>, String> {
+    let base = if dylib.is_some() { 0 } else { IMAGE_BASE };
     let ro_at = align_up(CODE_AT + asm.code.len() as u64, 16);
-    let text_end = ro_at + rodata.bytes.len() as u64;
+    // A library's one initialiser offset follows the constants.
+    let init_at = align_up(ro_at + rodata.bytes.len() as u64, 4);
+    let text_end = match dylib {
+        Some(_) => init_at + 4,
+        None => ro_at + rodata.bytes.len() as u64,
+    };
     let text_size = align_up(text_end, PAGE);
     let data_vm = text_size;
     let data_file = align_up(data.bytes.len() as u64, PAGE);
@@ -114,15 +172,39 @@ pub fn write_a64(
     let got = !imports.is_empty();
     let got_vm = data_vm + data_mem;
     let got_size = if got { PAGE } else { 0 };
+    // Newer loaders refuse a library that links no system library, though ours takes nothing from it.
+    if dylib.is_some() && !libs.contains(&SYSTEM_LIBRARY) {
+        libs.push(SYSTEM_LIBRARY);
+    }
     let dylib_cmds: u32 = libs.iter().map(|l| dylib_cmd_size(l)).sum();
     let rpath_cmds: u32 = rpaths.iter().map(|p| rpath_cmd_size(p)).sum();
+    let id_name = dylib.map(|d| format!("@rpath/{}", d.name));
+    let (own_commands, own_size) = match &id_name {
+        // __TEXT, __DATA and __LINKEDIT with __TEXT's two sections; fixups, export trie, own name,
+        // the two symbol tables, build version, UUID and signature.
+        Some(id) => (
+            11,
+            3 * SEGMENT_SIZE
+                + 2 * SECTION_SIZE
+                + FIXUPS_CMD_SIZE
+                + 16
+                + dylib_cmd_size(id)
+                + 24
+                + 80
+                + BUILD_CMD_SIZE
+                + 24
+                + SIGNATURE_CMD_SIZE,
+        ),
+        None => (LOAD_COMMANDS, COMMANDS_SIZE),
+    };
     let load_commands =
-        LOAD_COMMANDS + if got { 1 } else { 0 } + libs.len() as u32 + rpaths.len() as u32;
-    let commands_size =
-        COMMANDS_SIZE + if got { SEGMENT_SIZE } else { 0 } + dylib_cmds + rpath_cmds;
+        own_commands + if got { 1 } else { 0 } + libs.len() as u32 + rpaths.len() as u32;
+    let commands_size = own_size + if got { SEGMENT_SIZE } else { 0 } + dylib_cmds + rpath_cmds;
     if u64::from(32 + commands_size) > CODE_AT {
         return Err("the library search path is too long".to_string());
     }
+    // The segments before `__IDATA`: `__PAGEZERO` (not in a library), `__TEXT`, `__DATA`.
+    let before = if dylib.is_some() { 2 } else { 3 };
     // Absolute addresses in linked C data, which the loader moves with the program.
     let mut rebases = asm.rebases.clone();
     rebases.sort_unstable();
@@ -130,59 +212,81 @@ pub fn write_a64(
         return Err("a linked object holds a misaligned address".to_string());
     }
     let fixups = if got || !rebases.is_empty() {
-        fixups_with(imports, &libs, got_vm, data_vm, &rebases)
+        fixups_with(imports, &libs, got_vm, data_vm, &rebases, before)
     } else {
-        fixups()
+        fixups(before + 1)
     };
     let fixups_size = fixups.len() as u64;
     let link_off = text_size + data_file + got_size;
     let code = asm.finish(SectAddrs {
         front: (0, 0),
-        text: IMAGE_BASE + CODE_AT,
-        rodata: IMAGE_BASE + ro_at,
-        data: IMAGE_BASE + data_vm,
-        idata: IMAGE_BASE + got_vm,
+        text: base + CODE_AT,
+        rodata: base + ro_at,
+        data: base + data_vm,
+        idata: base + got_vm,
     })?;
+    // What a library has in `__LINKEDIT` after the fixups: the export trie, the symbols, their names.
+    let (trie, symbols, strings) = match dylib {
+        Some(d) => export_tables(d),
+        None => Default::default(),
+    };
+    let trie_off = link_off + fixups_size;
+    let symbols_off = trie_off + trie.len() as u64;
+    let strings_off = symbols_off + symbols.len() as u64;
+    let linked = fixups_size + (trie.len() + symbols.len() + strings.len()) as u64;
 
     // The file up to the signature.
     let mut w = W(Vec::new());
     w.u32(0xFEED_FACF); // MH_MAGIC_64
     w.u32(0x0100_000C); // CPU_TYPE_ARM64
     w.u32(0); // CPU_SUBTYPE_ARM64_ALL
-    w.u32(2); // MH_EXECUTE
+    w.u32(if dylib.is_some() { 6 } else { 2 }); // MH_DYLIB or MH_EXECUTE
     w.u32(load_commands);
     w.u32(commands_size);
-    w.u32(0x0020_0085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL, and MH_NO_REEXPORTED_DYLIBS or MH_PIE
+    w.u32(if dylib.is_some() {
+        0x0010_0085
+    } else {
+        0x0020_0085
+    });
     w.u32(0);
-    w.segment("__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0);
-    w.segment("__TEXT", IMAGE_BASE, text_size, 0, text_size, 5);
-    w.segment(
-        "__DATA",
-        IMAGE_BASE + data_vm,
-        data_mem,
-        data_vm,
-        data_file,
-        3,
-    );
+    if dylib.is_some() {
+        w.segment("__TEXT", base, text_size, 0, text_size, 5);
+        // The segment's size and section count, patched in: the command holds its sections.
+        let command = w.0.len() - SEGMENT_SIZE as usize;
+        w.0[command + 4..command + 8]
+            .copy_from_slice(&(SEGMENT_SIZE + 2 * SECTION_SIZE).to_le_bytes());
+        w.0[command + 64..command + 68].copy_from_slice(&2u32.to_le_bytes());
+        w.section("__text", CODE_AT, code.len() as u64, 4, 0x8000_0400);
+        w.section("__init_offsets", init_at, 4, 2, 0x16); // S_INIT_FUNC_OFFSETS
+    } else {
+        w.segment("__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0);
+        w.segment("__TEXT", IMAGE_BASE, text_size, 0, text_size, 5);
+    }
+    w.segment("__DATA", base + data_vm, data_mem, data_vm, data_file, 3);
     // The signature is built last (it hashes everything before it), but its size is known now.
     if got {
         w.segment(
             "__IDATA",
-            IMAGE_BASE + got_vm,
+            base + got_vm,
             got_size,
             text_size + data_file,
             got_size,
             3,
         );
     }
-    let sig_off = link_off + fixups_size;
+    let sig_off = match dylib {
+        Some(_) => align_up(link_off + linked, 16),
+        None => link_off + fixups_size,
+    };
     let sig_len = signature_len(sig_off);
+    let link_size = sig_off - link_off + sig_len;
     w.segment(
         "__LINKEDIT",
-        IMAGE_BASE + got_vm + got_size,
-        align_up(fixups_size + sig_len, PAGE),
+        base + got_vm + got_size,
+        align_up(link_size, PAGE),
         link_off,
-        fixups_size + sig_len,
+        link_size,
         1,
     );
     // LC_DYLD_CHAINED_FIXUPS: macOS 14 starts a program through dyld, which wants this table even
@@ -191,14 +295,38 @@ pub fn write_a64(
     w.u32(FIXUPS_CMD_SIZE);
     w.u32(link_off as u32);
     w.u32(fixups_size as u32);
-    // LC_LOAD_DYLINKER: the program is started by /usr/lib/dyld (it loads no library).
-    w.u32(0xE);
-    w.u32(DYLD_CMD_SIZE);
-    w.u32(12);
-    w.0.extend_from_slice(b"/usr/lib/dyld\0");
-    w.pad_to(w.0.len() + 6);
+    if let Some(id) = &id_name {
+        w.u32(0x8000_0033); // LC_DYLD_EXPORTS_TRIE
+        w.u32(16);
+        w.u32(trie_off as u32);
+        w.u32(trie.len() as u32);
+        dylib_cmd(&mut w, 0xD, id); // LC_ID_DYLIB
+        w.u32(0x2); // LC_SYMTAB
+        w.u32(24);
+        w.u32(symbols_off as u32);
+        w.u32((symbols.len() / 16) as u32);
+        w.u32(strings_off as u32);
+        w.u32(strings.len() as u32);
+        w.u32(0xB); // LC_DYSYMTAB: every symbol is a defined, exported one
+        w.u32(80);
+        let n = (symbols.len() / 16) as u32;
+        for v in [0, 0, 0, n, n, 0] {
+            w.u32(v);
+        }
+        w.pad_to(w.0.len() + 48);
+        w.u32(0x1B); // LC_UUID, from the code
+        w.u32(24);
+        w.0.extend_from_slice(&sha256(&code)[..16]);
+    } else {
+        // LC_LOAD_DYLINKER: the program is started by /usr/lib/dyld (it loads no library).
+        w.u32(0xE);
+        w.u32(DYLD_CMD_SIZE);
+        w.u32(12);
+        w.0.extend_from_slice(b"/usr/lib/dyld\0");
+        w.pad_to(w.0.len() + 6);
+    }
     for l in &libs {
-        dylib_cmd(&mut w, l);
+        dylib_cmd(&mut w, 0xC, l); // LC_LOAD_DYLIB
     }
     // LC_RPATH: where `@rpath/` libraries are looked for, in order.
     for p in rpaths {
@@ -220,10 +348,12 @@ pub fn write_a64(
     w.u32(3);
     w.u32(0x041D_0C00);
     // LC_MAIN: dyld calls the entry like `main`; the program never returns, it exits by system call.
-    w.u32(0x8000_0028);
-    w.u32(MAIN_CMD_SIZE);
-    w.u64(CODE_AT);
-    w.u64(0);
+    if dylib.is_none() {
+        w.u32(0x8000_0028);
+        w.u32(MAIN_CMD_SIZE);
+        w.u64(CODE_AT);
+        w.u64(0);
+    }
     w.u32(0x1D); // LC_CODE_SIGNATURE
     w.u32(SIGNATURE_CMD_SIZE);
     w.u32(sig_off as u32);
@@ -233,6 +363,10 @@ pub fn write_a64(
     w.0.extend_from_slice(&code);
     w.pad_to(ro_at as usize);
     w.0.extend_from_slice(&rodata.bytes);
+    if dylib.is_some() {
+        w.pad_to(init_at as usize);
+        w.u32(CODE_AT as u32);
+    }
     w.pad_to(text_size as usize);
     w.0.extend_from_slice(&data.bytes);
     // Each rebased word becomes a link of its page's chain: the address, and the step to the next one.
@@ -255,8 +389,11 @@ pub fn write_a64(
     }
     w.pad_to(link_off as usize);
     w.0.extend_from_slice(&fixups);
-    debug_assert_eq!(w.0.len() as u64, sig_off);
-    let sig = signature(&w.0, text_size);
+    w.0.extend_from_slice(&trie);
+    w.0.extend_from_slice(&symbols);
+    w.0.extend_from_slice(&strings);
+    w.pad_to(sig_off as usize);
+    let sig = signature(&w.0, text_size, dylib.is_none());
     debug_assert_eq!(sig.len() as u64, sig_len);
     w.0.extend_from_slice(&sig);
     Ok(w.0)
@@ -272,11 +409,12 @@ fn dylib_cmd_size(name: &str) -> u32 {
     (24 + name.len() as u32 + 1).div_ceil(8) * 8
 }
 
-/// `LC_LOAD_DYLIB`: the library is loaded before the program starts (version numbers are what the loader
-/// compares with the library's own: 1.0.0 is compatible with every one).
-fn dylib_cmd(w: &mut W, name: &str) {
+/// `LC_LOAD_DYLIB` (the library is loaded before the program starts) or `LC_ID_DYLIB` (this library's
+/// own name). The version numbers are what the loader compares with the library's own: 1.0.0 is compatible
+/// with every one.
+fn dylib_cmd(w: &mut W, command: u32, name: &str) {
     let size = dylib_cmd_size(name);
-    w.u32(0xC);
+    w.u32(command);
     w.u32(size);
     w.u32(24);
     w.u32(2);
@@ -287,19 +425,20 @@ fn dylib_cmd(w: &mut W, name: &str) {
     w.pad_to(w.0.len().div_ceil(8) * 8);
 }
 
-/// The chained-fixups table of a program with imports or rebases. The segments are `__PAGEZERO`, `__TEXT`,
-/// `__DATA` (the rebases, at these offsets), `__IDATA` when there are imports (one bind each) and
-/// `__LINKEDIT`, in the 64-bit pointer format. Each import names the library (by ordinal) and the symbol,
-/// which on macOS carries the C compiler's leading underscore.
+/// The chained-fixups table of a program with imports or rebases. The `before` segments ahead of `__IDATA`
+/// end in `__DATA` (the rebases, at these offsets); then come `__IDATA` when there are imports (one bind
+/// each) and `__LINKEDIT`, in the 64-bit pointer format. Each import names the library (by ordinal) and the
+/// symbol, which on macOS carries the C compiler's leading underscore.
 fn fixups_with(
     imports: &[(String, String)],
     libs: &[&str],
     got_vm: u64,
     data_vm: u64,
     rebases: &[u32],
+    before: u32,
 ) -> Vec<u8> {
     let n = imports.len();
-    let segments: u32 = if n > 0 { 5 } else { 4 };
+    let segments = before + u32::from(n > 0) + 1;
     let starts_at = 32u32;
     // Per segment with fixups: (index, offset in the image, the first fixup of each page).
     let mut chains: Vec<(usize, u64, Vec<u16>)> = Vec::new();
@@ -308,10 +447,10 @@ fn fixups_with(
         for &r in rebases.iter().rev() {
             first[(u64::from(r) / PAGE) as usize] = (u64::from(r) % PAGE) as u16;
         }
-        chains.push((2, data_vm, first));
+        chains.push((before as usize - 1, data_vm, first));
     }
     if n > 0 {
-        chains.push((3, got_vm, vec![0]));
+        chains.push((before as usize, got_vm, vec![0]));
     }
     // `dyld_chained_starts_in_image`, then one `dyld_chained_starts_in_segment` per chain.
     let image_len = (4 + 4 * segments).next_multiple_of(8);
@@ -363,16 +502,115 @@ fn fixups_with(
     b.0
 }
 
-/// A chained-fixups table (`dyld_chained_fixups_header`) for the four segments with no fixups and no imports.
-fn fixups() -> Vec<u8> {
+/// The export trie, the symbol table and the string table of a library. Symbols carry the C compiler's
+/// leading underscore.
+fn export_tables(d: &Dylib) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut list: Vec<(String, u64)> = d
+        .exports
+        .iter()
+        .map(|(name, offset)| (format!("_{name}"), CODE_AT + offset))
+        .collect();
+    list.sort();
+    let entries: Vec<(&[u8], u64)> = list.iter().map(|(n, a)| (n.as_bytes(), *a)).collect();
+    let mut trie = Vec::new();
+    trie_node(&mut trie, &entries);
+    trie.resize(trie.len().div_ceil(8) * 8, 0);
+    let mut symbols = W(Vec::new());
+    let mut strings = vec![b' ', 0];
+    for (name, address) in &list {
+        symbols.u32(strings.len() as u32);
+        symbols.0.extend_from_slice(&[0x0F, 1, 0, 0]); // defined in section 1, external
+        symbols.u64(*address);
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+    }
+    strings.resize(strings.len().div_ceil(8) * 8, 0);
+    (trie, symbols.0, strings)
+}
+
+/// Appends the trie node for the sorted, distinct `entries` (what is left of each name, its address), its
+/// children after it. A node: the length of what it exports (flags and address), that, the number of
+/// edges, and each edge's text and child offset. Offsets are written in five bytes, so a node's length is
+/// known before its children are placed.
+fn trie_node(out: &mut Vec<u8>, entries: &[(&[u8], u64)]) {
+    let (here, rest) = match entries.first() {
+        Some(([], address)) => (Some(*address), &entries[1..]),
+        _ => (None, entries),
+    };
+    match here {
+        Some(address) => {
+            let mut info = vec![0]; // flags: an ordinary symbol
+            uleb(&mut info, address);
+            out.push(info.len() as u8);
+            out.extend_from_slice(&info);
+        }
+        None => out.push(0),
+    }
+    // Names that begin with the same byte share an edge, as long as they agree.
+    let mut groups = Vec::new();
+    let mut from = 0;
+    while from < rest.len() {
+        let first = rest[from].0;
+        let to = from
+            + rest[from..]
+                .iter()
+                .take_while(|e| e.0[0] == first[0])
+                .count();
+        let mut common = first.len();
+        for e in &rest[from + 1..to] {
+            common = first[..common]
+                .iter()
+                .zip(e.0)
+                .take_while(|(a, b)| a == b)
+                .count();
+        }
+        groups.push((from, to, common));
+        from = to;
+    }
+    out.push(groups.len() as u8);
+    let mut slots = Vec::new();
+    for &(from, _, common) in &groups {
+        out.extend_from_slice(&rest[from].0[..common]);
+        out.push(0);
+        slots.push(out.len());
+        out.extend_from_slice(&[0; 5]);
+    }
+    for (&(from, to, common), slot) in groups.iter().zip(slots) {
+        let mut at = out.len() as u64;
+        for (k, byte) in out[slot..slot + 5].iter_mut().enumerate() {
+            *byte = (at & 0x7F) as u8 | if k < 4 { 0x80 } else { 0 };
+            at >>= 7;
+        }
+        let children: Vec<(&[u8], u64)> = rest[from..to]
+            .iter()
+            .map(|(name, address)| (&name[common..], *address))
+            .collect();
+        trie_node(out, &children);
+    }
+}
+
+fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        out.push(byte | if v > 0 { 0x80 } else { 0 });
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// A chained-fixups table (`dyld_chained_fixups_header`) for `segments` segments with no fixups and no
+/// imports.
+fn fixups(segments: u32) -> Vec<u8> {
     let mut b = W(Vec::new());
     for v in [0, 32, 56, 56, 0, 1, 0] {
         // version, starts offset, imports offset, symbols offset, import count, format, symbol format
         b.u32(v);
     }
     b.pad_to(32);
-    b.u32(4); // segments
-    for _ in 0..4 {
+    b.u32(segments);
+    for _ in 0..segments {
         b.u32(0); // no fixups in this one
     }
     b.pad_to(FIXUPS_SIZE as usize);
@@ -392,7 +630,7 @@ fn signature_len(code_limit: u64) -> u64 {
 
 /// A signature blob (all numbers big-endian) with one `CodeDirectory` for `file`, the bytes before it;
 /// `text_size` is the size of the `__TEXT` segment.
-fn signature(file: &[u8], text_size: u64) -> Vec<u8> {
+fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
     let pages = file.len().div_ceil(HASH_PAGE);
     let cd_len = CD_HEADER + IDENT.len() + 32 * pages;
     let mut b: Vec<u8> = Vec::new();
@@ -425,7 +663,7 @@ fn signature(file: &[u8], text_size: u64) -> Vec<u8> {
     be64(&mut b, 0); // code limit, 64 bits
     be64(&mut b, 0); // executable segment: file offset
     be64(&mut b, text_size); // its size
-    be64(&mut b, 1); // CS_EXECSEG_MAIN_BINARY
+    be64(&mut b, u64::from(program)); // CS_EXECSEG_MAIN_BINARY
     debug_assert_eq!(b.len(), 20 + CD_HEADER);
     b.extend_from_slice(IDENT);
     for page in file.chunks(HASH_PAGE) {
@@ -527,5 +765,41 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    /// `dyld` reads as many load commands as the header counts: one short and it never sees the last,
+    /// the code signature.
+    #[test]
+    fn the_header_counts_every_load_command() {
+        let word = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+        let asm = || {
+            let mut a = super::super::a64::Asm::default();
+            a.code = vec![0xC0, 0x03, 0x5F, 0xD6];
+            a
+        };
+        let dylib = Dylib {
+            name: "libx.dylib".to_string(),
+            exports: vec![("f".to_string(), 0)],
+        };
+        let imports = [("libc.dylib".to_string(), "abs".to_string())];
+        let (none, blob) = (Blob::default(), Blob::default());
+        for image in [
+            write_a64(&asm(), &blob, &none, 0, &[], &[]),
+            write_a64(&asm(), &blob, &none, 0, &imports, &["@loader_path".into()]),
+            write_a64_dylib(&asm(), &blob, &none, 0, &[], &[], &dylib),
+            write_a64_dylib(&asm(), &blob, &none, 0, &imports, &[], &dylib),
+        ] {
+            let image = image.unwrap();
+            let (mut at, mut last) = (32, 0);
+            for _ in 0..word(&image, 16) {
+                last = word(&image, at);
+                if last == 0x2 {
+                    assert_eq!(word(&image, at + 8) % 8, 0, "the symbol table is aligned");
+                }
+                at += word(&image, at + 4) as usize;
+            }
+            assert_eq!(at, 32 + word(&image, 20) as usize);
+            assert_eq!(last, 0x1D); // LC_CODE_SIGNATURE
+        }
     }
 }

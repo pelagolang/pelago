@@ -285,6 +285,33 @@ impl<'a> Lowerer<'a> {
         self.into_exact(e, dst, have)
     }
 
+    /// The address of `e`'s value for a use that only reads it (a lookup key). A value that stays where
+    /// it is (a variable, a field, an element) is not moved out of it: nothing here may drop it, or it
+    /// would be dropped twice. Anything else is a temporary, which the current scope owns.
+    pub(crate) fn borrowed(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
+        let want = self.conc(want);
+        if is_place(e) && self.ty_of(e).map(|t| self.conc(t)) == Some(want) {
+            if matches!(self.repr(want), Repr::Scalar(_)) {
+                let v = self.scalar(e)?;
+                let slot = self.slot_for(want);
+                self.store_scalar_ty(slot, v);
+                return Some(slot);
+            }
+            if let Some(p) = self.place(e) {
+                return Some(p);
+            }
+            if self.failed() {
+                return None;
+            }
+        }
+        let slot = self.slot_for(want);
+        if let Res::Never = self.into(e, slot, want) {
+            return None;
+        }
+        self.own(slot, want, false);
+        Some(slot)
+    }
+
     /// `into` when the destination holds exactly the expression's type.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn into_exact(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
@@ -963,11 +990,7 @@ impl<'a> Lowerer<'a> {
                         _ => return None,
                     },
                 };
-                let ks = self.slot_for(k);
-                if let Res::Never = self.into(index, ks, k) {
-                    return None;
-                }
-                self.own(ks, k, false);
+                let ks = self.borrowed(index, k)?;
                 self.call_core_g("rtMapAt", &[k, v], vec![hdr, ks])
             }
             _ => {

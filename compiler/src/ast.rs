@@ -139,9 +139,11 @@ pub enum TypeKind {
     Option(Box<Type>),
     /// `T ! E`
     Result(Box<Type>, Box<Type>),
-    /// `fn(int) -> int`, or `once fn(int) -> int` (callable once, consumed by the call)
+    /// `fn(int) -> int`, `once fn(int) -> int` (callable once, consumed by the call), or `ext "C" fn(int32)`
+    /// (the address of a C function).
     Fn {
         once: bool,
+        c_abi: bool,
         params: Vec<FnTypeParam>,
         ret: Option<Box<Type>>,
     },

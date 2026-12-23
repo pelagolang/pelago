@@ -135,7 +135,32 @@ fn kindOfErrno(e: int) -> io_kind {
     if e == 4 { return io_kind.interrupted }
     if e == 11 || e == 35 { return io_kind.wouldBlock }
     if e == 110 || e == 60 { return io_kind.timedOut }
-    io_kind.other
+    socketKind(e)
+}
+
+/// The kinds for the errors of sockets and descriptors, whose numbers differ between the systems.
+meta if target.os == macos {
+    fn socketKind(e: int) -> io_kind {
+        if e == 61 { return io_kind.connectionRefused }
+        if e == 54 || e == 53 { return io_kind.connectionReset }
+        if e == 48 { return io_kind.addressInUse }
+        if e == 49 { return io_kind.addressUnavailable }
+        if e == 51 || e == 65 { return io_kind.hostUnreachable }
+        if e == 57 { return io_kind.notConnected }
+        if e == 23 || e == 24 { return io_kind.tooManyOpen }
+        io_kind.other
+    }
+} else {
+    fn socketKind(e: int) -> io_kind {
+        if e == 111 { return io_kind.connectionRefused }
+        if e == 104 || e == 103 { return io_kind.connectionReset }
+        if e == 98 { return io_kind.addressInUse }
+        if e == 99 { return io_kind.addressUnavailable }
+        if e == 101 || e == 113 { return io_kind.hostUnreachable }
+        if e == 107 { return io_kind.notConnected }
+        if e == 23 || e == 24 { return io_kind.tooManyOpen }
+        io_kind.other
+    }
 }
 
 fn describe(kind: io_kind) -> str {
@@ -154,6 +179,13 @@ fn describe(kind: io_kind) -> str {
     if kind == io_kind.interrupted { return ": interrupted" }
     if kind == io_kind.wouldBlock { return ": would block" }
     if kind == io_kind.timedOut { return ": timed out" }
+    if kind == io_kind.connectionRefused { return ": connection refused" }
+    if kind == io_kind.connectionReset { return ": connection reset" }
+    if kind == io_kind.addressInUse { return ": the address is in use" }
+    if kind == io_kind.addressUnavailable { return ": the address is not available" }
+    if kind == io_kind.hostUnreachable { return ": no route to the host" }
+    if kind == io_kind.notConnected { return ": not connected" }
+    if kind == io_kind.tooManyOpen { return ": too many open files or connections" }
     ": the operating system reported an error"
 }
 
@@ -599,7 +631,10 @@ pub struct take_reader<R: reader> {
     left: int
 }
 
-pub fn take<R: reader>(sink inner: R, n: int) -> take_reader<R> = take_reader { inner: inner, left: if n > 0 { n } else { 0 } }
+pub fn take<R: reader>(
+    sink inner: R,
+    n: int,
+) -> take_reader<R> = take_reader { inner: inner, left: if n > 0 { n } else { 0 } }
 
 impl<R: reader> reader for take_reader<R> {
     fn read(inout self, buf!: [byte..]) -> int ! io_error {
