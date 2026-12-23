@@ -245,6 +245,7 @@ pub struct Diagnostic {
     pub warning: bool,
 }
 
+#[derive(Clone)]
 pub struct Module {
     pub id: ModuleId,
     pub package: PackageId,
@@ -260,6 +261,7 @@ pub struct Module {
     pub synthetic: bool,
 }
 
+#[derive(Clone)]
 pub struct Package {
     pub id: PackageId,
     pub name: String,
@@ -275,7 +277,7 @@ pub struct Package {
 }
 
 /// Everything being compiled: the packages and all their modules.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Program {
     pub packages: Vec<Package>,
     pub modules: Vec<Module>,
