@@ -1,0 +1,21 @@
+/// Names bound from a returned tuple take over its parts, so each can change and be dropped on its own.
+
+fn make(x: int) -> ([int; 64], string, [string]) {
+    var a: [int; 64] = [x; 64]
+    a[1] = 2
+    return (a, "n#x", ["p#x", "q"])
+}
+
+fn main() {
+    var s = 0
+    for r in 0..3 {
+        var (a, name, list) = make(r)
+        a[0] += 1
+        list.push!(copy name)
+        const taken = name
+        s += a[0] + a[1] + a[63]
+        print(taken, list)
+    }
+    const (_, only, _) = make(9)
+    print(s, only)
+}

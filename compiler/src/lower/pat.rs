@@ -728,14 +728,13 @@ impl<'a> Lowerer<'a> {
                     let part = self.addr(slot, f.off);
                     match &p.kind {
                         PatternKind::Binding { name, .. } => {
-                            let own_slot = self.slot_for(f.ty);
-                            self.copy_mem(own_slot, part, f.ty);
-                            let flag = self.own(own_slot, f.ty, true);
+                            // The hidden value is only reached through its parts, so the name is the part itself.
+                            let flag = self.own(part, f.ty, true);
                             if let Some(def) = self.binding_def(name) {
                                 self.bind_local(
                                     def,
                                     Local::Slot {
-                                        ptr: own_slot,
+                                        ptr: part,
                                         ty: f.ty,
                                         flag,
                                     },
