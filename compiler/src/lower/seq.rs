@@ -166,7 +166,11 @@ impl<'a> Lowerer<'a> {
         self.store_at(dst, 8, z1);
         let z2 = self.i64c(0);
         self.store_at(dst, 16, z2);
-        // If a part stops the program, nothing leaks that matters; otherwise own the buffer now.
+        // The text so far is dropped if a part leaves early (`?`).
+        let mut held = Vec::new();
+        if matches!(self.kind(t), TyKind::String) {
+            self.hold(&mut held, dst, t);
+        }
         for p in parts {
             match p {
                 StrPart::Text(sp) => {
@@ -175,11 +179,13 @@ impl<'a> Lowerer<'a> {
                 }
                 StrPart::Interp(x, spec) => {
                     if !self.format_expr(x, *spec, dst) {
+                        self.release(&held);
                         return Res::Never;
                     }
                 }
             }
         }
+        self.release(&held);
         Res::Unit
     }
 
@@ -782,13 +788,16 @@ impl<'a> Lowerer<'a> {
     ) -> Res {
         if let TyKind::Array(elem, _) = self.kind(t) {
             let esize = self.layout(elem).size;
-            for (i, it) in items.iter().enumerate() {
-                let p = self.addr(dst, i as u32 * esize);
-                if let Res::Never = self.into(&it.value, p, elem) {
-                    return Res::Never;
+            return self.building(|s, held| {
+                for (i, it) in items.iter().enumerate() {
+                    let p = s.addr(dst, i as u32 * esize);
+                    if let Res::Never = s.into(&it.value, p, elem) {
+                        return Res::Never;
+                    }
+                    s.hold(held, p, elem);
                 }
-            }
-            return Res::Unit;
+                Res::Unit
+            });
         }
         let elem = match self.kind(t) {
             TyKind::List(x) | TyKind::Iter(x) => x,
@@ -827,11 +836,21 @@ impl<'a> Lowerer<'a> {
             (b, self.i64c(n))
         };
         // The list is complete (and owned) only at the end; elements that fail midway are not tracked.
-        for (i, it) in items.iter().enumerate() {
-            let p = self.addr(buf, (i as i64 * esize) as u32);
-            if let Res::Never = self.into(it, p, elem) {
-                return Res::Never;
+        let whole = self.building(|s, held| {
+            if n > 0 {
+                s.hold_item(held, buf, None);
             }
+            for (i, it) in items.iter().enumerate() {
+                let p = s.addr(buf, (i as i64 * esize) as u32);
+                if let Res::Never = s.into(it, p, elem) {
+                    return false;
+                }
+                s.hold(held, p, elem);
+            }
+            true
+        });
+        if !whole {
+            return Res::Never;
         }
         let len = self.i64c(n);
         self.store_at(dst, 0, buf);
@@ -862,10 +881,13 @@ impl<'a> Lowerer<'a> {
         self.store_at(dst, 8, z1);
         let z2 = self.i64c(0);
         self.store_at(dst, 16, z2);
+        let mut held = Vec::new();
+        self.hold(&mut held, dst, _t);
         let esize = self.layout(elem).size as i64;
         for it in items {
             if it.spread {
                 let Res::Val(src) = self.expr(&it.value) else {
+                    self.release(&held);
                     return Res::Never;
                 };
                 self.call_core_g("rtListSpread", &[elem], vec![dst, src]);
@@ -887,10 +909,12 @@ impl<'a> Lowerer<'a> {
                 .emit(Op::PtrAdd(data, off), Some(IrTy::Ptr), e.span)
                 .unwrap_or(data);
             if let Res::Never = self.into(&it.value, p, elem) {
+                self.release(&held);
                 return Res::Never;
             }
             self.store_at(dst, 8, need);
         }
+        self.release(&held);
         Res::Unit
     }
 

@@ -35,27 +35,38 @@ impl<'a> Lowerer<'a> {
             return self.unsupported(e.span, "a map literal of this type");
         };
         self.empty_table(dst);
+        let mut held = Vec::new();
+        self.hold(&mut held, dst, t);
         for it in items {
             match it {
                 MapItem::Pair(key, val) => {
                     let ks = self.slot_for(k);
                     if let Res::Never = self.into(key, ks, k) {
+                        self.release(&held);
                         return Res::Never;
                     }
+                    let mut key_held = Vec::new();
+                    self.hold(&mut key_held, ks, k);
                     let vs = self.slot_for(v);
                     if let Res::Never = self.into(val, vs, v) {
+                        self.release(&key_held);
+                        self.release(&held);
                         return Res::Never;
                     }
+                    // The table takes both over.
+                    self.release(&key_held);
                     self.call_core_g("rtMapPut", &[k, v], vec![dst, ks, vs]);
                 }
                 MapItem::Spread(x) => {
                     let Res::Val(src) = self.expr(x) else {
+                        self.release(&held);
                         return Res::Never;
                     };
                     self.call_core_g("rtMapSpread", &[k, v], vec![dst, src]);
                 }
             }
         }
+        self.release(&held);
         Res::Unit
     }
 
@@ -64,9 +75,12 @@ impl<'a> Lowerer<'a> {
             return self.unsupported(e.span, "a set literal of this type");
         };
         self.empty_table(dst);
+        let mut held = Vec::new();
+        self.hold(&mut held, dst, t);
         for it in items {
             if it.spread {
                 let Res::Val(src) = self.expr(&it.value) else {
+                    self.release(&held);
                     return Res::Never;
                 };
                 self.call_core_g("rtSetSpread", &[el], vec![dst, src]);
@@ -74,10 +88,12 @@ impl<'a> Lowerer<'a> {
             }
             let ks = self.slot_for(el);
             if let Res::Never = self.into(&it.value, ks, el) {
+                self.release(&held);
                 return Res::Never;
             }
             self.call_core_g("rtSetPut", &[el], vec![dst, ks]);
         }
+        self.release(&held);
         Res::Unit
     }
 
