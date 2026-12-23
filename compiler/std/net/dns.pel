@@ -1,0 +1,534 @@
+/// Host names to addresses.
+///
+/// ```
+/// import std.io
+/// import std.net.dns
+///
+/// fn main() -> void ! io_error {
+///     print(dns.lookup("example.com")?)
+///     var c = dns.connect("example.com", 80)?
+///     io.writeAll(inout c, "HEAD / HTTP/1.0\r\n\r\n".bytes().toList())?
+/// }
+/// ```
+///
+/// On Linux and macOS this is a DNS client of Pelago's own: `/etc/hosts` first, then the servers of
+/// `/etc/resolv.conf` (with its `search` list and `ndots`), over UDP, and over TCP when an answer does not fit.
+/// Answers are kept for as long as their records allow, at most 5 minutes (`flush` forgets them). A name ending
+/// in `.local` is asked on the local network by multicast (mDNS).
+///
+/// Name services that only the C library knows about (per-domain resolver settings, say) are not asked. On
+/// Windows the system's resolver answers.
+
+import std.fs
+import std.io
+import std.net.ip
+import std.net.sys
+import std.net.tcp
+import std.net.udp
+import std.time
+import std.random
+
+fn failed(name: str, what: str) -> io_error =
+    io_error { kind: io_kind.other, code: 0, message: "looking up #name: #what" }
+
+fn unknown(name: str) -> io_error =
+    io_error { kind: io_kind.notFound, code: 0, message: "looking up #name: no such host" }
+
+/// The words of a line, split at spaces and tabs, up to a `#` or `;`.
+fn fields(line: str) -> [string] {
+    var out: [string] = []
+    var word = ""
+    var i = 0
+    while i < line.len() {
+        const b = line.byteAt(i)
+        if b == 35 || b == 59 { break }
+        if b == 32 || b == 9 || b == 13 {
+            if !word.isEmpty() {
+                out.push!(sink word)
+                word = ""
+            }
+        } else {
+            word.pushByte!(b)
+        }
+        i += 1
+    }
+    if !word.isEmpty() { out.push!(sink word) }
+    out
+}
+
+/// The addresses a hosts file gives the name (letter case does not matter).
+fn inHosts(text: str, name: str) -> [ip.address] {
+    var out: [ip.address] = []
+    const wanted = name.toLower()
+    for line of text.lines().toList() {
+        const words = fields(line)
+        var i = 1
+        while i < words.len() {
+            if words[i].toLower() == wanted {
+                switch ip.parse(words[0]) {
+                    case some(a): out.push!(a)
+                    case none: {}
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// What `/etc/resolv.conf` says.
+struct settings {
+    servers: [ip.endpoint]
+    search: [string]
+    ndots: int
+}
+
+fn readSettings(text: str) -> settings {
+    var servers: [ip.endpoint] = []
+    var search: [string] = []
+    var ndots = 1
+    for line of text.lines().toList() {
+        const words = fields(line)
+        if words.len() < 2 { continue }
+        if words[0] == "nameserver" {
+            switch ip.parse(words[1]) {
+                case some(a): servers.push!(ip.endpoint { address: a, port: 53 })
+                case none: {}
+            }
+        } else if words[0] == "search" || words[0] == "domain" {
+            search = []
+            for i of 1..words.len() { search.push!(copy words[i]) }
+        } else if words[0] == "options" {
+            for i of 1..words.len() {
+                if words[i].startsWith("ndots:") {
+                    switch words[i][6..words[i].len()].parseInt() {
+                        case ok(n): ndots = n
+                        case err(_): {}
+                    }
+                }
+            }
+        }
+    }
+    if servers.len() == 0 { servers.push!(ip.endpoint { address: ip.localhost(), port: 53 }) }
+    settings { servers: servers, search: search, ndots: ndots }
+}
+
+const typeA = 1
+const typeAAAA = 28
+
+fn push16(inout out: [byte], v: int) {
+    out.push!((v >> 8).wrapToByte())
+    out.push!(v.wrapToByte())
+}
+
+/// The question for the addresses of `name` (a trailing dot is allowed); empty when the name is not one DNS can
+/// carry.
+fn question(id: int, name: str, kind: int) -> [byte] {
+    var out: [byte] = []
+    push16(inout out, id)
+    /// Recursion wanted; one question.
+    push16(inout out, 256)
+    push16(inout out, 1)
+    for _ of 0..3 { push16(inout out, 0) }
+    var n = name.len()
+    if n > 0 && name.byteAt(n - 1) == 46 { n -= 1 }
+    if n == 0 || n > 253 { return [] }
+    var start = 0
+    while start <= n {
+        var end = start
+        while end < n && name.byteAt(end) != 46 { end += 1 }
+        if end == start || end - start > 63 { return [] }
+        out.push!((end - start).wrapToByte())
+        for i of start..end { out.push!(name.byteAt(i)) }
+        start = end + 1
+    }
+    out.push!(0)
+    push16(inout out, kind)
+    push16(inout out, 1)
+    out
+}
+
+fn at16(data: [byte], i: int) -> int = (data[i] to int) * 256 + (data[i + 1] to int)
+
+/// The index after the name that starts at `i`, or -1 when the message ends first.
+fn skipName(data: [byte], i: int) -> int {
+    var at = i
+    while at < data.len() {
+        const n = data[at] to int
+        if n == 0 { return at + 1 }
+        /// A pointer to an earlier name ends this one.
+        if n >= 192 { return at + 2 <= data.len() ? at + 2 : -1 }
+        at += n + 1
+    }
+    -1
+}
+
+/// What one reply says: the response code (0: fine, 3: no such name), whether it was cut short, and the
+/// addresses of the kind asked. A code of -1 is a message that is not a reply to `asked`.
+struct reply {
+    code: int
+    cut: bool
+    found: [ip.address]
+    //~ How long the addresses may be kept, in seconds.
+    ttl: int
+}
+
+fn noReply() -> reply = reply { code: -1, cut: false, found: [], ttl: 0 }
+
+fn readReply(data: [byte], asked: [byte]) -> reply {
+    /// The same id, a response, and the one question as it was asked (letter case may differ).
+    if data.len() < asked.len() || at16(data, 0) != at16(
+        asked,
+        0,
+    ) || (data[2] to int) < 128 || at16(data, 4) != 1 {
+        return noReply()
+    }
+    for i of 12..asked.len() {
+        var a = data[i] to int
+        var b = asked[i] to int
+        if a >= 65 && a <= 90 { a += 32 }
+        if b >= 65 && b <= 90 { b += 32 }
+        if a != b { return noReply() }
+    }
+    const kind = at16(asked, asked.len() - 4)
+    const cut = ((data[2] to int) & 2) != 0
+    const code = (data[3] to int) & 15
+    var found: [ip.address] = []
+    var ttl = longest
+    var at = asked.len()
+    for _ of 0..at16(data, 6) {
+        at = skipName(data, at)
+        if at < 0 || at + 10 > data.len() { break }
+        const what = at16(data, at)
+        const size = at16(data, at + 8)
+        /// The shortest lifetime of the records, a chain of names included.
+        const life = at16(data, at + 4) * 65536 + at16(data, at + 6)
+        at += 10
+        if at + size > data.len() { break }
+        if life < ttl { ttl = life }
+        if what == kind && kind == typeA && size == 4 {
+            found.push!(ip.v4(data[at], data[at + 1], data[at + 2], data[at + 3]))
+        }
+        if what == kind && kind == typeAAAA && size == 16 {
+            var hi: uint64 = 0
+            var lo: uint64 = 0
+            for i of 0..8 {
+                hi = (hi << 8) | (data[at + i] to uint64)
+                lo = (lo << 8) | (data[at + 8 + i] to uint64)
+            }
+            found.push!(ip.address.v6(hi, lo))
+        }
+        at += size
+    }
+    reply { code: code, cut: cut, found: found, ttl: ttl }
+}
+
+const patience = 2000
+
+/// The longest an answer, and a "no such name", stay in the cache, in seconds; and the most names it holds.
+const longest = 300
+const longestMissing = 30
+const room = 256
+
+struct kept {
+    name: string
+    until: int
+    found: [ip.address]
+}
+
+var cache: lock<list<kept>> = lock([])
+
+/// What the cache holds for the name and is still good: none when nothing, an empty list for "no such name".
+fn recall(name: string) -> option<[ip.address]> {
+    const now = rtNow()
+    cache.with((inout entries) ~> {
+        var out: option<[ip.address]> = none
+        var i = 0
+        while i < entries.len() {
+            if entries[i].until <= now {
+                entries.remove!(i)
+                continue
+            }
+            if entries[i].name == name {
+                var copied: [ip.address] = []
+                for a of entries[i].found { copied.push!(a) }
+                out = copied
+            }
+            i += 1
+        }
+        out
+    })
+}
+
+fn remember(name: string, found: [ip.address], seconds: int) {
+    if seconds <= 0 { return }
+    const until = rtNow() + seconds * 1000000000
+    var copied: [ip.address] = []
+    for a of found { copied.push!(a) }
+    cache.with((inout entries) ~> {
+        var i = 0
+        while i < entries.len() {
+            if entries[i].name == name {
+                entries.remove!(i)
+            } else {
+                i += 1
+            }
+        }
+        if entries.len() >= room { entries.remove!(0) }
+        entries.push!(kept { name: copy name, until: until, found: copy copied })
+    })
+}
+
+//~ Forgets every answer `lookup` has kept.
+pub fn flush() {
+    cache.with((inout entries) ~> {
+        while entries.len() > 0 { entries.remove!(0) }
+    })
+}
+
+/// A one-shot multicast question (RFC 6762 sections 5.1 and 6.7): a `.local` name is answered by the machine
+/// that has it, to the port the question came from.
+fn multicast(name: str, kind: int, tries: int, millis: int) -> reply ! io_error {
+    const asked = question(0, name, kind)
+    if asked.len() == 0 { return err(failed(name, "not a host name")) }
+    var s = udp.bind(ip.endpoint { address: ip.any(), port: 0 })?
+    const group = ip.endpoint { address: ip.v4(224, 0, 0, 251), port: 5353 }
+    var buf: [byte] = []
+    for _ of 0..9000 { buf.push!(0) }
+    for _ of 0..tries {
+        s.deadline!(soon(millis)?)
+        s.sendTo!(asked, group)?
+        while true {
+            switch s.receiveFrom!(buf[..]!) {
+                case ok(got): {
+                    const (n, _) = got
+                    var data: [byte] = []
+                    for i of 0..n { data.push!(buf[i]) }
+                    /// A reply to a one-shot question repeats the question and its id (section 6.7).
+                    const r = readReply(data, asked)
+                    if r.code == 0 { return ok(r) }
+                }
+                case err(e): {
+                    if e.kind == io_kind.timedOut { break }
+                    return err(copy e)
+                }
+            }
+        }
+    }
+    ok(noReply())
+}
+
+fn soon(millis: int) -> time.instant ! io_error = time.deadline(time.millis(millis))
+
+fn overUdp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
+    const from = server.address.bits() == 32 ? ip.any() : ip.any6()
+    var s = udp.bind(ip.endpoint { address: from, port: 0 })?
+    s.deadline!(soon(patience)?)
+    s.sendTo!(asked, server)?
+    var buf: [byte] = []
+    for _ of 0..1500 { buf.push!(0) }
+    /// Datagrams from elsewhere, or for another question, are not the answer.
+    for _ of 0..16 {
+        const (n, sender) = s.receiveFrom!(buf[..]!)?
+        if sender != server { continue }
+        var got: [byte] = []
+        for i of 0..n { got.push!(buf[i]) }
+        const r = readReply(got, asked)
+        if r.code >= 0 { return ok(r) }
+    }
+    ok(noReply())
+}
+
+fn overTcp(server: ip.endpoint, asked: [byte]) -> reply ! io_error {
+    const by = soon(patience)?
+    var c = tcp.connectBy(server, by)?
+    c.deadline!(by)
+    var framed: [byte] = []
+    push16(inout framed, asked.len())
+    for b of asked { framed.push!(b) }
+    io.writeAll(inout c, framed)?
+    var head: [byte] = [0, 0]
+    io.readExact(inout c, head[..]!)?
+    var got: [byte] = []
+    for _ of 0..at16(head, 0) { got.push!(0) }
+    io.readExact(inout c, got[..]!)?
+    ok(readReply(got, asked))
+}
+
+/// One name, one kind, asked of each server in turn, twice over.
+fn ask(servers: [ip.endpoint], name: str, kind: int) -> reply ! io_error {
+    const id = random.bytes(2)?
+    const asked = question(at16(id, 0), name, kind)
+    if asked.len() == 0 { return err(failed(name, "not a host name")) }
+    var trouble = "no server answered"
+    for _ of 0..2 {
+        for server of servers {
+            var got = overUdp(server, asked)
+            switch got {
+                case ok(r): {
+                    if r.code >= 0 && r.cut { got = overTcp(server, asked) }
+                }
+                case err(_): {}
+            }
+            switch got {
+                case ok(r): {
+                    if r.code == 0 || r.code == 3 { return ok(copy r) }
+                    if r.code > 0 { trouble = "the server could not answer" }
+                }
+                case err(e): trouble = copy e.message
+            }
+        }
+    }
+    err(failed(name, trouble))
+}
+
+struct answers {
+    found: [ip.address]
+    ttl: int
+}
+
+fn isLocal(name: str) -> bool = name.toLower().endsWith(".local") ||
+    name.toLower().endsWith(".local.")
+
+/// The IPv4 then the IPv6 addresses of exactly this name; none when it does not exist or has none. When one of
+/// the two questions fails and the other gives addresses, those are the answer (and are not kept long).
+fn both(servers: [ip.endpoint], name: str, local: bool) -> answers ! io_error {
+    var out: [ip.address] = []
+    var ttl = longest
+    var trouble: option<io_error> = none
+    for kind of [typeA, typeAAAA] {
+        /// With one kind of address in hand, the other is waited for only briefly: many responders say nothing
+        /// about a kind they do not have.
+        const got = local ? multicast(
+            name,
+            kind,
+            out.len() == 0 ? 2 : 1,
+            out.len() == 0 ? 1000 : 250,
+        ) : ask(servers, name, kind)
+        switch got {
+            case ok(r): {
+                if r.code == 3 { return ok(answers { found: [], ttl: longestMissing }) }
+                for a of r.found { out.push!(a) }
+                if r.found.len() > 0 && r.ttl < ttl { ttl = r.ttl }
+                /// A question nobody answered on the link says nothing about the other kind.
+                if local && r.code < 0 { ttl = longestMissing }
+            }
+            case err(e): trouble = copy e
+        }
+    }
+    if out.len() == 0 {
+        switch trouble {
+            case some(e): return err(copy e)
+            case none: ttl = longestMissing
+        }
+    }
+    ok(answers { found: out, ttl: ttl })
+}
+
+//~ The addresses of the name, asked of one server only: no hosts file, no search list. The IPv4 ones come
+//~ first. A name that does not exist, or has no address, is a `notFound` error.
+pub fn lookupAt(name: str, server: ip.endpoint) -> [ip.address] ! io_error {
+    const got = both([server], name, false)?
+    if got.found.len() == 0 { return err(unknown(name)) }
+    var out: [ip.address] = []
+    for a of got.found { out.push!(a) }
+    ok(out)
+}
+
+/// A file that need not be there.
+fn textOf(path: str) -> string {
+    switch fs.readText(path) {
+        case ok(text): copy text
+        case err(_): ""
+    }
+}
+
+meta if target.os == windows {
+    //~ The addresses of the name, IPv4 first. An address written as text is its own answer.
+    pub fn lookup(name: str) -> [ip.address] ! io_error {
+        switch ip.parse(name) {
+            case some(a): return ok([a])
+            case none: {}
+        }
+        var found: [ip.address] = []
+        const rc = sys.resolve(name, inout found)
+        if rc == -11001 || rc == -11004 { return err(unknown(name)) }
+        if rc < 0 { return err(failed(name, "the system reported error #(0 - rc)")) }
+        var out: [ip.address] = []
+        for a of found {
+            if a.bits() == 32 { out.push!(a) }
+        }
+        for a of found {
+            if a.bits() == 128 { out.push!(a) }
+        }
+        if out.len() == 0 { return err(unknown(name)) }
+        ok(out)
+    }
+} else {
+    //~ The addresses of the name, IPv4 first. An address written as text is its own answer.
+    pub fn lookup(name: str) -> [ip.address] ! io_error {
+        switch ip.parse(name) {
+            case some(a): return ok([a])
+            case none: {}
+        }
+        if name.toLower() == "localhost" { return ok([ip.localhost(), ip.localhost6()]) }
+        const listed = inHosts(textOf("/etc/hosts"), name)
+        if listed.len() > 0 { return ok(listed) }
+        const key = name.toLower()
+        switch recall(key) {
+            case some(found): {
+                if found.len() == 0 { return err(unknown(name)) }
+                return ok(copy found)
+            }
+            case none: {}
+        }
+        const got = search(name)?
+        remember(key, got.found, got.ttl)
+        if got.found.len() == 0 { return err(unknown(name)) }
+        var out: [ip.address] = []
+        for a of got.found { out.push!(a) }
+        ok(out)
+    }
+
+    fn search(name: str) -> answers ! io_error {
+        if isLocal(name) { return both([], name, true) }
+        const conf = readSettings(textOf("/etc/resolv.conf"))
+        var names: [string] = []
+        var dots = 0
+        for i of 0..name.len() {
+            if name.byteAt(i) == 46 { dots += 1 }
+        }
+        const whole = name.endsWith(".")
+        if dots >= conf.ndots || whole { names.push!("#name") }
+        if !whole {
+            for domain of conf.search { names.push!("#name.#domain") }
+            if dots < conf.ndots { names.push!("#name") }
+        }
+        for candidate of names {
+            const got = both(conf.servers, candidate, false)?
+            if got.found.len() > 0 { return ok(got) }
+        }
+        ok(answers { found: [], ttl: longestMissing })
+    }
+}
+
+//~ Looks the name up and connects to the first of its addresses that takes the connection.
+pub fn connect(name: str, port: uint16) -> tcp.stream ! io_error = connectBy(
+    name,
+    port,
+    soon(30000)?,
+)
+
+//~ Like `connect`, giving up on all the addresses together at `deadline`.
+pub fn connectBy(name: str, port: uint16, deadline: time.instant) -> tcp.stream ! io_error {
+    const found = lookup(name)?
+    var last = unknown(name)
+    for a of found {
+        switch tcp.connectBy(ip.endpoint { address: a, port: port }, deadline) {
+            case ok(c): return ok(c)
+            case err(e): last = copy e
+        }
+    }
+    err(last)
+}
