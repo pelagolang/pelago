@@ -421,7 +421,84 @@ fn has_become(decl: &FnDecl) -> bool {
     f.0
 }
 
+/// Where the name stands in every way out of `b`, when each is a plain name: every `return` and the tail, with nothing
+/// that can leave or run late (`?`, `defer`, `yield`, `become`).
+fn returned_names(b: &Block) -> Option<Vec<u32>> {
+    struct Exits {
+        names: Vec<u32>,
+        ok: bool,
+    }
+    impl Exits {
+        fn give(&mut self, e: &Expr) {
+            match &crate::lower::expr::strip_parens(e).kind {
+                ExprKind::Name(id) => self.names.push(id.span.start),
+                ExprKind::Return(_) => {}
+                _ => self.ok = false,
+            }
+        }
+    }
+    impl crate::visit::Visitor for Exits {
+        fn visit_expr(&mut self, e: &Expr) {
+            match &e.kind {
+                ExprKind::Return(Some(v)) => self.give(v),
+                ExprKind::Return(None)
+                | ExprKind::Try(_)
+                | ExprKind::Defer(_)
+                | ExprKind::Yield(_)
+                | ExprKind::Become(_) => self.ok = false,
+                _ => {}
+            }
+            crate::visit::walk_expr(self, e);
+        }
+    }
+    let mut out = Exits {
+        names: Vec::new(),
+        ok: true,
+    };
+    crate::visit::walk_block(&mut out, b);
+    if let Some(t) = &b.tail {
+        out.give(t);
+    }
+    (out.ok && !out.names.is_empty()).then_some(out.names)
+}
+
 impl<'a> Lowerer<'a> {
+    /// The local of the return type, declared at the top of the body, that the function always returns. Only for plain
+    /// values: nothing is owned, so writing it early changes no drop.
+    fn returned_local(&mut self, decl: &'a FnDecl, sig: &Sig) -> Option<DefId> {
+        let FnBody::Block(b) = &decl.body else {
+            return None;
+        };
+        if decl.kind != FnKind::Fn
+            || sig.ret_pass != RetPass::Sret
+            || self.needs_drop(sig.ret)
+            || matches!(self.kind(sig.ret), TyKind::Result(..))
+        {
+            return None;
+        }
+        let file = self.f.file;
+        let mut def = None;
+        for at in returned_names(b)? {
+            let d = self.res.use_at(file, at)?;
+            if def.is_some_and(|x| x != d) {
+                return None;
+            }
+            def = Some(d);
+        }
+        let def = def?;
+        let at_top = b.stmts.iter().any(|s| {
+            let StmtKind::Decl(d) = &s.kind else {
+                return false;
+            };
+            let PatternKind::Binding { name, mode: None } = &d.pattern.kind else {
+                return false;
+            };
+            self.res.decls.get(&(file, name.span.start)) == Some(&def)
+        });
+        let ty = self.typed.local_tys.get(&def).copied()?;
+        (at_top && self.conc(ty) == sig.ret).then_some(def)
+    }
+
     // ---- Index --------------------------------------------------------------------------------------
 
     fn index(&mut self) {
@@ -922,6 +999,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        self.f.ret_local = self.returned_local(decl, sig);
         // The body.
         let ret = sig.ret;
         let async_inner = self
