@@ -123,14 +123,21 @@ pub fn write_a64(
     if u64::from(32 + commands_size) > CODE_AT {
         return Err("the library search path is too long".to_string());
     }
-    let fixups = if got {
-        fixups_with_imports(imports, &libs, got_vm)
+    // Absolute addresses in linked C data, which the loader moves with the program.
+    let mut rebases = asm.rebases.clone();
+    rebases.sort_unstable();
+    if rebases.iter().any(|r| r % 4 != 0) {
+        return Err("a linked object holds a misaligned address".to_string());
+    }
+    let fixups = if got || !rebases.is_empty() {
+        fixups_with(imports, &libs, got_vm, data_vm, &rebases)
     } else {
         fixups()
     };
     let fixups_size = fixups.len() as u64;
     let link_off = text_size + data_file + got_size;
     let code = asm.finish(SectAddrs {
+        front: (0, 0),
         text: IMAGE_BASE + CODE_AT,
         rodata: IMAGE_BASE + ro_at,
         data: IMAGE_BASE + data_vm,
@@ -228,6 +235,16 @@ pub fn write_a64(
     w.0.extend_from_slice(&rodata.bytes);
     w.pad_to(text_size as usize);
     w.0.extend_from_slice(&data.bytes);
+    // Each rebased word becomes a link of its page's chain: the address, and the step to the next one.
+    for (i, &r) in rebases.iter().enumerate() {
+        let next = rebases
+            .get(i + 1)
+            .filter(|&&n| u64::from(n) / PAGE == u64::from(r) / PAGE)
+            .map_or(0, |&n| u64::from(n - r) / 4);
+        let at = text_size as usize + r as usize;
+        let target = u64::from_le_bytes(w.0[at..at + 8].try_into().unwrap());
+        w.0[at..at + 8].copy_from_slice(&(target | next << 51).to_le_bytes());
+    }
     if got {
         w.pad_to((text_size + data_file) as usize);
         // One bind entry per import, chained four bytes apart in units of the stride (2 = eight bytes).
@@ -270,14 +287,41 @@ fn dylib_cmd(w: &mut W, name: &str) {
     w.pad_to(w.0.len().div_ceil(8) * 8);
 }
 
-/// The chained-fixups table of a program with imports: five segments, the fourth (`__IDATA`) holds one bind
-/// per import, in the 64-bit pointer format. Each import names the library (by ordinal) and the symbol, which
-/// on macOS carries the C compiler's leading underscore.
-fn fixups_with_imports(imports: &[(String, String)], libs: &[&str], got_vm: u64) -> Vec<u8> {
+/// The chained-fixups table of a program with imports or rebases. The segments are `__PAGEZERO`, `__TEXT`,
+/// `__DATA` (the rebases, at these offsets), `__IDATA` when there are imports (one bind each) and
+/// `__LINKEDIT`, in the 64-bit pointer format. Each import names the library (by ordinal) and the symbol,
+/// which on macOS carries the C compiler's leading underscore.
+fn fixups_with(
+    imports: &[(String, String)],
+    libs: &[&str],
+    got_vm: u64,
+    data_vm: u64,
+    rebases: &[u32],
+) -> Vec<u8> {
     let n = imports.len();
+    let segments: u32 = if n > 0 { 5 } else { 4 };
     let starts_at = 32u32;
-    let seg_at = starts_at + 4 + 5 * 4; // after the `dyld_chained_starts_in_image`
-    let imports_at = seg_at + 24;
+    // Per segment with fixups: (index, offset in the image, the first fixup of each page).
+    let mut chains: Vec<(usize, u64, Vec<u16>)> = Vec::new();
+    if let Some(&last) = rebases.last() {
+        let mut first = vec![0xFFFFu16; (u64::from(last) / PAGE) as usize + 1];
+        for &r in rebases.iter().rev() {
+            first[(u64::from(r) / PAGE) as usize] = (u64::from(r) % PAGE) as u16;
+        }
+        chains.push((2, data_vm, first));
+    }
+    if n > 0 {
+        chains.push((3, got_vm, vec![0]));
+    }
+    // `dyld_chained_starts_in_image`, then one `dyld_chained_starts_in_segment` per chain.
+    let image_len = (4 + 4 * segments).next_multiple_of(8);
+    let mut offsets = vec![0u32; segments as usize];
+    let mut at = image_len;
+    for (seg, _, first) in &chains {
+        offsets[*seg] = at;
+        at += (22 + 2 * first.len() as u32).next_multiple_of(8);
+    }
+    let imports_at = starts_at + at;
     let symbols_at = imports_at + 4 * n as u32;
     let mut names = vec![0u8];
     let mut entries = Vec::new();
@@ -294,19 +338,23 @@ fn fixups_with_imports(imports: &[(String, String)], libs: &[&str], got_vm: u64)
         b.u32(v);
     }
     b.pad_to(starts_at as usize);
-    b.u32(5); // segments: __PAGEZERO, __TEXT, __DATA, __IDATA, __LINKEDIT
-    for k in 0..5 {
-        b.u32(if k == 3 { seg_at - starts_at } else { 0 });
+    b.u32(segments);
+    for o in &offsets {
+        b.u32(*o);
     }
-    // `dyld_chained_starts_in_segment` of __IDATA: one page, the chain starts at its first word.
-    b.u32(24); // size
-    b.0.extend_from_slice(&(PAGE as u16).to_le_bytes());
-    b.0.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64
-    b.u64(got_vm); // offset of the segment from the start of the image
-    b.u32(0); // max valid pointer (unused by the 64-bit format)
-    b.0.extend_from_slice(&1u16.to_le_bytes()); // pages
-    b.0.extend_from_slice(&0u16.to_le_bytes()); // the first fixup in page 0 is at offset 0
-    debug_assert_eq!(b.0.len() as u32, imports_at);
+    for (seg, vm, first) in &chains {
+        b.pad_to((starts_at + offsets[*seg]) as usize);
+        b.u32(22 + 2 * first.len() as u32);
+        b.0.extend_from_slice(&(PAGE as u16).to_le_bytes());
+        b.0.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64
+        b.u64(*vm); // offset of the segment from the start of the image
+        b.u32(0); // max valid pointer (unused by the 64-bit format)
+        b.0.extend_from_slice(&(first.len() as u16).to_le_bytes());
+        for f in first {
+            b.0.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    b.pad_to(imports_at as usize);
     for e in entries {
         b.u32(e);
     }

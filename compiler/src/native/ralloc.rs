@@ -95,12 +95,13 @@ fn class_of_loc(t: &dyn Target, l: Loc) -> Class {
 }
 
 /// The scratch registers of a class that a sequence of moves may use: not one the moves read or write,
-/// and not one that holds something live across them.
+/// and not one that holds something live across them. The first serves a move from memory to memory,
+/// the last breaks a cycle; when only one is free they are the same.
 fn free_scratch(t: &dyn Target, c: Class, avoid: RegSet) -> [PReg; 2] {
     let mut it = t.scratch(c).iter().copied().filter(|r| !avoid.contains(*r));
-    match (it.next(), it.next()) {
-        (Some(a), Some(b)) => [a, b],
-        _ => panic!("fewer than two scratch registers of {c:?} are free for a parallel copy"),
+    match it.next() {
+        Some(a) => [a, it.next().unwrap_or(a)],
+        None => panic!("no scratch register of {c:?} is free for a parallel copy"),
     }
 }
 
@@ -167,7 +168,16 @@ fn emit_moves(t: &dyn Target, mut pend: Vec<(Loc, Loc)>, mut avoid: RegSet, out:
             }
             None => {
                 let d0 = pend[0].0;
-                let tmp = Loc::Reg(free_scratch(t, class_of_loc(t, d0), avoid)[1]);
+                let [first, last] = free_scratch(t, class_of_loc(t, d0), avoid);
+                // With one register for both uses, a move through memory would overwrite the value set aside.
+                assert!(
+                    first != last
+                        || pend
+                            .iter()
+                            .all(|(d, s)| matches!((d, s), (Loc::Reg(_), _) | (_, Loc::Reg(_)))),
+                    "a cycle and a memory move share one scratch register"
+                );
+                let tmp = Loc::Reg(last);
                 emit_one(t, tmp, d0, avoid, out);
                 for m in pend.iter_mut().filter(|m| m.1 == d0) {
                     m.1 = tmp;
@@ -283,8 +293,9 @@ fn loop_depths(f: &MFunc) -> Vec<u32> {
 /// when a loop has more values of a class than the target has registers for, the values it only passes
 /// through are stored before it (on every edge into the header) and loaded after it (on a new block on
 /// every edge that leaves it where they are still needed): they are dead inside the loop and their
-/// registers are free for the values the loop works on.
-fn split_around_loops(f: &mut MFunc, t: &dyn Target, limit: usize) {
+/// registers are free for the values the loop works on. Returns the slots it made.
+fn split_around_loops(f: &mut MFunc, t: &dyn Target, limit: usize) -> Vec<FrameId> {
+    let mut made_slots = Vec::new();
     let nphys = t.regs().len();
     let mut loops = natural_loops(f);
     // The outermost first: a value unused in an outer loop is split there, once.
@@ -339,6 +350,7 @@ fn split_around_loops(f: &mut MFunc, t: &dyn Target, limit: usize) {
                 (v, f.new_frame(c.size(), c.size(), FrameKind::Spill))
             })
             .collect();
+        made_slots.extend(slots.iter().map(|s| s.1));
         // Stores before the loop: at the end of each block outside it that jumps to or falls into the header.
         let preds: Vec<usize> = (0..nb)
             .filter(|b| !inside_of(*b) && successors(f, *b).contains(&header))
@@ -414,6 +426,21 @@ fn split_around_loops(f: &mut MFunc, t: &dyn Target, limit: usize) {
             }
         }
     }
+    made_slots
+}
+
+/// Whether `inst` only keeps a value that is in memory anyway: a store or load [`split_around_loops`] made for a
+/// register that ended up in a slot of its own. That slot holds it all the way round the loop, so there is nothing to copy.
+fn moves_a_spilled_value(inst: &MInst, split: &[FrameId], assign: &[Option<PReg>]) -> bool {
+    let on_split_slot = inst
+        .ops
+        .iter()
+        .any(|o| matches!(o, Operand::Mem { base: MemBase::Frame(fr), .. } if split.contains(fr)));
+    on_split_slot
+        && inst
+            .ops
+            .iter()
+            .any(|o| matches!(o, Operand::Reg(Reg::Virt(v), _) if assign[*v as usize].is_none()))
 }
 
 fn analyse(f: &MFunc, nphys: usize) -> Analysis {
@@ -747,7 +774,7 @@ fn commute(f: &mut MFunc, t: &dyn Target) {
 
 pub fn allocate(f: &mut MFunc, t: &dyn Target, limit: usize) -> Stats {
     commute(f, t);
-    split_around_loops(f, t, limit);
+    let split_slots = split_around_loops(f, t, limit);
     let nphys = t.regs().len();
     let nv = f.vclass.len();
     let nb = f.blocks.len();
@@ -885,6 +912,9 @@ pub fn allocate(f: &mut MFunc, t: &dyn Target, limit: usize) -> Stats {
         for inst in old {
             let idx = gidx;
             gidx += 1;
+            if moves_a_spilled_value(&inst, &split_slots, &assign) {
+                continue;
+            }
             if inst.op == COPY || inst.op == PARCOPY {
                 let n = if inst.op == COPY {
                     1

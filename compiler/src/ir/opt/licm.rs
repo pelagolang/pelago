@@ -30,30 +30,14 @@ pub fn run(f: &mut Func) -> bool {
 
 fn once(f: &mut Func) -> bool {
     let dom = Dom::new(f);
-    for lp in loops::find(f, &dom) {
-        if lp.header.0 == 0 {
-            continue;
-        }
-        let moves = candidates(f, &dom, &lp);
-        if moves.is_empty() {
-            continue;
-        }
-        let pre = preheader(f, &lp);
-        for ii in &moves {
-            for b in &mut f.blocks {
-                b.insts.retain(|x| x != ii);
-            }
-        }
-        f.blocks[pre.0 as usize].insts.extend(moves);
-        return true;
+    let loops = loops::find(f, &dom);
+    if loops.is_empty() {
+        return false;
     }
-    false
-}
-
-fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
+    // Nothing changes until something moves, so every loop shares these.
+    let defs = f.defs();
     // The block each value is made in.
     let mut home = vec![u32::MAX; f.values.len()];
-    let mut writes = false;
     for (bi, b) in f.blocks.iter().enumerate() {
         for p in &b.params {
             home[p.0 as usize] = bi as u32;
@@ -62,8 +46,35 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
             if let Some(r) = f.insts[ii].result {
                 home[r.0 as usize] = bi as u32;
             }
-            if lp.contains(BlockId(bi as u32)) {
-                writes |= matches!(
+        }
+    }
+    for lp in loops {
+        if lp.header.0 == 0 {
+            continue;
+        }
+        let moves = candidates(f, &dom, &lp, &home, &defs);
+        if moves.is_empty() {
+            continue;
+        }
+        let pre = preheader(f, &lp);
+        let mut gone = vec![false; f.insts.len()];
+        for &ii in &moves {
+            gone[ii] = true;
+        }
+        for b in &mut f.blocks {
+            b.insts.retain(|&x| !gone[x]);
+        }
+        f.blocks[pre.0 as usize].insts.extend(moves);
+        return true;
+    }
+    false
+}
+
+fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize>]) -> Vec<usize> {
+    let writes = f.blocks.iter().enumerate().any(|(bi, b)| {
+        lp.contains(BlockId(bi as u32))
+            && b.insts.iter().any(|&ii| {
+                matches!(
                     f.insts[ii].op,
                     Op::Store(..)
                         | Op::Call(..)
@@ -73,14 +84,12 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                         | Op::Alloc(_)
                         | Op::Realloc(..)
                         | Op::Os(..)
-                        | Op::Free(_)
+                        | Op::Free(..)
                         | Op::CtxInit(..)
                         | Op::CtxSwitch(..)
-                );
-            }
-        }
-    }
-    let defs = f.defs();
+                )
+            })
+    });
     let mut moved = vec![false; f.values.len()];
     let outside = |v: Value, moved: &[bool]| {
         let h = home[v.0 as usize];
@@ -104,8 +113,8 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop) -> Vec<usize> {
                 | Op::PtrAdd(..)
                 | Op::DataAddr(_)
                 | Op::FuncAddr(_) => true,
-                Op::Bin(o, ..) => !matches!(o, BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem),
-                Op::Load(_, a) => !writes && (b == lp.header || is_slot_address(f, &defs, *a)),
+                op @ Op::Bin(..) => f.may_speculate(op, defs),
+                Op::Load(_, a) => !writes && (b == lp.header || is_slot_address(f, defs, *a)),
                 _ => false,
             };
             let mut all = ok;

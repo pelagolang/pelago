@@ -112,7 +112,7 @@ impl<'a> Lowerer<'a> {
                 let Some(p) = self.arg_scalar(args, 0) else {
                     return Res::Never;
                 };
-                self.emit(Op::Free(p), None, sp);
+                self.emit(Op::Free(p, 0), None, sp);
                 Res::Unit
             }
             "rtOsReserve" | "rtOsCommit" | "rtOsRelease" | "rtOsRemap" | "rtOsAdviseNohuge"
@@ -313,7 +313,7 @@ impl<'a> Lowerer<'a> {
                     sp,
                 )
             }
-            "rtShowTo" | "rtShowItemTo" => {
+            "rtShowTo" | "rtShowItemTo" | "rtDebugItemTo" => {
                 let Some(t) = self.intr_type(def, map) else {
                     return self.unsupported(sp, "`rtShowTo` of an unknown type");
                 };
@@ -321,7 +321,11 @@ impl<'a> Lowerer<'a> {
                 else {
                     return Res::Never;
                 };
-                if self.show_at(p, t, out, name == "rtShowItemTo") {
+                let outer = self.f.debug;
+                self.f.debug = name == "rtDebugItemTo";
+                let ok = self.show_at(p, t, out, name != "rtShowTo");
+                self.f.debug = outer;
+                if ok {
                     Res::Unit
                 } else {
                     Res::Never

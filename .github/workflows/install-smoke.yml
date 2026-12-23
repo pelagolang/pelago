@@ -1,0 +1,54 @@
+# Installs the newest nightly with the install scripts, the way a user would, and checks that both
+# binaries run. It tests the scripts in this repository and the copies the website serves.
+# Not run on pull requests: the nightly workflow calls it, and it can be started by hand.
+name: install-smoke
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        source: [repository, website]
+    name: ${{ matrix.os }} (${{ matrix.source }} script)
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          script=tools/install/install.sh
+          if [ "$SOURCE" = website ]; then
+            script="$RUNNER_TEMP/install.sh"
+            curl -fsSL --retry 3 https://pelagolang.github.io/install.sh -o "$script"
+          fi
+          dir="$RUNNER_TEMP/pelago-smoke"
+          sh "$script" --channel nightly --dir "$dir"
+          driver="$("$dir/pelago" --version)"
+          compiler="$("$dir/pelagoc" --version)"
+          echo "$driver"; echo "$compiler"
+          case "$driver" in "pelago "*) ;; *) echo "bad pelago version line"; exit 1 ;; esac
+          [ "$compiler" = "pelagoc ${driver#pelago }" ] || { echo "pelagoc does not match pelago"; exit 1; }
+      # Windows PowerShell 5.1 and PowerShell 7 differ in ways that matter here, so both run.
+      - name: Install with install.ps1 (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: ./tools/release/smoke-install.ps1 -Source $env:SOURCE -Dir "$env:RUNNER_TEMP\pelago-smoke7"
+      - name: Install with install.ps1 (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: ./tools/release/smoke-install.ps1 -Source $env:SOURCE -Dir "$env:RUNNER_TEMP\pelago-smoke5"

@@ -1,0 +1,78 @@
+/// `condvar`: no signal is lost, a time limit, and several consumers.
+import std.time
+
+fn early() {
+    const cv = condvar()
+    const seen = cv.ticket()
+    cv.notify()
+    cv.wait(seen)
+    print(cv.waitFor(seen, time.millis(1)), cv.waitFor(cv.ticket(), time.millis(1)))
+}
+
+fn handOver() {
+    const items = lock<list<int>>([])
+    const added = condvar()
+    scope s {
+        const i = copy items
+        const a = copy added
+        s.spawn(() ~> print(a.waitUntil(i, q ~> q.len() > 0, q ~> copy q[0])))
+        items.with(q ~> { q.push!(7) })
+        added.notify()
+    }
+}
+
+fn consumers() {
+    const items = lock<list<int>>([])
+    const added = condvar()
+    const total = atomic(0)
+    scope s {
+        for c of 0..4 {
+            const i = copy items
+            const a = copy added
+            const t = copy total
+            s.spawn(() ~> {
+                for n of 0..50 {
+                    t.add(a.waitUntil(i, q ~> q.len() > 0, q ~> q.pop!() ?? 0))
+                }
+            })
+        }
+        for n of 1..=200 {
+            items.with(q ~> { q.push!(n) })
+            added.notify()
+            if n % 7 == 0 { yield_now() }
+        }
+    }
+    print(total.load())
+}
+
+/// Two conditions on one lock, each with a signal of its own.
+fn twoConditions() {
+    const n = lock(0)
+    const even = condvar()
+    const done = condvar()
+    scope s {
+        const a = copy n
+        const e = copy even
+        const d = copy done
+        s.spawn(() ~> {
+            e.waitUntil(a, v ~> v == 2, v ~> { v += 1 })
+            d.notify()
+        })
+        const b = copy n
+        const f = copy done
+        s.spawn(() ~> print(f.waitUntil(b, v ~> v == 3, v ~> v)))
+        n.with(v ~> { v = 2 })
+        even.notify()
+    }
+}
+
+fn main() {
+    early()
+    handOver()
+    consumers()
+    twoConditions()
+    workers(4)
+    handOver()
+    consumers()
+    twoConditions()
+}

@@ -1,0 +1,12 @@
+"a\nb \"c\" \\ \t" 'x' '\'' "é\u{1b}"
+2.0 -0.5 1e+21 7 true
+user { name: "a, b", score: 2.0, nick: none, initial: ' ' }
+user { name: "a, b", score: 2, nick: none, initial: ' ' }
+some("y") some("y")
+["p", "q"] [1.0, 2.5] (1, "z")
+wrapped { v: ["w"] }
+say("hi") stop
+{"k": 1.0}
+[secretive(..)] secretive { n: 1 }
+polite { n: 3 } hello
+[  "ab"] ["ab"**]

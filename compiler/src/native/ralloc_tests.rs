@@ -936,3 +936,60 @@ fn a_branch_in_the_middle_of_a_block_keeps_what_its_target_needs() {
         }
     }
 }
+
+#[test]
+fn a_value_already_in_memory_is_not_copied_around_a_loop_it_passes_through() {
+    let t = toy();
+    let mut f = MFunc {
+        name: "through".into(),
+        ..MFunc::default()
+    };
+    let kept: Vec<Reg> = (0..8).map(|_| f.new_vreg(Class::Int)).collect();
+    let [i, n, one] = [0; 3].map(|_| f.new_vreg(Class::Int));
+    let entry = f.new_block();
+    for (k, &r) in kept.iter().enumerate() {
+        f.push(
+            entry,
+            MInst::new(LI, vec![Operand::def(r), Operand::Imm(k as i64)]),
+        );
+    }
+    for (r, x) in [(i, 0), (n, 3), (one, 1)] {
+        f.push(
+            entry,
+            MInst::new(LI, vec![Operand::def(r), Operand::Imm(x)]),
+        );
+    }
+    let body = f.new_block();
+    f.push(body, MInst::new(ADD3, vec![Operand::def(i), v(i), v(one)]));
+    f.push(
+        body,
+        MInst::new(BLT, vec![v(i), v(n), Operand::Block(body)]).branch(),
+    );
+    let after = f.new_block();
+    for &r in &kept {
+        f.push(after, MInst::new(ADD3, vec![Operand::def(i), v(i), v(r)]));
+    }
+    f.push(after, MInst::copy(p(R0), v(i)));
+    f.push(after, MInst::new(RET, vec![Operand::use_(p(R0))]).nofall());
+    verify(&f, &t).unwrap();
+    let want = run(&f, false).unwrap();
+    let mut g = f.clone();
+    allocate(&mut g, &t, 3);
+    assert_eq!(run(&g, true).unwrap(), want);
+    // A slot-to-slot copy is a load followed by a store of the same register to another slot.
+    let slot = |i: &MInst| {
+        i.ops.iter().find_map(|o| match o {
+            Operand::Mem {
+                base: MemBase::Frame(fr),
+                ..
+            } => Some(*fr),
+            _ => None,
+        })
+    };
+    for b in &g.blocks {
+        for w in b.insts.windows(2) {
+            let copy = w[0].op == LOAD && w[1].op == STORE && slot(&w[0]) != slot(&w[1]);
+            assert!(!copy, "{}", g.print(&t));
+        }
+    }
+}

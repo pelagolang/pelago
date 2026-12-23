@@ -1,0 +1,13 @@
+/// Streebog against the two examples of RFC 6986 (message 1) and the empty message.
+import std.streebog
+import std.hash
+
+fn main() {
+    const text = "012345678901234567890123456789012345678901234567890123456789012"
+    print(hash.hex(hash.digestText(streebog.streebog.new512(), text)))
+    print(hash.hex(hash.digestText(streebog.streebog.new256(), text)))
+    print(hash.hex(hash.digestText(streebog.streebog.new256(), "")))
+    var long = streebog.streebog.new256()
+    for i of 0..10 { long.update!(text.bytes().toList()) }
+    print(hash.hex(long.finish()))
+}

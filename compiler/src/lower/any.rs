@@ -104,7 +104,7 @@ impl<'a> Lowerer<'a> {
             let at = self.addr(dst, f.off);
             self.copy_mem_or_scalar(at, data, target);
         }
-        self.emit(Op::Free(data), None, sp);
+        self.emit(Op::Free(data, 0), None, sp);
         self.mark_moved(v);
         self.jump(done, vec![]);
         self.start(done);
@@ -294,13 +294,15 @@ impl<'a> Lowerer<'a> {
             "an `any` cannot be copied".to_string(),
             Span::default(),
         ));
-        self.f.cur = Some(self.f.func.entry());
+        // What the caller adds next is unreachable. It must not land in the block that stops.
+        let b = self.new_block(&[]);
+        self.start(b);
     }
 
     /// The glue that drops a heap copy of `ty` and frees it.
     pub(crate) fn box_drop_body(&mut self, data: Value, ty: Ty) {
         self.drop_at(data, ty);
-        self.emit(Op::Free(data), None, Span::new(0, 0));
+        self.emit(Op::Free(data, 0), None, Span::new(0, 0));
     }
 
     /// Compares two `any` values at `a` and `b`: equal when both hold the same type (the same table)

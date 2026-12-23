@@ -1,0 +1,36 @@
+drop body
+drop g2 x
+defer sees p-
+drop g1
+true
+drop body
+drop g2 x
+drop body
+drop g2 y
+drop body
+defer sees p-
+drop g1
+false
+3
+drop g2 a
+defer sees o-
+drop g1
+hey
+hey
+7
+7
+k1!
+drop g2 1
+k!
+defer sees k
+drop g1
+drop g2 zz
+defer sees q
+drop g1
+3
+1
+1
+1
+1
+1
+1

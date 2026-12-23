@@ -29,9 +29,11 @@ pub fn run(f: &mut Func) -> bool {
     // Each conversion changes the predecessor counts, so they are counted again after it.
     loop {
         let preds: Vec<usize> = f.predecessors().iter().map(|p| p.len()).collect();
+        // Found once for all the candidates: asking per block made this quadratic.
+        let defs = f.defs();
         let mut done = false;
         for h in 0..f.blocks.len() {
-            if try_block(f, h, &preds) {
+            if try_block(f, h, &preds, &defs) {
                 f.compact();
                 done = true;
                 break;
@@ -52,7 +54,13 @@ struct Side {
 
 /// A block that can run ahead of the test: reached only from `h`, no parameters, harmless
 /// instructions, and it jumps on. `target` is how `h` gets there.
-fn side(f: &Func, target: &Target, h: usize, preds: &[usize]) -> Option<Side> {
+fn side(
+    f: &Func,
+    target: &Target,
+    h: usize,
+    preds: &[usize],
+    defs: &[Option<usize>],
+) -> Option<Side> {
     let b = target.block.0 as usize;
     if b == h || preds[b] != 1 || !target.args.is_empty() || !f.blocks[b].params.is_empty() {
         return None;
@@ -64,9 +72,7 @@ fn side(f: &Func, target: &Target, h: usize, preds: &[usize]) -> Option<Side> {
     for &i in &f.blocks[b].insts {
         match &f.insts[i].op {
             Op::Const(..) => {}
-            Op::Bin(o, ..) if !matches!(o, BinOp::Div | BinOp::Rem | BinOp::UDiv | BinOp::URem) => {
-                real += 1
-            }
+            op @ Op::Bin(..) if f.may_speculate(op, defs) => real += 1,
             Op::Checked(..)
             | Op::Select(..)
             | Op::Cmp(..)
@@ -97,14 +103,14 @@ fn args_differ(a: &[Value], b: &[Value]) -> bool {
     a.iter().zip(b).any(|(x, y)| x != y)
 }
 
-fn try_block(f: &mut Func, h: usize, preds: &[usize]) -> bool {
+fn try_block(f: &mut Func, h: usize, preds: &[usize], defs: &[Option<usize>]) -> bool {
     let Some(Term::Branch(c, t, e)) = f.blocks[h].term.clone() else {
         return false;
     };
-    if t.block == e.block || periodic(f, c) {
+    if t.block == e.block {
         return false;
     }
-    let (st, se) = (side(f, &t, h, preds), side(f, &e, h, preds));
+    let (st, se) = (side(f, &t, h, preds, defs), side(f, &e, h, preds, defs));
     // The join and the arguments each way.
     let (join, targs, eargs, use_t, use_e) = match (&st, &se) {
         (Some(a), Some(b)) if a.jump.block == b.jump.block => (
@@ -137,6 +143,10 @@ fn try_block(f: &mut Func, h: usize, preds: &[usize]) -> bool {
         if a != b && matches!(f.ty(*a), IrTy::F32 | IrTy::F64) {
             return false;
         }
+    }
+    // The tests above are cheap; these two walk the whole function, so they come last.
+    if periodic(f, c, defs) {
+        return false;
     }
     // A side that hands a known value to a join that tests it is better threaded than selected.
     for s in [&st, &se].into_iter().flatten() {
@@ -216,8 +226,7 @@ fn try_block(f: &mut Func, h: usize, preds: &[usize]) -> bool {
 /// while a `select` would put the values it picks onto the loop's dependency chain. A counter is a
 /// block parameter that one of its edges sends back plus a constant; `n & 1` of a value that is
 /// computed otherwise (`collatz`) is not periodic.
-fn periodic(f: &Func, c: Value) -> bool {
-    let defs = f.defs();
+fn periodic(f: &Func, c: Value, defs: &[Option<usize>]) -> bool {
     let op_of = |v: Value| defs[v.0 as usize].map(|i| &f.insts[i].op);
     let konst = |v: Value| match op_of(v) {
         Some(Op::Const(IrTy::Int(_), Const::Int(k))) => Some(*k),

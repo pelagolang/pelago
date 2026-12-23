@@ -589,7 +589,8 @@ impl<'a> Lowerer<'a> {
 
     pub(crate) fn show_body(&mut self, v: Value, out: Value, ty: Ty) {
         let sp = Span::new(0, 0);
-        if let Some((m, map)) = self.own_method(ty, "show") {
+        let method = if self.f.debug { "debug" } else { "show" };
+        if let Some((m, map)) = self.own_method(ty, method) {
             // The type's own `show` makes a string, which is appended and dropped.
             let Some(f) = self.request_fn(m, &map) else {
                 return;

@@ -31,6 +31,8 @@ pub struct Env<'a> {
     pub data_off: &'a [u32],
     /// Where each foreign function's address is, in the loader's table (`Sect::Idata`).
     pub foreign_slots: &'a [u32],
+    /// The label of each foreign function that is linked into the program.
+    pub foreign_direct: &'a [Option<Label>],
     /// The shared stop routines, by `SYM_*` number.
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
@@ -652,8 +654,14 @@ impl Em<'_, '_> {
             }
             op::CALLR => self.env.a.call_reg(gpr(phys(&ops[0]))),
             op::CALLGOT => {
-                let slot = self.env.foreign_slots[imm(&ops[0]) as usize];
-                self.env.a.call_mem_sect(Sect::Idata, slot);
+                let k = imm(&ops[0]) as usize;
+                match self.env.foreign_direct.get(k).copied().flatten() {
+                    Some(l) => self.env.a.call(l),
+                    None => {
+                        let slot = self.env.foreign_slots[k];
+                        self.env.a.call_mem_sect(Sect::Idata, slot);
+                    }
+                }
             }
             op::CALLRT => {
                 let rt = self.env.rt;
@@ -709,7 +717,10 @@ impl Em<'_, '_> {
             }
             op::REP_MOVSB => self.env.a.rep_movsb(),
             op::DATAADDR => {
-                let off = self.env.data_off[imm(&ops[1]) as usize];
+                let mut off = self.env.data_off[imm(&ops[1]) as usize];
+                if let Some(more) = ops.get(2) {
+                    off += imm(more) as u32;
+                }
                 self.env.a.lea_sect(gpr(phys(&ops[0])), Sect::Data, off);
             }
             op::FUNCADDR => {
@@ -732,7 +743,10 @@ impl Em<'_, '_> {
             }
             op::CMPSTOP => {
                 self.cmp(&ops[1], &ops[2]);
-                let l = self.stop_label(&ops[3]);
+                let Operand::Sym(n) = ops[3] else {
+                    panic!("a stop routine was expected")
+                };
+                let l = self.trap(n, i.loc);
                 self.ov_jump(cc_of(imm(&ops[0])), l, &ops[4..]);
             }
             op::FLOAD => {
@@ -947,6 +961,7 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         flags: None,
     };
     em.env.a.bind(label);
+    let start = em.env.a.mark();
     em.prologue();
     for (bi, b) in f.blocks.iter().enumerate() {
         // A loop starts on a 16-byte boundary (when that costs at most 15 bytes of no-ops: a loop whose head
@@ -962,4 +977,5 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         }
     }
     em.cold_stubs();
+    em.env.a.shorten(start);
 }

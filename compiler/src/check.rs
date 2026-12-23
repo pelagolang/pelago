@@ -50,7 +50,9 @@ const KNOWN_ATTRS: [&str; 10] = [
 ];
 
 /// The words `@derive(...)` accepts.
-const DERIVABLE: [&str; 7] = ["clone", "eq", "hash", "order", "show", "fromJson", "toJson"];
+const DERIVABLE: [&str; 8] = [
+    "clone", "debug", "eq", "hash", "order", "show", "fromJson", "toJson",
+];
 
 /// The candidate closest to `want`, when it is close enough to be a typo.
 pub(crate) fn closest<'a>(want: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {

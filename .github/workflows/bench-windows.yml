@@ -23,6 +23,11 @@ on:
       - "bench/**"
       - ".github/workflows/bench-windows.yml"
 
+# One run waits at a time for main, and a pull request's new push cancels its older run.
+concurrency:
+  group: bench-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   bench:
     runs-on: windows-latest

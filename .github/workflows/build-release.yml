@@ -1,4 +1,10 @@
 # Builds the six release archives. Called by release.yml (tags) and nightly.yml.
+#
+# GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends without having run. Only then
+# the same build runs on a Blacksmith Mac, which is paid by the minute. A failing build does not start it.
+#
+# The job GitHub never ran stays cancelled, so a caller cannot go by this workflow's result. It checks instead that
+# all six archives arrived.
 name: build-release
 
 on:
@@ -27,141 +33,60 @@ on:
 
 jobs:
   build:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: x86_64-linux, os: ubuntu-latest, rust: x86_64-unknown-linux-musl, musl: true }
           - { target: aarch64-linux, os: ubuntu-24.04-arm, rust: aarch64-unknown-linux-musl, musl: true }
-          # Both macOS archives are built on Apple silicon runners (the Intel runner image is being retired).
-          - { target: x86_64-macos, os: macos-latest, rust: x86_64-apple-darwin }
-          - { target: aarch64-macos, os: macos-latest, rust: aarch64-apple-darwin }
-          - { target: x86_64-windows, os: windows-latest, rust: x86_64-pc-windows-msvc }
-          - { target: aarch64-windows, os: windows-11-arm, rust: aarch64-pc-windows-msvc }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust }}
-      - name: Install musl tools
-        if: matrix.musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build
-        shell: bash
-        env:
-          PELAGO_BUILD_VERSION: ${{ inputs.version }}
-        run: |
-          export PELAGO_BUILD_COMMIT="$(git rev-parse --short=7 HEAD)"
-          export PELAGO_BUILD_DATE="$(git show -s --format=%cs HEAD)"
-          case "${{ matrix.target }}" in
-            *windows) export RUSTFLAGS="-C target-feature=+crt-static" ;;
-          esac
-          cargo build --release --locked --target ${{ matrix.rust }} -p pelago
-      - name: Smoke test
-        shell: bash
-        run: |
-          exe=target/${{ matrix.rust }}/release/pelago
-          case "${{ matrix.target }}" in *windows) exe="$exe.exe" ;; esac
-          out="$("$exe" --version)"
-          echo "$out"
-          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
-          cc="$(dirname "$exe")/pelagoc"
-          case "${{ matrix.target }}" in *windows) cc="$cc.exe" ;; esac
-          out="$("$cc" --version)"
-          echo "$out"
-          case "$out" in "pelagoc ${{ inputs.version }}"*) ;; *) echo "wrong pelagoc version"; exit 1 ;; esac
-      - name: Package
-        shell: bash
-        run: |
-          exe=target/${{ matrix.rust }}/release/pelago
-          case "${{ matrix.target }}" in *windows) exe="$exe.exe" ;; esac
-          python3 tools/release/release.py package --binary "$exe" --target ${{ matrix.target }} --version "${{ inputs.version }}" --out dist
-      - name: Linux packages (.deb and .rpm)
-        if: matrix.musl
-        shell: bash
-        run: |
-          sudo apt-get install -y rpm
-          python3 tools/release/release.py linux-packages --binary target/${{ matrix.rust }}/release/pelago --target ${{ matrix.target }} --version "${{ inputs.version }}" --out dist
-          ls dist/*.deb dist/*.rpm
-      - name: Install the .deb and run it
-        if: matrix.musl
-        shell: bash
-        run: |
-          sudo dpkg -i dist/*.deb
-          out="$(pelago --version)"
-          echo "$out"
-          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
-          pelagoc --version
-          sudo dpkg -r pelago
-          rpm -qpi dist/*.rpm
-      - name: macOS package (.pkg)
-        if: contains(matrix.target, 'macos')
-        shell: bash
-        run: |
-          version="${{ inputs.version }}"
-          base="${version%%-*}"
-          root="$RUNNER_TEMP/pkgroot"
-          mkdir -p "$root" dist
-          install -m 0755 target/${{ matrix.rust }}/release/pelago "$root/pelago"
-          install -m 0755 target/${{ matrix.rust }}/release/pelagoc "$root/pelagoc"
-          pkgbuild --root "$root" --identifier org.pelagolang.pelago --version "$base" \
-            --install-location /usr/local/bin "dist/pelago-$version-${{ matrix.target }}.pkg"
-      - name: Install the .pkg and run it
-        if: contains(matrix.target, 'macos')
-        shell: bash
-        run: |
-          sudo installer -pkg dist/*.pkg -target /
-          out="$(/usr/local/bin/pelago --version)"
-          echo "$out"
-          case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
-          /usr/local/bin/pelagoc --version
-          sudo rm /usr/local/bin/pelago /usr/local/bin/pelagoc
-          sudo pkgutil --forget org.pelagolang.pelago
-      - name: Install WiX
-        if: contains(matrix.target, 'windows')
-        shell: pwsh
-        run: dotnet tool install --global wix --version 5.0.2
-      - name: Windows installer (.msi)
-        if: contains(matrix.target, 'windows')
-        shell: pwsh
-        run: |
-          $version = "${{ inputs.version }}"
-          $base = $version.Split('-')[0]
-          $arch = if ("${{ matrix.target }}" -like 'aarch64*') { 'arm64' } else { 'x64' }
-          $code = if ($arch -eq 'arm64') { '{d9b7eb33-f0dc-4f3b-8d26-6661f5ee86dd}' } else { '{e15b89a0-e7f6-454a-bc73-988bc31e8e7b}' }
-          $exe = (Resolve-Path "target/${{ matrix.rust }}/release/pelago.exe").Path
-          $cc = (Resolve-Path "target/${{ matrix.rust }}/release/pelagoc.exe").Path
-          $comp = if ($arch -eq 'arm64') { '{d8adb53a-3445-454d-af29-ef01c07c2d12}' } else { '{5b4ad019-d84a-47db-912f-767b4ce9629f}' }
-          $out = "dist/pelago-$version-${{ matrix.target }}.msi"
-          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "ComponentGuid=$comp" -d "PelagoExe=$exe" -d "PelagocExe=$cc" -pdbtype none -o $out tools/release/windows/pelago.wxs
-          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
-          Get-Item $out
-      - name: Install the .msi and run it
-        if: contains(matrix.target, 'windows')
-        shell: pwsh
-        run: |
-          $msi = (Get-ChildItem dist/*.msi).FullName
-          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v `"$env:RUNNER_TEMP\install.log`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log" -Tail 60; throw "msiexec install failed: $($p.ExitCode)" }
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Pelago'
-          $out = & (Join-Path $dir 'pelago.exe') --version
-          Write-Host $out
-          if (-not $out.StartsWith("pelago ${{ inputs.version }}")) { throw "wrong version" }
-          & (Join-Path $dir 'pelagoc.exe') --version
-          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (-not (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir })) { throw "the install folder is not on the user PATH" }
-          $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "msiexec uninstall failed: $($p.ExitCode)" }
-          if ((Test-Path (Join-Path $dir 'pelago.exe')) -or (Test-Path (Join-Path $dir 'pelagoc.exe'))) { throw "the executables are still installed" }
-          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir }) { throw "the install folder is still on the user PATH" }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: archive-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
+          - { target: x86_64-windows, os: windows-latest, rust: x86_64-pc-windows-msvc, musl: false }
+          - { target: aarch64-windows, os: windows-11-arm, rust: aarch64-pc-windows-msvc, musl: false }
+    uses: ./.github/workflows/build-target.yml
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
+      target: ${{ matrix.target }}
+      rust: ${{ matrix.rust }}
+      os: ${{ matrix.os }}
+      musl: ${{ matrix.musl }}
+
+  # Both macOS archives are built on Apple silicon runners (the Intel runner image is being retired).
+  macos-x86:
+    uses: ./.github/workflows/build-target.yml
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
+      target: x86_64-macos
+      rust: x86_64-apple-darwin
+      os: macos-latest
+
+  macos-x86-fallback:
+    needs: macos-x86
+    if: ${{ !cancelled() && needs.macos-x86.outputs.started != 'true' }}
+    uses: ./.github/workflows/build-target.yml
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
+      target: x86_64-macos
+      rust: x86_64-apple-darwin
+      os: blacksmith-6vcpu-macos-latest
+
+  macos-arm:
+    uses: ./.github/workflows/build-target.yml
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
+      target: aarch64-macos
+      rust: aarch64-apple-darwin
+      os: macos-latest
+
+  macos-arm-fallback:
+    needs: macos-arm
+    if: ${{ !cancelled() && needs.macos-arm.outputs.started != 'true' }}
+    uses: ./.github/workflows/build-target.yml
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.ref }}
+      target: aarch64-macos
+      rust: aarch64-apple-darwin
+      os: blacksmith-6vcpu-macos-latest

@@ -1,0 +1,81 @@
+/// X25519 key agreement (RFC 7748): two sides that swap public keys get the same 32 bytes.
+///
+/// ```
+/// import std.x25519
+/// import std.csprng
+///
+/// fn main() -> void ! io_error {
+///     var g = csprng.csrng.fromSystem()?
+///     const a = g.bytes!(32)                    /// each side keeps its own secret
+///     const b = g.bytes!(32)
+///     const fromA = x25519.publicKey(a)         /// and sends this
+///     const fromB = x25519.publicKey(b)
+///     print(x25519.shared(a, fromB) == x25519.shared(b, fromA))
+/// }
+/// ```
+///
+/// The shared bytes are not a key yet: put them through a KDF (`std.kdf`). Nothing here says who the other
+/// side is; that needs a signature (`std.ed25519`). Constant time: no branch or index depends on the secret.
+
+import std.field25519
+import std.secret
+
+/// The Montgomery ladder: `scalar` times the point with coordinate `u`.
+fn ladder(scalar: [byte], u: [byte]) -> [byte] {
+    assert(scalar.len() == 32 && u.len() == 32)
+    var k: [byte] = copy scalar
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+    const x = field25519.unpack(u)
+    const a24 = field25519.small(121665)
+    var a = field25519.small(1)
+    var b = field25519.unpack(u)
+    var c = field25519.zero()
+    var d = field25519.small(1)
+    var i = 254
+    while i >= 0 {
+        const bit = ((k[i >> 3] to int) >> (i & 7)) & 1
+        field25519.swapIf(a!, b!, bit)
+        field25519.swapIf(c!, d!, bit)
+        var e = field25519.add(a, c)
+        a = field25519.sub(a, c)
+        c = field25519.add(b, d)
+        b = field25519.sub(b, d)
+        d = field25519.square(e)
+        const f = field25519.square(a)
+        a = field25519.mul(c, a)
+        c = field25519.mul(b, e)
+        e = field25519.add(a, c)
+        a = field25519.sub(a, c)
+        b = field25519.square(a)
+        c = field25519.sub(d, f)
+        a = field25519.mul(c, a24)
+        a = field25519.add(a, d)
+        c = field25519.mul(c, a)
+        a = field25519.mul(d, f)
+        d = field25519.mul(b, x)
+        b = field25519.square(e)
+        field25519.swapIf(a!, b!, bit)
+        field25519.swapIf(c!, d!, bit)
+        i -= 1
+    }
+    secret.wipe(k!)
+    field25519.pack(field25519.mul(a, field25519.invert(c)))
+}
+
+//~ The public key that goes with a 32-byte secret key.
+pub fn publicKey(secretKey: [byte]) -> [byte] {
+    var nine: [byte] = [9]
+    for i of 1..32 { nine.push!(0) }
+    ladder(secretKey, nine)
+}
+
+//~ The bytes shared with the owner of `theirPublic`, or `none` when that key is one of the few that would give
+//~ all zeros whatever the secret.
+pub fn shared(secretKey: [byte], theirPublic: [byte]) -> [byte]? {
+    const out = ladder(secretKey, theirPublic)
+    var any = 0
+    for b of out { any = any | (b to int) }
+    if any == 0 { return none }
+    out
+}

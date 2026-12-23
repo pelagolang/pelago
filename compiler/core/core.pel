@@ -11,6 +11,12 @@ pub interface show {
     fn show(self) -> string
 }
 
+//~ The text for the programmer, `#(x:?)`: strings quoted, floats with their point. `@derive(debug)` gives a
+//~ type the built-in form; an own `impl debug` replaces it.
+pub interface debug {
+    fn debug(self) -> string
+}
+
 //~ Equality with `==`. Plain `struct` and `enum` types have it already; an `obj` must say so.
 pub interface eq {
     fn eq(self, other: Self) -> bool
@@ -19,6 +25,44 @@ pub interface eq {
 //~ Ordering with `<`, `>`, `<=`, `>=`: a negative, zero or positive number.
 pub interface order : eq {
     fn cmp(self, other: Self) -> int
+}
+
+//~ How one value stands to another, for code that reads better with names than with the sign of `cmp`.
+pub enum ordering {
+    less
+    equal
+    greater
+}
+
+impl ordering {
+    //~ The other way round: `less` and `greater` change places.
+    fn reverse(self) -> ordering {
+        if self is .less { return ordering.greater }
+        if self is .greater { return ordering.less }
+        ordering.equal
+    }
+
+    //~ `self` unless it is `equal`, then `next`: compare by one field, then by another.
+    fn then(self, next: ordering) -> ordering {
+        if self is .equal { return next }
+        self
+    }
+}
+
+impl show for ordering {
+    fn show(self) -> string {
+        if self is .less { return "less" }
+        if self is .greater { return "greater" }
+        "equal"
+    }
+}
+
+//~ `a.cmp(b)` as an `ordering`.
+pub fn compare<T: order>(a: T, b: T) -> ordering {
+    const c = a.cmp(b)
+    if c < 0 { return ordering.less }
+    if c > 0 { return ordering.greater }
+    ordering.equal
 }
 
 //~ Use as a key of a `map` or a member of a `set` (together with `eq`).
@@ -75,6 +119,7 @@ pub enum io_kind {
     isDirectory
     invalid
     invalidUtf8
+    invalidData
     unexpectedEof
     writeZero
     outOfSpace

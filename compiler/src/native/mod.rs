@@ -103,10 +103,12 @@ pub const FOREIGN_REFUSED: &str =
 /// Whether the module calls a foreign function.
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
     use crate::ir::Op;
-    m.funcs
-        .iter()
-        .flat_map(|f| &f.insts)
-        .any(|i| matches!(&i.op, Op::CallForeign(..)))
+    // A function that is linked into the program asks nothing of the system's loader.
+    m.foreign.iter().any(|f| !crate::link::is_static(f))
+        && m.funcs
+            .iter()
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(&i.op, Op::CallForeign(..)))
 }
 
 /// The file the loader should open for a library named in the program (`@link("m")`; none: the system's C
@@ -147,6 +149,7 @@ pub fn search_dirs(
     let libs: Vec<String> = m
         .foreign
         .iter()
+        .filter(|g| !crate::link::is_static(g))
         .map(|g| library_file(g.lib.as_deref(), os))
         .collect();
     let own = libs.iter().any(|l| match os {
@@ -181,6 +184,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = m
         .foreign
         .iter()
+        .filter(|g| !crate::link::is_static(g))
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
@@ -268,10 +272,22 @@ fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
 /// [`import_list`]. One word of 8 bytes each, except on Windows where each library's words are one run.
 pub fn foreign_slots(m: &crate::ir::Module, os: Os) -> Vec<u32> {
     let list = import_list(m, os);
-    match os {
+    let slots: Vec<u32> = match os {
         Os::Windows => pe::foreign_slots(&list),
         _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
-    }
+    };
+    // One per foreign function of the module (unused for one that is linked in), then the others.
+    let mut rest = slots.into_iter();
+    let mut out: Vec<u32> = m
+        .foreign
+        .iter()
+        .map(|g| match crate::link::is_static(g) {
+            true => 0,
+            false => rest.next().expect("one slot per import"),
+        })
+        .collect();
+    out.extend(rest);
+    out
 }
 
 /// The loader's side of a program's foreign functions on Linux: the libraries (each once, in order of first
@@ -351,7 +367,7 @@ impl Uses {
                 match &i.op {
                     Op::Print(..) => u.print = true,
                     Op::Alloc(_) => u.alloc = true,
-                    Op::Free(_) => u.free = true,
+                    Op::Free(..) => u.free = true,
                     Op::Realloc(..) => u.realloc = true,
                     Op::MemCopy(..) => u.memcpy = true,
                     Op::CtxInit(..) | Op::CtxSwitch(..) => u.ctx = true,
@@ -386,6 +402,7 @@ pub mod a64_emit;
 pub mod a64_mir;
 pub mod a64_select;
 pub mod clobber;
+pub mod confine;
 pub mod elf;
 pub mod exec;
 pub mod gen;
@@ -413,6 +430,7 @@ pub mod outcome;
 #[cfg(target_os = "linux")]
 pub mod outcome_fork;
 pub mod pe;
+pub mod place;
 pub mod ralloc;
 pub mod regs;
 pub mod rt;
@@ -430,6 +448,23 @@ mod ralloc_tests;
 mod tests;
 #[cfg(test)]
 mod x86_golden;
+
+/// The module's data blocks with those no function takes the address of emptied: pruning removes functions after their
+/// strings were added. The numbers of the blocks stay. Only for a whole program; the JIT adds functions later.
+pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
+    let mut used = vec![false; m.data.len()];
+    for f in &m.funcs {
+        for b in &f.blocks {
+            for &i in &b.insts {
+                if let crate::ir::Op::DataAddr(d) = f.insts[i].op {
+                    used[d as usize] = true;
+                }
+            }
+        }
+    }
+    let keep = |(b, &u): (&Vec<u8>, &bool)| if u { b.clone() } else { Vec::new() };
+    m.data.iter().zip(&used).map(keep).collect()
+}
 
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the

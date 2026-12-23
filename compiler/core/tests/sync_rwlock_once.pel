@@ -1,0 +1,32 @@
+/// `rwLock` and `once` shared between tasks.
+fn main() {
+    workers(4)
+    const totals = rwLock([0])
+    const made = once<string>()
+    const runs = atomic(0)
+    var tasks: [task<int>] = []
+    for i of 0..20 {
+        const mine = copy totals
+        const first = copy made
+        const counter = copy runs
+        tasks.push!(spawn([sink mine, sink first, sink counter] () ~> {
+            const word = first.get(() ~> {
+                counter.add(1)
+                yield_now()
+                "ready"
+            })
+            mine.write(v ~> {
+                const old = v[0]
+                yield_now()
+                v[0] = old + 1
+            })
+            mine.read(v ~> v[0]) > 0 ? word.len() : 0
+        }))
+    }
+    var sum = 0
+    while !tasks.isEmpty() {
+        const t = tasks.remove!(tasks.len() - 1)
+        sum += t.join!!()
+    }
+    print(sum, totals.read(v ~> v[0]), runs.load())
+}

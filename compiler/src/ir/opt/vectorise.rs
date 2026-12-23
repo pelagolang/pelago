@@ -776,7 +776,11 @@ fn vectorise(f: &mut Func, h: BlockId, b: BlockId) -> Option<BlockId> {
                 Op::Checked(o, _, a, c) => {
                     let (la, lc) = (lane(&env, *a), lane(&env, *c));
                     let (x, y) = (cx.vec(la)?, cx.vec(lc)?);
-                    let vo = if *o == BinOp::Add { VBin::Add } else { VBin::Sub };
+                    let vo = if *o == BinOp::Add {
+                        VBin::Add
+                    } else {
+                        VBin::Sub
+                    };
                     let mut v = |op: VBin, a: Value, b: Value| {
                         cx.f.emit_at(b2, Op::VBin(op, a, b), Some(v2), inst.span)
                             .expect("a vector")

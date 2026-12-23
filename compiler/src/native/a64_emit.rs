@@ -21,6 +21,8 @@ pub struct Env<'a> {
     pub data_off: &'a [u32],
     /// Where each foreign function's address is, in the loader's table (`Sect::Idata`).
     pub foreign_slots: &'a [u32],
+    /// The label of each foreign function that is linked into the program.
+    pub foreign_direct: &'a [Option<Label>],
     /// The exits of this function that stop the program, by `SYM_*` number (emitted at its end when used).
     pub stops: [Label; 4],
     pub rt: &'a Runtime,
@@ -800,10 +802,16 @@ impl Em<'_, '_> {
             }
             op::CALLR => self.a().blr(r(&ops[0])),
             op::CALLGOT => {
-                let slot = self.env.foreign_slots[imm(&ops[0]) as usize];
-                self.a().lea_sect(hw::X16, Sect::Idata, slot);
-                self.a().ldr(hw::X16, hw::X16, 0, 8);
-                self.a().blr(hw::X16);
+                let k = imm(&ops[0]) as usize;
+                match self.env.foreign_direct.get(k).copied().flatten() {
+                    Some(l) => self.a().bl(l),
+                    None => {
+                        let slot = self.env.foreign_slots[k];
+                        self.a().lea_sect(hw::X16, Sect::Idata, slot);
+                        self.a().ldr(hw::X16, hw::X16, 0, 8);
+                        self.a().blr(hw::X16);
+                    }
+                }
             }
             op::CALLRT => {
                 let rt = self.env.rt;
@@ -884,7 +892,10 @@ impl Em<'_, '_> {
             }
             op::CMPSTOP => {
                 self.cmp(&ops[1], &ops[2]);
-                let l = self.stop_label(&ops[3]);
+                let Operand::Sym(n) = ops[3] else {
+                    panic!("a stop routine was expected")
+                };
+                let l = self.stop(n);
                 self.ov_branch(Br::Cc(cc_of(imm(&ops[0]))), l, &ops[4..]);
             }
             op::FLD => {

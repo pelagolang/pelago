@@ -488,9 +488,22 @@ fn run_main(src: &str) -> Outcome {
     run_full(&l.module, "main", &[])
 }
 
+/// The one thing of the host's environment the test programs need: where temporary files go. Without it
+/// `env.tempDir()` falls back to `C:\\Windows\\Temp` on Windows, where a test may not list what it made.
+fn host_temp() -> crate::ir::OsEnv {
+    let env = std::env::vars()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("TEMP"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    crate::ir::OsEnv {
+        env,
+        ..Default::default()
+    }
+}
+
 fn output_of(src: &str) -> String {
     let l = lowered(src);
-    let o = run_full(&l.module, "main", &[]);
+    let o = crate::ir::run_os(&l.module, "main", &[], host_temp());
     assert_eq!(o.result.clone().map(|_| ()), Ok(()), "{src}");
     assert_eq!(o.leaked, 0, "leaked memory in {src}");
     // Differential test: the optimised program must do exactly the same.
@@ -502,7 +515,7 @@ fn output_of(src: &str) -> String {
         v.is_empty(),
         "the optimised IR does not verify: {v:?} in {src}"
     );
-    let p = run_full(&m, "main", &[]);
+    let p = crate::ir::run_os(&m, "main", &[], host_temp());
     assert_eq!(
         p.result, o.result,
         "result changed by the optimiser in {src}"
@@ -598,7 +611,11 @@ fn native_must_agree(m: &crate::ir::Module, what: &str, src: &str, want: &str) {
             gen::REG_LIMIT.with(|l| l.set(usize::MAX));
             let r = exec::run_image(os, &image).unwrap();
             let how = format!("{what}, {os:?}, {limit} registers");
-            assert_eq!(r.out, want, "native output ({how}) differs in {src}");
+            assert_eq!(
+                r.out, want,
+                "native output ({how}) differs, status {}, stderr {:?}, in {src}",
+                r.code, r.err
+            );
             assert_eq!(
                 (r.err.as_str(), r.code),
                 ("", 0),
@@ -4475,6 +4492,137 @@ fn narrow_foreign_values_are_extended_and_cut_at_the_boundary() {
     assert!(text.contains("trunc"), "{text}");
 }
 
+/// The tiered runtime optimises IR whose locals are already values. A counter that starts below zero
+/// then reaches the loop-test rewrite as a folded constant, which it once read as a huge number.
+#[test]
+fn optimising_promoted_ir_keeps_a_loop_that_starts_below_zero() {
+    let src = "fn kernel(xs: [int], a: int, n: int) -> int {\n var acc = 0\n var j = 0\n var i = a\n while i + 3 <= xs.len() {\n if i % 3 == 0 { acc += xs[j - 1] }\n }\n while i < n {\n j += 1\n acc += 0\n i += 1\n }\n print(acc, j)\n acc\n}\nfn main() {\n var xs: [int] = []\n print(kernel(xs, -1, 0))\n}\n";
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::baseline(&mut m);
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert_eq!(run_full(&m, "main", &[]).output, "0 1\n0\n");
+}
+
+// ---- Constant time -----------------------------------------------------------------------------------------
+
+/// Runs `body` twice, each time with a `key: [byte]` of 32 equal bytes that the compiler cannot know, and
+/// gives the hash of each run's branches, addresses and divisions (optimised IR). Equal hashes mean that
+/// nothing the run's time depends on came from the key. This checks the IR, not the machine code.
+fn paths(imports: &str, body: &str) -> [u64; 2] {
+    let src = format!(
+        "{imports}\nfn main(args: [string]) {{\n    const b = args[args.len() - 1].bytes().toList()[0]\n    \
+         var key: [byte] = []\n    for i of 0..32 {{ key.push!(b) }}\n{body}\n}}\n"
+    );
+    let l = lowered(&src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    crate::ir::opt::prune(&mut m, &["main"]);
+    ["!", "~"].map(|secret| {
+        let os = crate::ir::OsEnv {
+            record_path: true,
+            argv: vec!["test".to_string(), secret.to_string()],
+            ..crate::ir::OsEnv::default()
+        };
+        let o = crate::ir::run_os(&m, "main", &[], os);
+        assert_eq!(o.result.map(|_| ()), Ok(()), "{src}");
+        o.path
+    })
+}
+
+#[test]
+fn a_branch_or_lookup_on_the_key_changes_the_path() {
+    let [a, b] = paths("", "    if key[0] > 50 { print(\"\") }");
+    assert_ne!(a, b);
+    let [a, b] = paths("", "    var t: [int] = []\n    for i of 0..256 { t.push!(0) }\n    assert(t[key[0] to int] == 0)");
+    assert_ne!(a, b);
+}
+
+#[test]
+fn secret_code_takes_one_path_for_every_key() {
+    let cases = [
+        ("chacha", "import std.chacha", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    const c = chacha.xor(key, n, 1, key)\n    assert(c.len() == 32)"),
+        ("poly1305", "import std.poly1305", "    var p = poly1305.poly.new(key)\n    p.update!(key)\n    assert(p.finish().len() == 16)"),
+        ("hmac", "import std.mac\nimport std.sha2", "    assert(mac.sign(sha2.sha256.new(), key, key).len() == 32)"),
+        ("compare", "import std.hash", "    assert(hash.equalConstTime(key, key))"),
+        ("wipe", "import std.secret", "    secret.wipe(key!)"),
+        ("x25519", "import std.x25519", "    assert(x25519.publicKey(key).len() == 32)"),
+        ("aes-gcm", "import std.aes", "    var n: [byte] = []\n    for i of 0..12 { n.push!(0) }\n    assert(aes.seal(key, n, key, key).len() == 48)"),
+        ("ed25519", "import std.ed25519", "    assert(ed25519.sign(key, key).len() == 64)"),
+    ];
+    for (name, imports, body) in cases {
+        let [a, b] = paths(imports, body);
+        assert_eq!(a, b, "{name} depends on the key");
+    }
+}
+
+#[test]
+fn iterator_endings_run_as_one_loop() {
+    let src = r#"fn double(n: int) -> int = n * 2
+fn main() {
+    const xs = [1, 2, 3, 4, 5, 6]
+    print(xs.iter().sum(), xs.iter().map(n ~> n * 10).filter(n ~> n % 20 == 0).sum(), xs.iter().map(double).count())
+    print((0..5).iter().sum(), (0..=5).iter().map(double).sum(), (5..0).iter().count(), (-3..3).iter().filter(n ~> n < 0).count())
+    print(xs.iter().any(n ~> n == 3), xs.iter().all(n ~> n > 0), xs.iter().map(double).all(n ~> n < 5), (0..0).iter().any(n ~> true))
+    print(xs.iter().fold(100, (a, x) ~> a - x), xs.iter().filter(n ~> n > 4).fold(0, (a, x) ~> a * 10 + x))
+    print(xs.iter().map(n ~> n + 1).toList(), (1..4).iter().toList(), "héy".chars().toList(), "a b c".split(" ").count(), "abc".bytes().count())
+    print([1.5, 2.25].iter().sum(), [1.5, 2.25].iter().map(x ~> x * 2.0).sum())
+    xs.iter().filter(n ~> n % 3 == 0).each(n ~> print("each", n))
+    print(xs.iter().any(n ~> { print("any", n)
+        n == 2 }))
+    var seen = 0
+    var ys = [1, 2, 3]
+    const total = ys.iter().map([inout seen, inout ys] x ~> { seen += 1
+        ys.push!(x)
+        x * 2 }).sum()
+    print(total, seen, ys)
+    const words = ["a", "bb"]
+    print(words.iter().count(), words.iter().map(w ~> w.len()).sum())
+    const eager = xs.iter().map(double)
+    print(eager.sum(), eager.count())
+}
+"#;
+    assert_eq!(
+        output_of(src),
+        "21 120 6\n10 30 0 3\ntrue true false false\n79 56\n[2, 3, 4, 5, 6, 7] [1, 2, 3] ['h', 'é', 'y'] 3 3\n3.75 7.5\neach 3\neach 6\nany 1\nany 2\ntrue\n12 3 [1, 2, 3, 1, 2, 3]\n2 3\n42 6\n"
+    );
+    agree(src);
+}
+
+#[test]
+fn a_fused_sum_still_traps_on_overflow() {
+    let src = "fn main() {\n    print([9223372036854775807, 1].iter().map(n ~> n).sum())\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("arithmetic overflow".to_string())
+    );
+}
+
+#[test]
+fn one_word_values_move_in_registers() {
+    // A one-field struct as a result and as a `let` parameter travels by value once optimised.
+    let src = "struct id { n: int }\nfn make(n: int) -> id {\n    if n == 0 { return id { n: 1 } }\n    const a = make(n - 1)\n    const b = make(n - 1)\n    id { n: read(a) + read(b) }\n}\nfn read(x: id) -> int {\n    if x.n > 100 { return read(id { n: x.n - 100 }) }\n    x.n\n}\nfn main() { print(read(make(9))) }\n";
+    agree(src);
+    let l = lowered(src);
+    let mut m = l.module.clone();
+    crate::ir::opt::optimize(&mut m, crate::ir::opt::Options::default());
+    assert!(verify_module(&m).is_empty());
+    let make = m.funcs.iter().find(|f| f.name == "make").unwrap();
+    assert_eq!(
+        (make.ret, make.params.as_slice()),
+        (IrTy::I64, &[IrTy::I64][..])
+    );
+}
+
+#[test]
+fn copying_an_any_through_a_type_parameter_stops() {
+    let src = "fn first<T>(q: list<T>) -> T = copy q[0]\nfn main() {\n    var l: list<any show> = []\n    l.push!(7)\n    print(first(l))\n}\n";
+    assert_eq!(
+        run_main(src).result.map(|_| ()),
+        Err("an `any` cannot be copied".to_string())
+    );
+}
+
 #[test]
 fn a_loop_over_two_arrays_that_stores_is_vectorised() {
     // A constant length with a remainder, and the same array on both sides.
@@ -4504,4 +4652,53 @@ fn a_loop_reading_neighbouring_elements_is_vectorised() {
     assert!(verify_module(&m).is_empty());
     let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
     assert!(main.values.contains(&IrTy::V2I64), "stayed scalar");
+}
+
+#[test]
+fn str_find_agrees_with_looking_at_every_position() {
+    // Lengths around the eight bytes looked at together, bytes next to the wanted one (which the
+    // word test may also mark), high bytes, and parts longer than the text.
+    let src = r#"fn slow(text: str, part: str) -> int {
+    const t = text.bytes().toList()
+    const p = part.bytes().toList()
+    if p.len() == 0 { return 0 }
+    var i = 0
+    while i + p.len() <= t.len() {
+        var k = 0
+        while k < p.len() && t[i + k] == p[k] { k += 1 }
+        if k == p.len() { return i }
+        i += 1
+    }
+    -1
+}
+fn main() {
+    const parts = ["", "a", "b", "`a", "ab", "é", "aaaaaaaaab", "zzz"]
+    var text = ""
+    var checked = 0
+    var wrong = 0
+    for round in 0..40 {
+        for part in parts {
+            if (text.find(part) ?? -1) != slow(text, part) { wrong += 1 }
+            checked += 1
+        }
+        text.pushStr!(round % 7 == 3 ? "b" : round % 11 == 5 ? "é" : "`a")
+    }
+    print(checked, wrong)
+}
+"#;
+    assert_eq!(output_of(src), "320 0\n");
+    agree(src);
+}
+
+#[test]
+fn a_condvar_nobody_can_signal_is_a_deadlock() {
+    let src = "fn main() {\n    const cv = condvar()\n    cv.wait(cv.ticket())\n}\n";
+    assert_eq!(run_main(src).result.map(|_| ()), Err("panic".to_string()));
+}
+
+#[test]
+fn a_multiple_test_agrees_with_the_remainder() {
+    // Odd and even divisors, both signs of the dividend, and narrow and unsigned types.
+    let src = "fn main() {\n var a = 0\n var b = 0\n var c = 0\n for n in -5000..5000 {\n  if n % 3 == 0 { a += 1 }\n  if n % 12 != 0 { b += 1 }\n  if n % 1000 == 0 { c += n }\n }\n var d = 0\n var x: uint8 = 0\n var y: int32 = -2000000\n for n in 0..256 {\n  if x % 7 == 0 { d += 1 }\n  if y % 10 == 0 { d += 1000 }\n  x +%= 1\n  y +%= 15625\n }\n const lo: int = -9223372036854775807 - 1\n print(a, b, c, d, lo % 3 == 0, lo % 10 != 0, (lo + 2) % 6 == 0) }\n";
+    agree(src);
 }

@@ -1,0 +1,7 @@
+less greater greater less
+[1, 2] some(1) some(2) none
+some(2) some(1) none true [1, 2]
+some("apple") some("fig") some("pear") none
+{ann: 10, zoe: 3} some(("ann", 10)) some(("zoe", 3)) some(3) none
+["ann", "max", "zoe"] [10, 2, 3] [("ann", 10), ("max", 2)]
+100 some(0) some(99) [10, 11, 12, 13, 14] false true false

@@ -4,6 +4,7 @@
 //! that the lowering calls by name.
 
 use super::call::ArgSource;
+use super::consume::LoopItem;
 use super::expr::strip_parens;
 use super::*;
 
@@ -134,7 +135,7 @@ impl<'a> Lowerer<'a> {
         dst: Value,
         t: Ty,
     ) -> Res {
-        let interpolated = parts.iter().any(|p| matches!(p, StrPart::Interp(_)));
+        let interpolated = parts.iter().any(|p| matches!(p, StrPart::Interp(..)));
         if !interpolated {
             let mut bytes = Vec::new();
             for p in parts {
@@ -172,14 +173,100 @@ impl<'a> Lowerer<'a> {
                     let bytes = self.unescape(self.src_text(*sp));
                     self.push_static(dst, &bytes);
                 }
-                StrPart::Interp(x) => {
-                    if !self.show_expr(x, dst) {
+                StrPart::Interp(x, spec) => {
+                    if !self.format_expr(x, *spec, dst) {
                         return Res::Never;
                     }
                 }
             }
         }
         Res::Unit
+    }
+
+    /// `show_expr`, then what the format after the `:` asks for.
+    pub(crate) fn format_expr(&mut self, x: &'a Expr, spec: Option<FmtSpec>, out: Value) -> bool {
+        let Some(spec) = spec else {
+            return self.show_expr(x, out);
+        };
+        let Some(t) = self.ty_of(x) else {
+            return self.show_expr(x, out);
+        };
+        if spec.debug {
+            let start = self.load_at(out, 8, IrTy::I64);
+            let outer = self.f.debug;
+            self.f.debug = true;
+            let ok = self.show_expr(x, out);
+            self.f.debug = outer;
+            if ok && spec.width > 0 {
+                self.fmt_pad(spec, start, 0, out);
+            }
+            return ok;
+        }
+        let number = matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_));
+        let start = self.load_at(out, 8, IrTy::I64);
+        match (self.kind(t), spec.radix, spec.precision) {
+            (TyKind::Int(k), Some((base, upper)), _) => {
+                let Some(v) = self.scalar(x) else {
+                    return false;
+                };
+                let signed = k.signed();
+                let w = self.resize(v, IrTy::I64, signed, Span::new(0, 0));
+                let signed = self.i64c(i64::from(signed));
+                let base = self.i64c(i64::from(base));
+                let upper = self.i64c(i64::from(upper));
+                self.call_core("rtFmtRadix", vec![out, w, signed, base, upper]);
+            }
+            (TyKind::Float(k), _, Some(digits)) => {
+                let Some(v) = self.scalar(x) else {
+                    return false;
+                };
+                let slot = self.slot_bytes(8, 8);
+                let z = self.i64c(0);
+                self.store_at(slot, 0, z);
+                self.store_at(slot, 0, v);
+                let (eb, mb) = k.format();
+                let eb = self.i64c(eb as i64);
+                let mb = self.i64c(mb as i64);
+                let digits = self.i64c(i64::from(digits));
+                self.call_core("rtFmtFixed", vec![out, slot, eb, mb, digits]);
+            }
+            _ => {
+                if !self.show_expr(x, out) {
+                    return false;
+                }
+                if let Some(most) = spec.precision {
+                    let most = self.i64c(i64::from(most));
+                    self.call_core("rtFmtTruncate", vec![out, start, most]);
+                }
+            }
+        }
+        if spec.width > 0 || spec.plus {
+            self.fmt_pad(spec, start, if number { 2 } else { 0 }, out);
+        }
+        true
+    }
+
+    /// Pads what was appended since `start` to the width of `spec`; `natural` is the alignment when none is given.
+    fn fmt_pad(&mut self, spec: FmtSpec, start: Value, natural: i64, out: Value) {
+        let width = self.i64c(i64::from(spec.width));
+        let fill = self.i64c(i64::from(u32::from(spec.fill)));
+        let align = match spec.align {
+            Some(Align::Left) => 0,
+            Some(Align::Center) => 1,
+            Some(Align::Right) => 2,
+            None => natural,
+        };
+        let align = self.i64c(align);
+        let flags = self.i64c(i64::from(spec.plus) + 2 * i64::from(spec.zero));
+        self.call_core("rtFmtPad", vec![out, start, width, fill, align, flags]);
+    }
+
+    pub(crate) fn show_kind(&self) -> GlueKind {
+        if self.f.debug {
+            GlueKind::Debug
+        } else {
+            GlueKind::Show
+        }
     }
 
     /// Appends the text of an expression's value to the string at `out`.
@@ -193,6 +280,11 @@ impl<'a> Lowerer<'a> {
                 let Some(v) = self.scalar(x) else {
                     return false;
                 };
+                if self.f.debug {
+                    let slot = self.slot_for(t);
+                    self.store_at(slot, 0, v);
+                    return self.show_at(slot, t, out, true);
+                }
                 self.show_scalar(v, t, out)
             }
             Repr::Mem(_) => {
@@ -219,6 +311,7 @@ impl<'a> Lowerer<'a> {
                 true
             }
             TyKind::Float(k) => {
+                let start = self.load_at(out, 8, IrTy::I64);
                 // The shortest round-trip printer (`rtFloatShow`) is shared with the soft floats: the bits go
                 // into a zeroed word and it is told the format (`float` is 11/52, `float32` is 8/23).
                 let slot = self.slot_bytes(8, 8);
@@ -230,6 +323,9 @@ impl<'a> Lowerer<'a> {
                 let eb = self.i64c(eb as i64);
                 let mb = self.i64c(mb as i64);
                 self.call_core("rtFloatShow", vec![out, slot, n, eb, mb]);
+                if self.f.debug {
+                    self.call_core("rtDebugFloat", vec![out, start]);
+                }
                 true
             }
             TyKind::Bool => {
@@ -256,9 +352,31 @@ impl<'a> Lowerer<'a> {
             return self.wide_show(p, n, signed, out);
         }
         if let Some(k) = self.soft_of(t) {
-            return self.soft_show(p, k, out);
+            let start = self.load_at(out, 8, IrTy::I64);
+            let ok = self.soft_show(p, k, out);
+            if ok && self.f.debug {
+                self.call_core("rtDebugFloat", vec![out, start]);
+            }
+            return ok;
         }
         match self.kind(t) {
+            TyKind::String | TyKind::Str if self.f.debug => {
+                let start = self.load_at(out, 8, IrTy::I64);
+                let d = self.load_at(p, 0, IrTy::Ptr);
+                let n = self.load_at(p, 8, IrTy::I64);
+                self.call_core("rtStrPush", vec![out, d, n]);
+                let quote = self.i64c(i64::from(b'"'));
+                self.call_core("rtDebugQuote", vec![out, start, quote]);
+                true
+            }
+            TyKind::Char if self.f.debug => {
+                let start = self.load_at(out, 8, IrTy::I64);
+                let c = self.load_at(p, 0, IrTy::Int(32));
+                self.call_core("rtPushChar", vec![out, c]);
+                let quote = self.i64c(i64::from(b'\''));
+                self.call_core("rtDebugQuote", vec![out, start, quote]);
+                true
+            }
             TyKind::String | TyKind::Str => {
                 if quoted {
                     self.push_static(out, b"\"");
@@ -287,7 +405,7 @@ impl<'a> Lowerer<'a> {
                 self.push_static(out, b"()");
                 true
             }
-            _ => match self.glue_fn(GlueKind::Show, t) {
+            _ => match self.glue_fn(self.show_kind(), t) {
                 Some(g) => {
                     self.emit(Op::Call(g, vec![p, out]), None, Span::new(0, 0));
                     true
@@ -498,7 +616,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Int | ExprKind::Float | ExprKind::Char | ExprKind::Bool(_) => true,
             ExprKind::Str(parts) => parts.iter().all(|part| match part {
                 StrPart::Text(_) => true,
-                StrPart::Interp(x) => self.simple_operand(x, def, path),
+                StrPart::Interp(x, _) => self.simple_operand(x, def, path),
             }),
             ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => {
                 self.simple_operand(base, def, path)
@@ -1112,9 +1230,22 @@ impl<'a> Lowerer<'a> {
         body: &mut LoopBody<'a, '_>,
         keys_only: bool,
     ) -> Res {
+        if !keys_only {
+            if let Some(r) = self.for_generator(label.clone(), pats, iter, body) {
+                return r;
+            }
+        }
         let (iter, adapters) = match (pats, keys_only) {
             ([_], false) => self.peel_adapters(iter),
             _ => (iter, Vec::new()),
+        };
+        // An iterator ending that may read the list in place says which `.iter()` to leave out.
+        let iter = match (self.f.borrow_source.take(), &iter.kind) {
+            (Some(at), ExprKind::Call { callee, .. }) => match &callee.kind {
+                ExprKind::Field { base, .. } if (base.span.start, base.span.end) == at => base,
+                _ => iter,
+            },
+            _ => iter,
         };
         if let ([p], false) = (pats, keys_only) {
             if let Some(src) = self.fused_source(iter) {
@@ -1161,13 +1292,23 @@ impl<'a> Lowerer<'a> {
             _ => return self.unsupported(iter.span, "looping over this"),
         };
         self.push_scope();
-        let Res::Val(h) = self.expr(iter) else {
+        let braid = self.braid_walk(iter, elem);
+        let source = braid.map_or(iter, |b| b.base);
+        let Res::Val(mut h) = self.expr(source) else {
             self.f.scopes.pop();
             return Res::Never;
         };
         let esize = self.layout(elem).size as i64;
         let mut stride = None;
+        if let Some(b) = braid {
+            // The loop sees the braid as it was when it started, whatever the body does to the original.
+            let slot = self.slot_for(b.ty);
+            self.clone_into(h, slot, b.ty);
+            h = self.at(slot, b.offset);
+            stride = Some(self.i64c(b.stride));
+        }
         let (len, data) = match array_len {
+            _ if braid.is_some() => (self.i64c(braid.map_or(0, |b| b.count)), h),
             Some(n) => (self.i64c(n), h),
             None if strand => {
                 let fs = self.struct_fields(it);
@@ -1245,6 +1386,7 @@ impl<'a> Lowerer<'a> {
                 let Some((ep, elem)) = self.apply_adapters(&fns, ep, elem, step, iter.span) else {
                     return Res::Never;
                 };
+                self.f.item = Some(LoopItem::At(ep, elem));
                 if !self.pat_test(p, ep, elem, bind_fail) {
                     return Res::Never;
                 }
@@ -1286,6 +1428,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);
@@ -1318,6 +1461,16 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// Where `braid_walk` found the slots of a braid loop.
+#[derive(Clone, Copy)]
+struct BraidWalk<'a> {
+    base: &'a Expr,
+    ty: Ty,
+    offset: u32,
+    stride: i64,
+    count: i64,
+}
+
 /// A producer a `for` loop pulls from in place, without building a list.
 #[derive(Clone, Copy)]
 pub(crate) enum Fused<'a> {
@@ -1330,8 +1483,49 @@ pub(crate) enum Fused<'a> {
 }
 
 impl<'a> Lowerer<'a> {
+    /// `x.pairIter()`, `x.evens()` or `x.odds()` on a braid of two plain types: the loop can read the slots where they
+    /// lie in one copy of the braid, instead of building a list of them first.
+    fn braid_walk(&mut self, e: &'a Expr, elem: Ty) -> Option<BraidWalk<'a>> {
+        let ExprKind::Call { callee, args, .. } = &strip_parens(e).kind else {
+            return None;
+        };
+        let ExprKind::Field {
+            base,
+            name,
+            optional: false,
+        } = &strip_parens(callee).kind
+        else {
+            return None;
+        };
+        let ty = self.ty_of(base)?;
+        let TyKind::AltTuple(cycle, _) = self.kind(ty) else {
+            return None;
+        };
+        if !args.is_empty() || cycle.len() != 2 || self.needs_drop(elem) {
+            return None;
+        }
+        let fs = self.struct_fields(ty);
+        if fs.len() < 3 || fs.iter().any(|f| self.needs_drop(f.ty)) {
+            return None;
+        }
+        let n = fs.len() as i64;
+        let (offset, count) = match self.src_text(name.span) {
+            "pairIter" => (0, n / 2),
+            "evens" => (0, (n + 1) / 2),
+            "odds" => (fs[1].off, n / 2),
+            _ => return None,
+        };
+        Some(BraidWalk {
+            base,
+            ty,
+            offset,
+            stride: (fs[2].off - fs[0].off) as i64,
+            count,
+        })
+    }
+
     /// `s.chars()`, `s.bytes()` or `s.split(sep)` on a `str` or `string`.
-    fn fused_source(&mut self, e: &'a Expr) -> Option<Fused<'a>> {
+    pub(crate) fn fused_source(&mut self, e: &'a Expr) -> Option<Fused<'a>> {
         let ExprKind::Call { callee, args, .. } = &e.kind else {
             return None;
         };
@@ -1534,6 +1728,7 @@ impl<'a> Lowerer<'a> {
         let Some((eslot, elem_ty)) = self.apply_adapters(&fns, eslot, elem_ty, step, span) else {
             return Res::Never;
         };
+        self.f.item = Some(LoopItem::At(eslot, elem_ty));
         if !self.pat_test(pat, eslot, elem_ty, bind_fail) {
             return Res::Never;
         }
@@ -1544,6 +1739,7 @@ impl<'a> Lowerer<'a> {
             break_ty: None,
             break_dst: None,
             scope_depth: depth,
+            break_depth: None,
         });
         let void = self.types.void;
         let r = self.run_body(body, void);
@@ -1570,14 +1766,14 @@ pub(crate) enum Adapter<'a> {
 /// An adapter whose function value has been made once, before the loop.
 pub(crate) struct AdapterFn {
     map: bool,
-    ft: Ty,
-    fv: Value,
+    pub ft: Ty,
+    pub fv: Value,
 }
 
 impl<'a> Lowerer<'a> {
     /// `src.map(f).filter(p)...` over an iterator of plain values (no drop glue, so no element needs an owner):
     /// the source and the steps in the order they apply. Anything else is the source itself.
-    fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
+    pub(crate) fn peel_adapters(&mut self, e: &'a Expr) -> (&'a Expr, Vec<Adapter<'a>>) {
         let mut steps = Vec::new();
         let mut cur = e;
         while let ExprKind::Call { callee, args, .. } = &strip_parens(cur).kind {
@@ -1628,7 +1824,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Makes the function value of each step once, before the loop (so a closure is built once, as in the eager chain).
-    fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
+    pub(crate) fn eval_adapters(&mut self, steps: &[Adapter<'a>], span: Span) -> Vec<AdapterFn> {
         let mut out = Vec::new();
         for s in steps {
             let (map, f) = match s {
@@ -1659,7 +1855,7 @@ impl<'a> Lowerer<'a> {
 
     /// Runs the steps on the element at `ep` (type `elem`): a `filter` that says no goes to `step`; a `map`
     /// replaces the element with its result. Returns where the final element is and its type.
-    fn apply_adapters(
+    pub(crate) fn apply_adapters(
         &mut self,
         fns: &[AdapterFn],
         mut ep: Value,

@@ -145,6 +145,7 @@ fn describe(kind: io_kind) -> str {
     if kind == io_kind.notDirectory { return ": not a directory" }
     if kind == io_kind.isDirectory { return ": is a directory" }
     if kind == io_kind.invalid { return ": invalid argument" }
+    if kind == io_kind.invalidData { return ": the data is damaged" }
     if kind == io_kind.invalidUtf8 { return ": the data is not valid UTF-8" }
     if kind == io_kind.unexpectedEof { return ": unexpected end of input" }
     if kind == io_kind.writeZero { return ": the sink accepted no bytes" }

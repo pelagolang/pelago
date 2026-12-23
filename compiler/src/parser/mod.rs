@@ -34,6 +34,7 @@ use crate::token::{Punct, Token, TokenKind};
 
 /// How deeply constructs may nest. Stops runaway input from overflowing the stack.
 const MAX_DEPTH: u32 = 96;
+const TOO_DEEP: &str = "this is nested too deeply";
 
 /// A syntax error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +111,15 @@ pub fn parse_and_check_with(src: &str, options: ParseOptions) -> (ParseOutput, V
 
 /// Lexes and parses `text`, which sits at byte offset `offset` inside the real source `src`
 /// (used for `#(...)` in strings). Spans in the result point into `src`.
-fn parse_fragment(src: &str, offset: u32, text: &str) -> (crate::ast::Expr, Vec<ParseError>) {
+fn parse_fragment(
+    src: &str,
+    offset: u32,
+    text: &str,
+) -> (
+    crate::ast::Expr,
+    Option<crate::ast::FmtSpec>,
+    Vec<ParseError>,
+) {
     let lexed = tokenize(text);
     let tokens: Vec<Token> = lexed
         .tokens
@@ -126,17 +135,38 @@ fn parse_fragment(src: &str, offset: u32, text: &str) -> (crate::ast::Expr, Vec<
     p.nl_ignore = 1;
     p.settle();
     let expr = p.parse_expr();
+    let mut spec = None;
+    let mut spec_at = None;
     if !p.at_eof() {
         let span = p.tok().span;
-        p.error(span, "unexpected text after the expression in `#( )`");
+        let from = (span.start - offset) as usize;
+        match text.get(from..).and_then(|t| t.strip_prefix(':')) {
+            Some(rest) => {
+                let whole = Span::new(span.start + 1, offset + text.len() as u32);
+                spec = crate::ast::FmtSpec::parse(rest, whole);
+                spec_at = Some(span.start);
+                if spec.is_none() {
+                    p.error(
+                        whole,
+                        "not a format: write `[[fill]<^>][+][0][width][.precision][x|X|o|b][?]`",
+                    );
+                }
+            }
+            None => p.error(span, "unexpected text after the expression in `#( )`"),
+        }
     }
-    for e in &lexed.errors {
+    // What follows the `:` is not code, so the lexer's complaints about it do not count.
+    for e in lexed
+        .errors
+        .iter()
+        .filter(|e| spec_at.is_none_or(|at| e.span.start + offset < at))
+    {
         p.errors.push(ParseError {
             span: Span::new(e.span.start + offset, e.span.end + offset),
             message: e.kind.message().to_string(),
         });
     }
-    (expr, p.errors)
+    (expr, spec, p.errors)
 }
 
 /// Settings saved while inside brackets or a block.
@@ -465,6 +495,10 @@ impl<'a> Parser<'a> {
     // ---- Errors --------------------------------------------------------------
 
     fn error(&mut self, span: Span, message: impl Into<String>) {
+        // Nothing after giving up on a file that is nested too deeply is worth saying.
+        if self.errors.last().is_some_and(|e| e.message == TOO_DEEP) {
+            return;
+        }
         // One error per position is enough; the second is usually a knock-on effect.
         if self.errors.last().map(|e| e.span.start) == Some(span.start) {
             return;
@@ -549,7 +583,12 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_DEPTH {
             let span = self.tok().span;
-            self.error(span, "this is nested too deeply");
+            self.error(span, TOO_DEEP);
+            // Give up on the file: recovering through thousands of open brackets takes quadratic
+            // time and reports nothing but knock-on errors.
+            self.pos = self.toks.len() - 1;
+            self.gt = 0;
+            self.refresh();
             return false;
         }
         self.depth += 1;
