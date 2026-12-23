@@ -156,7 +156,9 @@ fn class_of(t: IrTy) -> Class {
 /// place for one), and a select moves integers only.
 fn supported(f: &Func) -> bool {
     let vec = |t: IrTy| t == IrTy::V2I64;
-    if vec(f.ret) || f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p))) {
+    // A function that C calls may take vectors; our own convention has none.
+    let entry_vec = f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p)));
+    if vec(f.ret) || f.c_abi.is_none() && entry_vec {
         return false;
     }
     f.blocks
@@ -712,7 +714,9 @@ impl<'m> Sel<'m> {
                         AbiLoc::Int(0) => RAX,
                         _ => RDX,
                     };
-                    if t.is_float() {
+                    if t == IrTy::V2I64 {
+                        self.emit(MInst::new(op::VLOAD, vec![Operand::def(d), from]));
+                    } else if t.is_float() {
                         let dbl = Operand::Imm(i64::from(t == IrTy::F64));
                         self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, dbl]));
                     } else {
@@ -1516,12 +1520,7 @@ impl<'m> Sel<'m> {
                 .iter()
                 .zip(ret_phys)
                 .map(|((_, _, t), p)| {
-                    let class = if t.is_float() {
-                        Class::Float
-                    } else {
-                        Class::Int
-                    };
-                    let v = self.mf.new_vreg(class);
+                    let v = self.new_vreg_for(*t);
                     self.emit(MInst::copy(v, Operand::use_(Reg::Phys(p))));
                     v
                 })
@@ -1533,7 +1532,9 @@ impl<'m> Sel<'m> {
                     index: None,
                     disp: off as i32,
                 };
-                if t.is_float() {
+                if t == IrTy::V2I64 {
+                    self.emit(MInst::new(op::VSTORE, vec![m, Operand::use_(v)]));
+                } else if t.is_float() {
                     let dbl = Operand::Imm(i64::from(t == IrTy::F64));
                     self.emit(MInst::new(op::FST, vec![m, Operand::use_(v), dbl]));
                 } else {

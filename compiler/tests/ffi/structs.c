@@ -83,3 +83,5 @@ API double many(double (*f)(int64_t, double, int64_t, double, int64_t, int64_t, 
                             double, double, double, double, double, double, double, double, double)) {
     return f(1, 0.5, 2, 0.25, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9);
 }
+
+#include "rare.c"

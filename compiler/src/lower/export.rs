@@ -13,7 +13,7 @@ use crate::ir::{
 };
 use crate::resolve::DefId;
 use crate::span::Span;
-use crate::types::{Ty, TyKind};
+use crate::types::{FloatKind, Ty, TyKind};
 use std::collections::HashMap;
 
 const NOWHERE: Span = Span { start: 0, end: 0 };
@@ -183,7 +183,19 @@ impl Lowerer<'_> {
                 let space = if c.ends_with('*') { "" } else { " " };
                 body.push_str(&format!("    {c}{space}{field}{dims};\n"));
             }
-            let typedef = format!("typedef struct {name} {{\n{body}}} {name};");
+            let typedef = if self.typed.c_vectors.contains(&d) {
+                // In C this is a vector type: the lanes, not the field names.
+                let (_, first) = self.typed.adts.get(&d)?.fields.first().copied()?;
+                let mut lane = self.conc(first);
+                while let TyKind::Array(elem, _) = self.kind(lane) {
+                    lane = elem;
+                }
+                let lane = self.c_name(lane)?;
+                let size = self.layout(t).size;
+                format!("typedef {lane} {name} __attribute__((vector_size({size})));")
+            } else {
+                format!("typedef struct {name} {{\n{body}}} {name};")
+            };
             if !self.module.c_types.contains(&typedef) {
                 self.module.c_types.push(typedef);
             }
@@ -217,6 +229,20 @@ impl Lowerer<'_> {
                 self.module.c_types.push(typedef);
             }
             return Some(name);
+        }
+        match self.kind(t) {
+            TyKind::Int(k) if k.bits() == 128 => {
+                let unsigned = if k.signed() { "" } else { "unsigned " };
+                return Some(format!("{unsigned}__int128"));
+            }
+            // GCC names it `__float128` on x86-64 only; on AArch64 Linux it is `long double`.
+            TyKind::Float(FloatKind::F128) => {
+                return Some(match self.program.target.arch.as_str() {
+                    "aarch64" => "long double".to_string(),
+                    _ => "__float128".to_string(),
+                });
+            }
+            _ => {}
         }
         let ir = self.scalar_of(t)?;
         let signed = self.is_signed(t);

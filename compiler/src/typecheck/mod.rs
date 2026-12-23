@@ -104,6 +104,8 @@ pub struct Typed {
     pub types: TypeTable,
     /// The structs written `@c struct`.
     pub c_structs: std::collections::HashSet<DefId>,
+    /// The `@vector` structs among them: C takes each as one vector.
+    pub c_vectors: std::collections::HashSet<DefId>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -433,6 +435,7 @@ pub(crate) struct Checker<'p> {
     /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
     foreign_fns: std::collections::HashSet<DefId>,
     /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
+    c_vectors: std::collections::HashSet<DefId>,
     c_structs: std::collections::HashSet<DefId>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
@@ -545,6 +548,7 @@ impl<'p> Checker<'p> {
             unsafe_fns: std::collections::HashSet::new(),
             foreign_fns: std::collections::HashSet::new(),
             c_structs: std::collections::HashSet::new(),
+            c_vectors: std::collections::HashSet::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
@@ -745,6 +749,7 @@ impl<'p> Checker<'p> {
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
             types: self.tt,
             c_structs: self.c_structs,
+            c_vectors: self.c_vectors,
             diagnostics,
         }
     }
@@ -1056,6 +1061,19 @@ impl<'p> Checker<'p> {
                         self.err(a.name.span, "`@c` goes on a `struct`");
                     }
                 }
+                if let Some(a) = item
+                    .attrs
+                    .iter()
+                    .find(|a| self.text_in(file, &a.name) == "vector")
+                {
+                    if matches!(item.kind, ItemKind::Struct(_)) {
+                        self.c_structs.insert(def);
+                        self.c_vectors.insert(def);
+                    } else {
+                        self.file = file;
+                        self.err(a.name.span, "`@vector` goes on a `struct`");
+                    }
+                }
                 if item.mods.is_linear {
                     self.linear.insert(def);
                 }
@@ -1341,6 +1359,9 @@ impl<'p> Checker<'p> {
             if info.fields.is_empty() {
                 self.err(span, "a `@c struct` needs a field: C has no empty struct");
             }
+            if self.c_vectors.contains(&d) && !self.c_vector_ok(&info.fields) {
+                self.err(span, "a `@vector struct` is 8 or 16 bytes of one number type: `float32`, `float64` or a sized integer");
+            }
             for &(f, t) in &info.fields {
                 if !self.c_field_ok(t) {
                     let span = self.def(f).span;
@@ -1356,8 +1377,42 @@ impl<'p> Checker<'p> {
     fn c_field_ok(&self, t: Ty) -> bool {
         match self.tt.kind_of(t) {
             TyKind::Array(e, _) => self.c_field_ok(*e),
+            // Inside a struct C would lay these out by rules of their own.
+            TyKind::Int(k) if k.bits() > 64 => false,
+            TyKind::Float(FloatKind::F128) => false,
+            TyKind::Adt(d, _) if self.c_vectors.contains(d) => false,
             _ => self.ffi_type_ok(t, false),
         }
+    }
+
+    /// Whether the fields fill one vector: lanes of one number type, 8 or 16 bytes in all.
+    fn c_vector_ok(&self, fields: &[(DefId, Ty)]) -> bool {
+        let mut lane = None;
+        let mut size = 0u64;
+        for &(_, t) in fields {
+            let (mut t, mut count) = (t, 1u64);
+            while let TyKind::Array(e, n) = self.tt.kind_of(t) {
+                let ArrayLen::Known(n) = *n else {
+                    return false;
+                };
+                count = count.saturating_mul(n);
+                t = *e;
+            }
+            let bytes = match self.tt.kind_of(t) {
+                TyKind::Int(k) if k.bits() <= 64 => u64::from(k.bits() / 8),
+                TyKind::Float(FloatKind::F32) => 4,
+                TyKind::Float(FloatKind::F64) => 8,
+                _ => return false,
+            };
+            if lane
+                .replace(self.tt.kind_of(t).clone())
+                .is_some_and(|l| &l != self.tt.kind_of(t))
+            {
+                return false;
+            }
+            size = size.saturating_add(count.saturating_mul(bytes));
+        }
+        size == 8 || size == 16
     }
 
     /// A type C can take or give: sized integers, `float32`/`float64`, `bool`, `char`, `ptr`, a `@c struct`,
@@ -1365,8 +1420,8 @@ impl<'p> Checker<'p> {
     fn ffi_type_ok(&self, t: Ty, result: bool) -> bool {
         match self.tt.kind_of(t) {
             TyKind::Adt(d, _) => self.c_structs.contains(d),
-            TyKind::Int(k) => k.bits() <= 64,
-            TyKind::Float(FloatKind::F32 | FloatKind::F64) => true,
+            TyKind::Int(k) => k.bits() <= 128,
+            TyKind::Float(FloatKind::F32 | FloatKind::F64 | FloatKind::F128) => true,
             TyKind::Bool | TyKind::Char | TyKind::Ptr | TyKind::CFn(..) => true,
             TyKind::Void | TyKind::Never => result,
             TyKind::Unknown | TyKind::Error => true,
@@ -1375,7 +1430,7 @@ impl<'p> Checker<'p> {
     }
 
     fn check_foreign_sig(&mut self, f: &'p FnDecl, params: &[ParamSig], ret: Ty) {
-        let what = "C cannot take or give this: use a sized number (`int32`, `float64`, ...), `bool`, `char`, `ptr` or a `@c struct`";
+        let what = "C cannot take or give this: use a number of at most 128 bits (not `float16`), `bool`, `char`, `ptr` or a `@c struct`";
         let variadic = f.params.iter().any(|p| p.variadic && p.ty.is_none());
         let mut named = params.iter();
         for p in &f.params {
