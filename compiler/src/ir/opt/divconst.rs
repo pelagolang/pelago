@@ -5,6 +5,9 @@
 //! Any other constant divisor becomes a high multiply and a shift (`MulHi` / `UMulHi`, the method of
 //! Granlund and Montgomery and of Hacker's Delight, chapter 10), so `x / 10` is a multiply, a shift and
 //! a sign fix-up. A remainder is `x - (x / c) * c`.
+//! A remainder that is only compared with zero needs no quotient: for an odd divisor `d`, `n` is a
+//! multiple exactly when `n * d⁻¹` (modulo the width) lands among the few values that multiples map
+//! to (Hacker's Delight, 10-17).
 //!
 //! The results are the same as the interpreter's: signed division rounds toward zero and the
 //! remainder takes the sign of the dividend. The divisors 0, 1 and -1 and the negative powers of two
@@ -126,10 +129,91 @@ fn konst(f: &mut Func, out: &mut Vec<usize>, ty: IrTy, n: i128) -> Value {
     emit(f, out, ty, Op::Const(ty, Const::Int(n)))
 }
 
+/// `n % d == 0` as `rotr(n * inv + bias, shift) <= limit` (unsigned, `bits` wide).
+#[derive(Debug, PartialEq, Eq)]
+struct Multiple {
+    inv: u128,
+    bias: u128,
+    shift: u32,
+    limit: u128,
+}
+
+/// `d >= 3` is not a power of two and is positive in the type; `bits <= 64`.
+fn multiple(d: u128, bits: u32, signed: bool) -> Multiple {
+    let shift = d.trailing_zeros();
+    let odd = d >> shift;
+    let full = (1u128 << bits) - 1;
+    // Newton's iteration: each step doubles the number of correct low bits, starting from three.
+    let mut inv = odd;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u128.wrapping_sub(odd.wrapping_mul(inv)));
+    }
+    let inv = inv & full;
+    if signed {
+        // Multiples run from `-bias / d` to `bias / d` steps, so adding `bias` makes them unsigned.
+        let bias = ((full >> 1) / odd) & !((1u128 << shift) - 1);
+        Multiple {
+            inv,
+            bias,
+            shift,
+            limit: (2 * bias) >> shift,
+        }
+    } else {
+        Multiple {
+            inv,
+            bias: 0,
+            shift,
+            limit: full / d,
+        }
+    }
+}
+
+/// Rewrites `x % d == 0` (or `!= 0`) at `ii`, `d` not a power of two, into a multiply and one
+/// unsigned comparison. Only when nothing else reads the remainder.
+fn multiple_compare(f: &mut Func, ii: usize, c: CmpOp, x: Value, d: i128, signed: bool) -> bool {
+    let ty = f.ty(x);
+    let IrTy::Int(bits) = ty else { return false };
+    let bits = bits as u32;
+    let top = 1i128 << (bits - u32::from(signed));
+    if bits > 64 || d < 3 || d >= top || d & (d - 1) == 0 {
+        return false;
+    }
+    let m = multiple(d as u128, bits, signed);
+    let mut out = Vec::new();
+    let inv = konst(f, &mut out, ty, m.inv as i128);
+    let mut t = emit(f, &mut out, ty, Op::Bin(BinOp::Mul, x, inv));
+    if m.bias != 0 {
+        let bias = konst(f, &mut out, ty, m.bias as i128);
+        t = emit(f, &mut out, ty, Op::Bin(BinOp::Add, t, bias));
+    }
+    if m.shift > 0 {
+        let down = konst(f, &mut out, ty, m.shift as i128);
+        let low = emit(f, &mut out, ty, Op::Bin(BinOp::UShr, t, down));
+        let up = konst(f, &mut out, ty, (bits - m.shift) as i128);
+        let high = emit(f, &mut out, ty, Op::Bin(BinOp::Shl, t, up));
+        t = emit(f, &mut out, ty, Op::Bin(BinOp::Or, low, high));
+    }
+    let limit = konst(f, &mut out, ty, m.limit as i128);
+    for b in &mut f.blocks {
+        if let Some(pos) = b.insts.iter().position(|i| *i == ii) {
+            b.insts.splice(pos..pos, out);
+            break;
+        }
+    }
+    let c = if c == CmpOp::Eq {
+        CmpOp::ULe
+    } else {
+        CmpOp::UGt
+    };
+    f.insts[ii].op = Op::Cmp(c, t, limit);
+    true
+}
+
 /// `x % 2^k == 0` (or `!= 0`) only asks whether the low `k` bits are clear, whatever the sign of `x`,
 /// so the comparison takes `x & (2^k - 1)` and needs no fix-up at all. Runs before the rewrite below.
 fn rem_compare(f: &mut Func, defs: &[Option<usize>]) -> bool {
     let mut changed = false;
+    let uses = f.use_counts();
     for ii in 0..f.insts.len() {
         let Op::Cmp(c @ (CmpOp::Eq | CmpOp::Ne), r, z) = f.insts[ii].op.clone() else {
             continue;
@@ -149,7 +233,13 @@ fn rem_compare(f: &mut Func, defs: &[Option<usize>]) -> bool {
         };
         let signed = matches!(f.insts[rd].op, Op::Bin(BinOp::Rem, ..));
         let ty = f.ty(x);
-        let Some(k) = konst_of(d).and_then(|n| pow2(n, ty, signed)) else {
+        let Some(n) = konst_of(d) else {
+            continue;
+        };
+        let Some(k) = pow2(n, ty, signed) else {
+            if uses[r.0 as usize] == 1 {
+                changed |= multiple_compare(f, ii, c, x, n, signed);
+            }
             continue;
         };
         if k == 0 {
@@ -392,6 +482,75 @@ mod tests {
         {
             for n in -128i128..=127 {
                 assert_eq!(sdiv(n, d, 8), n / d, "{n} / {d}");
+            }
+        }
+    }
+
+    fn is_multiple(n: i128, d: u128, bits: u32, signed: bool) -> bool {
+        let m = multiple(d, bits, signed);
+        let full = (1u128 << bits) - 1;
+        let t = (n as u128).wrapping_mul(m.inv).wrapping_add(m.bias) & full;
+        let t = if m.shift == 0 {
+            t
+        } else {
+            (t >> m.shift | t << (bits - m.shift)) & full
+        };
+        t <= m.limit
+    }
+
+    #[test]
+    fn a_multiple_test_is_exact_for_all_8_and_16_bit_cases() {
+        for d in (3u128..256).filter(|d| !d.is_power_of_two()) {
+            for n in 0i128..256 {
+                assert_eq!(is_multiple(n, d, 8, false), n % d as i128 == 0, "{n} {d}");
+            }
+        }
+        for d in (3u128..128).filter(|d| !d.is_power_of_two()) {
+            for n in -128i128..128 {
+                assert_eq!(is_multiple(n, d, 8, true), n % d as i128 == 0, "{n} {d}");
+            }
+        }
+        for d in [3u128, 6, 10, 12, 1000, 10240, 32767] {
+            for n in -32768i128..32768 {
+                assert_eq!(is_multiple(n, d, 16, true), n % d as i128 == 0, "{n} {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_multiple_test_is_exact_at_the_wide_edges() {
+        for bits in [32u32, 64] {
+            let (lo, hi) = (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
+            for d in [3i128, 5, 6, 7, 10, 12, 100, 641, 1000, hi, hi - 1] {
+                for n in [
+                    lo,
+                    lo + 1,
+                    lo / d * d,
+                    lo / d * d + 1,
+                    -d,
+                    -d + 1,
+                    -1,
+                    0,
+                    1,
+                    d - 1,
+                    d,
+                    d + 1,
+                    hi / d * d,
+                    hi / d * d - 1,
+                    hi - 1,
+                    hi,
+                ] {
+                    if !(lo..=hi).contains(&n) {
+                        continue;
+                    }
+                    let want = n % d == 0;
+                    assert_eq!(is_multiple(n, d as u128, bits, true), want, "{n} {d}");
+                }
+                let max = (1i128 << bits) - 1;
+                for n in [0, 1, d, d + 1, max / d * d, max / d * d - 1, max - 1, max] {
+                    let want = n % d == 0;
+                    assert_eq!(is_multiple(n, d as u128, bits, false), want, "u {n} {d}");
+                }
             }
         }
     }

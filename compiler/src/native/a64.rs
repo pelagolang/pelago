@@ -140,6 +140,10 @@ pub struct Asm {
     fixups: Vec<Fixup>,
     /// Labels that name code outside this assembler, at an absolute address (see [`Asm::chunk_after`]).
     externs: std::collections::HashMap<u32, u64>,
+    /// The addresses the last [`Asm::finish`] was given: linked C code is relocated against them.
+    pub seen: std::cell::Cell<SectAddrs>,
+    /// Offsets in the data blob of words that hold absolute addresses, for an image that the system moves.
+    pub rebases: Vec<u32>,
 }
 
 impl Asm {
@@ -172,6 +176,12 @@ impl Asm {
     pub fn load_sect(&mut self, rd: Reg, s: Sect, off: u32) {
         self.lea_sect(rd, s, off);
         self.ldr(rd, rd, 0, 8);
+    }
+
+    /// Binds the label to an offset in the code, for code that was appended as bytes.
+    pub fn bind_at(&mut self, l: Label, offset: usize) {
+        debug_assert!(self.labels[l.0 as usize].is_none(), "label bound twice");
+        self.labels[l.0 as usize] = Some(offset);
     }
 
     pub fn new_label(&mut self) -> Label {
@@ -1068,6 +1078,7 @@ impl Asm {
     /// Resolves every reference. `text`, `rodata` and `data` are the virtual addresses the sections
     /// will have; the code itself starts at `text`.
     pub fn finish(&self, addrs: SectAddrs) -> Result<Vec<u8>, String> {
+        self.seen.set(addrs);
         let mut out = self.code.clone();
         for f in &self.fixups {
             let pc = addrs.text as i64 + f.at as i64;
