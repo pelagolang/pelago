@@ -159,6 +159,12 @@ fn rtWaitChan(ch: ptr, what: string) {
         rtWait(rtAddrInt(ch), what)
         return
     }
+    rtParkChan(ch, what)
+    rtChanLock(ch)
+}
+
+//~ With several workers: called with the channel's lock held, parks and returns without it.
+fn rtParkChan(ch: ptr, what: string) {
     rtLock()
     rtStoreInt(rtOffset(rtW(), 40), rtAddrInt(ch))
     const ok = rtPark(rtBucket(rtAddrInt(ch)), 0)
@@ -166,7 +172,6 @@ fn rtWaitChan(ch: ptr, what: string) {
     if !ok {
         panic("deadlock: waiting for #what that nobody can provide")
     }
-    rtChanLock(ch)
 }
 
 //~ Wakes `n` of the workers that have nothing to do.
@@ -273,6 +278,13 @@ fn rtDrain(list: int) {
 
 //~ The wait list of a key. Addresses are multiples of 8, so a key and the key 8 above it never share one.
 fn rtBucket(key: int) -> int = (key / 8 + key / 32768 * 2) % RT_BUCKETS
+
+//~ `rtNotify` when there is one worker, for channels: small enough to be copied into `send` and `recv`.
+fn rtNotifyOne(key: int) {
+    rtEvents += 1
+    rtDrain(rtBucket(key))
+    rtDrain(RT_ANY)
+}
 
 //~ Something happened to `key` that could let a waiting task go on.
 fn rtNotify(key: int) {
@@ -831,15 +843,17 @@ pub fn rtSleepNanos(n: int) {
 pub fn rtSelectWait(deadline: int) -> bool {
     if deadline != 0 && rtNow() >= deadline { return false }
     rtLock()
-    if rtTasks.len() <= 1 && deadline == 0 {
-        rtUnlock()
-        return false
-    }
     var seen = 0
     if rtWorkers > 1 {
         const cur = rtOffset(rtCast<int, ptr>(rtCurGet()), 88)
         seen = rtLoadInt(cur)
         rtStoreInt(cur, 0)
+    }
+    if rtTasks.len() <= 1 && deadline == 0 {
+        /// The last tasks may have sent and ended since the look: look again before calling it a deadlock.
+        const missed = seen != 0 && rtEventsNow() != seen - 1
+        rtUnlock()
+        return missed
     }
     const ok = rtParkAt(RT_ANY, deadline, seen)
     rtUnlock()
@@ -1247,9 +1261,10 @@ pub fn rtChanFree<T>(ch: ptr) {
 //~ A channel: a sender end and a receiver end. With a capacity, `send` waits while that many values are queued;
 //~ a capacity of 0 means unbounded.
 pub fn chan<T>(capacity: int = 0) -> (sender<T>, receiver<T>) {
-    const ch = rtAlloc(72)
-    rtStoreInt(rtOffset(ch, 64), 0)
     const slot = if rtSizeOf<T>() == 0 { 8 } else { rtSizeOf<T>() }
+    const ch = rtAlloc(80 + slot)
+    rtStoreInt(rtOffset(ch, 64), 0)
+    rtStoreInt(rtOffset(ch, 72), 0)
     const cap = if capacity > 0 { capacity } else { 8 }
     rtStorePtr(ch, rtAlloc(cap * slot))
     rtStoreInt(rtOffset(ch, 8), cap)
@@ -1279,7 +1294,7 @@ fn rtChanGrow(ch: ptr) {
 
 //~ With several workers the channel operations go through its own lock. With one they stay as short as they can,
 //~ in the methods themselves.
-pub fn rtSendShared<T>(ch: ptr, sink value: T) -> void ! closed {
+pub fn rtSendSharedSlow<T>(ch: ptr, sink value: T) -> void ! closed {
     rtChanLock(ch)
     var sent = false
     while !sent && rtLoadInt(rtOffset(ch, 40)) != 0 {
@@ -1291,10 +1306,16 @@ pub fn rtSendShared<T>(ch: ptr, sink value: T) -> void ! closed {
         }
     }
     if sent {
-        if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
         const len = rtLoadInt(rtOffset(ch, 24))
-        rtWrite<T>(rtChanSlot(ch, len), sink value)
-        rtStoreInt(rtOffset(ch, 24), len + 1)
+        if len == 0 && rtLoadInt(rtOffset(ch, 72)) == 1 {
+            /// A receiver is parked and nothing is queued: the value goes to it, not through the ring.
+            rtWrite<T>(rtOffset(ch, 80), sink value)
+            rtAtomicSwap(rtOffset(ch, 72), 2)
+        } else {
+            if len == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
+            rtWrite<T>(rtChanSlot(ch, len), sink value)
+            rtStoreInt(rtOffset(ch, 24), len + 1)
+        }
     }
     rtChanUnlock(ch)
     if sent { rtNotifyChan(ch) }
@@ -1303,7 +1324,7 @@ pub fn rtSendShared<T>(ch: ptr, sink value: T) -> void ! closed {
     }
 }
 
-pub fn rtTryRecvShared<T>(ch: ptr) -> T? {
+pub fn rtTryRecvSharedSlow<T>(ch: ptr) -> T? {
     rtChanLock(ch)
     const took = rtLoadInt(rtOffset(ch, 24)) > 0
     const v = rtTakeQuiet<T>(ch)
@@ -1312,14 +1333,29 @@ pub fn rtTryRecvShared<T>(ch: ptr) -> T? {
     return v
 }
 
-pub fn rtRecvShared<T>(ch: ptr) -> T? {
+pub fn rtRecvSharedSlow<T>(ch: ptr) -> T? {
     rtChanLock(ch)
     while rtLoadInt(rtOffset(ch, 24)) == 0 {
         if rtLoadInt(rtOffset(ch, 32)) == 0 {
             rtChanUnlock(ch)
             return none
         }
-        rtWaitChan(ch, "a value")
+        /// Word 72: 0, then 1 while a parked receiver can be handed a value, then 2 once the box at 80 holds one.
+        /// Only one task at a time can be that receiver; others wait the usual way.
+        if rtLoadInt(rtOffset(ch, 72)) != 0 {
+            rtWaitChan(ch, "a value")
+        } else {
+            rtStoreInt(rtOffset(ch, 72), 1)
+            rtParkChan(ch, "a value")
+            /// Handed a value: taken without the channel's lock.
+            if rtAtomicAdd(rtOffset(ch, 72), 0) == 2 { return rtTakeHanded<T>(ch) }
+            rtChanLock(ch)
+            if rtLoadInt(rtOffset(ch, 72)) == 2 {
+                rtChanUnlock(ch)
+                return rtTakeHanded<T>(ch)
+            }
+            rtStoreInt(rtOffset(ch, 72), 0)
+        }
     }
     const v = rtTakeQuiet<T>(ch)
     rtChanUnlock(ch)
@@ -1327,10 +1363,17 @@ pub fn rtRecvShared<T>(ch: ptr) -> T? {
     return v
 }
 
+//~ The value handed to this receiver; senders leave the box alone until word 72 is 0 again.
+fn rtTakeHanded<T>(ch: ptr) -> T? {
+    const v = rtRead<T>(rtOffset(ch, 80))
+    rtAtomicSwap(rtOffset(ch, 72), 0)
+    return v
+}
+
 impl<T> sender<T> {
     //~ Queues the value; waits while a bounded channel is full. `closed` when the receiver is gone.
     fn send(self, sink value: T) -> void ! closed {
-        if rtWorkers > 1 { return rtSendShared<T>(self.ch, sink value) }
+        if rtWorkers > 1 { return rtSendSharedSlow<T>(self.ch, sink value) }
         rtLock()
         const ch = self.ch
         var room = false
@@ -1350,7 +1393,7 @@ impl<T> sender<T> {
         const len = rtLoadInt(rtOffset(ch, 24))
         rtWrite<T>(rtChanSlot(ch, len), sink value)
         rtStoreInt(rtOffset(ch, 24), len + 1)
-        rtNotify(rtAddrInt(ch))
+        rtNotifyOne(rtAddrInt(ch))
         rtUnlock()
     }
 }
@@ -1372,7 +1415,7 @@ fn rtTake<T>(ch: ptr) -> T? {
     const v = rtRead<T>(rtChanSlot(ch, 0))
     rtStoreInt(rtOffset(ch, 16), (rtLoadInt(rtOffset(ch, 16)) + 1) % rtLoadInt(rtOffset(ch, 8)))
     rtStoreInt(rtOffset(ch, 24), len - 1)
-    rtNotify(rtAddrInt(ch))
+    rtNotifyOne(rtAddrInt(ch))
     return v
 }
 
@@ -1388,7 +1431,7 @@ fn rtTakeQuiet<T>(ch: ptr) -> T? {
 
 impl<T> receiver<T> {
     fn tryRecv(self) -> T? {
-        if rtWorkers > 1 { return rtTryRecvShared<T>(self.ch) }
+        if rtWorkers > 1 { return rtTryRecvSharedSlow<T>(self.ch) }
         rtLock()
         const v = rtTake<T>(self.ch)
         rtUnlock()
@@ -1397,7 +1440,7 @@ impl<T> receiver<T> {
 
     //~ Waits for a value: other tasks run while the queue is empty. `none` when every sender is gone.
     fn recv(self) -> T? {
-        if rtWorkers > 1 { return rtRecvShared<T>(self.ch) }
+        if rtWorkers > 1 { return rtRecvSharedSlow<T>(self.ch) }
         rtLock()
         while rtLoadInt(rtOffset(self.ch, 24)) == 0 {
             if rtLoadInt(rtOffset(self.ch, 32)) == 0 {
