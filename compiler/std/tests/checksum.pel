@@ -36,4 +36,28 @@ fn main() {
     var a = adler32.new()
     a.update!(text("Wikipedia"))
     print(a.value())
+
+    /// Around the eight-byte path (from 64 bytes) and several Adler blocks; values from `zlib`.
+    for n of [63, 64, 65, 71, 200, 5553, 20000] {
+        var whole = crc.crc32()
+        whole.update!(pattern(n))
+        var sum = adler32.new()
+        sum.update!(pattern(n))
+        print(n, hash.hex(whole.finish()), hash.hex(sum.finish()))
+    }
+    /// One long update and the same bytes in small pieces, which never take the eight-byte path.
+    for mk of [crc.crc32c(), crc.crc64xz(), crc.crc16arc()] {
+        var whole = mk.fresh()
+        whole.update!(pattern(1003))
+        var parts = mk.fresh()
+        const m = pattern(1003)
+        var at = 0
+        while at < m.len() {
+            var piece: [byte] = []
+            for i of at..min(at + 13, m.len()) { piece.push!(m[i]) }
+            parts.update!(piece)
+            at += 13
+        }
+        print(whole.value() == parts.value())
+    }
 }

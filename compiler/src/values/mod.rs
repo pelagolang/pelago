@@ -180,6 +180,12 @@ struct Walker<'a> {
     depths: HashMap<DefId, usize>,
     /// Loop names that are elements of a container, which cannot be moved out.
     elements: HashSet<DefId>,
+    /// The places the open `for` loops are walking. They must stay as they are until the loop ends.
+    walked: Vec<PlaceKey>,
+    /// What a variable that holds a closure changes each time it is called.
+    changers: HashMap<DefId, Vec<DefId>>,
+    /// The same for each closure expression, by where it starts.
+    closure_changes: HashMap<u32, Vec<DefId>>,
     state: State,
     loops: Vec<LoopFrame>,
     closures: Vec<ClosureFrame>,
@@ -205,6 +211,9 @@ impl<'a> Walker<'a> {
             views: HashMap::new(),
             borrows: HashMap::new(),
             closure_borrows: HashMap::new(),
+            walked: Vec::new(),
+            changers: HashMap::new(),
+            closure_changes: HashMap::new(),
             depths: HashMap::new(),
             elements: HashSet::new(),
             state: State::default(),
@@ -788,6 +797,9 @@ impl<'a> Walker<'a> {
                 self.track_view(def, init);
                 let into = self.borrowed(init);
                 self.borrows.insert(def, into);
+                if let Some(c) = self.closure_changes.get(&Self::strip(init).span.start) {
+                    self.changers.insert(def, c.clone());
+                }
             }
         }
     }
@@ -898,6 +910,14 @@ impl<'a> Walker<'a> {
                 f.uses.push(d);
             }
         }
+        // Using a closure that changes what a loop walks is a change.
+        for root in self.changers.get(&d).cloned().unwrap_or_default() {
+            let whole = PlaceKey {
+                root,
+                segs: Vec::new(),
+            };
+            self.check_walked(&whole, span, true);
+        }
         if let Some(&at) = self.state.moved.get(&d) {
             let (n, line) = (self.name_of(d), self.line_of(at));
             self.report(
@@ -979,6 +999,54 @@ impl<'a> Walker<'a> {
             return;
         }
         self.views.insert(name, origin);
+    }
+
+    /// `changed` is about to be changed or moved. A `for` loop holds its place in what it walks, so that
+    /// may not grow, shrink or be replaced under it. An element may be written in place when it owns no
+    /// memory (`owns` is false), since nothing the loop reads is freed.
+    fn check_walked(&mut self, changed: &PlaceKey, span: Span, owns: bool) {
+        let hit = self
+            .walked
+            .iter()
+            .any(|w| overlap(w, changed) && (owns || changed.segs.len() <= w.segs.len()));
+        if hit {
+            let n = self.name_of(changed.root);
+            self.report(
+                span,
+                "walked",
+                format!("`{n}` cannot be changed while a `for` loop goes over it; collect the changes and make them after the loop, or loop over `copy {n}`"),
+            );
+        }
+    }
+
+    /// The place a `for` loop over `iter` reads from as it goes, if it does not work on a copy.
+    fn walked_place(&self, iter: &Expr, lends: bool) -> Option<PlaceKey> {
+        let mut e = Self::strip(iter);
+        if let ExprKind::Index { base, index, .. } = &e.kind {
+            if matches!(Self::strip(index).kind, ExprKind::Range { .. }) {
+                e = Self::strip(base);
+            }
+        }
+        if lends {
+            return self.place_of(e);
+        }
+        let is_text = |e: &Expr| {
+            self.typed
+                .tys
+                .get(&(self.file, e.span.start, e.span.end))
+                .is_some_and(|t| {
+                    matches!(self.typed.types.kind_of(*t), TyKind::String | TyKind::Str)
+                })
+        };
+        // A walk over a text, or over a method of it (`s.chars()`, `s.split(",")`), reads the text itself.
+        match &e.kind {
+            ExprKind::Call { callee, .. } => match &Self::strip(callee).kind {
+                ExprKind::Field { base, .. } if is_text(base) => self.origin_place(base),
+                _ => None,
+            },
+            _ if is_text(e) => self.origin_place(e),
+            _ => None,
+        }
     }
 
     /// The names a pattern binds view `source`: replacing or changing it leaves them pointing at freed memory.
@@ -1172,6 +1240,7 @@ impl<'a> Walker<'a> {
                         root: d,
                         segs: Vec::new(),
                     };
+                    self.check_walked(&whole, span, true);
                     self.invalidate(&whole, span);
                     self.state.moved.insert(d, span);
                     self.state.held.remove(&d);
@@ -1258,6 +1327,8 @@ impl<'a> Walker<'a> {
 
     fn change_place(&mut self, e: &Expr) {
         if let Some(p) = self.place_of(e) {
+            let owns = self.ty_owning(e);
+            self.check_walked(&p, Self::strip(e).span, owns);
             self.may_change(p.root, Self::strip(e).span);
             self.invalidate(&p, Self::strip(e).span);
         }
@@ -1562,6 +1633,7 @@ impl<'a> Walker<'a> {
             let whole = self.place_of(lhs).filter(|p| p.segs.is_empty());
             if let Some(p) = whole {
                 // A new value revives a moved variable.
+                self.check_walked(&p, Self::strip(lhs).span, true);
                 self.may_change(p.root, Self::strip(lhs).span);
                 self.invalidate(&p, Self::strip(lhs).span);
                 self.track_view(p.root, rhs);
@@ -1652,20 +1724,28 @@ impl<'a> Walker<'a> {
             ForHead::Of { pats, iter } => {
                 self.place_read(iter);
                 let lends = self.lends_elements(iter);
+                let walked = self.walked_place(iter, lends);
+                let depth = self.walked.len();
+                self.walked.extend(walked);
                 self.run_loop(false, label, |w| {
                     for p in pats {
                         w.bind_element(p, lends);
                     }
                     w.block(&f.body, Ctx::Read);
                 });
+                self.walked.truncate(depth);
             }
             ForHead::In { pat, iter } => {
                 self.place_read(iter);
                 let lends = self.lends_elements(iter);
+                let walked = self.walked_place(iter, lends);
+                let depth = self.walked.len();
+                self.walked.extend(walked);
                 self.run_loop(false, label, |w| {
                     w.bind_element(pat, lends);
                     w.block(&f.body, Ctx::Read);
                 });
+                self.walked.truncate(depth);
             }
             ForHead::C { init, cond, step } => {
                 if let Some(s) = init {
@@ -1747,6 +1827,10 @@ impl<'a> Walker<'a> {
                 Some(Mode::Inout) => {
                     self.touch(d, cap.name.span, Ctx::Read, false);
                     self.may_change(d, cap.name.span);
+                    self.closure_changes
+                        .entry(e.span.start)
+                        .or_default()
+                        .push(d);
                 }
                 _ => self.touch(d, cap.name.span, Ctx::Read, false),
             }

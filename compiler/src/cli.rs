@@ -245,6 +245,8 @@ pub fn ir_or_run(
     if sandboxed {
         // `meta` code runs while compiling, so it is held to the same rules.
         crate::ir::restrict_compile_time(sandbox_memory);
+        // The operating system holds the child to the same, should the interpreter fail to.
+        confine(crate::native::confine::Stage::Compile);
     }
     let run = cmd == "run";
     let build = cmd == "build";
@@ -480,6 +482,13 @@ pub fn ir_or_run(
                 live_output: true,
             }),
         };
+        if sandboxed {
+            confine(crate::native::confine::Stage::Run);
+            if let Ok(file) = std::env::var("PELAGO_SANDBOX_PROBE") {
+                println!("{}", crate::native::confine::probe(&file));
+                std::process::exit(0);
+            }
+        }
         let out = crate::ir::run_os(&module, "main", &[], env);
         if let Some(file) = profile_out {
             if let Err(e) = std::fs::write(file, crate::profile::write(out.calls.clone())) {
@@ -513,6 +522,13 @@ pub fn ir_or_run(
     print!("{}", crate::ir::print_module(&module));
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// Applies the system's filter to a sandboxed child, and says when there is none to apply.
+fn confine(stage: crate::native::confine::Stage) {
+    if !crate::native::confine::apply(stage) {
+        eprintln!("note: this system gives the sandbox no filter of its own");
     }
 }
 
@@ -629,6 +645,22 @@ fn native_build(
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
     }
+    // `@link` names that are object files or static libraries are found now and linked in.
+    let base = std::path::Path::new(path);
+    let base = if base.is_dir() {
+        base
+    } else {
+        base.parent().unwrap_or(base)
+    };
+    let mut with_static = module.clone();
+    let linking =
+        crate::link::locate(&mut with_static, os, &lib_path(flags), base).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+    let module = &with_static;
+    // The cache key does not cover the linked files, so such a build is not kept.
+    let cached = cached.filter(|_| !linking);
     let mut opts = crate::native::gen::Options {
         leak_check: flags.contains(&"--leak-check"),
         target: os,
