@@ -128,3 +128,5 @@ API void threads_churn(work_t work, int32_t count) {
         finish(t);
     }
 }
+
+#include "rare.c"
