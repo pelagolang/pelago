@@ -91,6 +91,8 @@ pub struct Uses {
     pub c_exit: Option<u32>,
     /// Threads are made by the C library.
     pub c_threads: Option<CThreads>,
+    /// C may call the program on threads of its own (see [`has_callbacks`]).
+    pub callbacks: bool,
     /// A shared library: the start code is an initialiser that returns, and exported functions are
     /// entered under a lock.
     pub library: bool,
@@ -111,6 +113,74 @@ pub fn library_imports(m: &crate::ir::Module, lib_path: &[String]) -> elf::Dynam
         dynamic.syms.clear();
     }
     dynamic
+}
+
+/// The module with its `@link`ed C objects and static libraries as ordinary foreign functions, and the paths
+/// of those inputs: a static library leaves them for the C linker to resolve. `None` when there are none.
+pub fn without_static(m: &crate::ir::Module) -> Option<(crate::ir::Module, Vec<String>)> {
+    if !crate::link::has_static(m) {
+        return None;
+    }
+    let mut plain = m.clone();
+    let mut inputs = Vec::new();
+    for f in &mut plain.foreign {
+        if crate::link::is_static(f) {
+            if let Some(path) = f.lib.take() {
+                inputs.push(path[crate::link::STATIC.len()..].to_string());
+            }
+        }
+    }
+    inputs.sort();
+    inputs.dedup();
+    Some((plain, inputs))
+}
+
+/// The table words a static library's code calls through, each with the name the C linker is to put there.
+fn import_words(m: &crate::ir::Module, os: Os) -> Vec<(u64, String)> {
+    let mut words = Vec::new();
+    if os == Os::Windows {
+        for (n, name) in rt::IMPORTS.iter().enumerate() {
+            words.push((u64::from(pe::iat_slot(n)), (*name).to_string()));
+        }
+    }
+    let list = import_list(m, os);
+    let slots = match os {
+        Os::Windows => pe::foreign_slots(&list),
+        _ => (0..list.len() as u32).map(|i| 8 * i).collect(),
+    };
+    if uses_foreign(m) {
+        words.extend(
+            slots
+                .into_iter()
+                .zip(list)
+                .map(|(at, (_, s))| (u64::from(at), s)),
+        );
+    }
+    words
+}
+
+/// The archive of a static library: the program's object, then the objects of the C inputs it links.
+fn static_library(
+    m: &crate::ir::Module,
+    mut program: obj::Program,
+    inputs: &[String],
+    os: Os,
+    arch: Arch,
+) -> Result<Vec<u8>, String> {
+    // Only the table words the code uses name a symbol, so nothing else has to be there at link time.
+    let used: std::collections::HashSet<u64> = program
+        .refs
+        .iter()
+        .filter(|r| r.area == obj::Area::Imports)
+        .map(|r| r.offset)
+        .collect();
+    program.imports = import_words(m, os);
+    program.imports.retain(|(at, _)| used.contains(at));
+    let mut members = vec![obj::object(&program, os, arch)];
+    for path in inputs {
+        members.extend(crate::link::members(path, os, arch)?);
+    }
+    Ok(obj::archive(os, &members))
 }
 
 /// What a shared library cannot yet be.
@@ -215,7 +285,7 @@ pub fn import_list(m: &crate::ir::Module, os: Os) -> Vec<(String, String)> {
         .map(|g| (library_file(g.lib.as_deref(), os), g.symbol.clone()))
         .collect();
     // A program that also starts threads makes them with the C library's functions (see [`CThreads`]).
-    if os != Os::Windows && starts_threads(m) {
+    if os != Os::Windows && threaded(m) {
         let lib = library_file(Some("pthread"), os);
         let mac: &[&str] = if os == Os::MacOs {
             &MAC_THREAD_IMPORTS
@@ -246,6 +316,23 @@ pub fn macos_imports(m: &crate::ir::Module) -> Vec<(String, String)> {
     } else {
         Vec::new()
     }
+}
+
+/// Whether C can call a function of a program on a thread the program did not make: a program (not a
+/// library) that gives C a function. The runtime then works as it does with several threads from the start.
+pub fn has_callbacks(m: &crate::ir::Module) -> bool {
+    use crate::ir::{Op, OsKind};
+    m.exports.is_empty()
+        && uses_foreign(m)
+        && m.funcs
+            .iter()
+            .flat_map(|f| &f.insts)
+            .any(|i| matches!(&i.op, Op::Os(OsKind::CallbackLeave, ..)))
+}
+
+/// Whether more than one thread may run the program's code.
+fn threaded(m: &crate::ir::Module) -> bool {
+    starts_threads(m) || has_callbacks(m)
 }
 
 /// Whether the module starts operating system threads.
@@ -280,7 +367,7 @@ pub struct CThreads {
 
 /// The [`CThreads`] of a program, when it needs them.
 fn c_threads(m: &crate::ir::Module, os: Os) -> Option<CThreads> {
-    if os == Os::Windows || !uses_foreign(m) || !starts_threads(m) {
+    if os == Os::Windows || !uses_foreign(m) || !threaded(m) {
         return None;
     }
     let slots = foreign_slots(m, os);
@@ -372,6 +459,7 @@ impl Uses {
         state: true,
         c_exit: None,
         c_threads: None,
+        callbacks: false,
         library: false,
     };
 
@@ -382,6 +470,8 @@ impl Uses {
             u.c_exit = foreign_slots(m, os).last().copied();
             u.c_threads = c_threads(m, os);
         }
+        u.callbacks = has_callbacks(m);
+        u.threads |= u.callbacks;
         u
     }
 
@@ -460,6 +550,7 @@ pub mod load;
 pub mod load;
 pub mod macho;
 pub mod mir;
+pub mod obj;
 pub mod outcome;
 #[cfg(target_os = "linux")]
 pub mod outcome_fork;

@@ -115,6 +115,11 @@ pub fn run(f: &mut Func) -> bool {
         })
         .collect();
     for (h, b) in found {
+        // A loop in the checked copy of another one only runs when a guard has failed, which is
+        // nearly always on the way to a stop: not worth more code.
+        if f.blocks[h.0 as usize].slow || f.blocks[b.0 as usize].slow {
+            continue;
+        }
         did |= unroll(f, h, b);
     }
     did

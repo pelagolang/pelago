@@ -984,6 +984,40 @@ impl Asm {
         self.word(0xD342_FC00 | u32::from(d.0) << 5 | u32::from(d.0)); // lsr #2
     }
 
+    /// `d` = the number of the first of the 16 places at `[p]` whose next four bytes match a group of `[table]`
+    /// (see `Op::ScanSet`), or 16. Uses `v26` to `v31`; writes `d` only after `p` and `table` are read.
+    pub fn scan_set(&mut self, d: Reg, p: Reg, table: Reg) {
+        const AND: u32 = 0x4E20_1C00;
+        const TBL: u32 = 0x4E00_0000;
+        let (v, h, l, m, all, l2) = (V(31), V(30), V(29), V(28), V(27), V(26));
+        self.word(0x4F00_E400 | 0x0F << 5 | u32::from(m.0)); // movi m.16b, #15
+        for k in 0..4u32 {
+            // ldur q, [p, #k]
+            self.word(0x3CC0_0000 | k << 12 | u32::from(p.0) << 5 | u32::from(v.0));
+            self.word(0x6F0C_0400 | u32::from(v.0) << 5 | u32::from(h.0)); // ushr h.16b, v.16b, #4
+            self.vec3(AND, v, v, m);
+            // ldr q, [table, #32k] and #32k+16
+            let base = 0x3DC0_0000 | u32::from(table.0) << 5;
+            self.word(base | (2 * k) << 10 | u32::from(l.0));
+            self.word(base | (2 * k + 1) << 10 | u32::from(l2.0));
+            self.vec3(TBL, l, l, v);
+            self.vec3(TBL, l2, l2, h);
+            self.vec3(AND, l, l, l2);
+            if k == 0 {
+                self.vec3(0x4EA0_1C00, all, l, l); // mov
+            } else {
+                self.vec3(AND, all, all, l);
+            }
+        }
+        self.vec3(0x4E20_8C00, all, all, all); // cmtst: ones where a group is left
+                                               // shrn #4 leaves four bits per byte; the first set nibble is the answer.
+        self.vec3(0x0F0C_8400, all, all, V(0));
+        self.word(0x9E66_0000 | u32::from(all.0) << 5 | u32::from(d.0)); // fmov x, d
+        self.word(0xDAC0_0000 | u32::from(d.0) << 5 | u32::from(d.0)); // rbit
+        self.word(0xDAC0_1000 | u32::from(d.0) << 5 | u32::from(d.0)); // clz
+        self.word(0xD342_FC00 | u32::from(d.0) << 5 | u32::from(d.0)); // lsr #2
+    }
+
     /// `dup vd.2d, xn`
     pub fn vdup(&mut self, vd: V, rn: Reg) {
         self.word(0x4E08_0C00 | (rn.0 as u32) << 5 | vd.0 as u32);
@@ -1043,10 +1077,46 @@ impl Asm {
 
     /// Resolves every reference. `text`, `rodata` and `data` are the virtual addresses the sections
     /// will have; the code itself starts at `text`.
+    /// The code for a relocatable object: the branches within it resolved, and each reference to another
+    /// section left zero and listed.
+    pub fn relocatable(&self) -> Result<(Vec<u8>, Vec<super::obj::Ref>), String> {
+        use super::obj::{Area, How, Ref};
+        let mut refs = Vec::new();
+        for f in &self.fixups {
+            let Target::Sect(s, off) = f.target else {
+                continue;
+            };
+            refs.push(Ref {
+                at: f.at,
+                how: match f.kind {
+                    Kind::Page => How::Page21,
+                    Kind::Lo12 => How::Lo12,
+                    _ => return Err("a branch into another section".to_string()),
+                },
+                area: match s {
+                    Sect::Text => Area::Text,
+                    Sect::Rodata => Area::Rodata,
+                    Sect::Data => Area::Data,
+                    Sect::Idata => Area::Imports,
+                },
+                offset: u64::from(off),
+            });
+        }
+        Ok((self.resolve(SectAddrs::default(), false)?, refs))
+    }
+
     pub fn finish(&self, addrs: SectAddrs) -> Result<Vec<u8>, String> {
         self.seen.set(addrs);
+        self.resolve(addrs, true)
+    }
+
+    /// Writes the fixups into a copy of the code; `sections` says whether those into other sections are too.
+    fn resolve(&self, addrs: SectAddrs, sections: bool) -> Result<Vec<u8>, String> {
         let mut out = self.code.clone();
         for f in &self.fixups {
+            if !sections && matches!(f.target, Target::Sect(..)) {
+                continue;
+            }
             let pc = addrs.text as i64 + f.at as i64;
             let target = match f.target {
                 Target::Label(l) => match self.labels[l.0 as usize] {

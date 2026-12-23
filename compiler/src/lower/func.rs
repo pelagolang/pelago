@@ -60,6 +60,8 @@ pub(crate) enum ScopeItem<'a> {
 }
 
 pub(crate) struct FnState<'a> {
+    /// The branch whose error is being passed on, while its own value is lowered.
+    pub passing: Option<(ModuleId, u32, u32)>,
     /// The handle of the `scope` whose body is the next block to be lowered.
     pub join_next: Option<Value>,
     /// Printing in the `#(x:?)` form.
@@ -113,6 +115,8 @@ pub(crate) struct FnState<'a> {
     /// The (concrete) return type and where a memory result is written.
     pub ret_ty: Ty,
     pub sret: Option<Value>,
+    /// The local that every `return` names: it is built where the result goes, so returning it copies nothing.
+    pub ret_local: Option<DefId>,
     pub fail: Option<Fail>,
     /// The drop flag of a temporary a pattern is being tested against: names the pattern binds point into it, and moving one out moves the whole temporary.
     pub bind_flag: Option<Value>,
@@ -128,6 +132,7 @@ impl<'a> FnState<'a> {
             parked: Vec::new(),
             inlining: Vec::new(),
             join_next: None,
+            passing: None,
             stack_env: None,
             item: None,
             borrow_source: None,
@@ -152,6 +157,7 @@ impl<'a> FnState<'a> {
             pending_label: None,
             ret_ty: void,
             sret: None,
+            ret_local: None,
             fail: None,
             bind_flag: None,
             scrut_flag: None,

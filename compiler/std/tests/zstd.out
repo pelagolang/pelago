@@ -1,0 +1,24 @@
+hello: 5 907060870
+empty: 0 0
+run: 3000 2477454953
+noise: 100 1523060641
+skew: 1200 4280326473
+prose: 1007 1689589513
+prose19: 1007 1689589513
+two frames: 1012 1395681765
+only skippable: 0 0
+hello by 1: 5 907060870
+hello by 13: 5 907060870
+two frames by 1: 1012 1395681765
+two frames by 13: 1012 1395681765
+cut: the stream is cut short
+checksum: the checksum does not match
+not a frame: not a Zstandard frame
+trailing: bytes after the end of the stream
+dictionary: the frame was made with a dictionary
+window: the frame needs a window over the limit
+reserved block: reserved block type
+size: the frame is not the size it says
+limit: the output is over the limit
+true
+1007

@@ -263,6 +263,20 @@ fn become_cannot_lend_locals() {
 }
 
 #[test]
+fn a_strand_is_not_used_after_its_braid_moves() {
+    const B: &str =
+        "var b: (string, int; 4) = (\"a\", 1, \"b\", 2)\n var s = b.firstStrandMut!()\n";
+    flagged(
+        &format!("fn t() {{ {B} const whole = b\n s.set(0, \"z\")\n print(whole) }}"),
+        "`s` points into `b`",
+    );
+    // Writing the braid in place is what the strand reads, and a second strand does not spoil the first.
+    clean(&format!(
+        "fn t() {{ {B} b[0] = \"c\"\n var other = b.secondStrandMut!()\n other.set(0, 3)\n s.set(0, \"z\")\n print(b) }}"
+    ));
+}
+
+#[test]
 fn a_strand_does_not_outlive_its_braid() {
     flagged(
         "fn t() -> strand<int> { const b: (int, int; 4) = (1, 2, 3, 4)\n b.firstStrand() }",
@@ -721,5 +735,35 @@ fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
     flagged(
         "fn t() { scope s { if true { var x = 1\n s.spawn([inout x] () ~> { x += 1 }) } } }",
         "gone when its block ends",
+    );
+}
+
+#[test]
+fn a_program_with_workers_cannot_change_a_shared_module_variable() {
+    clean("var names: [string] = []\nfn t() { names.push!(\"a\") }");
+    clean("var n = 0\nfn t() { workers(4)\n n += 1 }");
+    flagged(
+        "var names: [string] = []\nfn t() { workers(4)\n names.push!(\"a\") }",
+        "shared by every thread",
+    );
+    flagged(
+        "var text = \"\"\nfn t() { workers(4) }\nfn u() { text = \"a\" }",
+        "shared by every thread",
+    );
+}
+
+#[test]
+fn a_module_value_cannot_be_given_away() {
+    let eat = "fn eat(sink a: atomic) {}\n";
+    clean(&format!(
+        "{eat}const h = atomic(1)\nfn t() {{ eat(sink copy h) }}"
+    ));
+    flagged(
+        &format!("{eat}const h = atomic(1)\nfn t() {{ eat(sink h) }}"),
+        "cannot be given away",
+    );
+    flagged(
+        &format!("{eat}var h = atomic(1)\nfn t() {{ eat(sink h) }}"),
+        "cannot be given away",
     );
 }

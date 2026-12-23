@@ -1,0 +1,93 @@
+import std.ffi
+
+@c @packed struct head {
+    tag: uint8
+    len: uint32
+    stamp: uint64
+    ratio: float64
+}
+
+@c struct wrap {
+    a: uint8
+    h: head
+    b: uint16
+}
+
+@c @align(16) struct wide {
+    x: int32
+}
+
+@c @packed @align(4) struct both {
+    a: uint8
+    b: uint64
+}
+
+@c struct mix {
+    c: uint8
+    w: wide
+}
+
+@c struct halves {
+    lo: uint32
+    hi: uint32
+}
+
+@c @union struct word {
+    bits: uint64
+    pair: halves
+    real: float64
+    bytes: [uint8; 8]
+}
+
+const one = word { real: 1.0 }
+
+/// Writes through one field and reads through another, which the optimiser must not reorder.
+fn shuffle(n: uint32) -> uint64 {
+    var w = word { bits: 0 }
+    var total: uint64 = 0
+    var i: uint64 = 0
+    while i < n to uint64 {
+        w.bits = i
+        i += 1
+        w.pair.hi = 1
+        total +%= w.bits
+        w.real = 0.5
+        total +%= w.bits >> 32
+        w.bytes[0] = 7
+        total +%= w.pair.lo to uint64
+    }
+    total
+}
+
+fn make() -> head = head { tag: 1, len: 2, stamp: 3, ratio: 2.5 }
+
+fn main() {
+    print(ffi.sizeOf<head>(), ffi.alignOf<head>())
+    print(ffi.sizeOf<wrap>(), ffi.alignOf<wrap>())
+    print(ffi.sizeOf<wide>(), ffi.alignOf<wide>())
+    print(ffi.sizeOf<both>(), ffi.alignOf<both>())
+    print(ffi.sizeOf<mix>(), ffi.alignOf<mix>())
+    var h = make()
+    h.len += 40
+    print(h.tag, h.len, h.stamp, h.ratio)
+    var w = wrap { a: 1, h: make(), b: 2 }
+    w.h.stamp = 99
+    var xs: list<head> = []
+    for i of 0..4 {
+        var c = make()
+        c.stamp = i to uint64
+        xs.push!(c)
+    }
+    var total: uint64 = 0
+    for x of xs {
+        total += x.stamp
+    }
+    print(w.a, w.h.stamp, w.h.ratio, w.b, total, xs[3].stamp)
+    print(ffi.sizeOf<word>(), ffi.alignOf<word>(), one.bits, one.pair.hi)
+    var u = word { bytes: [1, 2, 3, 4, 0, 0, 0, 0] }
+    u.pair.hi = 2
+    print(u.bits)
+    const kept = u
+    u.real = 2.0
+    print(kept.bits, u.bits, shuffle(1000))
+}

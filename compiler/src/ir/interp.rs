@@ -1240,7 +1240,7 @@ impl Machine<'_> {
             // The interpreter has no system calls of its own to make.
             OsKind::Syscall => OS_FAIL,
             // Only a shared library has the lock.
-            OsKind::LibraryEnter | OsKind::LibraryLeave => 0,
+            OsKind::LibraryEnter | OsKind::LibraryLeave | OsKind::CallbackLeave => 0,
             // The one thread's two words: a block made on the first call.
             OsKind::ThreadWord => {
                 if self.thread_word == 0 {
@@ -2044,6 +2044,20 @@ impl Machine<'_> {
                 let a = addr(&get(p))?;
                 self.seen(a as u64);
                 self.read(*t, a)?
+            }
+            Op::ScanSet(p, t) => {
+                let (a, t) = (addr(&get(p))?, addr(&get(t))?);
+                self.check(a, 19)?;
+                self.check(t, 128)?;
+                let m = &self.mem;
+                let at = (0..16).find(|&i| {
+                    let groups = (0..4).fold(!0u8, |g, k| {
+                        let b = usize::from(m[a + i + k]);
+                        g & m[t + 32 * k + b % 16] & m[t + 32 * k + 16 + b / 16]
+                    });
+                    groups != 0
+                });
+                Val::Int(at.unwrap_or(16) as _)
             }
             Op::Scan(kind, p) => {
                 let a = addr(&get(p))?;

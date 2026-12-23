@@ -14,7 +14,7 @@
 /// `(?=...)` and `(?!...)`, flags `i` (ignore case, ASCII), `s` (`.` also matches a newline) and `m` (`^` and `$` match at
 /// lines) as `(?i)`, `(?-i)`, `(?im:...)`, and `\A`, `\z` for the whole text. Backreferences (`\1`, `\k<name>`, `(?P=name)`) need `compileWithBackrefs` and `search` with a step budget; lookbehind is not supported.
 ///
-/// Unicode mode: a pattern that starts with `(?u)` (or `(?iu)`, ...) works on code points, not bytes: `.`, classes and literals take whole characters, `\d \w \s \b` are Python's Unicode versions, `\p{L}`, `\P{Lu}` name general categories (not scripts), and `(?i)` uses Python's case equivalences. Not in the reference: lookahead and backreferences in Unicode mode. `@regex("(?u)...")` has the same syntax (and also lookahead).
+/// Unicode mode: a pattern that starts with `(?u)` (or `(?iu)`, ...) works on code points, not bytes: `.`, classes and literals take whole characters, `\d \w \s \b` are Python's Unicode versions, `\p{L}`, `\P{Lu}` name general categories and `\p{Greek}` (or `\p{sc=Grek}`) a script, and `(?i)` uses Python's case equivalences. Not in the reference: lookahead and backreferences in Unicode mode. `@regex("(?u)...")` has the same syntax (and also lookahead).
 
 import std.regexunicode
 
@@ -157,8 +157,10 @@ fn parseProperty(inout p: parser, s: str, negated: bool) -> [int] ! parse_error 
         name = "#(s[p.pos + 1..end])"
         p.pos = end + 1
     } else if peek(p, s) >= 0 {
-        name = "#(s[p.pos..p.pos + 1])"
-        p.pos += 1
+        /// The whole character, so that a letter beyond ASCII is named in the error.
+        const width = regexunicode.decodeAt(s, p.pos) % 8
+        name = "#(s[p.pos..p.pos + width])"
+        p.pos += width
     } else {
         return err(fail("`\\p` needs a property name"))
     }
@@ -170,7 +172,7 @@ fn parseProperty(inout p: parser, s: str, negated: bool) -> [int] ! parse_error 
         case some(set):
             if not { return ok(regexunicode.complement(set)) }
             return ok(copy set)
-        case none: return err(fail("`#(name)` is not a Unicode general category (scripts are not supported)"))
+        case none: return err(fail("`#(name)` is not a Unicode general category or script"))
     }
 }
 
@@ -1770,7 +1772,7 @@ impl regex {
         var h = 0
         while h < hits.len() {
             const hit = copy hits[h]
-            out.pushStr!(text[last..hit.start])
+            out.pushBytes!(text, last, hit.start)
             var i = 0
             while i < replacement.len() {
                 const b = replacement.byteAt(i) to int
@@ -1784,7 +1786,7 @@ impl regex {
                     if d >= 48 && d <= 57 {
                         const g = d - 48
                         if g <= self.groupCount && hit.groups[2 * g] >= 0 {
-                            out.pushStr!(text[hit.groups[2 * g]..hit.groups[2 * g + 1]])
+                            out.pushBytes!(text, hit.groups[2 * g], hit.groups[2 * g + 1])
                         }
                         i += 2
                         continue
@@ -1796,7 +1798,7 @@ impl regex {
             last = hit.end
             h += 1
         }
-        out.pushStr!(text[last..text.len()])
+        out.pushBytes!(text, last, text.len())
         out
     }
 }
