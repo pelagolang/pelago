@@ -1,0 +1,124 @@
+/// CRCs of odd widths and Fletcher against a bit-by-bit reference; AES-CMAC and GMAC against the `cryptography`
+/// library.
+import std.checksum
+import std.hash
+import std.mac
+import { crc, fletcher } = std.checksum
+
+fn pattern(n: int, seed: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..n { out.push!(((i * 7 + seed) & 255).wrapToByte()) }
+    out
+}
+
+fn main() {
+    const check = "123456789".bytes().toList()
+    const long = pattern(1000, 3)
+    print(hash.hex(hash.digest(crc.custom(1, 0x1, 0x0, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(1, 0x1, 0x0, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(3, 0x3, 0x0, false, 0x7), check)),
+        hash.hex(hash.digest(crc.custom(3, 0x3, 0x0, false, 0x7), long)))
+    print(hash.hex(hash.digest(crc.custom(5, 0x5, 0x1f, true, 0x1f), check)),
+        hash.hex(hash.digest(crc.custom(5, 0x5, 0x1f, true, 0x1f), long)))
+    print(hash.hex(hash.digest(crc.custom(5, 0x9, 0x9, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(5, 0x9, 0x9, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(7, 0x9, 0x0, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(7, 0x9, 0x0, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(12, 0x80f, 0x0, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(12, 0x80f, 0x0, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(15, 0x4599, 0x0, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(15, 0x4599, 0x0, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(4, 0x3, 0x0, true, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(4, 0x3, 0x0, true, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(31, 0x4c11db7, 0x7fffffff, false, 0x7fffffff), check)),
+        hash.hex(hash.digest(crc.custom(31, 0x4c11db7, 0x7fffffff, false, 0x7fffffff), long)))
+    print(hash.hex(hash.digest(crc.custom(63, 0x1b, 0x1, true, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(63, 0x1b, 0x1, true, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(17, 0x1685b, 0x0, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(17, 0x1685b, 0x0, false, 0x0), long)))
+    print(hash.hex(hash.digest(crc.custom(11, 0x385, 0x1a, false, 0x0), check)),
+        hash.hex(hash.digest(crc.custom(11, 0x385, 0x1a, false, 0x0), long)))
+    print(hash.hex(hash.digest(fletcher.f16(), "abcde".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f16(), "abcdef".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f16(), "abcdefgh".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f16(), "".bytes().toList())))
+    var sf16 = fletcher.f16()
+    sf16.update!(pattern(3, 3))
+    sf16.feed!(long[3..1000])
+    print(hash.hex(sf16.finish()))
+    print(hash.hex(hash.digest(fletcher.f32(), "abcde".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f32(), "abcdef".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f32(), "abcdefgh".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f32(), "".bytes().toList())))
+    var sf32 = fletcher.f32()
+    sf32.update!(pattern(3, 3))
+    sf32.feed!(long[3..1000])
+    print(hash.hex(sf32.finish()))
+    print(hash.hex(hash.digest(fletcher.f64(), "abcde".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f64(), "abcdef".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f64(), "abcdefgh".bytes().toList())))
+    print(hash.hex(hash.digest(fletcher.f64(), "".bytes().toList())))
+    var sf64 = fletcher.f64()
+    sf64.update!(pattern(3, 3))
+    sf64.feed!(long[3..1000])
+    print(hash.hex(sf64.finish()))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(0, 0))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(0, 0))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(1, 1))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(1, 1))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(15, 15))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(15, 15))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(16, 16))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(16, 16))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(17, 17))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(17, 17))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(32, 32))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(32, 32))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(40, 40))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(40, 40))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(64, 64))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(64, 64))))
+    print(hash.hex(mac.cmac(pattern(16, 16), pattern(100, 100))))
+    print(hash.hex(mac.gmac(pattern(16, 16), pattern(12, 9), pattern(100, 100))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(0, 0))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(0, 0))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(1, 1))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(1, 1))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(15, 15))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(15, 15))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(16, 16))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(16, 16))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(17, 17))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(17, 17))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(32, 32))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(32, 32))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(40, 40))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(40, 40))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(64, 64))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(64, 64))))
+    print(hash.hex(mac.cmac(pattern(24, 24), pattern(100, 100))))
+    print(hash.hex(mac.gmac(pattern(24, 24), pattern(12, 9), pattern(100, 100))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(0, 0))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(0, 0))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(1, 1))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(1, 1))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(15, 15))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(15, 15))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(16, 16))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(16, 16))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(17, 17))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(17, 17))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(32, 32))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(32, 32))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(40, 40))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(40, 40))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(64, 64))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(64, 64))))
+    print(hash.hex(mac.cmac(pattern(32, 32), pattern(100, 100))))
+    print(hash.hex(mac.gmac(pattern(32, 32), pattern(12, 9), pattern(100, 100))))
+    var k = pattern(16, 1)
+    var t = mac.cmac(k, check)
+    print(mac.verifyCmac(k, check, t), mac.verifyCmac(k, long, t))
+    const g = mac.gmac(k, pattern(12, 9), check)
+    print(mac.verifyGmac(k, pattern(12, 9), check, g), mac.verifyGmac(k, pattern(12, 8), check, g))
+}
