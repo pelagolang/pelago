@@ -2219,20 +2219,22 @@ pub fn rtDomClosed(fd: int) {
     }
 }
 
-/// The page below the region has a word per slot, each on a cache line of its own: 0 never made, 1 free, 2
+/// The 64 KiB below the region (a whole number of pages on every system) has a word per slot, each on a cache line of its own: 0 never made, 1 free, 2
 /// taken. Taking and giving back a slot is one compare-and-swap, so threads do not queue on the heap lock.
-fn rtDomFlag(base: int, k: int) -> ptr = rtIntAddr(base - 4096 + k * 64)
+fn rtDomFlag(base: int, k: int) -> ptr = rtIntAddr(base - 65536 + k * 64)
 
 /// Reserves the region on first use. (Data word 56: the region's base, written last.)
 fn rtDomRegion() -> int {
     rtLock()
     var base = rtLoadInt(rtDataWord(56))
     if base == 0 {
-        const r = rtOsReserve(RT_DOM_SLOT * (RT_DOM_SLOTS + 1))
+        const r = rtOsReserve(RT_DOM_SLOT * (RT_DOM_SLOTS + 2))
         if r <= 0 { panic("out of memory for domains") }
-        /// At least a page lies between `r` and the base, for the words above.
-        base = r + RT_DOM_SLOT - r % RT_DOM_SLOT
-        if rtOsCommit(rtIntAddr(base - 4096), 4096) != 0 { panic("out of memory for domains") }
+        /// The first slot boundary with room for the words below it.
+        const from = r + 65536 + RT_DOM_SLOT - 1
+        base = from - from % RT_DOM_SLOT
+        /// Some systems have 16 KiB pages, so this is not one page of 4 KiB.
+        if rtOsCommit(rtIntAddr(base - 65536), 65536) != 0 { panic("out of memory for domains") }
         const s = rtOsState() & -16
         rtStoreInt(rtIntAddr(s + 272), base)
         rtStoreInt(rtIntAddr(s + 280), RT_DOM_SLOT * RT_DOM_SLOTS)
