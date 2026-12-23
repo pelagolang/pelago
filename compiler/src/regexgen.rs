@@ -151,9 +151,8 @@ impl<'a> Parser<'a> {
             Some(rest) => (rest.to_string(), !negated),
             None => (name, negated),
         };
-        let set = uni::property(&name).ok_or_else(|| {
-            format!("`{name}` is not a Unicode general category (scripts are not supported)")
-        })?;
+        let set = uni::property(&name)
+            .ok_or_else(|| format!("`{name}` is not a Unicode general category or script"))?;
         Ok(if negated { uni::complement(&set) } else { set })
     }
 
@@ -1415,7 +1414,28 @@ fn automata_source(a: &Automata) -> String {
         ),
         None => (String::new(), String::new()),
     };
+    // A vector filter comes first, then a rare byte in the middle of the pattern.
+    let inner = a
+        .inner
+        .as_ref()
+        .filter(|_| !a.window.as_ref().is_some_and(|w| w.set.is_some()));
+    let end_at = |d: &Dfa| {
+        END_AT
+            .replace("@ANCHORED@", &dfa(d))
+            .replace("@ASTART@", &start(d))
+    };
     let (scans, search) = match &a.window {
+        _ if inner.is_some() => {
+            let i = inner.expect("checked");
+            (
+                String::new(),
+                SEARCH_INNER
+                    .replace("@ENDAT@", &end_at(&i.anchored))
+                    .replace("@BWD@", &dfa(&i.before))
+                    .replace("@BSTART@", &start(&i.before))
+                    .replace("@BYTE@", &i.byte.to_string()),
+            )
+        }
         Some(w) => (
             String::new(),
             SEARCH_WINDOW
@@ -1431,8 +1451,7 @@ fn automata_source(a: &Automata) -> String {
                     },
                 )
                 .replace("@LENGTH@", &w.length.to_string())
-                .replace("@ANCHORED@", &dfa(&w.anchored))
-                .replace("@ASTART@", &start(&w.anchored)),
+                .replace("@ENDAT@", &end_at(&w.anchored)),
         ),
         None => (
             SCANS
@@ -1811,25 +1830,7 @@ pub fn @N@IsMatch(text: str) -> bool = @N@End(text, 0) >= 0
 /// The search of a pattern with a window filter: the filter proposes a start, the anchored automaton confirms it.
 const SEARCH_WINDOW: &str = r##"
 @CANDIDATE@
-/// Where the match that starts at `start` ends (`-1` when none does).
-fn @N@EndAt(text: str, start: int) -> int {
-    const classOf: str = @CLASSOF@
-    const table: str = @ANCHORED@
-    const n = text.len()
-    const behind = start > 0 ? text.byteAt(start - 1) to int : -1
-    var state: int = @ASTART@
-    var last = -1
-    var pos = start
-    while state != 0 {
-        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
-        const at = (state + class) * 2
-        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
-        if entry % 2 == 1 { last = pos }
-        state = entry / 2
-        pos += 1
-    }
-    last
-}
+@ENDAT@
 
 pub fn @N@Find(text: str) -> @N@? {
     var from = 0
@@ -1869,6 +1870,90 @@ pub fn @N@IsMatch(text: str) -> bool {
         from = start + 1
     }
     false
+}
+"##;
+
+const END_AT: &str = r##"
+/// Where the match that starts at `start` ends (`-1` when none does).
+fn @N@EndAt(text: str, start: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @ANCHORED@
+    const n = text.len()
+    const behind = start > 0 ? text.byteAt(start - 1) to int : -1
+    var state: int = @ASTART@
+    var last = -1
+    var pos = start
+    while state != 0 {
+        const class = pos < n ? classOf.byteAt(text.byteAt(pos) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { last = pos }
+        state = entry / 2
+        pos += 1
+    }
+    last
+}
+"##;
+
+/// The search of a pattern with a byte that every match holds once: jump to it, find where the match would
+/// start, and confirm from there.
+const SEARCH_INNER: &str = r##"
+/// The leftmost start, at or after `from`, of the part of the pattern before the byte at `end` (`-1` when none).
+fn @N@Before(text: str, end: int, from: int) -> int {
+    const classOf: str = @CLASSOF@
+    const table: str = @BWD@
+    var state: int = @BSTART@
+    var first = -1
+    var pos = end
+    while state != 0 && pos >= from {
+        const class = pos > 0 ? classOf.byteAt(text.byteAt(pos - 1) to int) to int : @EOT@
+        const at = (state + class) * 2
+        const entry = (table.byteAt(at) to int) + (table.byteAt(at + 1) to int) * 128
+        if entry % 2 == 1 { first = pos }
+        state = entry / 2
+        pos -= 1
+    }
+    first
+}
+
+@ENDAT@
+
+/// The first match at or after `from`, as its start and end (`-1` twice when there is none).
+fn @N@Next(text: str, from: int) -> [int; 2] {
+    var at = from
+    while true {
+        const byte = rtFindByteIn(text, at, @BYTE@)
+        if byte < 0 { break }
+        const start = @N@Before(text, byte, from)
+        if start >= 0 {
+            const end = @N@EndAt(text, start)
+            if end >= 0 { return [start, end] }
+        }
+        at = byte + 1
+    }
+    [-1, -1]
+}
+
+pub fn @N@Find(text: str) -> @N@? {
+    const m = @N@Next(text, 0)
+    if m[0] < 0 { return none }
+    @N@Of(text, @N@Groups(text, m[0], m[1]))
+}
+
+pub fn @N@FindAll(text: str) -> [@N@] {
+    var out: [@N@] = []
+    var from = 0
+    while true {
+        const m = @N@Next(text, from)
+        if m[0] < 0 { break }
+        out.push!(@N@Of(text, @N@Groups(text, m[0], m[1])))
+        from = m[1]
+    }
+    out
+}
+
+pub fn @N@IsMatch(text: str) -> bool {
+    @N@Next(text, 0)[0] >= 0
 }
 "##;
 
