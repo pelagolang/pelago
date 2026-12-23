@@ -129,7 +129,7 @@ fn wmPow(x: float256, y: float256) -> float256 {
     }
     const l = wmLn(x.abs())
     const head = y * l
-    const r = wmExp(head, y.mulAdd(l, wmNeg(head)))
+    const r = wmExp(head, y.fma(l, wmNeg(head)))
     if odd && x < 0.0 { wmNeg(r) } else { r }
 }
 
@@ -137,11 +137,11 @@ fn wmPow(x: float256, y: float256) -> float256 {
 fn wmReduce(x: float256) -> (float256, int) {
     const k = (x * math.twoOverPi).round()
     var r = x
-    r = k.mulAdd(wmScale(-32624163332060752803334972325496544.0, -114), r)
-    r = k.mulAdd(wmScale(-37406646178527005797489295871682958.0, -229), r)
-    r = k.mulAdd(wmScale(-31949094688053024726342500161104435.0, -344), r)
-    r = k.mulAdd(wmScale(-33621206219476843941994454078384636.0, -460), r)
-    r = k.mulAdd(wmScale(-25103737079795645115919123328138011.0, -577), r)
+    r = k.fma(wmScale(-32624163332060752803334972325496544.0, -114), r)
+    r = k.fma(wmScale(-37406646178527005797489295871682958.0, -229), r)
+    r = k.fma(wmScale(-31949094688053024726342500161104435.0, -344), r)
+    r = k.fma(wmScale(-33621206219476843941994454078384636.0, -460), r)
+    r = k.fma(wmScale(-25103737079795645115919123328138011.0, -577), r)
     const q = k - 4.0 * (k * 0.25).floor()
     (r, q.toFloat().roundInt())
 }
@@ -232,7 +232,7 @@ fn wmAtan(x: float256) -> float256 {
     }
     var i = 0
     while i < 3 {
-        v = v / (1.0 + v.mulAdd(v, 1.0).sqrt())
+        v = v / (1.0 + v.fma(v, 1.0).sqrt())
         i += 1
     }
     const v2 = v * v
@@ -328,7 +328,7 @@ impl float16 {
     fn atan2(self, x: float16) -> float16 = (wmAtan2((self.toFloat() to float256), (x.toFloat() to float256))).toFloat16()
 
     //~ `self * b + c`, rounded once.
-    fn mulAdd(self, b: float16, c: float16) -> float16 {
+    fn fma(self, b: float16, c: float16) -> float16 {
         var x = self
         var y = b
         var z = c
@@ -388,7 +388,7 @@ impl float128 {
     fn atan2(self, x: float128) -> float128 = (wmAtan2((self to float256), (x to float256))).toFloat128()
 
     //~ `self * b + c`, rounded once.
-    fn mulAdd(self, b: float128, c: float128) -> float128 {
+    fn fma(self, b: float128, c: float128) -> float128 {
         var x = self
         var y = b
         var z = c
@@ -448,7 +448,7 @@ impl float256 {
     fn atan2(self, x: float256) -> float256 = wmAtan2(self, x)
 
     //~ `self * b + c`, rounded once.
-    fn mulAdd(self, b: float256, c: float256) -> float256 {
+    fn fma(self, b: float256, c: float256) -> float256 {
         var x = self
         var y = b
         var z = c
