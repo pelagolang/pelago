@@ -86,12 +86,13 @@ fn requests_are_answered_in_order() {
 fn a_program_gets_its_input_and_its_time_limit() {
     let echo =
         "import std.io\n\nfn main() -> void ! io_error {\n    print(\"got #(io.readAll()?)\")\n}\n";
-    let spin =
-        "fn main() {\n    var n = 0\n    while true {\n        n = (n + 1) % 1000\n    }\n}\n";
-    let dir = project("input", &[("echo.pel", echo), ("spin.pel", spin)]);
+    // It sleeps instead of spinning: where `run` interprets (macOS), a busy loop reaches the
+    // interpreter's step limit and ends by itself, on a fast machine before the time limit.
+    let wait = "import std.time\n\nfn main() {\n    while true {\n        time.sleep(time.seconds(1))\n    }\n}\n";
+    let dir = project("input", &[("echo.pel", echo), ("wait.pel", wait)]);
     let answers = serve(&[
         request(1, &dir, r#"["run","echo.pel"]"#, r#","stdin":"a line\n""#),
-        request(2, &dir, r#"["run","spin.pel"]"#, r#","timeout_ms":3000"#),
+        request(2, &dir, r#"["run","wait.pel"]"#, r#","timeout_ms":3000"#),
         request(3, &dir, r#"["run","echo.pel"]"#, r#","stdin":"again\n""#),
     ]);
     std::fs::remove_dir_all(&dir).unwrap();
