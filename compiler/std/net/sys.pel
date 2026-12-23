@@ -354,7 +354,12 @@ meta if target.os == linux {
 
     //~ Registers both directions of `fd`, told once per change (`EPOLLIN`, `EPOLLOUT`, `EPOLLRDHUP`, `EPOLLET`).
     //~ 0, or the error negated.
-    pub fn register(queue: int, fd: int, number: int) -> int = add(queue, fd, 1 | 4 | 8192 | 2147483648, number << 32 | fd)
+    pub fn register(queue: int, fd: int, number: int) -> int = add(
+        queue,
+        fd,
+        1 | 4 | 8192 | 2147483648,
+        number << 32 | fd,
+    )
 
     //~ Ends another thread's wait for news.
     pub fn pokeQueue() {
