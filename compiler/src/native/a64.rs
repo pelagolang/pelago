@@ -1077,10 +1077,46 @@ impl Asm {
 
     /// Resolves every reference. `text`, `rodata` and `data` are the virtual addresses the sections
     /// will have; the code itself starts at `text`.
+    /// The code for a relocatable object: the branches within it resolved, and each reference to another
+    /// section left zero and listed.
+    pub fn relocatable(&self) -> Result<(Vec<u8>, Vec<super::obj::Ref>), String> {
+        use super::obj::{Area, How, Ref};
+        let mut refs = Vec::new();
+        for f in &self.fixups {
+            let Target::Sect(s, off) = f.target else {
+                continue;
+            };
+            refs.push(Ref {
+                at: f.at,
+                how: match f.kind {
+                    Kind::Page => How::Page21,
+                    Kind::Lo12 => How::Lo12,
+                    _ => return Err("a branch into another section".to_string()),
+                },
+                area: match s {
+                    Sect::Text => Area::Text,
+                    Sect::Rodata => Area::Rodata,
+                    Sect::Data => Area::Data,
+                    Sect::Idata => Area::Imports,
+                },
+                offset: u64::from(off),
+            });
+        }
+        Ok((self.resolve(SectAddrs::default(), false)?, refs))
+    }
+
     pub fn finish(&self, addrs: SectAddrs) -> Result<Vec<u8>, String> {
         self.seen.set(addrs);
+        self.resolve(addrs, true)
+    }
+
+    /// Writes the fixups into a copy of the code; `sections` says whether those into other sections are too.
+    fn resolve(&self, addrs: SectAddrs, sections: bool) -> Result<Vec<u8>, String> {
         let mut out = self.code.clone();
         for f in &self.fixups {
+            if !sections && matches!(f.target, Target::Sect(..)) {
+                continue;
+            }
             let pc = addrs.text as i64 + f.at as i64;
             let target = match f.target {
                 Target::Label(l) => match self.labels[l.0 as usize] {
