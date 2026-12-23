@@ -361,6 +361,17 @@ fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
 }
 
 #[test]
+fn tls_streams_work_over_a_socket() {
+    // No leak check: a plain `tcp` exchange between two tasks already reports allocations left over.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls_socket.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls_socket.out")).unwrap();
+    let (out, err, code) = run_with(&["--native"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn the_system_root_certificates_load() {
     let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
     let (out, err, code) = run_with(&["--leak-check"], src, &[], "");

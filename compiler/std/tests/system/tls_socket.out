@@ -1,0 +1,4 @@
+idle after the handshake: true
+idle with an answer waiting: false
+answer: 4 bytes
+idle after the close: false

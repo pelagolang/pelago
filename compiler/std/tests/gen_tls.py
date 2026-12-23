@@ -284,6 +284,68 @@ fn main() -> void ! error {{
                       + "\nconst keyPem").replace("leafPem.len() > 0 ? otherPem : caPem", "otherPem")
     here = pathlib.Path(__file__).parent / "system"
     (here / "tls.pel").write_text(out)
+    sockets = f'''/// Written by `gen_tls.py`; do not edit.
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.tls
+import std.x509
+
+const caPem = {lit(ca)}
+const leafPem = {lit(leaf)}
+const keyPem = {lit(private)}
+
+/// Over a real socket: waiting, the idle check the connection pool needs, and the closing message.
+fn answer(sink socket: tcp.stream) -> void ! error {{
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.serve(socket!!, tls.server_config {{ identity: id, alpn: [] }})?
+    var word: [byte; 4] = [0; 4]
+    io.readExact(s!, word[..]!)?
+    io.writeText(s!, "pong")?
+    s.finish!()?
+}}
+
+fn sockets() -> void ! error {{
+    var listener = tcp.listen(ip.endpoint {{ address: ip.localhost(), port: 0 }})?
+    const at = listener.local()?
+    scope sc {{
+        sc.spawn([at] () ~> {{
+            switch call(at) {{
+                case ok(_): {{}}
+                case err(e): print("WRONG socket client: #e")
+            }}
+        }})
+        switch listener.accept!() {{
+            case ok(socket): {{
+                switch answer(socket!!) {{
+                    case ok(_): {{}}
+                    case err(e): print("WRONG socket server: #e")
+                }}
+            }}
+            case err(e): print("WRONG accept: #e")
+        }}
+    }}
+}}
+
+fn call(at: ip.endpoint) -> void ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var socket = tcp.connect(at)?
+    var c = tls.clientWith(socket!!, "pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }})?
+    print("idle after the handshake: #(c.isIdle!())")
+    io.writeText(c!, "ping")?
+    c.readable!()?
+    print("idle with an answer waiting: #(c.isIdle!())")
+    const got = io.readToEnd(c!)?
+    print("answer: #(got.len()) bytes")
+    print("idle after the close: #(c.isIdle!())")
+}}
+
+fn main() -> void ! error {{
+    sockets()?
+}}
+'''
+    (here / "tls_socket.pel").write_text(sockets)
 
 
 main()

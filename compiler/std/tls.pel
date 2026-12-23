@@ -656,6 +656,9 @@ pub struct engine {
         n
     }
 
+    //~ Whether `read!` has something to say: decrypted bytes, or the end.
+    fn hasInput(self) -> bool = self.dataAt < self.data.len() || self.closed || self.failed
+
     //~ Says that nothing more will be written (`close_notify`).
     fn close(inout self) {
         if !self.sentClose && !self.failed {
@@ -1509,6 +1512,28 @@ impl stream {
     fn lastError(self) -> tls_error? {
         if self.problem.len() == 0 { return none }
         copy self.problem[0]
+    }
+
+    //~ Waits until a `read!` would not wait: there are bytes, or the other side has finished or gone. The
+    //~ socket's deadline applies.
+    fn readable(inout self) -> void ! io_error {
+        while !self.state.hasInput() {
+            flushEngine(self!)?
+            self.socket.readable!()?
+            pumpSlow(self!)?
+        }
+    }
+
+    //~ Whether the connection is open and quiet, fit to be used again: false once the other side has closed it
+    //~ or sent something nobody asked for. It takes in what has already arrived and does not wait.
+    fn isIdle(inout self) -> bool {
+        while !self.state.hasInput() && !self.socket.isIdle() {
+            switch pumpSlow(self!) {
+                case ok(_): {}
+                case err(_): return false
+            }
+        }
+        !self.state.hasInput()
     }
 
     //~ Ends the sending side, telling the other side that nothing was cut off.
