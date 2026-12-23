@@ -185,7 +185,30 @@ impl<'a> Lowerer<'a> {
 
     fn struct_layout(&mut self, t: Ty) -> Layout {
         let fields = self.struct_fields(t);
-        self.fields_layout(&fields)
+        let odd = self.c_layout(t);
+        if odd == Default::default() {
+            return self.fields_layout(&fields);
+        }
+        let (mut size, mut align) = (0, odd.align.max(1));
+        for f in &fields {
+            let l = self.layout(f.ty);
+            size = size.max(f.off + l.size);
+            if !odd.packed {
+                align = align.max(l.align);
+            }
+        }
+        Layout {
+            size: align_up(size, align),
+            align,
+        }
+    }
+
+    /// What `@packed` and `@align` ask of a type.
+    fn c_layout(&mut self, t: Ty) -> crate::typecheck::CLayout {
+        match self.kind(t) {
+            TyKind::Adt(d, _) => self.typed.c_layouts.get(&d).copied().unwrap_or_default(),
+            _ => Default::default(),
+        }
     }
 
     pub(crate) fn fields_layout(&mut self, fields: &[Field]) -> Layout {
@@ -281,7 +304,21 @@ impl<'a> Lowerer<'a> {
             TyKind::Error => vec![self.types.string],
             _ => Vec::new(),
         };
-        let fields = self.place_fields(0, &tys);
+        let layout = self.c_layout(t);
+        let fields = if layout.union {
+            tys.iter().map(|&ty| Field { off: 0, ty }).collect()
+        } else if layout.packed {
+            let mut off = 0;
+            tys.iter()
+                .map(|&ty| {
+                    let f = Field { off, ty };
+                    off += self.layout(ty).size;
+                    f
+                })
+                .collect()
+        } else {
+            self.place_fields(0, &tys)
+        };
         self.fields_cache.insert(t, fields.clone());
         fields
     }

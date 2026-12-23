@@ -199,8 +199,20 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // A `@union` is given one field: the bytes past it are zeroed, and the other fields are not written.
+        let union = self.typed.c_layouts.get(&d).is_some_and(|l| l.union);
+        if union {
+            self.zero(dst, t);
+        }
         for (fd, f) in decls.iter().zip(fs.iter()) {
             let name = self.res.def(*fd).name.clone();
+            if union
+                && !inits.iter().any(
+                    |i| matches!(i, StructInit::Field(fi) if self.src_text(fi.name.span) == name),
+                )
+            {
+                continue;
+            }
             let p = self.at(dst, f.off);
             let init = inits.iter().find_map(|i| match i {
                 StructInit::Field(fi) if self.src_text(fi.name.span) == name => Some(fi),
@@ -244,12 +256,8 @@ impl<'a> Lowerer<'a> {
         Res::Unit
     }
 
-    /// Writes the default value of every field that has one.
-    /// The storage of a value that a struct's `init` is about to build holds nothing yet: it is zeroed,
-    /// so that a field read or changed before it is assigned is empty and not whatever was there.
-    /// Dropping an empty value does nothing, except where it would run a user's `deinit`: such a field
-    /// gets a flag, so that its first assignment drops nothing (see `FnState::init_fields`).
-    pub(crate) fn begin_init(&mut self, dst: Value, t: Ty, this: Option<DefId>) {
+    /// Zeroes the storage of a value of type `t` at `dst`.
+    fn zero(&mut self, dst: Value, t: Ty) {
         let size = self.layout(t).size;
         let sp = Span::new(0, 0);
         let mut off = 0;
@@ -260,6 +268,16 @@ impl<'a> Lowerer<'a> {
                 off += step;
             }
         }
+    }
+
+    /// Writes the default value of every field that has one.
+    /// The storage of a value that a struct's `init` is about to build holds nothing yet: it is zeroed,
+    /// so that a field read or changed before it is assigned is empty and not whatever was there.
+    /// Dropping an empty value does nothing, except where it would run a user's `deinit`: such a field
+    /// gets a flag, so that its first assignment drops nothing (see `FnState::init_fields`).
+    pub(crate) fn begin_init(&mut self, dst: Value, t: Ty, this: Option<DefId>) {
+        let sp = Span::new(0, 0);
+        self.zero(dst, t);
         self.fill_defaults(dst, t);
         let (Some(this), TyKind::Adt(d, _)) = (this, self.kind(t)) else {
             return;

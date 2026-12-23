@@ -83,3 +83,13 @@ API double many(double (*f)(int64_t, double, int64_t, double, int64_t, int64_t, 
                             double, double, double, double, double, double, double, double, double)) {
     return f(1, 0.5, 2, 0.25, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9);
 }
+
+/* A packed struct crosses by address. */
+#pragma pack(push, 1)
+typedef struct { uint8_t tag; uint32_t len; uint64_t stamp; } packed_head;
+#pragma pack(pop)
+API void packed_step(packed_head *h) { h->tag += 1; h->len += 10; h->stamp *= 100; }
+
+/* A union crosses by address too. */
+typedef union { uint64_t bits; double real; } word;
+API void word_double(word *w) { w->real *= 2; }
