@@ -392,12 +392,71 @@ fn main() {
 }
 "##;
 
+/// Connections one after another, each with a wait on both ends.
+const MANY_CONNECTIONS: &str = r#"
+import std.io
+import std.net.ip
+import std.net.tcp
+
+fn take(sink server: tcp.listener, n: int) -> void ! io_error {
+    for _ of 0..n {
+        var c = server.accept!()?
+        var buf: [byte; 1] = [0; 1]
+        const got = c.read!(buf[..]!)?
+        io.writeAll!(c!, buf[0..got])?
+    }
+}
+
+fn dial(at: ip.endpoint, n: int) -> void ! io_error {
+    for _ of 0..n {
+        var c = tcp.connect(at)?
+        var buf: [byte; 1] = [7; 1]
+        io.writeAll!(c!, buf[0..1])?
+        const _ = c.read!(buf[..]!)?
+    }
+}
+
+fn serve(n: int) -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    scope s {
+        s.spawn([sink server] () ~> take(server!!, n).isOk())
+        s.spawn(() ~> dial(at, n).isOk())
+    }
+}
+
+fn main() {
+    print(serve(COUNT).isOk())
+}
+"#;
+
+/// What waiting for sockets keeps until the program ends does not grow with the connections.
+#[test]
+fn connections_leave_nothing_behind() {
+    let leaks = |count: &str| {
+        let program = MANY_CONNECTIONS.replace("COUNT", count);
+        let (text, errors) = run_with("net-leaks", &program, &["--leak-check"]);
+        assert_eq!(text, "true\n", "{errors}");
+        errors
+    };
+    let one = leaks("1");
+    assert_eq!(leaks("500"), one);
+    // The table of waits and the list of queues stay, as module values do.
+    assert_eq!(one, "leaked 2 allocation(s)\n");
+}
+
 fn run(name: &str, program: &str) -> (String, String) {
+    run_with(name, program, &[])
+}
+
+fn run_with(name: &str, program: &str, flags: &[&str]) -> (String, String) {
     let dir = std::env::temp_dir().join(format!("pelago-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prog.pel"), program).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
-        .args(["run", "--native", "prog.pel"])
+        .args(["run", "--native"])
+        .args(flags)
+        .arg("prog.pel")
         .current_dir(&dir)
         .output()
         .unwrap();
