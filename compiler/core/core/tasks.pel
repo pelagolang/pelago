@@ -299,9 +299,11 @@ fn rtPushReady(t: int) {
     rtReadyIn[w].push!(t)
     rtQueued += 1
     if rtWorkers > 1 {
+        /// News of the only socket waited for, on the worker that asked: it runs the task itself, at once.
+        const own = rtPoller == w + 1 && rtPollWaiters == 1
         if rtReadyIn[w].len() + rtReadyOut[w].len() > 1 {
             rtWakeIdle(1)
-        } else if rtWatcher == 0 {
+        } else if rtWatcher == 0 && !own {
             rtWakeIdle(1)
         }
     }
@@ -745,8 +747,8 @@ pub fn rtPollWait(fd: int, forWrite: bool, deadline: int) -> int {
                 rtFdMore.push!(me)
             }
             rtPollWaiters += 1
-            /// Somebody has to ask for the news.
-            if rtWorkers > 1 && rtPoller == 0 { rtWakeIdle(1) }
+            /// Somebody has to ask for the news: this worker when it goes idle, another if it has work.
+            if rtWorkers > 1 && rtPoller == 0 && rtQueued > 0 { rtWakeIdle(1) }
             rtPark(RT_TIME, deadline)
             rtPollWaiters -= 1
             rtPollLeave(at, me)
