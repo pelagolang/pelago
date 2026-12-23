@@ -193,9 +193,6 @@ pub fn check_library(m: &crate::ir::Module) -> Result<(), String> {
     if starts_threads(m) {
         return Err("a library cannot start threads yet".to_string());
     }
-    if crate::link::has_static(m) {
-        return Err("a library cannot link C objects or static libraries yet".to_string());
-    }
     if m.concurrent {
         check_concurrent(m)?;
     }

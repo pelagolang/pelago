@@ -587,9 +587,24 @@ impl Linked {
     pub fn rebases(&self) -> Vec<u64> {
         self.fixes
             .iter()
-            .filter(|f| f.how == How::Abs64 && matches!(f.to, Target::At(..)))
+            .filter(|f| f.how == How::Abs64 && matches!(f.to, Target::At(..) | Target::Slot(_)))
             .map(|f| f.at)
             .collect()
+    }
+
+    /// The object with a field that holds an absolute address where a shared library cannot have one: in code, or in
+    /// four bytes. The loader puts a library where it likes, and only whole words of data are told so.
+    pub fn position_dependent(&self) -> Option<&str> {
+        let fixed = |f: &&Fix| {
+            let absolute = match f.how {
+                How::Abs32 | How::Abs32S => true,
+                How::Abs64 => f.area == Area::Text,
+                _ => false,
+            };
+            absolute && matches!(f.to, Target::At(..) | Target::Slot(_))
+        };
+        let first = self.fixes.iter().find(fixed)?;
+        first.what.split(": relocation").next()
     }
 
     /// Writes every relocated field, now that the addresses are known. `base[a]` is where area `a`'s blob starts,

@@ -275,3 +275,121 @@ fn main() {
         assert_eq!(out, "7 0 0 5007\n8 5328\n", "{flags:?}");
     }
 }
+
+/// What moves with a library: tables of function and string addresses, a pointer into zeroed data, and a call of
+/// the C library.
+const MOVES: &str = r#"
+#include <stdint.h>
+#include <string.h>
+static int32_t twice(int32_t x) { return 2 * x; }
+static int32_t thrice(int32_t x) { return 3 * x; }
+static int32_t (*const ops[])(int32_t) = { twice, thrice };
+static const char *const names[] = { "a", "bcd", "efghi" };
+int32_t counts[1000];
+int32_t *cursor = &counts[3];
+int32_t apply(int32_t w, int32_t x) { return ops[w](x); }
+int32_t name_length(int32_t i) { return (int32_t)strlen(names[i]); }
+int32_t bump(int32_t by) { *cursor += by; return counts[3]; }
+"#;
+
+/// Loads the library the way a plugin is loaded, so that no import library is needed.
+const HOST: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    int32_t (*go)(int32_t) = (int32_t (*)(int32_t))(void *)GetProcAddress(LoadLibraryA(argv[1]), "pl_go");
+#else
+    int32_t (*go)(int32_t) = (int32_t (*)(int32_t))dlsym(dlopen(argv[1], RTLD_NOW), "pl_go");
+#endif
+    int a = go(1);
+    printf("%d %d\n", a, (int)go(2));
+    return 0;
+}
+"#;
+
+#[test]
+fn a_shared_library_links_c_objects_that_move_with_it() {
+    for (i, flags) in [&["-O2"][..], &["-O0"]].iter().enumerate() {
+        let dir = scratch(&format!("shared{i}"));
+        if !cc(&dir, "moves", MOVES, flags) {
+            return;
+        }
+        let pel = r#"
+@link("moves.o")
+ext "C" fn apply(w: int32, x: int32) -> int32
+@link("moves.o")
+ext "C" fn name_length(i: int32) -> int32
+@link("moves.o")
+ext "C" fn bump(by: int32) -> int32
+
+@export
+fn pl_go(x: int32) -> int32 = unsafe { apply(0, x) + apply(1, x) * 100 + name_length(2) * 10000 + bump(x) * 100000 }
+"#;
+        std::fs::write(dir.join("calc.pel"), pel).unwrap();
+        let library = dir.join(if cfg!(windows) {
+            "calc.dll"
+        } else if cfg!(target_os = "macos") {
+            "libcalc.dylib"
+        } else {
+            "libcalc.so"
+        });
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib", "calc.pel"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        std::fs::write(dir.join("host.c"), HOST).unwrap();
+        let Some(compiler) = tool("CC", &["clang", "cc", "gcc"]) else {
+            return;
+        };
+        let host = dir.join(if cfg!(windows) { "host.exe" } else { "host" });
+        let mut link = Command::new(compiler);
+        link.current_dir(&dir).arg("host.c").arg("-o").arg(&host);
+        if cfg!(target_os = "linux") {
+            link.arg("-ldl");
+        }
+        assert!(link.status().unwrap().success());
+        let out = Command::new(&host).arg(&library).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            "150302 350604\n",
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Code that holds a fixed address cannot be put where a library lands.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_position_dependent_object_is_refused_in_a_shared_library() {
+    let dir = scratch("fixed");
+    if !cc(
+        &dir,
+        "fixed",
+        "static int t[4]; long f(int i) { return (long)&t[i]; }",
+        &["-fno-pic", "-mcmodel=small"],
+    ) {
+        return;
+    }
+    let pel = "@link(\"fixed.o\")\next \"C\" fn f(i: int32) -> int64\n@export\nfn g() -> int64 = unsafe { f(1) }\n";
+    std::fs::write(dir.join("calc.pel"), pel).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--lib", "calc.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("-fPIC"), "{err}");
+}

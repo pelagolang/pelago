@@ -132,6 +132,9 @@ pub struct Shared {
     pub name: String,
     /// The exported functions: name and offset in the code. The code at offset 0 is the initialiser.
     pub exports: Vec<(String, u64)>,
+    /// Offsets in the data of the words that hold absolute addresses (linked C data): the loader adds where it
+    /// put the library.
+    pub rebases: Vec<u32>,
 }
 
 /// The program headers of a dynamic program: interpreter, three loads, dynamic, stack (and, with thread-local
@@ -164,6 +167,8 @@ fn dyn_blobs(
     arch: Arch,
     d: &Dynamic,
     shared: Option<(&Shared, u64)>,
+    // The words the loader moves with the library: address and the value it was linked with.
+    moved: &[(u64, u64)],
     ro_at: u64,
     rw_at: u64,
 ) -> (DynBlobs, Vec<u8>) {
@@ -243,6 +248,15 @@ fn dyn_blobs(
         rela.u64(rw_at + got_off as u64 + 8 * i as u64);
         rela.u64(((i as u64 + 1) << 32) | glob_dat);
         rela.u64(0);
+    }
+    let relative: u64 = match arch {
+        Arch::X86_64 => 8,
+        Arch::Aarch64 => 1027,
+    };
+    for &(at, value) in moved {
+        rela.u64(at);
+        rela.u64(relative);
+        rela.u64(value);
     }
     ro.extend_from_slice(&rela.0);
     let mut dynamic = W(Vec::new());
@@ -555,6 +569,16 @@ fn write_with(
         "the state starts as zeros"
     );
     let rest = &data.bytes[front..];
+    let moved_at: &[u32] = shared.map_or(&[], |s| &s.rebases);
+    let whole = &data.bytes;
+    let word_at = |o: u32| {
+        let o = o as usize;
+        u64::from_le_bytes(
+            whole[o..o + 8]
+                .try_into()
+                .expect("an address is eight bytes"),
+        )
+    };
     let kept = rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let mut bss = bss + (rest.len() - kept);
     let data = &Blob {
@@ -566,7 +590,7 @@ fn write_with(
     let dyn_ro_at = align_up(ro_len as u64, 8);
     let tables = dynamic.map(|d| {
         // Sizes first: the addresses the tables hold depend on where they end up.
-        let probe = dyn_blobs(arch, d, shared_at, 0, 0);
+        let probe = dyn_blobs(arch, d, shared_at, &vec![(0, 0); moved_at.len()], 0, 0);
         probe.0.ro.len() as u64
     });
     let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
@@ -577,7 +601,12 @@ fn write_with(
     }
     // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
     let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
-    let built = dynamic.map(|d| dyn_blobs(arch, d, shared_at, lay.rodata + dyn_ro_at, rw_at));
+    let moved: Vec<(u64, u64)> = moved_at
+        .iter()
+        .map(|&o| (lay.data + u64::from(o) - front as u64, word_at(o)))
+        .collect();
+    let built =
+        dynamic.map(|d| dyn_blobs(arch, d, shared_at, &moved, lay.rodata + dyn_ro_at, rw_at));
     let got = built.as_ref().map_or(0, |(b, _)| rw_at + b.got_off as u64);
     let text = finish(SectAddrs {
         text: lay.text,

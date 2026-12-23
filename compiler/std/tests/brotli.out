@@ -1,0 +1,19 @@
+empty: 0 0
+hello: 5 907060870
+run: 3000 2477454953
+noise: 60 4276040307
+prose: 787 3584067561
+page: 132 4182998722
+mixed: 4920 1785988608
+prose by 1: 787 3584067561
+prose by 7: 787 3584067561
+mixed by 1: 4920 1785988608
+mixed by 7: 4920 1785988608
+cut: the stream is cut short
+trailing: bytes after the end of the stream
+window: not a window size
+limit: the output is over the limit
+the window is over the limit
+reader: 787 3584067561
+true
+done
