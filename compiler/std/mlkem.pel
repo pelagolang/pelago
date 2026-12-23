@@ -1,0 +1,366 @@
+/// ML-KEM-768 (FIPS 203), the post-quantum key agreement: one side publishes a key, the other sends a
+/// ciphertext for it, and both end with the same 32 bytes.
+///
+/// ```
+/// import std.mlkem
+/// import std.csprng
+///
+/// fn main() -> void ! io_error {
+///     var g = csprng.csrng.fromSystem()?
+///     if mlkem.keyPair(g.bytes!(64)) is some(keys) {
+///         if mlkem.encapsulate(keys.0, g.bytes!(32)) is some(sent) {
+///             if mlkem.decapsulate(keys.1, sent.0) is some(shared) { print(shared == sent.1) }   /// true
+///         }
+///     }
+/// }
+/// ```
+///
+/// The randomness is passed in, so that results can be checked against other implementations. A changed
+/// ciphertext is not an error: `decapsulate` then gives an unrelated secret (implicit rejection), so nothing
+/// tells an attacker which part was wrong.
+///
+/// Constant time: no branch, index or division depends on a secret. Divisions by `q` are multiplications.
+
+import std.sha3
+import { keccak } = std.sha3
+import std.hash
+import std.secret
+
+const q = 3329
+/// The number of polynomials in a vector.
+const k = 3
+pub const publicKeySize = 1184
+pub const secretKeySize = 2400
+pub const ciphertextSize = 1088
+
+/// `17^BitRev7(i)` and `17^(2 BitRev7(i) + 1)`, modulo `q`.
+const zetas: [int] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+const gammas: [int] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+]
+
+/// `n / q`, for `n` below `q * 2^11 + q`.
+fn divide(n: int) -> int = (n * 20642679) >> 36
+
+/// `n mod q`, for `n` from 0 to `2^31`.
+fn reduce(n: int) -> int {
+    const t = n - ((n * 1290167) >> 32) * q - q
+    t + ((t >> 63) & q)
+}
+
+fn join(a: [byte..], b: [byte..]) -> [byte] {
+    var out: [byte] = []
+    out.reserve!(a.len() + b.len())
+    for x of a { out.push!(x) }
+    for x of b { out.push!(x) }
+    out
+}
+
+fn part(data: [byte..], from: int, n: int) -> [byte] {
+    var out: [byte] = []
+    out.reserve!(n)
+    for i of from..from + n { out.push!(data[i]) }
+    out
+}
+
+fn shake(strength: int, input: [byte], n: int) -> [byte] {
+    var x = keccak.shake(strength, 32)
+    x.update!(input)
+    x.squeeze(n)
+}
+
+fn zeros() -> [int] {
+    var out: [int] = []
+    out.reserve!(256)
+    for i of 0..256 { out.push!(0) }
+    out
+}
+
+fn ntt(inout f: [int]) {
+    var i = 1
+    var len = 128
+    while len >= 2 {
+        var start = 0
+        while start < 256 {
+            const zeta = zetas[i]
+            i += 1
+            for j of start..start + len {
+                const t = reduce(zeta * f[j + len])
+                f[j + len] = reduce(f[j] + q - t)
+                f[j] = reduce(f[j] + t)
+            }
+            start += 2 * len
+        }
+        len /= 2
+    }
+}
+
+fn inverseNtt(inout f: [int]) {
+    var i = 127
+    var len = 2
+    while len <= 128 {
+        var start = 0
+        while start < 256 {
+            const zeta = zetas[i]
+            i -= 1
+            for j of start..start + len {
+                const t = f[j]
+                f[j] = reduce(t + f[j + len])
+                f[j + len] = reduce(zeta * (f[j + len] + q - t))
+            }
+            start += 2 * len
+        }
+        len *= 2
+    }
+    /// 3303 is the inverse of 128.
+    for j of 0..256 { f[j] = reduce(f[j] * 3303) }
+}
+
+/// Adds the product of two transformed polynomials to `out`.
+fn multiplyAdd(inout out: [int], a: [int], b: [int]) {
+    for i of 0..128 {
+        const a0 = a[2 * i]
+        const a1 = a[2 * i + 1]
+        const b0 = b[2 * i]
+        const b1 = b[2 * i + 1]
+        out[2 * i] = reduce(out[2 * i] + a0 * b0 + reduce(a1 * b1) * gammas[i])
+        out[2 * i + 1] = reduce(out[2 * i + 1] + a0 * b1 + a1 * b0)
+    }
+}
+
+/// A transformed polynomial spread evenly from the public seed `rho` (so it may take variable time).
+fn sample(rho: [byte], j: int, i: int) -> [int] {
+    const input = join(rho, [j.wrapToByte(), i.wrapToByte()])
+    var length = 840
+    while true {
+        const bytes = shake(128, input, length)
+        var out: [int] = []
+        var at = 0
+        while at + 3 <= bytes.len() && out.len() < 256 {
+            const d1 = (bytes[at] to int) | (((bytes[at + 1] to int) & 15) << 8)
+            const d2 = ((bytes[at + 1] to int) >> 4) | ((bytes[at + 2] to int) << 4)
+            if d1 < q { out.push!(d1) }
+            if d2 < q && out.len() < 256 { out.push!(d2) }
+            at += 3
+        }
+        if out.len() == 256 { return out }
+        length += 168
+    }
+    zeros()
+}
+
+/// A small secret polynomial (centred binomial, eta = 2) from `seed` and a counter.
+fn noise(seed: [byte], n: int) -> [int] {
+    var input = join(seed, [n.wrapToByte()])
+    var bytes = shake(256, input, 128)
+    var out = zeros()
+    for i of 0..256 {
+        const nibble = ((bytes[i / 2] to int) >> (4 * (i & 1))) & 15
+        const a = (nibble & 1) + ((nibble >> 1) & 1)
+        const b = ((nibble >> 2) & 1) + ((nibble >> 3) & 1)
+        out[i] = reduce(a + q - b)
+    }
+    secret.wipe(input!)
+    secret.wipe(bytes!)
+    out
+}
+
+/// Appends the low `d` bits of each coefficient, least first.
+fn encode(inout out: [byte], f: [int], d: int) {
+    var held = 0
+    var bits = 0
+    for i of 0..256 {
+        held = held | (f[i] << bits)
+        bits += d
+        while bits >= 8 {
+            out.push!((held & 255).wrapToByte())
+            held = held >> 8
+            bits -= 8
+        }
+    }
+}
+
+fn decode(data: [byte..], from: int, d: int) -> [int] {
+    var out: [int] = []
+    out.reserve!(256)
+    var held = 0
+    var bits = 0
+    var at = from
+    for i of 0..256 {
+        while bits < d {
+            held = held | ((data[at] to int) << bits)
+            at += 1
+            bits += 8
+        }
+        out.push!(held & ((1 << d) - 1))
+        held = held >> d
+        bits -= d
+    }
+    out
+}
+
+/// `round(x * 2^d / q) mod 2^d`.
+fn compress(f: [int], d: int) -> [int] {
+    var out = zeros()
+    for i of 0..256 { out[i] = divide((f[i] << d) + q / 2) & ((1 << d) - 1) }
+    out
+}
+
+/// `round(y * q / 2^d)`.
+fn decompress(f: [int], d: int) -> [int] {
+    var out = zeros()
+    for i of 0..256 { out[i] = (f[i] * q + (1 << (d - 1))) >> d }
+    out
+}
+
+/// The encryption of the 32-byte `message` to the public key, with the randomness `coins`.
+fn encrypt(publicKey: [byte], message: [byte], coins: [byte]) -> [byte] {
+    const rho = part(publicKey, 384 * k, 32)
+    var y: [[int]] = []
+    for i of 0..k {
+        var p = noise(coins, i)
+        ntt(p!)
+        y.push!(sink p)
+    }
+    var out: [byte] = []
+    out.reserve!(ciphertextSize)
+    for i of 0..k {
+        var u = zeros()
+        for j of 0..k { multiplyAdd(u!, sample(rho, i, j), y[j]) }
+        inverseNtt(u!)
+        const e1 = noise(coins, k + i)
+        for n of 0..256 { u[n] = reduce(u[n] + e1[n]) }
+        encode(out!, compress(u, 10), 10)
+    }
+    var v = zeros()
+    for i of 0..k { multiplyAdd(v!, decode(publicKey, 384 * i, 12), y[i]) }
+    inverseNtt(v!)
+    const e2 = noise(coins, 2 * k)
+    const m = decompress(decode(message, 0, 1), 1)
+    for n of 0..256 { v[n] = reduce(v[n] + e2[n] + m[n]) }
+    encode(out!, compress(v, 4), 4)
+    out
+}
+
+//~ The public and secret key that come from a 64-byte random `seed`; `none` for another length.
+pub fn keyPair(seed: [byte]) -> ([byte], [byte])? {
+    if seed.len() != 64 { return none }
+    var head = part(seed, 0, 32)
+    head.push!(k.wrapToByte())
+    var both = hash.digest(keccak.sha3(512), head)
+    const rho = part(both, 0, 32)
+    var sigma = part(both, 32, 32)
+    var s: [[int]] = []
+    for i of 0..k {
+        var p = noise(sigma, i)
+        ntt(p!)
+        s.push!(sink p)
+    }
+    var publicKey: [byte] = []
+    for i of 0..k {
+        var t = noise(sigma, k + i)
+        ntt(t!)
+        for j of 0..k { multiplyAdd(t!, sample(rho, j, i), s[j]) }
+        encode(publicKey!, t, 12)
+    }
+    for b of rho { publicKey.push!(b) }
+    var secretKey: [byte] = []
+    secretKey.reserve!(secretKeySize)
+    for i of 0..k { encode(secretKey!, s[i], 12) }
+    for b of publicKey { secretKey.push!(b) }
+    for b of hash.digest(keccak.sha3(256), publicKey) { secretKey.push!(b) }
+    for i of 32..64 { secretKey.push!(seed[i]) }
+    for i of 0..k { secret.wipe(s[i]!) }
+    secret.wipe(head!)
+    secret.wipe(both!)
+    secret.wipe(sigma!)
+    (publicKey, secretKey)
+}
+
+/// Whether every 12-bit number in the key is below `q`.
+fn reduced(publicKey: [byte]) -> bool {
+    for i of 0..k {
+        for x of decode(publicKey, 384 * i, 12) {
+            if x >= q { return false }
+        }
+    }
+    true
+}
+
+//~ A ciphertext for the holder of `publicKey`, and the shared secret, from 32 random bytes. `none` when the
+//~ key is not well formed or `entropy` has another length.
+pub fn encapsulate(publicKey: [byte], entropy: [byte]) -> ([byte], [byte])? {
+    if publicKey.len() != publicKeySize ||
+        entropy.len() != 32 ||
+        !reduced(publicKey) { return none }
+    var input = join(entropy, hash.digest(keccak.sha3(256), publicKey))
+    var both = hash.digest(keccak.sha3(512), input)
+    const shared = part(both, 0, 32)
+    var coins = part(both, 32, 32)
+    const ciphertext = encrypt(publicKey, entropy, coins)
+    secret.wipe(input!)
+    secret.wipe(both!)
+    secret.wipe(coins!)
+    (ciphertext, shared)
+}
+
+//~ The shared secret in `ciphertext`. `none` only when the lengths or the secret key itself are wrong.
+pub fn decapsulate(secretKey: [byte], ciphertext: [byte]) -> [byte]? {
+    if secretKey.len() != secretKeySize || ciphertext.len() != ciphertextSize { return none }
+    const publicKey = part(secretKey, 384 * k, publicKeySize)
+    const digest = part(secretKey, 768 * k + 32, 32)
+    if !hash.equalConstTime(hash.digest(keccak.sha3(256), publicKey), digest) { return none }
+    var w = decompress(decode(ciphertext, 320 * k, 4), 4)
+    var sum = zeros()
+    for i of 0..k {
+        var u = decompress(decode(ciphertext, 320 * i, 10), 10)
+        ntt(u!)
+        var s = decode(secretKey, 384 * i, 12)
+        multiplyAdd(sum!, s, u)
+        secret.wipe(s!)
+    }
+    inverseNtt(sum!)
+    for n of 0..256 { w[n] = reduce(w[n] + q - sum[n]) }
+    var message: [byte] = []
+    encode(message!, compress(w, 1), 1)
+    var input = join(message, digest)
+    var both = hash.digest(keccak.sha3(512), input)
+    var coins = part(both, 32, 32)
+    var other = join(part(secretKey, 768 * k + 64, 32), ciphertext)
+    var rejected = shake(256, other, 32)
+    const again = encrypt(publicKey, message, coins)
+    var differs = 0
+    for i of 0..ciphertextSize { differs = differs | ((again[i] ^ ciphertext[i]) to int) }
+    /// All ones when the ciphertexts differ.
+    const mask = (0 - differs) >> 63
+    var out: [byte] = []
+    for i of 0..32 {
+        const good = both[i] to int
+        out.push!((good ^ (mask & (good ^ (rejected[i] to int)))).wrapToByte())
+    }
+    secret.wipe(message!)
+    secret.wipe(input!)
+    secret.wipe(both!)
+    secret.wipe(coins!)
+    secret.wipe(other!)
+    secret.wipe(rejected!)
+    secret.wipe(w!)
+    secret.wipe(sum!)
+    out
+}

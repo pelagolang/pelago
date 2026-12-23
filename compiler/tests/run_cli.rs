@@ -336,6 +336,27 @@ fn zone_database_matches_python_where_the_system_has_one() {
 }
 
 #[test]
+fn x509_chains_are_judged_as_expected() {
+    // Dozens of signature checks are far beyond the interpreter's step limit, so this runs as machine code
+    // (`--native`: plain `run` interprets on macOS).
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("x509.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn the_system_root_certificates_load() {
+    let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
+    let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
+    assert_eq!(out.trim_end(), "true", "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn time_timers_sleep_and_tick() {
     // A ticker is a detached task that is still running when `main` ends, so the interpreter's leak check
     // (which the library suites apply) cannot hold for it; the program runs here on every backend instead.
