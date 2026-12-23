@@ -77,6 +77,26 @@ pub var rtIdle: int = 0
 /// itself is made by `rtUnlock`, after the lock is free, so that the woken worker does not run into it.
 pub var rtWaking: int = 0
 pub var rtToWake: int = 0
+/// ---- Sockets ----
+/// `std.net` owns the system's queue (epoll, kqueue) and hands the scheduler two calls: `rtPollFns` asks it for news,
+/// waiting up to a number of nanoseconds (negative: until some comes), and `rtPokeFns` ends such a wait from another
+/// thread. Lists, so that a program with no sockets links neither.
+pub var rtPollFns: [fn(int)] = []
+pub var rtPokeFns: [fn()] = []
+/// The queue's descriptor and the one that pokes it, each plus one (0: not made yet).
+pub var rtPollQueue: int = 0
+pub var rtPollPoke: int = 0
+/// Three words per descriptor: its state (read ready 1, write ready 2, broken 4, registered 8, and the number of the
+/// registration from 16 up), the task waiting to read and the task waiting to write.
+pub var rtFds: [int] = []
+/// Tasks that wait where another already does (several accepting on one listener): the place in `rtFds`, then the task.
+pub var rtFdMore: [int] = []
+pub var rtFdNumber: int = 0
+/// How many tasks wait on a socket, and the worker asking the system for news (its number plus one; 0: none).
+pub var rtPollWaiters: int = 0
+pub var rtPoller: int = 0
+pub var rtPollTick: int = 0
+pub var rtPoke: int = 0
 pub var rtRunning: int = 0
 pub var rtStop: int = 0
 pub var rtMainT: int = 0
@@ -93,15 +113,31 @@ pub fn rtLock() {
 
 pub fn rtUnlock() {
     if rtWorkers == 1 { return }
+    rtUnlockSlow()
+}
+
+/// Kept out of line (its name ends in `Slow`): a program with one worker pays for a test and a return.
+fn rtUnlockSlow() {
     const n = rtToWake
-    if n == 0 {
+    if n == 0 && rtPoke == 0 {
         rtRelease(rtCast<int, ptr>(rtSched))
         return
     }
+    rtUnlockWake(n)
+}
+
+//~ There are sleepers to wake, after the lock is let go.
+fn rtUnlockWake(n: int) {
+    const poke = rtPoke
     rtToWake = 0
+    rtPoke = 0
     const w = rtOffset(rtCast<int, ptr>(rtSched), 8)
     rtRelease(rtCast<int, ptr>(rtSched))
-    rtFutexWake(w, n)
+    if n != 0 { rtFutexWake(w, n) }
+    if poke != 0 {
+        const f = rtPokeFns[0]
+        f()
+    }
 }
 
 //~ One thread at a time reads standard input: its buffer is shared. The word is in the scheduler's block.
@@ -215,7 +251,13 @@ fn rtParkReceiver(ch: ptr) -> bool {
 //~ worker is still on its way, asking for another does nothing. That worker looks at the queues once it has the lock,
 //~ and wakes the next if it leaves work behind.
 fn rtWakeIdle(n: int) {
-    if rtIdle == 0 || (n == 1 && rtWaking != 0) { return }
+    if n == 1 && rtWaking != 0 { return }
+    /// The worker asking for socket news sleeps in the system: it is poked when no other can be woken.
+    if rtPoller != 0 && (rtIdle == 0 || n > 1) {
+        rtPoke = 1
+        if rtIdle == 0 { rtWaking = 1 }
+    }
+    if rtIdle == 0 { return }
     rtWaking = 1
     rtToWake = n
     rtAtomicAdd(rtOffset(rtCast<int, ptr>(rtSched), 8), 1)
@@ -231,6 +273,7 @@ fn rtStealable() -> bool {
 
 //~ Wakes `main`'s thread, which sleeps on a word of its own since only it can go on with `main`.
 fn rtWakeMain() {
+    if rtPoller == 1 { rtPoke = 1 }
     if rtMainIdle != 0 {
         const w = rtOffset(rtCast<int, ptr>(rtSched), 24)
         rtAtomicAdd(w, 1)
@@ -587,6 +630,132 @@ fn rtRunTask(t: int) {
     }
 }
 
+//~ Hands the scheduler the system's socket queue (the lock is held; once per program).
+pub fn rtPollSet(poll: fn(int), poke: fn(), queue: int, pokeFd: int) {
+    rtPollFns.push!(poll)
+    rtPokeFns.push!(poke)
+    rtPollQueue = queue + 1
+    rtPollPoke = pokeFd + 1
+}
+
+//~ Asks for socket news, waiting up to `nanos` (negative: until some comes). Called without the lock.
+fn rtPollStep(nanos: int) {
+    const f = rtPollFns[0]
+    f(nanos)
+}
+
+//~ The number of a new registration of `fd`, which the caller then makes with the system; 0 when `fd` is registered.
+pub fn rtPollOpen(fd: int) -> int {
+    rtLock()
+    while rtFds.len() < 3 * fd + 3 { rtFds.push!(0) }
+    var number = 0
+    if rtFds[3 * fd] & 8 == 0 {
+        rtFdNumber += 1
+        number = rtFdNumber
+        rtFds[3 * fd] = number * 16 + 8
+    }
+    rtUnlock()
+    number
+}
+
+//~ `fd` is about to be closed, or could not be registered: whoever waits for it goes on, and news of it is dropped.
+pub fn rtPollForget(fd: int) {
+    /// At the end of the program, sockets dropped with tasks that never ran are closed under the lock.
+    if rtStop != 0 || rtFds.len() < 3 * fd + 3 { return }
+    rtLock()
+    rtFds[3 * fd] = 0
+    rtPollRouse(3 * fd + 1)
+    rtPollRouse(3 * fd + 2)
+    rtUnlock()
+}
+
+//~ News from the system about registration `number` of `fd`: `bits` as in `rtFds` (the lock is held).
+pub fn rtPollNews(fd: int, number: int, bits: int) {
+    if rtFds.len() < 3 * fd + 3 { return }
+    const state = rtFds[3 * fd]
+    if state & 8 == 0 || state / 16 != number { return }
+    rtFds[3 * fd] = state | bits
+    for k of 0..2 {
+        if bits & (4 | 1 << k) != 0 { rtPollRouse(3 * fd + 1 + k) }
+    }
+}
+
+//~ Wakes whoever waits at the place `at` of `rtFds`.
+fn rtPollRouse(at: int) {
+    const t = rtFds[at]
+    if t != 0 {
+        rtFds[at] = 0
+        rtRouse(t)
+    }
+    var i = 0
+    while i < rtFdMore.len() {
+        if rtFdMore[i] == at {
+            const other = rtFdMore[i + 1]
+            rtFdMore.remove!(i)
+            rtFdMore.remove!(i)
+            rtRouse(other)
+        } else {
+            i += 2
+        }
+    }
+}
+
+//~ A task stops waiting at `at`, woken by the news or not.
+fn rtPollLeave(at: int, me: int) {
+    if rtFds[at] == me {
+        rtFds[at] = 0
+        return
+    }
+    var i = 0
+    while i < rtFdMore.len() {
+        if rtFdMore[i] == at && rtFdMore[i + 1] == me {
+            rtFdMore.remove!(i)
+            rtFdMore.remove!(i)
+            return
+        }
+        i += 2
+    }
+}
+
+//~ Parks the running task until the registered `fd` can be read (or written). 0 when it can, maybe wrongly (try the
+//~ call again), 1 when `deadline` (0: none) passed first, 2 when the task was cancelled.
+pub fn rtPollWait(fd: int, forWrite: bool, deadline: int) -> int {
+    rtLock()
+    rtMainInit()
+    const bit = forWrite ? 2 : 1
+    const at = 3 * fd + (forWrite ? 2 : 1)
+    var result = -1
+    while result < 0 {
+        const state = rtFds[3 * fd]
+        if state & 8 == 0 || state & 4 != 0 {
+            result = 0
+        } else if state & bit != 0 {
+            rtFds[3 * fd] = state ^ bit
+            result = 0
+        } else if rtCancelled() {
+            result = 2
+        } else if deadline != 0 && rtNow() >= deadline {
+            result = 1
+        } else {
+            const me = rtCurGet()
+            if rtFds[at] == 0 {
+                rtFds[at] = me
+            } else {
+                rtFdMore.push!(at)
+                rtFdMore.push!(me)
+            }
+            rtPollWaiters += 1
+            /// Somebody has to ask for the news.
+            if rtWorkers > 1 && rtPoller == 0 { rtWakeIdle(1) }
+            rtPark(RT_TIME, deadline)
+            rtPollWaiters -= 1
+            rtPollLeave(at, me)
+        }
+    }
+    rtUnlock()
+    result
+}
+
 //~ Nothing to run: sleeps until something happens or the earliest deadline. `main`: this is `main`'s thread. While
 //~ a task is running, one idle worker watches: it wakes after a while, a longer one each time it finds nothing,
 //~ and steals a task that its worker has left queued all that time. True when such a task may be there.
@@ -601,11 +770,26 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
         if ns < 0 || ns > nap { ns = nap }
         for n of rtTaken { taken += n }
     }
-    if main { rtMainIdle = 1 } else { rtIdle += 1 }
+    /// While tasks wait on sockets, one idle worker sleeps in the system's queue instead.
+    const poll = rtPollWaiters > 0 && rtPoller == 0 && rtStop == 0
+    if poll {
+        rtPoller = rtSelf() + 1
+    } else if main {
+        rtMainIdle = 1
+    } else {
+        rtIdle += 1
+    }
     rtUnlock()
-    rtFutexWait(wake, seen % 4294967296, ns)
+    if poll {
+        rtPollStep(ns)
+    } else {
+        rtFutexWait(wake, seen % 4294967296, ns)
+    }
     rtLock()
-    if main {
+    if poll {
+        rtPoller = 0
+        rtWaking = 0
+    } else if main {
         rtMainIdle = 0
     } else {
         rtIdle -= 1
@@ -634,6 +818,18 @@ fn rtLoop(until: int) {
             rtUnlock()
             return
         }
+        /// Busy workers look for socket news now and then, so that sockets are not starved.
+        if rtPollWaiters > 0 && rtPoller == 0 && rtStop == 0 {
+            rtPollTick += 1
+            if rtPollTick % 61 == 0 {
+                rtPoller = rtSelf() + 1
+                rtUnlock()
+                rtPollStep(0)
+                rtLock()
+                rtPoller = 0
+                rtWaking = 0
+            }
+        }
         /// `main`'s thread, waiting, has nothing else to do: it takes any task at once only when no worker can.
         const t = if rtStop == 0 { rtPopReady(lone) } else { 0 }
         lone = false
@@ -643,7 +839,8 @@ fn rtLoop(until: int) {
             if rtQueued > 0 && (rtWatcher == 0 || rtStealable()) { rtWakeIdle(1) }
             rtRunTask(t)
         } else {
-            if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 {
+            const stuck = rtPollWaiters == 0 || rtQueued > 0
+            if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 && stuck {
                 if rtQueued == 0 { panic("deadlock: every task is waiting") }
                 /// Nothing runs and something is queued: take it.
                 lone = true
@@ -792,6 +989,7 @@ fn rtRunPendingM() {
             rtStackFree(rtStackTake(), RT_TASK_STACK)
         }
         rtStackPool = []
+        rtPollFree()
     }
     rtUnlock()
 }
@@ -853,14 +1051,15 @@ fn rtSwitchNext() -> bool {
     if rtWorkers > 1 { return rtYieldM() }
     while true {
         rtExpire()
+        if rtPollWaiters > 0 { rtPollTurn() }
         const t = rtPopReady(true)
         if t == rtCur { return true }
         if t != 0 {
             rtSwitchTo(t)
             return true
         }
-        if rtTimed.len() == 0 { return false }
-        rtSleepToFirstDeadline()
+        if rtTimed.len() == 0 && rtPollWaiters == 0 { return false }
+        rtIdleOne()
     }
     false
 }
@@ -878,6 +1077,21 @@ fn rtParkAt(list: int, deadline: int, seen: int) -> bool {
     const ok = rtSwitchNext()
     rtUnblock(rtCur)
     ok
+}
+
+//~ One worker with tasks waiting on sockets looks for news now and then, so that they are not starved.
+fn rtPollTurn() {
+    rtPollTick += 1
+    if rtPollTick % 61 == 0 { rtPollStep(0) }
+}
+
+//~ One worker with nothing to run sleeps until a socket has news or the first deadline is due.
+fn rtIdleOne() {
+    if rtPollWaiters > 0 {
+        rtPollStep(rtUntilDeadline())
+    } else {
+        rtSleepToFirstDeadline()
+    }
 }
 
 //~ Waits for something to happen to `key`.
@@ -968,11 +1182,11 @@ fn rtTaskExit() {
         rtExpire()
         next = rtPopReady(true)
         if next == 0 {
-            if rtTimed.len() == 0 {
+            if rtTimed.len() == 0 && rtPollWaiters == 0 {
                 /// Nothing is ready: `main` looks at what it waits for again, and reports the deadlock.
                 next = rtTasks[0]
             } else {
-                rtSleepToFirstDeadline()
+                rtIdleOne()
             }
         }
     }
@@ -1051,7 +1265,18 @@ fn rtClearQueues() {
 }
 
 //~ Frees what the task machinery holds once only `main` is left.
+//~ Frees the socket tables at the end of the program.
+fn rtPollFree() {
+    if rtFds.len() > 0 || rtPollFns.len() > 0 {
+        rtFds = []
+        rtFdMore = []
+        rtPollFns = []
+        rtPokeFns = []
+    }
+}
+
 fn rtReleaseAll() {
+    rtPollFree()
     rtFree(rtCast<int, ptr>(rtTasks[0]))
     while rtStackPool.len() > 0 {
         rtStackFree(rtStackTake(), RT_TASK_STACK)

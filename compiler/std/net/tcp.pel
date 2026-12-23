@@ -227,7 +227,7 @@ impl stream {
 
     //~ Waits until there is something to read, or the other end has finished, without taking any of it and
     //~ without a buffer: what a server does while a connection is idle.
-    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.readBy)
+    pub fn readable(inout self) -> void ! io_error = untilReadable(self.fd, self.readBy)
 
     //~ Whether the connection is open with nothing waiting to be read, for one that is kept to be used again.
     //~ The other end can close it right after, so a request on it can still fail.
@@ -252,6 +252,13 @@ impl stream {
         const holders = rtAlloc(8)
         rtStoreInt(holders, 2)
         (read_half(fd, holders, readBy), write_half(fd, holders, writeBy))
+    }
+}
+
+/// Looks before it waits: what arrived earlier is not announced again.
+fn untilReadable(fd: int, deadline: int) -> void ! io_error {
+    while sys.passed(deadline) || sys.poll(fd, false, 0) <= 0 {
+        waitFor(fd, false, deadline)?
     }
 }
 
@@ -361,7 +368,7 @@ impl read_half {
         self.until = nanosAt(at)
     }
 
-    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.until)
+    pub fn readable(inout self) -> void ! io_error = untilReadable(self.fd, self.until)
 
     //~ Ends both directions at once, which also wakes a task that waits in the other half.
     pub fn abort(inout self) {

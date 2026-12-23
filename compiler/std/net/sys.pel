@@ -153,6 +153,7 @@ meta if target.os == linux {
     }
 
     pub fn close(fd: int) {
+        rtPollForget(fd)
         unsafe { linux.syscall1(linux.sysClose, fd) }
     }
 
@@ -321,53 +322,88 @@ meta if target.os == linux {
         const eventData = 8
     }
 
-    //~ Makes what the waiting is done on: an epoll instance for reading and one for writing, so that the two
-    //~ directions of one socket are registered apart. 0, or the error negated.
-    pub fn openQueue(inout q: [int]) -> int {
-        for _ of 0..2 {
-            /// `EPOLL_CLOEXEC`
-            const fd = unsafe { linux.syscall1(sysEpollCreate, 524288) }
-            if fd < 0 { return fd }
-            q.push!(fd)
-        }
-        0
+    meta if target.arch == x86_64 {
+        const sysRead = 0
+        const sysWrite = 1
+        const sysEventfd = 290
+    } else {
+        const sysRead = 63
+        const sysWrite = 64
+        const sysEventfd = 19
     }
 
-    //~ Asks to hear once that `fd` can be read (or written); `tag` comes back with the news.
-    pub fn arm(q: [int], fd: int, forWrite: bool, tag: int) -> int {
+    /// One `struct epoll_event` added to `queue`.
+    fn add(queue: int, fd: int, events: int, data: int) -> int {
         const event = zeroed(16)
-        /// `EPOLLIN` or `EPOLLOUT`, with `EPOLLONESHOT`.
-        const events = (forWrite ? 4 : 1) | 1073741824
         for i of 0..4 { put(event, i, events >> (8 * i)) }
-        for i of 0..8 { put(event, eventData + i, tag >> (8 * i)) }
-        const ep = q[forWrite ? 1 : 0]
-        /// Changes a registration; a socket not seen before (-2) is added.
-        var rc = unsafe { linux.syscall4(sysEpollCtl, ep, 3, fd, rtAddrInt(event)) }
-        if rc == -2 { rc = unsafe { linux.syscall4(sysEpollCtl, ep, 1, fd, rtAddrInt(event)) } }
+        for i of 0..8 { put(event, eventData + i, data >> (8 * i)) }
+        const rc = unsafe { linux.syscall4(sysEpollCtl, queue, 1, fd, rtAddrInt(event)) }
         rtFree(event)
         rc
     }
 
-    //~ Waits up to `millis` for news and puts the tags of the sockets that can be used into `tags`.
-    pub fn collect(q: [int], millis: int, inout tags: [int]) -> int {
-        /// A sleep needs both instances watched; a look asks each of them directly.
-        var ready: [bool] = []
-        if millis > 0 {
-            const rc = pollAll(q, [false, false], millis, inout ready)
-            if rc <= 0 { return rc }
+    //~ Makes the epoll instance and the event counter that pokes it. 0, or the error negated.
+    pub fn makeQueue(inout queue: int, inout pokeFd: int) -> int {
+        /// `EPOLL_CLOEXEC`, then `EFD_CLOEXEC | EFD_NONBLOCK`.
+        queue = unsafe { linux.syscall1(sysEpollCreate, 524288) }
+        if queue < 0 { return queue }
+        pokeFd = unsafe { linux.syscall2(sysEventfd, 0, 524288 | 2048) }
+        if pokeFd < 0 { return pokeFd }
+        add(queue, pokeFd, 1, -1)
+    }
+
+    //~ Registers both directions of `fd`, told once per change (`EPOLLIN`, `EPOLLOUT`, `EPOLLRDHUP`, `EPOLLET`).
+    //~ 0, or the error negated.
+    pub fn register(queue: int, fd: int, number: int) -> int = add(queue, fd, 1 | 4 | 8192 | 2147483648, number << 32 | fd)
+
+    //~ Ends another thread's wait for news.
+    pub fn pokeQueue() {
+        const one = zeroed(8)
+        put(one, 0, 1)
+        unsafe { linux.syscall3(sysWrite, rtPollPoke - 1, rtAddrInt(one), 8) }
+        rtFree(one)
+    }
+
+    //~ Waits up to `nanos` (negative: for good) for news and tells the scheduler.
+    pub fn askNews(nanos: int) {
+        const queue = rtPollQueue - 1
+        if nanos != 0 {
+            /// `ppoll` on the queue, for a wait in nanoseconds.
+            const p = zeroed(8)
+            for i of 0..4 { put(p, i, queue >> (8 * i)) }
+            put(p, 4, 1)
+            const time = rtAlloc(16)
+            rtStoreInt(time, nanos < 0 ? 0 : nanos / 1000000000)
+            rtStoreInt(rtOffset(time, 8), nanos < 0 ? 0 : nanos % 1000000000)
+            const limit = nanos < 0 ? 0 : rtAddrInt(time)
+            unsafe { linux.syscall5(sysPpoll, rtAddrInt(p), 1, limit, 0, 8) }
+            rtFree(time)
+            rtFree(p)
         }
         const events = zeroed(64 * eventSize)
-        for k of 0..2 {
-            if millis > 0 && !ready[k] { continue }
-            const n = unsafe { linux.syscall6(sysEpollWait, q[k], rtAddrInt(events), 64, 0, 0, 8) }
-            for e of 0..(n > 0 ? n : 0) {
-                var tag = 0
-                for i of 0..8 { tag |= get(events, e * eventSize + eventData + i) << (8 * i) }
-                tags.push!(tag)
+        const n = unsafe { linux.syscall6(sysEpollWait, queue, rtAddrInt(events), 64, 0, 0, 8) }
+        if n > 0 {
+            rtLock()
+            for e of 0..n {
+                var got = 0
+                for i of 0..4 { got |= get(events, e * eventSize + i) << (8 * i) }
+                var data = 0
+                for i of 0..8 { data |= get(events, e * eventSize + eventData + i) << (8 * i) }
+                if data == -1 {
+                    const count = zeroed(8)
+                    unsafe { linux.syscall3(sysRead, rtPollPoke - 1, rtAddrInt(count), 8) }
+                    rtFree(count)
+                } else {
+                    /// Errors and hang-ups stay; a peer that stopped sending makes reading ready.
+                    var bits = got & (8 | 16) != 0 ? 4 : 0
+                    if got & (1 | 8192) != 0 { bits |= 1 }
+                    if got & 4 != 0 { bits |= 2 }
+                    rtPollNews(data & 4294967295, data >> 32, bits)
+                }
             }
+            rtUnlock()
         }
         rtFree(events)
-        0
     }
 }
 
@@ -387,6 +423,7 @@ meta if target.os == macos {
     pub fn startUp() -> int = 0
 
     pub fn close(fd: int) {
+        rtPollForget(fd)
         unsafe { macos.syscall1(macos.sysClose, fd) }
     }
 
@@ -550,40 +587,66 @@ meta if target.os == macos {
         r
     }
 
-    //~ Makes what the waiting is done on: a kqueue. 0, or the error negated.
-    pub fn openQueue(inout q: [int]) -> int {
-        const fd = unsafe { macos.syscall1(362, 0) }
-        if fd < 0 { return fd }
-        q.push!(fd)
-        0
-    }
-
-    //~ Asks to hear once that `fd` can be read (or written); `tag` comes back with the news.
-    pub fn arm(q: [int], fd: int, forWrite: bool, tag: int) -> int {
-        /// `struct kevent`: the descriptor, the filter and flags at 8, the caller's data at 24.
-        const change = zeroed(32)
-        rtStoreInt(change, fd)
-        /// `EVFILT_READ` (-1) or `EVFILT_WRITE` (-2), then `EV_ADD | EV_ONESHOT`.
-        put(change, 8, forWrite ? 254 : 255)
-        put(change, 9, 255)
-        put(change, 10, 17)
-        rtStoreInt(rtOffset(change, 24), tag)
-        const rc = unsafe { macos.syscall6(363, q[0], rtAddrInt(change), 1, 0, 0, 0) }
-        rtFree(change)
+    /// One `struct kevent` change: the descriptor, the filter and flags at 8, extra flags at 12, the caller's data at 24.
+    fn change(queue: int, ident: int, filter: int, flags: int, extra: int, data: int) -> int {
+        const c = zeroed(32)
+        rtStoreInt(c, ident)
+        put(c, 8, filter)
+        put(c, 9, filter >> 8)
+        put(c, 10, flags)
+        for i of 0..4 { put(c, 12 + i, extra >> (8 * i)) }
+        rtStoreInt(rtOffset(c, 24), data)
+        const rc = unsafe { macos.syscall6(363, queue, rtAddrInt(c), 1, 0, 0, 0) }
+        rtFree(c)
         rc
     }
 
-    //~ Waits up to `millis` for news and puts the tags of the sockets that can be used into `tags`.
-    pub fn collect(q: [int], millis: int, inout tags: [int]) -> int {
+    //~ Makes the kqueue, with a user event that pokes it (`EVFILT_USER`, `EV_ADD | EV_CLEAR`). 0, or the error negated.
+    pub fn makeQueue(inout queue: int, inout pokeFd: int) -> int {
+        queue = unsafe { macos.syscall1(362, 0) }
+        if queue < 0 { return queue }
+        pokeFd = queue
+        change(queue, 0, 0 - 10, 33, 0, -1)
+    }
+
+    //~ Registers both directions of `fd` (`EVFILT_READ`, `EVFILT_WRITE`), told once per change (`EV_CLEAR`).
+    pub fn register(queue: int, fd: int, number: int) -> int {
+        const data = number << 32 | fd
+        const rc = change(queue, fd, 0 - 1, 33, 0, data)
+        if rc < 0 { return rc }
+        change(queue, fd, 0 - 2, 33, 0, data)
+    }
+
+    //~ Ends another thread's wait for news (`NOTE_TRIGGER`).
+    pub fn pokeQueue() {
+        change(rtPollQueue - 1, 0, 0 - 10, 0, 16777216, -1)
+    }
+
+    //~ Waits up to `nanos` (negative: for good) for news and tells the scheduler.
+    pub fn askNews(nanos: int) {
         const events = zeroed(64 * 32)
         const time = rtAlloc(16)
-        rtStoreInt(time, millis / 1000)
-        rtStoreInt(rtOffset(time, 8), (millis % 1000) * 1000000)
-        const n = unsafe { macos.syscall6(363, q[0], 0, 0, rtAddrInt(events), 64, rtAddrInt(time)) }
-        for e of 0..(n > 0 ? n : 0) { tags.push!(rtLoadInt(rtOffset(events, e * 32 + 24))) }
+        rtStoreInt(time, nanos < 0 ? 0 : nanos / 1000000000)
+        rtStoreInt(rtOffset(time, 8), nanos < 0 ? 0 : nanos % 1000000000)
+        const limit = nanos < 0 ? 0 : rtAddrInt(time)
+        const n = unsafe { macos.syscall6(363, rtPollQueue - 1, 0, 0, rtAddrInt(events), 64, limit) }
+        if n > 0 {
+            rtLock()
+            for e of 0..n {
+                const data = rtLoadInt(rtOffset(events, e * 32 + 24))
+                if data != -1 {
+                    const filter = get(events, e * 32 + 8)
+                    const flags = get(events, e * 32 + 10) | get(events, e * 32 + 11) << 8
+                    /// `EV_ERROR` stays; end of file (`EV_EOF`) only makes its own direction ready.
+                    var bits = flags & 16384 != 0 ? 4 : 0
+                    bits |= filter == 255 ? 1 : 2
+                    rtPollNews(data & 4294967295, data >> 32, bits)
+                }
+            }
+            rtUnlock()
+        }
         rtFree(time)
         rtFree(events)
-        n < 0 ? n : 0
     }
 }
 
@@ -1057,204 +1120,241 @@ pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
     pollAll([fd], [forWrite], millis, inout ready)
 }
 
-/// One task waiting for its socket. `wake` gets `woken` when the socket is ready, `lead` when the task has to
-/// do the watching itself from now on.
-/// A task waiting for a socket. `tag` names this wait (its place in the table below the number of the wait), and
-/// is 0 once the place is free.
-struct waiter {
-    tag: int
-    fd: int
-    forWrite: bool
-    /// How the leader tells the task; `none` once the place is free, so that the channel goes with the wait.
-    wake: sender<int>?
-}
-
-const woken = 1
-const lead = 2
-
-struct waiters {
-    last: int
-    led: bool
-    queue: [int]
-    /// The places of the table, and the ones that are free: taking and giving back a place costs nothing, however
-    /// many tasks wait.
-    slots: list<waiter>
-    free: [int]
-}
-
-var waiting: lock<waiters> = lock(
-    waiters { last: 0, led: false, queue: [], slots: [], free: [] },
-)
-
-//~ Waits until the socket is ready, letting other tasks go on meanwhile. `deadline` is on the monotonic clock in
-//~ nanoseconds (0: none). 0 when ready, `-eTimedOut` when the time passed first, `-eInterrupted` when the task was
-//~ cancelled while it waited.
-//~
-//~ The tasks that wait are parked, and one of them, the leader, asks the system about all their sockets in one
-//~ call (epoll on Linux, kqueue on macOS, `WSAPoll` on Windows) and wakes the ones that can go on.
-pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
-    /// `WSAPoll` learns of a new socket only at its next call, so one that is ready already is asked first. The
-    /// other systems report it as soon as it is registered.
-    meta if target.os == windows {
-        const at_once = poll(fd, forWrite, 0)
-        if at_once > 0 { return 0 }
-        if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
-    }
-    var tag = 0
-    var leads = false
-    var failed = 0
-    const rx = waiting.with([inout tag, inout leads, inout failed] (inout w) ~> {
-        const (tx, rx) = chan<int>(1)
-        if w.queue.len() == 0 { failed = openQueue(inout w.queue) }
-        var at = w.slots.len()
-        if w.free.len() > 0 { at = w.free.pop!() ?? at }
-        w.last += 1
-        tag = w.last << 32 | at
-        const entry = waiter { tag: tag, fd: fd, forWrite: forWrite, wake: tx }
-        if at == w.slots.len() {
-            w.slots.push!(entry)
-        } else {
-            w.slots[at] = entry
-        }
-        if failed == 0 { failed = arm(w.queue, fd, forWrite, tag) }
-        if failed == 0 {
-            leads = !w.led
-            w.led = true
-        }
-        rx
-    })
-    if failed < 0 {
-        const _ = remove(tag)
-        return failed
-    }
-    if !leads {
-        var said = rx.recvOrCancel(deadline) ?? 0
-        if said == 0 {
-            if remove(tag) { return 0 - (cancelled() ? eInterrupted : eTimedOut) }
-            /// Its message was already on the way.
-            said = rx.recv() ?? woken
-        }
-        if said == woken { return 0 }
-    }
-    watch(tag, deadline)
-}
-
-/// Gives a place back (the table is locked).
-fn free(inout w: waiters, at: int) {
-    w.slots[at].tag = 0
-    w.slots[at].wake = none
-    w.free.push!(at)
-}
-
-/// Tells the task in a place something (the table is locked).
-fn tell(inout w: waiters, at: int, what: int) {
-    if w.slots[at].wake is some(tx) {
-        const _ = tx.send(what)
-    }
-}
-
-/// Frees the place of a wait; false when it is free already.
-fn remove(tag: int) -> bool {
-    var found = false
-    waiting.with([inout found] (inout w) ~> {
-        const at = tag & 4294967295
-        if at < w.slots.len() && w.slots[at].tag == tag {
-            free(w!, at)
-            found = true
-        }
-    })
-    found
-}
-
 meta if target.os == windows {
-    /// `WSAPoll` is told of every socket at each call: there is nothing to make or to register.
-    fn openQueue(inout q: [int]) -> int = 0
+    /// One task waiting for its socket. `wake` gets `woken` when the socket is ready, `lead` when the task has to
+    /// do the watching itself from now on.
+    /// A task waiting for a socket. `tag` names this wait (its place in the table below the number of the wait), and
+    /// is 0 once the place is free.
+    struct waiter {
+        tag: int
+        fd: int
+        forWrite: bool
+        /// How the leader tells the task; `none` once the place is free, so that the channel goes with the wait.
+        wake: sender<int>?
+    }
 
-    fn arm(q: [int], fd: int, forWrite: bool, tag: int) -> int = 0
+    const woken = 1
+    const lead = 2
 
-    /// Asks `WSAPoll` about every socket that is waited for.
-    fn gather(millis: int, inout tags: [int]) -> int {
-        var asked: [int] = []
-        var fds: [int] = []
-        var writes: [bool] = []
-        waiting.with([inout asked, inout fds, inout writes] (inout w) ~> {
-            for i of 0..w.slots.len() {
-                if w.slots[i].tag != 0 {
-                    asked.push!(w.slots[i].tag)
-                    fds.push!(w.slots[i].fd)
-                    writes.push!(w.slots[i].forWrite)
-                }
+    struct waiters {
+        last: int
+        led: bool
+        queue: [int]
+        /// The places of the table, and the ones that are free: taking and giving back a place costs nothing, however
+        /// many tasks wait.
+        slots: list<waiter>
+        free: [int]
+    }
+
+    var waiting: lock<waiters> = lock(
+        waiters { last: 0, led: false, queue: [], slots: [], free: [] },
+    )
+
+    //~ Waits until the socket is ready, letting other tasks go on meanwhile. `deadline` is on the monotonic clock in
+    //~ nanoseconds (0: none). 0 when ready, `-eTimedOut` when the time passed first, `-eInterrupted` when the task was
+    //~ cancelled while it waited.
+    //~
+    //~ The tasks that wait are parked, and one of them, the leader, asks the system about all their sockets in one
+    //~ call (epoll on Linux, kqueue on macOS, `WSAPoll` on Windows) and wakes the ones that can go on.
+    pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
+        /// `WSAPoll` learns of a new socket only at its next call, so one that is ready already is asked first. The
+        /// other systems report it as soon as it is registered.
+        meta if target.os == windows {
+            const at_once = poll(fd, forWrite, 0)
+            if at_once > 0 { return 0 }
+            if at_once < 0 && at_once != 0 - eInterrupted { return at_once }
+        }
+        var tag = 0
+        var leads = false
+        var failed = 0
+        const rx = waiting.with([inout tag, inout leads, inout failed] (inout w) ~> {
+            const (tx, rx) = chan<int>(1)
+            if w.queue.len() == 0 { failed = openQueue(inout w.queue) }
+            var at = w.slots.len()
+            if w.free.len() > 0 { at = w.free.pop!() ?? at }
+            w.last += 1
+            tag = w.last << 32 | at
+            const entry = waiter { tag: tag, fd: fd, forWrite: forWrite, wake: tx }
+            if at == w.slots.len() {
+                w.slots.push!(entry)
+            } else {
+                w.slots[at] = entry
+            }
+            if failed == 0 { failed = arm(w.queue, fd, forWrite, tag) }
+            if failed == 0 {
+                leads = !w.led
+                w.led = true
+            }
+            rx
+        })
+        if failed < 0 {
+            const _ = remove(tag)
+            return failed
+        }
+        if !leads {
+            var said = rx.recvOrCancel(deadline) ?? 0
+            if said == 0 {
+                if remove(tag) { return 0 - (cancelled() ? eInterrupted : eTimedOut) }
+                /// Its message was already on the way.
+                said = rx.recv() ?? woken
+            }
+            if said == woken { return 0 }
+        }
+        watch(tag, deadline)
+    }
+
+    /// Gives a place back (the table is locked).
+    fn free(inout w: waiters, at: int) {
+        w.slots[at].tag = 0
+        w.slots[at].wake = none
+        w.free.push!(at)
+    }
+
+    /// Tells the task in a place something (the table is locked).
+    fn tell(inout w: waiters, at: int, what: int) {
+        if w.slots[at].wake is some(tx) {
+            const _ = tx.send(what)
+        }
+    }
+
+    /// Frees the place of a wait; false when it is free already.
+    fn remove(tag: int) -> bool {
+        var found = false
+        waiting.with([inout found] (inout w) ~> {
+            const at = tag & 4294967295
+            if at < w.slots.len() && w.slots[at].tag == tag {
+                free(w!, at)
+                found = true
             }
         })
-        var ready: [bool] = []
-        const rc = pollAll(fds, writes, millis, inout ready)
-        for k of 0..fds.len() {
-            if rc > 0 && ready[k] { tags.push!(asked[k]) }
+        found
+    }
+
+    meta if target.os == windows {
+        /// `WSAPoll` is told of every socket at each call: there is nothing to make or to register.
+        fn openQueue(inout q: [int]) -> int = 0
+
+        fn arm(q: [int], fd: int, forWrite: bool, tag: int) -> int = 0
+
+        /// Asks `WSAPoll` about every socket that is waited for.
+        fn gather(millis: int, inout tags: [int]) -> int {
+            var asked: [int] = []
+            var fds: [int] = []
+            var writes: [bool] = []
+            waiting.with([inout asked, inout fds, inout writes] (inout w) ~> {
+                for i of 0..w.slots.len() {
+                    if w.slots[i].tag != 0 {
+                        asked.push!(w.slots[i].tag)
+                        fds.push!(w.slots[i].fd)
+                        writes.push!(w.slots[i].forWrite)
+                    }
+                }
+            })
+            var ready: [bool] = []
+            const rc = pollAll(fds, writes, millis, inout ready)
+            for k of 0..fds.len() {
+                if rc > 0 && ready[k] { tags.push!(asked[k]) }
+            }
+            rc
         }
-        rc
+    } else {
+        /// The queue is made before the first wait and stays.
+        fn gather(millis: int, inout tags: [int]) -> int {
+            var queue: [int] = []
+            waiting.with([inout queue] (inout w) ~> {
+                for i of 0..w.queue.len() { queue.push!(w.queue[i]) }
+            })
+            collect(queue, millis, inout tags)
+        }
+    }
+
+    /// The leader's work, until its own socket is ready, its time is up or it is cancelled; another waiter leads then.
+    fn watch(own: int, deadline: int) -> int {
+        var nap = 0
+        var result = 0
+        var done = false
+        while !done {
+            var tags: [int] = []
+            /// With other tasks ready to run, only a look; with none, a sleep in the system.
+            const rc = gather(rtQueued == 0 ? nap : 0, inout tags)
+            if rc < 0 && rc != 0 - eInterrupted {
+                result = rc
+                done = true
+            }
+            waiting.with([inout done] (inout w) ~> {
+                for k of 0..tags.len() {
+                    const at = tags[k] & 4294967295
+                    /// News of a wait that has ended is dropped.
+                    if at >= w.slots.len() || w.slots[at].tag != tags[k] { continue }
+                    if tags[k] == own {
+                        done = true
+                    } else {
+                        tell(w!, at, woken)
+                    }
+                    free(w!, at)
+                }
+            })
+            if !done && cancelled() {
+                result = 0 - eInterrupted
+                done = true
+            }
+            if !done && deadline != 0 && rtNow() >= deadline {
+                result = 0 - eTimedOut
+                done = true
+            }
+            if !done {
+                yield_now()
+                if nap < 10 { nap += 1 }
+            }
+        }
+        const _ = remove(own)
+        waiting.with((inout w) ~> {
+            var i = 0
+            while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
+            if i == w.slots.len() {
+                /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
+                w.led = false
+                w.slots = []
+                w.free = []
+            } else {
+                tell(w!, i, lead)
+            }
+        })
+        result
     }
 } else {
-    /// The queue is made before the first wait and stays.
-    fn gather(millis: int, inout tags: [int]) -> int {
-        var queue: [int] = []
-        waiting.with([inout queue] (inout w) ~> {
-            for i of 0..w.queue.len() { queue.push!(w.queue[i]) }
-        })
-        collect(queue, millis, inout tags)
-    }
-}
-
-/// The leader's work, until its own socket is ready, its time is up or it is cancelled; another waiter leads then.
-fn watch(own: int, deadline: int) -> int {
-    var nap = 0
-    var result = 0
-    var done = false
-    while !done {
-        var tags: [int] = []
-        /// With other tasks ready to run, only a look; with none, a sleep in the system.
-        const rc = gather(rtQueued == 0 ? nap : 0, inout tags)
-        if rc < 0 && rc != 0 - eInterrupted {
-            result = rc
-            done = true
-        }
-        waiting.with([inout done] (inout w) ~> {
-            for k of 0..tags.len() {
-                const at = tags[k] & 4294967295
-                /// News of a wait that has ended is dropped.
-                if at >= w.slots.len() || w.slots[at].tag != tags[k] { continue }
-                if tags[k] == own {
-                    done = true
-                } else {
-                    tell(w!, at, woken)
-                }
-                free(w!, at)
+    //~ Waits until the socket is ready, letting other tasks go on meanwhile. `deadline` is on the monotonic clock in
+    //~ nanoseconds (0: none). 0 when ready (maybe wrongly: try the call again), `-eTimedOut` when the time passed
+    //~ first, `-eInterrupted` when the task was cancelled while it waited.
+    //~
+    //~ The socket is registered at its first wait and the scheduler asks the system for news: an idle worker sleeps
+    //~ in that call.
+    pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
+        const rc = ensureQueue()
+        if rc < 0 { return rc }
+        const number = rtPollOpen(fd)
+        if number != 0 {
+            const refused = register(rtPollQueue - 1, fd, number)
+            if refused < 0 {
+                rtPollForget(fd)
+                return refused
             }
-        })
-        if !done && cancelled() {
-            result = 0 - eInterrupted
-            done = true
         }
-        if !done && deadline != 0 && rtNow() >= deadline {
-            result = 0 - eTimedOut
-            done = true
-        }
-        if !done {
-            yield_now()
-            if nap < 10 { nap += 1 }
-        }
+        const got = rtPollWait(fd, forWrite, deadline)
+        got == 0 ? 0 : 0 - (got == 1 ? eTimedOut : eInterrupted)
     }
-    const _ = remove(own)
-    waiting.with((inout w) ~> {
-        var i = 0
-        while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
-        if i == w.slots.len() {
-            /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
-            w.led = false
-            w.slots = []
-            w.free = []
-        } else {
-            tell(w!, i, lead)
+
+    /// Makes the queue at the first wait of the program.
+    fn ensureQueue() -> int {
+        rtLock()
+        var rc = 0
+        if rtPollQueue == 0 {
+            var queue = 0
+            var pokeFd = 0
+            rc = makeQueue(inout queue, inout pokeFd)
+            if rc == 0 { rtPollSet(askNews, pokeQueue, queue, pokeFd) }
         }
-    })
-    result
+        rtUnlock()
+        rc
+    }
 }

@@ -441,8 +441,8 @@ fn connections_leave_nothing_behind() {
     };
     let one = leaks("1");
     assert_eq!(leaks("500"), one);
-    // The table of waits and the list of queues stay, as module values do.
-    assert_eq!(one, "leaked 2 allocation(s)\n");
+    // The scheduler frees its socket tables at the end.
+    assert_eq!(one, "");
 }
 
 fn run(name: &str, program: &str) -> (String, String) {
