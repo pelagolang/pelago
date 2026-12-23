@@ -156,7 +156,9 @@ fn class_of(t: IrTy) -> Class {
 /// place for one), and a select moves integers only.
 fn supported(f: &Func) -> bool {
     let vec = |t: IrTy| t == IrTy::V2I64;
-    if vec(f.ret) || f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p))) {
+    // A function that C calls may take vectors; our own convention has none.
+    let entry_vec = f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p)));
+    if vec(f.ret) || f.c_abi.is_none() && entry_vec {
         return false;
     }
     f.blocks
@@ -479,7 +481,7 @@ impl<'m> Sel<'m> {
                         AbiLoc::Int(i) => ArgLoc::Int(usize::from(i)),
                         AbiLoc::Float(i) | AbiLoc::Both(i) => ArgLoc::Float(usize::from(i)),
                         AbiLoc::Stack { off, .. } => ArgLoc::Stack(off as usize / 8),
-                        AbiLoc::X8 | AbiLoc::Dest | AbiLoc::Target => {
+                        AbiLoc::X87 | AbiLoc::X8 | AbiLoc::Dest | AbiLoc::Target => {
                             unreachable!("not where an x86-64 parameter is")
                         }
                     })
@@ -701,6 +703,15 @@ impl<'m> Sel<'m> {
                 let base = self.vr(*v);
                 let (mut copies, mut uses) = (Vec::new(), Vec::new());
                 for (loc, off, t) in regs {
+                    if loc == AbiLoc::X87 {
+                        let from = Operand::Mem {
+                            base: MemBase::Reg(base),
+                            index: None,
+                            disp: off as i32,
+                        };
+                        self.emit(MInst::new(op::FLDT, vec![from]));
+                        continue;
+                    }
                     let d = self.new_vreg_for(t);
                     let from = Operand::Mem {
                         base: MemBase::Reg(base),
@@ -712,7 +723,9 @@ impl<'m> Sel<'m> {
                         AbiLoc::Int(0) => RAX,
                         _ => RDX,
                     };
-                    if t.is_float() {
+                    if t == IrTy::V2I64 {
+                        self.emit(MInst::new(op::VLOAD, vec![Operand::def(d), from]));
+                    } else if t.is_float() {
                         let dbl = Operand::Imm(i64::from(t == IrTy::F64));
                         self.emit(MInst::new(op::FLD, vec![Operand::def(d), from, dbl]));
                     } else {
@@ -1499,6 +1512,7 @@ impl<'m> Sel<'m> {
                     copies.push((Reg::Phys(x::R10), s));
                 }
                 AbiLoc::X8 => unreachable!("`x8` is an AArch64 register"),
+                AbiLoc::X87 => unreachable!("arguments never travel on the x87 stack"),
             }
         }
         self.out_size = self.out_size.max(stack.div_ceil(8) * 8);
@@ -1522,6 +1536,9 @@ impl<'m> Sel<'m> {
             Operand::Imm(i64::from(id))
         }];
         ops.extend(regs.iter().map(|p| Operand::use_(Reg::Phys(*p))));
+        // A `long double` comes back on the x87 stack, not in a register: it is stored after the call.
+        let x87 = ret_regs.first().is_some_and(|r| r.0 == AbiLoc::X87);
+        let ret_regs = if x87 { Vec::new() } else { ret_regs };
         // The registers a struct result arrives in are results of the call.
         let ret_phys: Vec<super::mir::PReg> = ret_regs
             .iter()
@@ -1534,18 +1551,21 @@ impl<'m> Sel<'m> {
         ops.extend(ret_phys.iter().map(|p| Operand::def(Reg::Phys(*p))));
         let call = if indirect { op::CALLR } else { op::CALLGOT };
         self.emit(MInst::new(call, ops).call(call_clobbers()));
+        if let (true, Some(addr)) = (x87, ret_addr) {
+            let m = Operand::Mem {
+                base: MemBase::Reg(self.vr(addr)),
+                index: None,
+                disp: 0,
+            };
+            self.emit(MInst::new(op::FSTPT, vec![m]));
+        }
         if let Some(addr) = ret_addr {
             // All registers are read into values first, then stored.
             let got: Vec<Reg> = ret_regs
                 .iter()
                 .zip(ret_phys)
                 .map(|((_, _, t), p)| {
-                    let class = if t.is_float() {
-                        Class::Float
-                    } else {
-                        Class::Int
-                    };
-                    let v = self.mf.new_vreg(class);
+                    let v = self.new_vreg_for(*t);
                     self.emit(MInst::copy(v, Operand::use_(Reg::Phys(p))));
                     v
                 })
@@ -1557,7 +1577,9 @@ impl<'m> Sel<'m> {
                     index: None,
                     disp: off as i32,
                 };
-                if t.is_float() {
+                if t == IrTy::V2I64 {
+                    self.emit(MInst::new(op::VSTORE, vec![m, Operand::use_(v)]));
+                } else if t.is_float() {
                     let dbl = Operand::Imm(i64::from(t == IrTy::F64));
                     self.emit(MInst::new(op::FST, vec![m, Operand::use_(v), dbl]));
                 } else {
