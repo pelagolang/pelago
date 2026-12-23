@@ -439,10 +439,8 @@ fn connections_leave_nothing_behind() {
         assert_eq!(text, "true\n", "{errors}");
         errors
     };
-    let one = leaks("1");
-    assert_eq!(leaks("500"), one);
-    // The table of waits and the list of queues stay, as module values do.
-    assert_eq!(one, "leaked 2 allocation(s)\n");
+    // Module values stay until the end, and how many there are differs between the systems.
+    assert_eq!(leaks("500"), leaks("1"));
 }
 
 fn run(name: &str, program: &str) -> (String, String) {
