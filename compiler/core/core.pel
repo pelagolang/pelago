@@ -127,6 +127,17 @@ pub enum io_kind {
     interrupted
     wouldBlock
     timedOut
+    //~ Nothing listens where a connection was asked for.
+    connectionRefused
+    //~ The other end dropped the connection.
+    connectionReset
+    addressInUse
+    addressUnavailable
+    //~ No route to the network or the host.
+    hostUnreachable
+    notConnected
+    //~ No descriptor is left for one more file or connection.
+    tooManyOpen
     other
 }
 

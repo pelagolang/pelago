@@ -1,0 +1,418 @@
+/// TCP: connections that carry a stream of bytes each way, in order.
+///
+/// ```
+/// import std.io
+/// import std.net.ip
+/// import std.net.tcp
+///
+/// fn main() -> void ! io_error {
+///     var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+///     var client = tcp.connect(server.local()?)?
+///     var peer = server.accept!()?
+///     io.writeAll(inout client, "hello".bytes().toList())?
+///     var got: [byte; 5] = [0; 5]
+///     io.readExact(inout peer, got[..]!)?
+/// }
+/// ```
+///
+/// A `listener` and a `stream` own their socket: it is closed when the value goes out of scope. A call that has
+/// to wait lets the program's other tasks run. A time limit is set with `timeout!`, and applies to each call that
+/// follows. Sockets work in native programs; the interpreter has none.
+
+import std.io
+import std.net.ip
+import std.net.sys
+import std.time
+
+fn anywhere() -> ip.endpoint = ip.endpoint { address: ip.any(), port: 0 }
+
+fn failed(code: int, verb: str, what: str) -> io_error {
+    /// Where the system has no sockets for Pelago yet.
+    if code == -3 {
+        return io_error { kind: io_kind.other, code: 0, message: "#verb #what: sockets are not supported here" }
+    }
+    io.failure(code, verb, what)
+}
+
+fn nanosAt(at: time.instant?) -> int {
+    switch at {
+        case some(when): {
+            switch time.now() {
+                case ok(now): sys.deadlineIn(when.since(now).asNanos())
+                case err(_): 0
+            }
+        }
+        case none: 0
+    }
+}
+
+fn late(verb: str, what: str) -> io_error = failed(0 - sys.eTimedOut, verb, what)
+
+//~ How `listenWith` sets up its socket.
+pub struct listen_options {
+    pub backlog: int
+    //~ An IPv6 listener takes IPv4 connections too unless this is set.
+    pub v6Only: bool
+    //~ Several listeners share the port, the system spreading connections over them (not on Windows).
+    pub reusePort: bool
+}
+
+//~ A socket that takes connections.
+pub struct listener {
+    fd: int
+    until: int
+
+    init(fd: int) {
+        self.fd = fd
+        self.until = 0
+    }
+
+    deinit {
+        if self.fd >= 0 { sys.close(self.fd) }
+    }
+}
+
+//~ One connection. It is an `io.reader` and an `io.writer`.
+pub struct stream {
+    fd: int
+    readBy: int
+    writeBy: int
+
+    init(fd: int) {
+        self.fd = fd
+        self.readBy = 0
+        self.writeBy = 0
+    }
+
+    deinit {
+        if self.fd >= 0 { sys.close(self.fd) }
+    }
+}
+
+//~ Listens on the address, port 0 for one the system picks (`local` tells which). `ip.any()` takes connections
+//~ from every interface, `ip.localhost()` only from this machine.
+pub fn listen(at: ip.endpoint) -> listener ! io_error =
+    listenWith(at, listen_options { backlog: 1024, v6Only: false, reusePort: false })
+
+//~ Like `listen`, with the backlog and the sharing of the port chosen.
+pub fn listenWith(at: ip.endpoint, options: listen_options) -> listener ! io_error {
+    const up = sys.startUp()
+    if up < 0 { return err(failed(up, "listening on", "#at")) }
+    const fd = sys.open(at, false)
+    if fd < 0 { return err(failed(fd, "listening on", "#at")) }
+    const made = listener(fd)
+    sys.reuseAddress(fd)
+    var rc = 0
+    if at.address.bits() == 128 { rc = sys.v6Only(fd, options.v6Only) }
+    if rc >= 0 && options.reusePort { rc = sys.reusePort(fd) }
+    if rc >= 0 { rc = sys.bind(fd, at) }
+    if rc >= 0 { rc = sys.listen(fd, options.backlog) }
+    if rc < 0 { return err(failed(rc, "listening on", "#at")) }
+    ok(sink made)
+}
+
+fn dial(at: ip.endpoint, deadline: int) -> stream ! io_error {
+    const up = sys.startUp()
+    if up < 0 { return err(failed(up, "connecting to", "#at")) }
+    const fd = sys.open(at, false)
+    if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
+    const made = stream(fd)
+    var rc = sys.connect(fd, at)
+    if rc == 0 - sys.eInProgress || rc == 0 - sys.eAgain || rc == 0 - sys.eInterrupted {
+        rc = sys.wait(fd, true, deadline)
+        if rc == 0 { rc = sys.pending(fd) }
+    }
+    if rc < 0 { return err(failed(rc, "connecting to", "#at")) }
+    ok(sink made)
+}
+
+//~ Connects to a listener, waiting as long as the system does.
+pub fn connect(at: ip.endpoint) -> stream ! io_error = dial(at, 0)
+
+//~ Connects to a listener, giving up at `deadline` with a `timedOut` error.
+pub fn connectBy(at: ip.endpoint, deadline: time.instant) -> stream ! io_error = dial(
+    at,
+    nanosAt(deadline),
+)
+
+impl listener {
+    //~ The next connection; waits for one.
+    pub fn accept(inout self) -> stream ! io_error {
+        if sys.passed(self.until) { return err(late("accepting on", "a socket")) }
+        while true {
+            const fd = sys.accept(self.fd)
+            if fd >= 0 { return ok(stream(fd)) }
+            if fd == 0 - sys.eAgain {
+                const rc = sys.wait(self.fd, false, self.until)
+                if rc < 0 { return err(failed(rc, "accepting on", "a socket")) }
+            } else if fd != 0 - sys.eInterrupted && fd != -103 {
+                /// A connection that died while it waited in the queue (-103) is passed over.
+                return err(failed(fd, "accepting on", "a socket"))
+            }
+        }
+        unreachable()
+    }
+
+    //~ The address it listens on.
+    pub fn local(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.localEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ Every later `accept` gives up at this point in time with a `timedOut` error; `none` takes it away.
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
+    }
+}
+
+impl stream {
+    //~ The address of this end.
+    pub fn local(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.localEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ The address of the other end.
+    pub fn peer(self) -> ip.endpoint ! io_error {
+        var at = anywhere()
+        const rc = sys.peerEnd(self.fd, inout at)
+        if rc < 0 { return err(failed(rc, "reading", "the address of a socket")) }
+        ok(at)
+    }
+
+    //~ Every later read and write gives up at this point in time with a `timedOut` error, however fast the other
+    //~ end trickles bytes; `none` takes it away.
+    pub fn deadline(inout self, at: time.instant?) {
+        const nanos = nanosAt(at)
+        self.readBy = nanos
+        self.writeBy = nanos
+    }
+
+    //~ Like `deadline`, for reads only.
+    pub fn readDeadline(inout self, at: time.instant?) {
+        self.readBy = nanosAt(at)
+    }
+
+    //~ Like `deadline`, for writes only.
+    pub fn writeDeadline(inout self, at: time.instant?) {
+        self.writeBy = nanosAt(at)
+    }
+
+    //~ Sends small writes at once instead of gathering them.
+    pub fn nodelay(inout self, on: bool) -> void ! io_error {
+        const rc = sys.noDelay(self.fd, on)
+        if rc < 0 { return err(failed(rc, "setting", "a connection")) }
+    }
+
+    //~ Probes a connection that has been quiet for `idle` (at least a second), so that a vanished peer is
+    //~ noticed; `none` stops it.
+    pub fn keepAlive(inout self, idle: time.duration?) -> void ! io_error {
+        const seconds = switch idle {
+            case some(d): d.asSeconds() < 1 ? 1 : d.asSeconds()
+            case none: 0
+        }
+        const rc = sys.keepAlive(self.fd, seconds)
+        if rc < 0 { return err(failed(rc, "setting", "a connection")) }
+    }
+
+    //~ Says that nothing more will be written: the other end reads to the end, and can still answer.
+    pub fn finish(inout self) -> void ! io_error {
+        const rc = sys.shutdown(self.fd, 1)
+        if rc < 0 { return err(failed(rc, "closing", "the sending side of a connection")) }
+    }
+
+    //~ Waits until there is something to read, or the other end has finished, without taking any of it and
+    //~ without a buffer: what a server does while a connection is idle.
+    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.readBy)
+
+    //~ Whether the connection is open with nothing waiting to be read, for one that is kept to be used again.
+    //~ The other end can close it right after, so a request on it can still fail.
+    pub fn isIdle(self) -> bool = sys.poll(self.fd, false, 0) == 0
+
+    //~ Writes all of the parts, one after the other, gathered into as few system calls as possible: a header and
+    //~ a body leave together without being copied into one buffer.
+    pub fn writeParts(inout self, parts: [[byte]]) -> void ! io_error = sendAllParts(
+        self.fd,
+        parts,
+        self.writeBy,
+    )
+
+    //~ Gives the two directions as values of their own, so that one task can read while another writes. The
+    //~ connection closes when both are gone; dropping the writing half ends the stream for the other side.
+    pub fn split(sink self) -> (read_half, write_half) {
+        const fd = self.fd
+        const readBy = self.readBy
+        const writeBy = self.writeBy
+        var whole = self
+        whole.fd = -1
+        const holders = rtAlloc(8)
+        rtStoreInt(holders, 2)
+        (read_half(fd, holders, readBy), write_half(fd, holders, writeBy))
+    }
+}
+
+fn waitFor(fd: int, forWrite: bool, deadline: int) -> void ! io_error {
+    const verb = forWrite ? "writing" : "reading"
+    if sys.passed(deadline) { return err(late(verb, "a connection")) }
+    const rc = sys.wait(fd, forWrite, deadline)
+    if rc < 0 { return err(failed(rc, verb, "a connection")) }
+}
+
+fn receiveSome(fd: int, buf!: [byte..], deadline: int) -> int ! io_error {
+    const want = buf.len()
+    if want == 0 { return ok(0) }
+    const dst = rtHdrData(rtAddrOf(buf))
+    if sys.passed(deadline) { return err(late("reading", "a connection")) }
+    while true {
+        const n = sys.receive(fd, dst, want)
+        if n >= 0 { return ok(n) }
+        if n == 0 - sys.eAgain {
+            waitFor(fd, false, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "reading", "a connection"))
+        }
+    }
+    unreachable()
+}
+
+fn sendSome(fd: int, data: [byte..], deadline: int) -> int ! io_error {
+    const want = data.len()
+    if want == 0 { return ok(0) }
+    const src = rtHdrData(rtAddrOf(data))
+    if sys.passed(deadline) { return err(late("writing", "a connection")) }
+    while true {
+        const n = sys.send(fd, src, want)
+        if n >= 0 { return ok(n) }
+        if n == 0 - sys.eAgain {
+            waitFor(fd, true, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "writing", "a connection"))
+        }
+    }
+    unreachable()
+}
+
+fn sendAllParts(fd: int, parts: [[byte]], deadline: int) -> void ! io_error {
+    var total = 0
+    for i of 0..parts.len() { total += parts[i].len() }
+    var done = 0
+    while done < total {
+        if sys.passed(deadline) { return err(late("writing", "a connection")) }
+        const n = sys.sendParts(fd, parts, done)
+        if n >= 0 {
+            done += n
+        } else if n == 0 - sys.eAgain {
+            waitFor(fd, true, deadline)?
+        } else if n != 0 - sys.eInterrupted {
+            return err(failed(n, "writing", "a connection"))
+        }
+    }
+}
+
+/// Drops one half's hold on a split connection.
+fn release(fd: int, holders: ptr) {
+    if rtAtomicAdd(holders, -1) == 1 {
+        sys.close(fd)
+        rtFree(holders)
+    }
+}
+
+//~ The reading side of a split connection; an `io.reader`.
+pub struct read_half {
+    fd: int
+    holders: ptr
+    until: int
+
+    init(fd: int, holders: ptr, until: int) {
+        self.fd = fd
+        self.holders = holders
+        self.until = until
+    }
+
+    deinit {
+        release(self.fd, self.holders)
+    }
+}
+
+//~ The writing side of a split connection; an `io.writer`.
+pub struct write_half {
+    fd: int
+    holders: ptr
+    until: int
+
+    init(fd: int, holders: ptr, until: int) {
+        self.fd = fd
+        self.holders = holders
+        self.until = until
+    }
+
+    deinit {
+        sys.shutdown(self.fd, 1)
+        release(self.fd, self.holders)
+    }
+}
+
+impl read_half {
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
+    }
+
+    pub fn readable(inout self) -> void ! io_error = waitFor(self.fd, false, self.until)
+
+    //~ Ends both directions at once, which also wakes a task that waits in the other half.
+    pub fn abort(inout self) {
+        sys.shutdown(self.fd, 2)
+    }
+}
+
+impl write_half {
+    pub fn deadline(inout self, at: time.instant?) {
+        self.until = nanosAt(at)
+    }
+
+    pub fn writeParts(inout self, parts: [[byte]]) -> void ! io_error = sendAllParts(
+        self.fd,
+        parts,
+        self.until,
+    )
+
+    pub fn finish(inout self) -> void ! io_error {
+        const rc = sys.shutdown(self.fd, 1)
+        if rc < 0 { return err(failed(rc, "closing", "the sending side of a connection")) }
+    }
+
+    //~ Ends both directions at once, which also wakes a task that waits in the other half.
+    pub fn abort(inout self) {
+        sys.shutdown(self.fd, 2)
+    }
+}
+
+impl io.reader for read_half {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = receiveSome(
+        self.fd,
+        buf[..]!,
+        self.until,
+    )
+}
+
+impl io.writer for write_half {
+    fn write(inout self, data: [byte..]) -> int ! io_error = sendSome(self.fd, data, self.until)
+    fn flush(inout self) -> void ! io_error {}
+}
+
+impl io.reader for stream {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error = receiveSome(
+        self.fd,
+        buf[..]!,
+        self.readBy,
+    )
+}
+
+impl io.writer for stream {
+    fn write(inout self, data: [byte..]) -> int ! io_error = sendSome(self.fd, data, self.writeBy)
+    fn flush(inout self) -> void ! io_error {}
+}
