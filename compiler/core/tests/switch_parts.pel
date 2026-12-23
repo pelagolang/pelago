@@ -1,4 +1,4 @@
-//~ Moving one name out of a `switch` over a temporary still drops the other parts, once.
+//~ Moving one name out of a `switch` or `is` over a temporary still drops the other parts, once.
 struct two {
     a: [int]
     b: [int]
@@ -24,7 +24,7 @@ fn run(n: int) -> [[int]] {
         }
         switch mkd(i) {
             case deep { t: two { b, .. }, .. }: { keep.push!(sink b) }
-    }
+        }
         switch mkt() {
             case (x, (y, _)): { keep.push!(sink y) }
         }
@@ -54,4 +54,36 @@ fn run(n: int) -> [[int]] {
     }
     keep
 }
-fn main() { print(run(2)) }
+fn main() {
+    print(run(2))
+    leftovers()
+}
+
+fn conditions(n: int) -> [[int]] {
+    var keep: [[int]] = []
+    for i in 0..n {
+        if mkt() is (x, (y, _)) {
+            keep.push!(sink y)
+        }
+        if mko() is some((l, _)) && l.len() > 0 {
+            keep.push!(sink l)
+        }
+        const hit = mke() is .pair(x: _, y: _)
+        if mke() is .pair(x: p, y: _) {
+            if i > 0 { continue }
+            keep.push!(sink p)
+        }
+        guard mko() is some((_, r)) else { break }
+        keep.push!(sink r)
+        var again = 2
+        while again > 0 && mko() is some((a, _)) {
+            keep.push!(sink a)
+            again -= 1
+        }
+    }
+    keep
+}
+
+fn leftovers() {
+    print(conditions(3))
+}

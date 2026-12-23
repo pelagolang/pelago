@@ -13,12 +13,15 @@
 /// }
 /// ```
 ///
+/// `times`, `permissions`, `hardLink` and `lock` are here too.
+///
 /// Paths are UTF-8 text and are passed to the operating system unchanged. Every function gives an `io_error` as
 /// a value; none stops the program.
 
 import std.env
 import std.io
 import std.path
+import std.time
 
 /// Whether the path holds a zero byte, which no operating system accepts in a name.
 fn hasZero(path: str) -> bool {
@@ -647,4 +650,384 @@ pub fn tempFile(prefix: str, suffix: str) -> temp_file ! io_error {
         }
     }
     err(io_error { kind: io_kind.other, code: 0, message: "no temporary file" })
+}
+
+//~ When a file was last changed and read, and when it was made (`none` where the system does not say).
+pub struct file_times {
+    pub modified: time.moment
+    pub accessed: time.moment
+    pub created: time.moment?
+}
+
+//~ What may be done with a file: the permission bits of Linux and macOS (`mode`, such as 420 for `rw-r--r--`; 0 on
+//~ Windows) and whether writing is refused (`readOnly`: on Linux and macOS, that nobody has the write bit).
+pub struct permissions {
+    pub mode: int
+    pub readOnly: bool
+}
+
+/// The eight words both forms of `stat` below fill: mode, read-only, then seconds and nanoseconds of the
+/// last change, the last read and the making (seconds are `noTime` where the system has none).
+const noTime: int = -9223372036854775807
+
+fn look(path: str) -> [int] ! io_error {
+    if hasZero(path) { return err(zeroError("reading", path)) }
+    var words = [0, 0, 0, 0, 0, 0, noTime, 0]
+    const p = cstr(path)
+    const out = rtHdrData(rtAddrOf(words))
+    const r = if interpreted() { rtOsFs(27, p, rtAddrInt(out)) } else { statInto(p, out) }
+    rtFree(p)
+    if r < 0 { return err(io.failure(r, "reading", path)) }
+    ok(words)
+}
+
+fn stamp(secs: int, nanos: int) -> time.moment = time.momentOf(secs, nanos) ?? time.fromUnix(0)
+
+//~ When the file at `path` was changed, read and made (a link is followed).
+pub fn times(path: str) -> file_times ! io_error {
+    const w = look(path)?
+    var made: time.moment? = none
+    if w[6] != noTime { made = stamp(w[6], w[7]) }
+    ok(file_times { modified: stamp(w[2], w[3]), accessed: stamp(w[4], w[5]), created: made })
+}
+
+//~ What may be done with the file at `path` (a link is followed).
+pub fn permissionsOf(path: str) -> permissions ! io_error {
+    const w = look(path)?
+    ok(permissions { mode: w[0], readOnly: w[1] != 0 })
+}
+
+//~ Sets the permission bits (`mode`, 0 to 4095). Windows has only the read-only mark, which is set when `mode`
+//~ lets the owner not write (the bit 128).
+pub fn setMode(path: str, mode: int) -> void ! io_error {
+    if hasZero(path) { return err(zeroError("changing", path)) }
+    if mode < 0 || mode > 4095 {
+        return err(io_error { kind: io_kind.invalid, code: 0, message: "changing #path: no such permission bits" })
+    }
+    const p = cstr(path)
+    const r = if interpreted() { rtOsFs(28, p, mode) } else { modeSet(p, mode) }
+    rtFree(p)
+    if r < 0 { return err(io.failure(r, "changing", path)) }
+}
+
+//~ Refuses writing to the file (`on`), or lets its owner write again.
+pub fn setReadOnly(path: str, on: bool) -> void ! io_error {
+    const now = permissionsOf(path)?
+    var mode = now.mode
+    if on {
+        mode = mode & (4095 ^ 146)
+    } else {
+        mode = mode | 128
+    }
+    setMode(path, mode)?
+}
+
+//~ Gives the file `target` a second name, `link`: both are the same file. Both must be on one file system.
+pub fn hardLink(target: str, link: str) -> void ! io_error {
+    if hasZero(target) { return err(zeroError("linking", target)) }
+    if hasZero(link) { return err(zeroError("linking", link)) }
+    const t = cstr(target)
+    const l = cstr(link)
+    const r = if interpreted() { rtOsFs(29, t, rtAddrInt(l)) } else { hardLinkNative(t, l) }
+    rtFree(t)
+    rtFree(l)
+    if r < 0 { return err(io.failure(r, "linking", link)) }
+}
+
+//~ Takes the file's lock, waiting while somebody else holds it: `exclusive` for one holder alone, else shared
+//~ with other shared holders. The lock is advisory (Linux and macOS programs that do not ask are not stopped)
+//~ and goes when the file is closed or with `unlock`. Waiting stops this thread.
+pub fn lock(f: io.file, exclusive: bool) -> void ! io_error {
+    const r = locked(f, if exclusive { 2 } else { 1 })
+    if r < 0 { return err(io.failure(r, "locking", "the file")) }
+}
+
+//~ Like `lock`, but gives `false` at once when somebody else holds it.
+pub fn tryLock(f: io.file, exclusive: bool) -> bool ! io_error {
+    const r = locked(f, if exclusive { 4 } else { 3 })
+    if r < 0 { return err(io.failure(r, "locking", "the file")) }
+    ok(r == 0)
+}
+
+//~ Gives the lock back.
+pub fn unlock(f: io.file) -> void ! io_error {
+    const r = locked(f, 0)
+    if r < 0 { return err(io.failure(r, "unlocking", "the file")) }
+}
+
+/// `how`: 0 unlock, 1 shared, 2 exclusive, 3 and 4 the same without waiting. 1 means somebody holds it.
+fn locked(f: io.file, how: int) -> int {
+    const fd = unsafe { io.descriptor(f) }
+    if interpreted() { return rtOsFs(30, rtIntAddr(0), fd * 8 + how) }
+    lockNative(fd, how)
+}
+
+/// The interpreter makes no system calls of its own: it does these for the program.
+fn interpreted() -> bool = rtOsFs(20, rtIntAddr(0), 0) == 1
+
+/// Six arguments for `rtSyscall`.
+fn system6(number: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    const q = rtAlloc(56)
+    rtStoreInt(q, number)
+    rtStoreInt(rtOffset(q, 8), a)
+    rtStoreInt(rtOffset(q, 16), b)
+    rtStoreInt(rtOffset(q, 24), c)
+    rtStoreInt(rtOffset(q, 32), d)
+    rtStoreInt(rtOffset(q, 40), e)
+    rtStoreInt(rtOffset(q, 48), f)
+    const r = rtSyscall(q)
+    rtFree(q)
+    r
+}
+
+/// The `n` bytes at `p` plus `at`, lowest first.
+fn read(p: ptr, at: int, n: int) -> int {
+    var v = 0
+    for i in 0..n { v = v | ((rtLoadByte(rtOffset(p, at + i)) to int) << (8 * i)) }
+    v
+}
+
+meta if target.os == linux && target.arch == x86_64 {
+    const callStatx = 332
+    const callLink = 265
+    const callChmod = 268
+    const callLock = 73
+}
+
+meta if target.os == linux && target.arch == aarch64 {
+    const callStatx = 291
+    const callLink = 37
+    const callChmod = 53
+    const callLock = 32
+}
+
+meta if target.os == linux {
+    /// `statx`, whose record is the same on every processor: `stx_mode` at 28, then times of 16 bytes each
+    /// (seconds, nanoseconds): access at 64, birth at 80, modification at 112.
+    fn statInto(path: ptr, out: ptr) -> int {
+        const buf = rtAlloc(256)
+        const r = system6(callStatx, -100, rtAddrInt(path), 0, 4095, rtAddrInt(buf), 0)
+        if r >= 0 {
+            const mode = read(buf, 28, 2) & 4095
+            rtStoreInt(out, mode)
+            rtStoreInt(rtOffset(out, 8), if mode & 146 == 0 { 1 } else { 0 })
+            rtStoreInt(rtOffset(out, 16), rtLoadInt(rtOffset(buf, 112)))
+            rtStoreInt(rtOffset(out, 24), read(buf, 120, 4))
+            rtStoreInt(rtOffset(out, 32), rtLoadInt(rtOffset(buf, 64)))
+            rtStoreInt(rtOffset(out, 40), read(buf, 72, 4))
+            /// Bit 11 of `stx_mask`: the file system keeps the time of birth.
+            if read(buf, 0, 4) & 2048 != 0 {
+                rtStoreInt(rtOffset(out, 48), rtLoadInt(rtOffset(buf, 80)))
+                rtStoreInt(rtOffset(out, 56), read(buf, 88, 4))
+            }
+        }
+        rtFree(buf)
+        r
+    }
+
+    fn modeSet(path: ptr, mode: int) -> int = system6(
+        callChmod,
+        -100,
+        rtAddrInt(path),
+        mode,
+        0,
+        0,
+        0,
+    )
+
+    fn hardLinkNative(target: ptr, link: ptr) -> int =
+        system6(callLink, -100, rtAddrInt(target), -100, rtAddrInt(link), 0, 0)
+}
+
+meta if target.os == macos {
+    const callLock = 131
+
+    /// `stat64`: `st_mode` at 4, then times of 16 bytes each: access at 32, modification at 48, birth at 80.
+    fn statInto(path: ptr, out: ptr) -> int {
+        const buf = rtAlloc(144)
+        const r = system6(338, rtAddrInt(path), rtAddrInt(buf), 0, 0, 0, 0)
+        if r >= 0 {
+            const mode = read(buf, 4, 2) & 4095
+            rtStoreInt(out, mode)
+            rtStoreInt(rtOffset(out, 8), if mode & 146 == 0 { 1 } else { 0 })
+            rtStoreInt(rtOffset(out, 16), rtLoadInt(rtOffset(buf, 48)))
+            rtStoreInt(rtOffset(out, 24), rtLoadInt(rtOffset(buf, 56)))
+            rtStoreInt(rtOffset(out, 32), rtLoadInt(rtOffset(buf, 32)))
+            rtStoreInt(rtOffset(out, 40), rtLoadInt(rtOffset(buf, 40)))
+            rtStoreInt(rtOffset(out, 48), rtLoadInt(rtOffset(buf, 80)))
+            rtStoreInt(rtOffset(out, 56), rtLoadInt(rtOffset(buf, 88)))
+        }
+        rtFree(buf)
+        r
+    }
+
+    fn modeSet(path: ptr, mode: int) -> int = system6(15, rtAddrInt(path), mode, 0, 0, 0, 0)
+
+    fn hardLinkNative(target: ptr, link: ptr) -> int =
+        system6(9, rtAddrInt(target), rtAddrInt(link), 0, 0, 0, 0)
+}
+
+meta if target.os != windows {
+    /// `flock`: shared 1, exclusive 2, without waiting 4, unlock 8. -11 (Linux) and -35 (macOS): held.
+    fn lockNative(fd: int, how: int) -> int {
+        var op = 8
+        if how == 1 || how == 3 { op = 1 }
+        if how == 2 || how == 4 { op = 2 }
+        if how > 2 { op = op | 4 }
+        var r = system6(callLock, fd, op, 0, 0, 0, 0)
+        while r == -4 { r = system6(callLock, fd, op, 0, 0, 0, 0) }
+        if r == -11 || r == -35 { return 1 }
+        r
+    }
+}
+
+/// Windows: the calls of `kernel32`.
+meta if target.os == windows {
+    @link("kernel32")
+    ext "C" fn GetFileAttributesExW(name: ptr, level: int, data: ptr) -> int32
+    @link("kernel32")
+    ext "C" fn SetFileAttributesW(name: ptr, attributes: int) -> int32
+    @link("kernel32")
+    ext "C" fn CreateHardLinkW(link: ptr, target: ptr, security: ptr) -> int32
+    @link("kernel32")
+    ext "C" fn LockFileEx(
+        handle: int,
+        flags: int,
+        reserved: int,
+        low: int,
+        high: int,
+        overlapped: ptr,
+    ) -> int32
+    @link("kernel32")
+    ext "C" fn UnlockFileEx(
+        handle: int,
+        reserved: int,
+        low: int,
+        high: int,
+        overlapped: ptr,
+    ) -> int32
+    @link("kernel32")
+    ext "C" fn GetLastError() -> int32
+
+    /// A zero-terminated path as UTF-16, in a block of its own.
+    fn wide(path: ptr) -> ptr {
+        var n = 0
+        while rtLoadByte(rtOffset(path, n)) != 0 { n += 1 }
+        const out = rtAlloc(2 * n + 2)
+        var i = 0
+        var at = 0
+        while i < n {
+            const b = rtLoadByte(rtOffset(path, i)) to int
+            var c = b
+            var more = 0
+            if b >= 240 {
+                c = b & 7
+                more = 3
+            } else if b >= 224 {
+                c = b & 15
+                more = 2
+            } else if b >= 192 {
+                c = b & 31
+                more = 1
+            }
+            for k in 1..more +
+                1 { c = (c << 6) | ((rtLoadByte(rtOffset(path, i + k)) to int) & 63) }
+            i += more + 1
+            if c >= 65536 {
+                at = unit(out, at, 55296 + ((c - 65536) >> 10))
+                c = 56320 + ((c - 65536) & 1023)
+            }
+            at = unit(out, at, c)
+        }
+        at = unit(out, at, 0)
+        out
+    }
+
+    fn unit(out: ptr, at: int, c: int) -> int {
+        rtStoreByte(rtOffset(out, at), (c & 255).wrapToByte())
+        rtStoreByte(rtOffset(out, at + 1), (c >> 8).wrapToByte())
+        at + 2
+    }
+
+    fn lastError() -> int {
+        const e = unsafe { GetLastError() } to int
+        if e == 2 || e == 3 { return -4 }
+        if e == 5 { return -5 }
+        -3
+    }
+
+    /// `WIN32_FILE_ATTRIBUTE_DATA`: the attributes, then the times of creation, last access and last write in
+    /// 100 nanosecond steps since 1601.
+    fn statInto(path: ptr, out: ptr) -> int {
+        const name = wide(path)
+        const buf = rtAlloc(40)
+        const got = unsafe { GetFileAttributesExW(name, 0, buf) }
+        var r = 0
+        if got == 0 {
+            r = lastError()
+        } else {
+            rtStoreInt(out, 0)
+            rtStoreInt(rtOffset(out, 8), read(buf, 0, 4) & 1)
+            put(out, 16, read(buf, 20, 8))
+            put(out, 32, read(buf, 12, 8))
+            put(out, 48, read(buf, 4, 8))
+        }
+        rtFree(name)
+        rtFree(buf)
+        r
+    }
+
+    fn put(out: ptr, at: int, ticks: int) {
+        const since = ticks - 116444736000000000
+        rtStoreInt(rtOffset(out, at), since / 10000000)
+        rtStoreInt(rtOffset(out, at + 8), since % 10000000 * 100)
+    }
+
+    fn modeSet(path: ptr, mode: int) -> int {
+        const name = wide(path)
+        const buf = rtAlloc(40)
+        var r = 0
+        if unsafe { GetFileAttributesExW(name, 0, buf) } == 0 {
+            r = lastError()
+        } else {
+            var attributes = read(buf, 0, 4) & (4294967295 ^ 1)
+            if mode & 128 == 0 { attributes = attributes | 1 }
+            /// 128 is "nothing set", which 0 does not say.
+            if attributes == 0 { attributes = 128 }
+            if unsafe { SetFileAttributesW(name, attributes) } == 0 { r = lastError() }
+        }
+        rtFree(name)
+        rtFree(buf)
+        r
+    }
+
+    fn hardLinkNative(target: ptr, link: ptr) -> int {
+        const t = wide(target)
+        const l = wide(link)
+        var r = 0
+        if unsafe { CreateHardLinkW(l, t, rtIntAddr(0)) } == 0 { r = lastError() }
+        rtFree(t)
+        rtFree(l)
+        r
+    }
+
+    fn lockNative(fd: int, how: int) -> int {
+        /// `OVERLAPPED`: zeros mean from the start of the file.
+        const place = rtAlloc(32)
+        for i in 0..4 { rtStoreInt(rtOffset(place, 8 * i), 0) }
+        var r = 0
+        if how == 0 {
+            if unsafe { UnlockFileEx(fd, 0, -1, -1, place) } == 0 { r = lastError() }
+        } else {
+            var flags = 0
+            if how == 2 || how == 4 { flags = 2 }
+            if how > 2 { flags = flags | 1 }
+            if unsafe { LockFileEx(fd, flags, 0, -1, -1, place) } == 0 {
+                /// 33: somebody holds it.
+                r = if unsafe { GetLastError() } == 33 { 1 } else { lastError() }
+            }
+        }
+        rtFree(place)
+        r
+    }
 }

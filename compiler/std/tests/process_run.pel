@@ -1,0 +1,53 @@
+/// Other programs: captured output, exit codes, pipes, the environment, errors, stopping one.
+import std.process
+
+meta if target.os != windows {
+    fn shell(line: str) -> process.command = process.command("sh").arg("-c").arg("#line")
+    fn showA() -> str = "echo $A"
+    fn sleeper() -> process.command = process.command("sleep").arg("5")
+}
+
+meta if target.os == windows {
+    fn shell(line: str) -> process.command = process.command("cmd").arg("/c").arg("#line")
+    fn showA() -> str = "echo %A%"
+    fn sleeper() -> process.command = process.command("ping").arg("-n").arg("6").arg("127.0.0.1").stdout(process.stream.discard)
+}
+
+fn main() -> void ! io_error {
+    const hello = shell("echo hello").output()?
+    const said = hello.text()?
+    print(said.trim(), hello.status.success())
+
+    const three = shell("exit 3").run()?
+    print(three.code ?? -1, three.success())
+
+    var sorter = process.command("sort").stdin(process.stream.piped).stdout(process.stream.piped).start()?
+    sorter.write!("banana\napple\n")?
+    sorter.closeInput!()
+    const sortedText = sorter.readAll!()?
+    for line in sortedText.trim().split("\n") { print(line.trim()) }
+    const sorted = sorter.wait!()?
+    print(sorted.success())
+
+    const given = process.command("sort").input("2 two\n1 one\n").output()?
+    const lines = given.text()?
+    for line in lines.trim().split("\n") { print(line.trim()) }
+
+    const set = shell(showA()).env("A", "from the test").output()?
+    const value = set.text()?
+    print(value.trim())
+
+    const apart = shell("echo oops 1>&2").output()?
+    const oops = apart.errorText()?
+    print(apart.stdout.len(), oops.trim())
+    const merged = shell("echo oops 1>&2").stderr(process.stream.merge).output()?
+    const both = merged.text()?
+    print(both.trim(), merged.stderr.len())
+
+    print(process.command("no-such-program-at-all").run() is err(_))
+
+    var long = sleeper().start()?
+    long.kill!()?
+    const stopped = long.wait!()?
+    print(stopped.success())
+}

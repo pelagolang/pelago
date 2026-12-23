@@ -336,6 +336,27 @@ fn zone_database_matches_python_where_the_system_has_one() {
 }
 
 #[test]
+fn x509_chains_are_judged_as_expected() {
+    // Dozens of signature checks are far beyond the interpreter's step limit, so this runs as machine code
+    // (`--native`: plain `run` interprets on macOS).
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("x509.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn the_system_root_certificates_load() {
+    let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
+    let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
+    assert_eq!(out.trim_end(), "true", "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn time_timers_sleep_and_tick() {
     // A ticker is a detached task that is still running when `main` ends, so the interpreter's leak check
     // (which the library suites apply) cannot hold for it; the program runs here on every backend instead.
@@ -1235,4 +1256,43 @@ fn the_library_tests_agree_under_the_tiered_runtime() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A measured run guides a build, which does what the plain one does.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_profile_guides_a_build() {
+    let dir = std::env::temp_dir().join(format!("pelago-pgo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "fn mix(a: int, b: int) -> int = (a * 31 + b) % 1000003\n\nfn main() {\n    var h = 1\n    \
+         for i in 0..5000 { h = mix(h, i) }\n    print(h)\n}\n",
+    )
+    .unwrap();
+    let pelago = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            o.status.code(),
+        )
+    };
+    let (measured, err, code) = pelago(&["run", "--profile-out=p.prof", "p.pel"]);
+    assert_eq!(code, Some(0), "{err}");
+    let profile = std::fs::read_to_string(dir.join("p.prof")).unwrap();
+    assert!(profile.contains("\tmain\tmix\n"), "{profile}");
+    let (_, err, code) = pelago(&["build", "--profile-use=p.prof", "-o", "p", "p.pel"]);
+    assert_eq!(code, Some(0), "{err}");
+    let built = std::process::Command::new(dir.join("p")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&built.stdout), measured);
+    std::fs::write(dir.join("bad.prof"), "nonsense\n").unwrap();
+    let (_, err, code) = pelago(&["build", "--profile-use=bad.prof", "-o", "p", "p.pel"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("not a profile"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

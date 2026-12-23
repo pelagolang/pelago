@@ -46,10 +46,12 @@ impl<'a> Lowerer<'a> {
                 let Some((p, t)) = self.scrutinee(value) else {
                     return;
                 };
-                self.f.bind_flag = self.f.scrut_flag;
+                let whole = self.f.scrut_flag;
+                self.f.bind_flag = whole;
                 let ok = self.pat_test(pattern, p, t, no);
                 self.f.bind_flag = None;
                 if ok {
+                    self.split_temporary(whole, pattern, p, t);
                     self.jump(yes, vec![]);
                 }
             }
@@ -623,11 +625,8 @@ impl<'a> Lowerer<'a> {
             }
             // Over a temporary each part gets its own owner, so that moving one name out still drops
             // the others. (Alternatives share their names' addresses and keep the single owner.)
-            if let (Some(whole), [pattern]) = (scrut_flag, arm.patterns.as_slice()) {
-                if self.splits(pattern, sty) {
-                    self.clear_flag(whole);
-                    self.own_parts(pattern, ptr, sty);
-                }
+            if let [pattern] = arm.patterns.as_slice() {
+                self.split_temporary(scrut_flag, pattern, ptr, sty);
             }
             let r = self.block(&arm.body, mem_dst, want);
             reached |= self.finish_arm(r, join, repr);
@@ -730,6 +729,17 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// After `p` matched a temporary (whose drop flag is `whole`), hands the value over to one owner
+    /// for each part, where it can be split.
+    fn split_temporary(&mut self, whole: Option<Value>, p: &'a Pattern, ptr: Value, t: Ty) {
+        if let Some(whole) = whole {
+            if self.splits(p, t) {
+                self.clear_flag(whole);
+                self.own_parts(p, ptr, t);
+            }
+        }
+    }
+
     /// Gives every part of the matched value at `ptr` its own drop in the current scope. Parts are
     /// registered last field first, so that they are dropped in field order.
     fn own_parts(&mut self, p: &'a Pattern, ptr: Value, t: Ty) {
@@ -742,9 +752,11 @@ impl<'a> Lowerer<'a> {
                 let Some(def) = self.binding_def(&name) else {
                     continue;
                 };
-                // A name for the whole part moves with it; names inside it keep their addresses.
+                // A name for the whole part is read from its new slot; names inside it (of a list,
+                // say) keep their addresses.
                 if let Some(Local::Slot { ptr: was, ty, .. }) = self.f.locals.get(&def).copied() {
-                    let ptr = if was == ptr { at } else { was };
+                    let whole = matches!(p.kind, PatternKind::Binding { .. });
+                    let ptr = if whole { at } else { was };
                     self.bind_local(def, Local::Slot { ptr, ty, flag });
                 }
             }
