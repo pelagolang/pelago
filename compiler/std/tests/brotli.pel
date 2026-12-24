@@ -34,6 +34,8 @@ fn pieces(data: [byte], chunk: int) -> [byte] ! compress_error {
     ok(out)
 }
 
+fn zeros() -> [byte] = [95, 111, 17, 129, 127, 2, 32, 30, 11, 4, 82, 18, 2, 0]
+
 fn main() -> void ! error {
     const g0: [byte] = [63]
     show("empty", brotli.decompress(g0[..], 1 << 20))
@@ -884,6 +886,15 @@ fn main() -> void ! error {
     var r = brotli.reader(io.cursorOf(copy g4))
     const all = io.readToEnd(r!)?
     show("reader", ok(all))
+    var z = brotli.reader(io.cursorOf(zeros()))
+    var part = [0 to byte; 4096]
+    var total = 0
+    while true {
+        const k = z.read!(part[..]!)?
+        if k == 0 { break }
+        total += k
+    }
+    print("small input, large output: #(total)")
     /// A cut or a flipped bit is refused or gives bytes, and never stops the program.
     var refused = 0
     var cuts = 0
