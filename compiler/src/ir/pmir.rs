@@ -35,6 +35,20 @@ impl Spans {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
+
+    /// The locations in the order of their numbers.
+    pub(crate) fn list(&self) -> &[Span] {
+        &self.0
+    }
+
+    /// A table as [`Spans::list`] gave it, for reading.
+    pub(crate) fn from_list(list: Vec<Span>) -> Spans {
+        Spans(list, Default::default())
+    }
+
+    pub(crate) fn empty() -> Spans {
+        Spans::new()
+    }
 }
 
 /// Every variant of an enum without data, in a fixed order: the number written is the place here.

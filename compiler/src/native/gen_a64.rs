@@ -254,6 +254,8 @@ pub(super) struct Gen<'m> {
     pub(super) slots: Option<u32>,
     pub(super) slot_map: Vec<u32>,
     pub(super) limit: Option<usize>,
+    /// Ignores the variables that print what is compiled.
+    pub(super) quiet: bool,
     pub(super) counter: Option<u32>,
 }
 
@@ -279,6 +281,7 @@ impl<'m> Gen<'m> {
             slots: None,
             slot_map: Vec::new(),
             limit: None,
+            quiet: false,
             counter: None,
         }
     }
@@ -318,7 +321,7 @@ impl<'m> Gen<'m> {
         if cfg!(debug_assertions) {
             super::mir::verify(&mf, &target)?;
         }
-        let dump = std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
+        let dump = !self.quiet && std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
         if dump {
             eprintln!("{}", mf.print(&target));
         }

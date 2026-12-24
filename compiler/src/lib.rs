@@ -14,6 +14,7 @@ pub mod deps;
 pub mod derive;
 pub mod driver;
 pub mod editors;
+pub mod embed;
 pub mod fmt;
 pub mod generator;
 pub mod highlight;

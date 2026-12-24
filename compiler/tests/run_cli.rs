@@ -1399,6 +1399,82 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
     }
 }
 
+/// `build --jit`: the executable compiles its program when it starts and behaves as a built one does.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+))]
+#[test]
+fn a_jit_executable_behaves_as_a_built_one() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "import std.env\nimport std.os\n\nfn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main(args: [string]) {\n    print(\"#(args[1])\")\n    print(\"#(env.get(\"GREETING\"))\")\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n    os.exit(3)\n}\n",
+    )
+    .unwrap();
+    let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let build = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    build(&["-o", exe("aot").to_str().unwrap(), "p.pel"]);
+    build(&["--jit", "-o", exe("jit").to_str().unwrap(), "p.pel"]);
+    let ran = |name: &str, noisy: bool| {
+        let mut c = std::process::Command::new(exe(name));
+        c.arg("two words").env("GREETING", "hey");
+        // The compiler's debugging variables are not the program's to obey.
+        if noisy {
+            c.env("PELAGO_MIR_DUMP", "1").env("PELAGO_REG_LIMIT", "1");
+        }
+        let o = c.output().unwrap();
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            o.status.code(),
+        )
+    };
+    let built = ran("aot", false);
+    assert_eq!(built.1, Some(3));
+    assert_eq!(ran("jit", false), built);
+    assert_eq!(ran("jit", true), built);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// macOS: the engine runs a program that does not use arguments or files.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_jit_executable_runs_on_macos() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "fn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main() {\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n}\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--jit", "-o", "p", "p.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let o = std::process::Command::new(dir.join("p")).output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "13483502\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Leaving with `?` half-way through building a value drops the parts already made.
 #[test]
 fn temporary_texts_inside_an_else_are_dropped_each_time() {

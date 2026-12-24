@@ -7,6 +7,7 @@
 //! This first version has scalar types and pointers; aggregates arrive with the lowering of
 //! structs and enums.
 
+pub mod image;
 mod interp;
 pub mod opt;
 pub(crate) mod pmir;

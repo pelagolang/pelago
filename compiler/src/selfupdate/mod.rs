@@ -337,16 +337,19 @@ fn update(args: &[String]) -> Result<(), String> {
             ));
         }
         install(&new_bin, &exe)?;
-        // The compiler binary travels with the driver: update it too where it was installed.
-        let companion = if cfg!(windows) {
-            "pelagoc.exe"
-        } else {
-            "pelagoc"
-        };
-        let new_companion = new_bin.with_file_name(companion);
-        let old_companion = exe.with_file_name(companion);
-        if new_companion.is_file() && old_companion.is_file() {
-            install(&new_companion, &old_companion)?;
+        // The compiler and the `build --tiered` runner travel with the driver: update the ones installed,
+        // and add a runner where an older version had none.
+        for (name, add) in [("pelagoc", false), (crate::embed::RUNNER, true)] {
+            let name = if cfg!(windows) && !name.ends_with(".exe") {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            };
+            let new = new_bin.with_file_name(&name);
+            let old = exe.with_file_name(&name);
+            if new.is_file() && (old.is_file() || add) {
+                install(&new, &old)?;
+            }
         }
         Ok(())
     })();

@@ -15,5 +15,9 @@ name = "pelago"
 path = "src/main.rs"
 
 [[bin]]
+name = "pelago-runner"
+path = "src/bin_runner.rs"
+
+[[bin]]
 name = "pelagoc"
 path = "src/bin_pelagoc.rs"
