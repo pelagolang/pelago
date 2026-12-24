@@ -371,6 +371,51 @@ fn tls_streams_work_over_a_socket() {
     assert_eq!(code, 0);
 }
 
+/// The chain goes to Windows' own checker. The test root is put in the machine's store only on CI, where the
+/// runner is thrown away afterwards; elsewhere only the refusal is checked.
+#[cfg(windows)]
+#[test]
+fn x509_windows_checker_judges_chains() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509_windows.pel")).unwrap();
+    let certutil = |args: &[&str]| {
+        std::process::Command::new("certutil")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let judge = |want: &[&str]| {
+        let (out, err, code) = run_with(&["--native"], &src, &[], "");
+        assert_eq!(code, 0, "{out}{err}");
+        for (line, start) in out.lines().zip(want) {
+            assert!(line.starts_with(start), "{out}{err}");
+        }
+        assert_eq!(out.lines().count(), want.len(), "{out}{err}");
+    };
+    let untrusted = "system roots: pelago.test: issued by an authority that is not trusted";
+    judge(&[
+        untrusted,
+        "wrong name: other.test: the certificate is for another name",
+        "added root: ok",
+    ]);
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    let ca = dir.join("x509_windows_ca.pem");
+    assert!(certutil(&["-f", "-addstore", "Root", ca.to_str().unwrap()]));
+    let result = std::panic::catch_unwind(|| {
+        judge(&[
+            "system roots: ok",
+            "wrong name: other.test: the certificate is for another name",
+            "added root: ok",
+        ]);
+    });
+    certutil(&["-delstore", "Root", "pelago windows test ca"]);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
 #[test]
 fn the_system_root_certificates_load() {
     let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
