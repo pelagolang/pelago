@@ -349,6 +349,29 @@ fn x509_chains_are_judged_as_expected() {
 }
 
 #[test]
+fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
+    // Public-key work is beyond the interpreter's step limit, so this runs as machine code.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn tls_streams_work_over_a_socket() {
+    // No leak check: a plain `tcp` exchange between two tasks already reports allocations left over.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls_socket.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls_socket.out")).unwrap();
+    let (out, err, code) = run_with(&["--native"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn the_system_root_certificates_load() {
     let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
     let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
@@ -1405,4 +1428,21 @@ fn a_jit_executable_runs_on_macos() {
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "13483502\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Leaving with `?` half-way through building a value drops the parts already made.
+#[test]
+fn a_value_left_unfinished_drops_its_parts() {
+    let src = "struct p {\n    a: string\n    b: string\n}\nfn make(ok_: bool) -> string ! string {\n    if ok_ { return ok(\"aaaaaaaaaaaaaaaaaaaaaaaa\" + \"!\") }\n    err(\"no\")\n}\nfn two(sink a: string, sink b: string) {}\nfn tup() -> int ! string { const t = (make(true)?, make(false)?)\n    ok(1) }\nfn args() -> int ! string { two(sink make(true)?, sink make(false)?)\n    ok(1) }\nfn list() -> int ! string { const t = [make(true)?, make(false)?]\n    ok(1) }\nfn strukt() -> int ! string { const t = p { a: make(true)?, b: make(false)? }\n    ok(1) }\nfn interp() -> int ! string { const t = \"#(make(true)?) #(make(false)?)\"\n    ok(1) }\nfn cat() -> int ! string { const t = (make(true)? + \"x\") + make(false)?\n    ok(1) }\nfn borrow(a: string, b: string) {}\nfn lent() -> int ! string { borrow(make(true)?, make(false)?)\n    ok(1) }\nfn variant() -> int ! string { const t: (string, string)? = (make(true)?, make(false)?)\n    ok(1) }\nobj o {\n    n: string\n    m: string\n}\nfn objlit() -> int ! string {\n    const t = o { n: make(true)?, m: make(false)? }\n    ok(1)\n}\nfn mapl() -> int ! string {\n    const t = map { make(true)?: make(true)?, make(true)? + \"2\": make(false)?}\n    ok(1)\n}\nfn spread() -> int ! string {\n    const a = [make(true)?]\n    const t = [make(true)?, ...a, make(false)?]\n    ok(1)\n}\nfn nested() -> int ! string {\n    const t = [(make(true)?, [make(true)?, make(true)?]), (make(true)?, [make(false)?])]\n    ok(1)\n}\nfn loops() -> int ! string {\n    for i in 0..50 {\n        const t = [make(true)?, i == 40 ? make(false)? : make(true)?]\n    }\n    ok(1)\n}\nfn main() {\n    switch tup() { case ok(_): {} case err(e): print(e) }\n    switch args() { case ok(_): {} case err(e): print(e) }\n    switch list() { case ok(_): {} case err(e): print(e) }\n    switch strukt() { case ok(_): {} case err(e): print(e) }\n    switch interp() { case ok(_): {} case err(e): print(e) }\n    switch variant() { case ok(_): {} case err(e): print(e) }\n    switch objlit() { case ok(_): {} case err(e): print(e) }\n    switch mapl() { case ok(_): {} case err(e): print(e) }\n    switch spread() { case ok(_): {} case err(e): print(e) }\n    switch nested() { case ok(_): {} case err(e): print(e) }\n    switch loops() { case ok(_): {} case err(e): print(e) }\n    print(\"done\")\n}\n";
+    for flags in args_modes() {
+        let mut flags = flags.to_vec();
+        flags.push("--leak-check");
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(
+            out, "no\nno\nno\nno\nno\nno\nno\nno\nno\nno\nno\ndone\n",
+            "{flags:?}: {err}"
+        );
+        assert!(!err.contains("leaked"), "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}");
+    }
 }

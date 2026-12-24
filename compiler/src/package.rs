@@ -54,6 +54,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("compress.zstd", include_str!("../std/compress/zstd.pel")),
     ("compress.lz4", include_str!("../std/compress/lz4.pel")),
     (
+        "compress.brotli",
+        include_str!("../std/compress/brotli.pel"),
+    ),
+    (
         "collections.btree",
         include_str!("../std/collections/btree.pel"),
     ),
@@ -110,6 +114,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("mlkem", include_str!("../std/mlkem.pel")),
     ("der", include_str!("../std/der.pel")),
     ("x509", include_str!("../std/x509.pel")),
+    ("tls", include_str!("../std/tls.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
     ("x25519", include_str!("../std/x25519.pel")),
     ("ed25519", include_str!("../std/ed25519.pel")),
@@ -184,6 +189,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         &["x509", "der"],
     ),
     (
+        "tls",
+        "TLS",
+        "encrypted connections, client and server",
+        &["tls"],
+    ),
+    (
         "ciphers",
         "Ciphers and AEAD",
         "stream ciphers and authenticated encryption",
@@ -192,7 +203,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "compress",
         "Compression",
-        "DEFLATE, gzip, zlib, Zstandard and LZ4 compression",
+        "DEFLATE, gzip, zlib, Zstandard, LZ4 and Brotli compression",
         &[
             "compress",
             "compress.flate",
@@ -200,6 +211,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
             "compress.zlib",
             "compress.zstd",
             "compress.lz4",
+            "compress.brotli",
         ],
     ),
     (

@@ -426,15 +426,33 @@ impl<'a> Lowerer<'a> {
             ret_slot = Some(d);
             ir_args.push(d);
         }
-        for ((pass, ty, mode), src) in sig.params.iter().zip(sources) {
-            let saved_free = std::mem::replace(&mut self.f.free_call, !info.has_self);
-            let v = self.lower_arg(*pass, *ty, *mode, src, e.span);
-            self.f.free_call = saved_free;
-            match (pass, v) {
-                (Pass::Skip, _) => {}
-                (_, Some(v)) => ir_args.push(v),
-                (_, None) => return Res::Never,
+        // What a `sink` parameter is given is the callee's only once the call is made: a later argument
+        // may still leave with `?`.
+        let complete = self.building(|s, held| {
+            for ((pass, ty, mode), src) in sig.params.iter().zip(sources) {
+                let given = *mode == Some(Mode::Sink) && !matches!(src, ArgSource::Val(_));
+                let saved_free = std::mem::replace(&mut s.f.free_call, !info.has_self);
+                let v = s.lower_arg(*pass, *ty, *mode, src, e.span);
+                s.f.free_call = saved_free;
+                match (pass, v) {
+                    (Pass::Skip, _) => {}
+                    (_, Some(v)) => {
+                        ir_args.push(v);
+                        if given && matches!(pass, Pass::Ptr) {
+                            s.hold(held, v, *ty);
+                        } else if given && s.needs_drop(*ty) {
+                            let slot = s.slot_for(*ty);
+                            s.store_scalar_ty(slot, v);
+                            s.hold(held, slot, *ty);
+                        }
+                    }
+                    (_, None) => return false,
+                }
             }
+            true
+        });
+        if !complete {
+            return Res::Never;
         }
         if self.f.cur.is_none() {
             return Res::Never;
