@@ -1130,7 +1130,12 @@ pub fn wait(fd: int, forWrite: bool, deadline: int) -> int {
     if !leads {
         var said = rx.recvOrCancel(deadline) ?? 0
         if said == 0 {
-            if remove(tag) { return 0 - (cancelled() ? eInterrupted : eTimedOut) }
+            if remove(tag) {
+                /// The lead may have been handed to this task while it gave up: it goes on to another, or nobody
+                /// would watch again.
+                if (rx.tryRecv() ?? 0) == lead { handOn() }
+                return 0 - (cancelled() ? eInterrupted : eTimedOut)
+            }
             /// Its message was already on the way.
             said = rx.recv() ?? woken
         }
@@ -1204,6 +1209,22 @@ meta if target.os == windows {
     }
 }
 
+/// The leader leaves: the next waiter leads, if there is one.
+fn handOn() {
+    waiting.with((inout w) ~> {
+        var i = 0
+        while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
+        if i == w.slots.len() {
+            /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
+            w.led = false
+            w.slots = []
+            w.free = []
+        } else {
+            tell(w!, i, lead)
+        }
+    })
+}
+
 /// The leader's work, until its own socket is ready, its time is up or it is cancelled; another waiter leads then.
 fn watch(own: int, deadline: int) -> int {
     var nap = 0
@@ -1244,17 +1265,6 @@ fn watch(own: int, deadline: int) -> int {
         }
     }
     const _ = remove(own)
-    waiting.with((inout w) ~> {
-        var i = 0
-        while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
-        if i == w.slots.len() {
-            /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
-            w.led = false
-            w.slots = []
-            w.free = []
-        } else {
-            tell(w!, i, lead)
-        }
-    })
+    handOn()
     result
 }
