@@ -1432,7 +1432,8 @@ pub fn rtRecvSharedSlow<T>(ch: ptr) -> T? {
 impl<T> sender<T> {
     //~ Queues the value; waits while a bounded channel is full. `closed` when the receiver is gone.
     fn send(self, sink value: T) -> void ! closed {
-        if rtWorkers > 1 { return rtSendSharedSlow<T>(self.ch, sink value) }
+        const out = rtDomOut<T>(sink value)
+        if rtWorkers > 1 { return rtSendSharedSlow<T>(self.ch, sink out) }
         rtLock()
         const ch = self.ch
         var room = false
@@ -1450,7 +1451,7 @@ impl<T> sender<T> {
         }
         if rtLoadInt(rtOffset(ch, 24)) == rtLoadInt(rtOffset(ch, 8)) { rtChanGrow(ch) }
         const len = rtLoadInt(rtOffset(ch, 24))
-        rtWrite<T>(rtChanSlot(ch, len), sink value)
+        rtWrite<T>(rtChanSlot(ch, len), sink out)
         rtStoreInt(rtOffset(ch, 24), len + 1)
         rtNotifyOne(rtAddrInt(ch))
         rtUnlock()
@@ -1601,7 +1602,8 @@ pub struct lock<T> {
 
     deinit {
         if rtAtomicAdd(rtOffset(self.p, 8), -1) == 1 {
-            rtDropAt<T>(rtOffset(self.p, 16))
+            /// A poisoned value is left alone: its bytes may point into a heap that is gone.
+            if rtLoadInt(self.p) != 2 { rtDropAt<T>(rtOffset(self.p, 16)) }
             rtFree(self.p)
         }
     }
@@ -1612,13 +1614,24 @@ impl<T> lock<T> {
     //~ itself waits inside `f` (on a channel, say).
     fn with<R>(self, f: fn(inout T) -> R) -> R {
         rtLock()
-        while rtLoadInt(self.p) != 0 {
+        while rtLoadInt(self.p) == 1 {
             rtWait(rtAddrInt(self.p), "a lock")
+        }
+        if rtLoadInt(self.p) == 2 {
+            rtUnlock()
+            panic("the lock is poisoned: a task stopped while holding it")
         }
         rtStoreInt(self.p, 1)
         var v = rtRead<T>(rtOffset(self.p, 16))
         rtUnlock()
+        /// In a domain the closure allocates outside it, since what it stores outlives the domain.
+        const d = rtDomSlot()
+        if d != 0 { rtDomHold(d, rtAddrInt(self.p)) }
         const r = f(inout v)
+        if d != 0 {
+            rtRehome<T>(rtAddrOf(v))
+            rtDomUnhold(d)
+        }
         rtLock()
         rtWrite<T>(rtOffset(self.p, 16), sink v)
         rtStoreInt(self.p, 0)
@@ -2149,4 +2162,269 @@ pub fn rtGlobalClaim(state: ptr) -> bool {
 //~ The value claimed with `rtGlobalClaim` is in place.
 pub fn rtGlobalReady(state: ptr) {
     rtAtomicCas(state, 1, 2)
+}
+
+/// ---- Fault domains (prototype: Linux x86-64) ---------------------------------------------------------
+///
+/// The region is 64 slots of 16 MiB, its base a multiple of the slot size. A slot: a header page, 1 MiB of
+/// stack, then the heap. Header: 0 bump, 8 the end of what is usable, 16 parent stack, 24 faulted, 32 allocate outside, 40 files
+/// held, 48 lock held, 64 to 448 free lists, 512 the files, 896 the closure, 912 a scratch word.
+
+const RT_DOM_SLOT: int = 268435456
+/// What a new slot has usable; the heap grows from there a few MiB at a time, up to the slot's end.
+const RT_DOM_FIRST: int = 4194304
+const RT_DOM_SLOTS: int = 64
+
+/// The slot whose stack the caller runs on, or 0. (Data word 56: the region.)
+pub fn rtDomSlot() -> int {
+    const base = rtLoadInt(rtDataWord(56))
+    if base == 0 { return 0 }
+    var here = 0
+    const at = rtAddrInt(rtAddrOf(here))
+    if at < base || at >= base + RT_DOM_SLOT * RT_DOM_SLOTS { return 0 }
+    at - (at - base) % RT_DOM_SLOT
+}
+
+fn rtDomWord(d: int, off: int) -> ptr = rtIntAddr(d + off)
+
+pub fn rtDomHold(d: int, lock: int) {
+    rtStoreInt(rtDomWord(d, 48), lock)
+    rtStoreInt(rtDomWord(d, 32), 1)
+}
+
+pub fn rtDomUnhold(d: int) {
+    rtStoreInt(rtDomWord(d, 32), 0)
+    rtStoreInt(rtDomWord(d, 48), 0)
+}
+
+pub fn rtDomOpened(fd: int) {
+    const d = rtDomSlot()
+    if d == 0 || fd < 0 { return }
+    const n = rtLoadInt(rtDomWord(d, 40))
+    if n >= 48 { panic("too many open files in one domain") }
+    rtStoreInt(rtDomWord(d, 512 + n * 8), fd)
+    rtStoreInt(rtDomWord(d, 40), n + 1)
+}
+
+pub fn rtDomClosed(fd: int) {
+    const d = rtDomSlot()
+    if d == 0 { return }
+    const n = rtLoadInt(rtDomWord(d, 40))
+    for i in 0..n {
+        if rtLoadInt(rtDomWord(d, 512 + i * 8)) == fd {
+            rtStoreInt(rtDomWord(d, 512 + i * 8), rtLoadInt(rtDomWord(d, 512 + (n - 1) * 8)))
+            rtStoreInt(rtDomWord(d, 40), n - 1)
+            return
+        }
+    }
+}
+
+/// The 64 KiB below the region (a whole number of pages on every system) has a word per slot, each on a cache line of its own: 0 never made, 1 free, 2
+/// taken. Taking and giving back a slot is one compare-and-swap, so threads do not queue on the heap lock.
+fn rtDomFlag(base: int, k: int) -> ptr = rtIntAddr(base - 65536 + k * 64)
+
+/// Reserves the region on first use. (Data word 56: the region's base, written last.)
+fn rtDomRegion() -> int {
+    rtLock()
+    var base = rtLoadInt(rtDataWord(56))
+    if base == 0 {
+        const r = rtOsReserve(RT_DOM_SLOT * (RT_DOM_SLOTS + 2))
+        if r <= 0 { panic("out of memory for domains") }
+        /// The first slot boundary with room for the words below it.
+        const from = r + 65536 + RT_DOM_SLOT - 1
+        base = from - from % RT_DOM_SLOT
+        /// Some systems have 16 KiB pages, so this is not one page of 4 KiB.
+        if rtOsCommit(rtIntAddr(base - 65536), 65536) != 0 { panic("out of memory for domains") }
+        const s = rtOsState() & -16
+        rtStoreInt(rtIntAddr(s + 272), base)
+        rtStoreInt(rtIntAddr(s + 280), RT_DOM_SLOT * RT_DOM_SLOTS)
+        rtAtomicCas(rtDataWord(56), 0, base)
+    }
+    rtUnlock()
+    base
+}
+
+/// Each caller starts looking at a place that follows from its own stack, so it tends to get the slot it had
+/// before, warm in its cache, and callers on different stacks rarely meet.
+fn rtDomTake() -> int {
+    var base = rtLoadInt(rtDataWord(56))
+    if base == 0 { base = rtDomRegion() }
+    var here = 0
+    const start = (rtAddrInt(rtAddrOf(here)) >> 16) % RT_DOM_SLOTS
+    for i in 0..RT_DOM_SLOTS {
+        const k = (start + i) % RT_DOM_SLOTS
+        const flag = rtDomFlag(base, k)
+        if rtAtomicCas(flag, 1, 2) == 1 { return base + k * RT_DOM_SLOT }
+        if rtAtomicCas(flag, 0, 2) == 0 {
+            const d = base + k * RT_DOM_SLOT
+            if rtOsCommit(rtIntAddr(d), RT_DOM_FIRST) != 0 { panic("out of memory for a domain") }
+            rtStoreInt(rtDomWord(d, 8), d + RT_DOM_FIRST)
+            return d
+        }
+    }
+    panic("no free domain")
+}
+
+/// A slot keeps this much of its memory between uses; what a heavier request touched above it goes back.
+const RT_DOM_KEEP: int = 4194304
+
+fn rtDomGive(d: int) {
+    const high = rtLoadInt(rtDomWord(d, 0)) - (d + RT_DOM_KEEP)
+    if high > 0 { rtOsDiscard(rtIntAddr(d + RT_DOM_KEEP), (high + 4095) & -4096) }
+    /// A new slot is zero, and only a free writes the lists.
+    if rtLoadInt(rtDomWord(d, 56)) != 0 {
+        for i in 0..48 { rtStoreInt(rtDomWord(d, 64 + i * 8), 0) }
+        rtStoreInt(rtDomWord(d, 56), 0)
+    }
+    const base = rtLoadInt(rtDataWord(56))
+    rtAtomicCas(rtDomFlag(base, (d - base) / RT_DOM_SLOT), 2, 1)
+}
+
+/// The domain heap. Code built for a program with `isolate` calls these three in place of the heap (see
+/// `opt::expand_dom`); outside a domain, or while one asks for outer memory, they pass to the ordinary heap.
+/// A block has 16 bytes in front of it: its capacity and its class. Classes are 16 to 512 bytes in steps of 16,
+/// then each the double of the one before; the free list of a class is at 64 + 8 * class in the slot's header.
+
+/// Whether the address lies in the domain region.
+fn rtDomOwns(p: int) -> bool {
+    const base = rtLoadInt(rtDataWord(56))
+    base != 0 && p >= base && p < base + RT_DOM_SLOT * RT_DOM_SLOTS
+}
+
+fn rtDomZero(p: int, size: int) {
+    var at = 0
+    while at < size {
+        rtStoreInt(rtIntAddr(p +% at), 0)
+        rtStoreInt(rtIntAddr(p +% at +% 8), 0)
+        at = at +% 16
+    }
+}
+
+/// Makes the slot usable up to `need`, in steps of 4 MiB.
+fn rtDomGrow(d: int, need: int) {
+    if need > d + RT_DOM_SLOT { panic("out of memory in a domain") }
+    const have = rtLoadInt(rtDomWord(d, 8))
+    const end = d + ((need - d + RT_DOM_FIRST - 1) & -RT_DOM_FIRST)
+    if rtOsCommit(rtIntAddr(have), end - have) != 0 { panic("out of memory in a domain") }
+    rtStoreInt(rtDomWord(d, 8), end)
+}
+
+fn rtDomBlock(d: int, n: int) -> int {
+    var cap = (n + 15) & -16
+    if cap < 16 { cap = 16 }
+    var class = (cap >> 4) - 1
+    if cap > 512 {
+        cap = 1024
+        class = 32
+        while cap < n {
+            cap = cap << 1
+            class = class + 1
+        }
+    }
+    const list = rtDomWord(d, 64 + class * 8)
+    var p = rtLoadInt(list)
+    if p != 0 {
+        rtStoreInt(list, rtLoadInt(rtIntAddr(p)))
+    } else {
+        const at = rtLoadInt(rtDomWord(d, 0))
+        if at + 16 + cap > rtLoadInt(rtDomWord(d, 8)) { rtDomGrow(d, at + 16 + cap) }
+        rtStoreInt(rtDomWord(d, 0), at + 16 + cap)
+        rtStoreInt(rtIntAddr(at), cap)
+        rtStoreInt(rtIntAddr(at + 8), class)
+        p = at + 16
+    }
+    rtDomZero(p, cap)
+    p
+}
+
+pub fn rtDomAlloc(n: int) -> int {
+    const d = rtDomSlot()
+    if d == 0 || rtLoadInt(rtDomWord(d, 32)) != 0 { return rtAddrInt(rtAlloc(n)) }
+    rtDomBlock(d, n)
+}
+
+pub fn rtDomFree(p: int) {
+    if !rtDomOwns(p) {
+        rtFree(rtIntAddr(p))
+        return
+    }
+    const d = p - p % RT_DOM_SLOT
+    const list = rtDomWord(d, 64 + rtLoadInt(rtIntAddr(p - 8)) * 8)
+    rtStoreInt(rtIntAddr(p), rtLoadInt(list))
+    rtStoreInt(list, p)
+    /// The lists need clearing before the slot's next use.
+    rtStoreInt(rtDomWord(d, 56), 1)
+}
+
+pub fn rtDomRealloc(p: int, n: int) -> int {
+    if p == 0 { return rtDomAlloc(n) }
+    if !rtDomOwns(p) { return rtAddrInt(rtRealloc(rtIntAddr(p), n)) }
+    const cap = rtLoadInt(rtIntAddr(p - 16))
+    if n <= cap {
+        for i in n..cap { rtStoreByte(rtIntAddr(p + i), 0) }
+        return p
+    }
+    const q = rtDomAlloc(n)
+    rtCopy(rtIntAddr(q), rtIntAddr(p), cap)
+    rtDomFree(p)
+    q
+}
+
+/// Doors: a value that leaves a domain for something that outlives it is moved to the outer heap.
+fn rtDomOuter(d: int) -> int {
+    const before = rtLoadInt(rtDomWord(d, 32))
+    rtStoreInt(rtDomWord(d, 32), 1)
+    before
+}
+
+pub fn rtDomOut<T>(sink value: T) -> T {
+    var v = value
+    const d = rtDomSlot()
+    if d != 0 {
+        const before = rtDomOuter(d)
+        rtRehome<T>(rtAddrOf(v))
+        rtStoreInt(rtDomWord(d, 32), before)
+    }
+    v
+}
+
+fn rtDomainEntry() {
+    const d = rtDomSlot()
+    const run = rtRead<once fn()>(rtDomWord(d, 896))
+    run!!()
+    rtCtxSwitch(rtDomWord(d, 912), rtLoadPtr(rtDomWord(d, 16)))
+}
+
+//~ Runs `f` in a domain of its own. `none` when it stopped: its stack and heap are thrown away without running
+//~ any more of its code, its open files are closed and a lock it held is poisoned. The result is copied out.
+pub fn isolate<T>(sink f: once fn() -> T) -> T? {
+    const d = rtDomTake()
+    rtStoreInt(rtDomWord(d, 0), d + 4096 + 1048576)
+    rtStoreInt(rtDomWord(d, 24), 0)
+    rtStoreInt(rtDomWord(d, 32), 0)
+    rtStoreInt(rtDomWord(d, 40), 0)
+    rtStoreInt(rtDomWord(d, 48), 0)
+    if rtSizeOf<T>() > 2048 { panic("the result of a domain is too large for the prototype") }
+    const out = rtDomWord(d, 2048)
+    const run = [sink f] () ~> rtWrite<T>(out, f!!())
+    rtWrite<once fn()>(rtDomWord(d, 896), sink run)
+    const start = rtCtxInit(rtDomWord(d, 4096), 1048576, rtFnAddr(rtDomainEntry), rtNull())
+    rtCtxSwitch(rtDomWord(d, 16), start)
+    if rtLoadInt(rtDomWord(d, 24)) != 0 {
+        for i in 0..rtLoadInt(rtDomWord(d, 40)) { rtOsClose(rtLoadInt(rtDomWord(d, 512 + i * 8))) }
+        const held = rtLoadInt(rtDomWord(d, 48))
+        if held != 0 {
+            rtLock()
+            rtStoreInt(rtIntAddr(held), 2)
+            rtNotify(held)
+            rtNotify(held + 8)
+            rtUnlock()
+        }
+        rtDomGive(d)
+        return none
+    }
+    /// The copy is made here, outside the domain, while the slot still holds what it reads.
+    const r = rtClone<T>(out)
+    rtDomGive(d)
+    r
 }

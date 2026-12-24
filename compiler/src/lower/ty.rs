@@ -530,4 +530,36 @@ impl<'a> Lowerer<'a> {
         self.drop_cache.insert(t, r);
         r
     }
+
+    /// Whether a value of `t` can hold a type that has a `deinit` (or an object, whose class may have one).
+    pub(crate) fn has_deinit(&mut self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        let t = self.types.shallow(t);
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        let inner: Vec<Ty> = match self.kind(t) {
+            TyKind::List(e) | TyKind::Set(e) | TyKind::Box(e) | TyKind::Array(e, _) => vec![e],
+            TyKind::Map(k, v, ..) => vec![k, v],
+            TyKind::Tuple(ts) | TyKind::AltTuple(ts, _) => ts,
+            TyKind::Adt(d, _) => {
+                if self.res.def(d).kind == DefKind::Obj || self.res.member(d, "deinit").is_some() {
+                    return true;
+                }
+                if self.res.def(d).kind == DefKind::Enum {
+                    self.enum_info(t)
+                        .map(|e| e.variants.iter().flatten().map(|f| f.ty).collect())
+                        .unwrap_or_default()
+                } else {
+                    self.struct_fields(t).into_iter().map(|f| f.ty).collect()
+                }
+            }
+            TyKind::Option(_) | TyKind::Result(..) => self
+                .enum_info(t)
+                .map(|e| e.variants.iter().flatten().map(|f| f.ty).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        inner.into_iter().any(|x| self.has_deinit(x, seen))
+    }
 }

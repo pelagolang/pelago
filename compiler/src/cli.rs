@@ -347,6 +347,9 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
+    if !optimise {
+        crate::ir::opt::expand_dom(&mut module);
+    }
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
@@ -379,6 +382,7 @@ pub fn ir_or_run(
         if timer.on && hits + misses > 0 {
             eprintln!("module cache: {hits} functions reused, {misses} optimised");
         }
+        crate::ir::opt::expand_dom(&mut module);
         if language_heap {
             crate::ir::opt::expand_heap(&mut module);
         }

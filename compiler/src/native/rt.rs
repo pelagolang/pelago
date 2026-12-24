@@ -33,7 +33,24 @@ use super::x86::*;
 use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
 
-pub const STATE_SIZE: usize = 272;
+pub const STATE_SIZE: usize = 288;
+/// Fault domains: the region the slots lie in, its base a multiple of the slot size.
+/// A stack or block address inside it names its slot, so there is no "current domain" to keep per thread.
+pub(super) const DOM_BASE: u32 = 272;
+pub(super) const DOM_SIZE: u32 = 280;
+pub(super) const DOM_SLOT: i32 = 256 << 20;
+// Words of a slot's header.
+pub(super) const SLOT_PARENT: i32 = 16;
+pub(super) const SLOT_FAULT: i32 = 24;
+
+/// Jumps to `no` unless `reg` holds an address inside the domain region. Clobbers `rax` and `r10`.
+fn emit_in_region(a: &mut Asm, reg: Reg, no: Label) {
+    a.mov_rr(RAX, reg, 8);
+    state(a, R10, DOM_BASE);
+    a.alu_rm(Alu::Sub, RAX, mem(R10, 0), 8);
+    a.alu_rm(Alu::Cmp, RAX, mem(R10, (DOM_SIZE - DOM_BASE) as i32), 8);
+    a.jcc(Cc::Ae, no);
+}
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -1219,6 +1236,20 @@ pub fn emit_for(
     a.bind(rt.stop);
     a.alu_rr(Alu::Xor, RDX, RDX, 4);
     a.bind(rt.stop_at);
+    if uses.state && uses.ctx {
+        // On a domain's stack, a stop abandons the domain: none of its frames runs again.
+        let fatal = a.new_label();
+        emit_in_region(a, RSP, fatal);
+        a.mov_rr(RAX, RSP, 8);
+        a.alu_ri(Alu::And, RAX, -DOM_SLOT, 8);
+        a.store_imm(mem(RAX, SLOT_FAULT), 1, 8);
+        a.load(RSP, mem(RAX, SLOT_PARENT), 8);
+        for r in [R15, R14, R13, R12, RBP, RBX] {
+            a.pop(r);
+        }
+        a.ret();
+        a.bind(fatal);
+    }
     a.mov_rr(R12, RDI, 8);
     a.mov_rr(R13, RSI, 8);
     a.mov_rr(R14, RDX, 8);

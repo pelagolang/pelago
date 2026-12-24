@@ -1,0 +1,32 @@
+/// Values a domain hands to something that outlives it must not stay in the domain's heap.
+
+fn word(i: int) -> string = "a word long enough to be on the heap, number #i"
+
+fn scribble(i: int) -> int {
+    var junk: [string] = []
+    for k in 0..200 { junk.push!(word(k + i + 1000)) }
+    junk.len()
+}
+
+fn main() {
+    const (tx, rx) = chan<string>(0)
+    const names = lock<[string]>([])
+    for i in 0..3 {
+        const t = copy tx
+        const n = copy names
+        const sent = isolate([sink i, sink t, sink n] () ~> {
+            switch t.send(word(i)) {
+                case ok(_): {}
+                case err(_): {}
+            }
+            n.with([sink i] (inout v) ~> v.push!(word(i + 10)))
+            i
+        })
+        print(sent ?? -1)
+    }
+    print(isolate(() ~> scribble(1)) ?? 0)
+    for _ in 0..3 { print(rx.recv() ?? "none") }
+    names.with((inout v) ~> {
+        for w in v { print(w) }
+    })
+}
