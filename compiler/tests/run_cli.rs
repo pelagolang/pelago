@@ -1356,6 +1356,27 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
 
 /// Leaving with `?` half-way through building a value drops the parts already made.
 #[test]
+fn unsigned_integers_convert_to_floats_with_their_value() {
+    let src = r#"fn f8(a: uint8) -> float64 = a to float64
+fn f16(a: uint16) -> float64 = a to float64
+fn f32(a: uint32) -> float64 = a to float64
+fn f64u(a: uint64) -> float64 = a to float64
+fn g64(a: uint64) -> float32 = a to float32
+fn i8_(a: int8) -> float64 = a to float64
+fn main() {
+    print(f8(203), f16(60000), f32(4000000000), f64u(18000000000000000000), i8_(-5))
+    print(f64u(9223372036854775808), f64u(9223372036854776833), f64u(18446744073709551615), g64(9223372586610589697), f64u(7))
+}
+"#;
+    let want = "203 60000 4000000000 18000000000000000000 -5\n9223372036854776000 9223372036854778000 18446744073709552000 9223373000000000000 7\n";
+    for flags in [["--interp"], ["--native"]] {
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(out, want, "{flags:?}: {err}");
+        assert_eq!(code, 0, "{err}");
+    }
+}
+
+#[test]
 fn a_value_left_unfinished_drops_its_parts() {
     let src = "struct p {\n    a: string\n    b: string\n}\nfn make(ok_: bool) -> string ! string {\n    if ok_ { return ok(\"aaaaaaaaaaaaaaaaaaaaaaaa\" + \"!\") }\n    err(\"no\")\n}\nfn two(sink a: string, sink b: string) {}\nfn tup() -> int ! string { const t = (make(true)?, make(false)?)\n    ok(1) }\nfn args() -> int ! string { two(sink make(true)?, sink make(false)?)\n    ok(1) }\nfn list() -> int ! string { const t = [make(true)?, make(false)?]\n    ok(1) }\nfn strukt() -> int ! string { const t = p { a: make(true)?, b: make(false)? }\n    ok(1) }\nfn interp() -> int ! string { const t = \"#(make(true)?) #(make(false)?)\"\n    ok(1) }\nfn cat() -> int ! string { const t = (make(true)? + \"x\") + make(false)?\n    ok(1) }\nfn borrow(a: string, b: string) {}\nfn lent() -> int ! string { borrow(make(true)?, make(false)?)\n    ok(1) }\nfn variant() -> int ! string { const t: (string, string)? = (make(true)?, make(false)?)\n    ok(1) }\nobj o {\n    n: string\n    m: string\n}\nfn objlit() -> int ! string {\n    const t = o { n: make(true)?, m: make(false)? }\n    ok(1)\n}\nfn mapl() -> int ! string {\n    const t = map { make(true)?: make(true)?, make(true)? + \"2\": make(false)?}\n    ok(1)\n}\nfn spread() -> int ! string {\n    const a = [make(true)?]\n    const t = [make(true)?, ...a, make(false)?]\n    ok(1)\n}\nfn nested() -> int ! string {\n    const t = [(make(true)?, [make(true)?, make(true)?]), (make(true)?, [make(false)?])]\n    ok(1)\n}\nfn loops() -> int ! string {\n    for i in 0..50 {\n        const t = [make(true)?, i == 40 ? make(false)? : make(true)?]\n    }\n    ok(1)\n}\nfn main() {\n    switch tup() { case ok(_): {} case err(e): print(e) }\n    switch args() { case ok(_): {} case err(e): print(e) }\n    switch list() { case ok(_): {} case err(e): print(e) }\n    switch strukt() { case ok(_): {} case err(e): print(e) }\n    switch interp() { case ok(_): {} case err(e): print(e) }\n    switch variant() { case ok(_): {} case err(e): print(e) }\n    switch objlit() { case ok(_): {} case err(e): print(e) }\n    switch mapl() { case ok(_): {} case err(e): print(e) }\n    switch spread() { case ok(_): {} case err(e): print(e) }\n    switch nested() { case ok(_): {} case err(e): print(e) }\n    switch loops() { case ok(_): {} case err(e): print(e) }\n    print(\"done\")\n}\n";
     for flags in args_modes() {
