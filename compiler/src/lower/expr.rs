@@ -178,9 +178,9 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary { op, lhs, rhs } => self.binary(e, *op, lhs, rhs),
             ExprKind::Assign { op, lhs, rhs } => self.assign(e, *op, lhs, rhs),
             ExprKind::IncDec { op, operand } => self.incdec(e, *op, operand),
-            ExprKind::While { cond, body } => self.while_loop(cond, body),
+            ExprKind::While { cond, body } => self.own_temporaries(|s| s.while_loop(cond, body)),
             ExprKind::DoWhile { body, cond } => self.do_while_loop(cond, body),
-            ExprKind::For(f) => self.for_loop(e, f),
+            ExprKind::For(f) => self.own_temporaries(|s| s.for_loop(e, f)),
             ExprKind::Labeled { label, body } => {
                 let name = self.src_text(label.span).to_string();
                 if let ExprKind::Block(b) = &body.kind {
@@ -479,7 +479,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Ternary { cond, then, else_ } => {
                 self.ternary(e, cond, then, else_, None, want)
             }
-            ExprKind::Loop(body) => self.loop_expr(e, body, None, want),
+            ExprKind::Loop(body) => self.own_temporaries(|s| s.loop_expr(e, body, None, want)),
             ExprKind::Switch(s) => self.switch_expr(e, s, None, want),
             ExprKind::Call { callee, args, mark } => self.call(e, callee, args, *mark, None),
             ExprKind::Guard { cond, else_ } => self.guard_expr(cond, else_),
@@ -512,7 +512,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Ternary { cond, then, else_ } => {
                 self.ternary(e, cond, then, else_, Some(dst), t)
             }
-            ExprKind::Loop(body) => self.loop_expr(e, body, Some(dst), t),
+            ExprKind::Loop(body) => self.own_temporaries(|s| s.loop_expr(e, body, Some(dst), t)),
             ExprKind::Labeled { label, body } if matches!(body.kind, ExprKind::Block(_)) => {
                 let name = self.src_text(label.span).to_string();
                 let ExprKind::Block(b) = &body.kind else {
@@ -1851,7 +1851,21 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lowers what is not itself the value of the arm around it (a statement, a loop), so that its
+    /// temporaries end with it. Handing them to an outer scope would leak all but the last of them
+    /// when it runs more than once.
+    fn own_temporaries<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let hoist = self.f.hoist.take();
+        let r = f(self);
+        self.f.hoist = hoist;
+        r
+    }
+
     fn stmt(&mut self, s: &'a Stmt) {
+        self.own_temporaries(|me| me.stmt_kind(s));
+    }
+
+    fn stmt_kind(&mut self, s: &'a Stmt) {
         match &s.kind {
             StmtKind::Decl(d) => self.decl(d),
             // `defer` registers with the enclosing block, not with the statement's own temporary
