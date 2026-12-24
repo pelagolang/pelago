@@ -1,4 +1,4 @@
-//! A whole program's IR as bytes, for an executable built with `build --tiered`: the functions (as in
+//! A whole program's IR as bytes, for an executable built with `build --jit`: the functions (as in
 //! [`super::pmir`]), the static data, the file names and the table of source locations.
 //!
 //! The bytes start with a magic number and [`FORMAT`], a number worked out from the sources that define the
@@ -104,7 +104,7 @@ pub fn write(m: &Module) -> Result<Vec<u8>, String> {
 }
 
 /// The checksum of the whole program: every byte counts (unlike in [`FORMAT`]).
-fn fnv_all(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv_all(bytes: &[u8]) -> u64 {
     bytes.iter().fold(START, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })

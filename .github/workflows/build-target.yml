@@ -72,13 +72,13 @@ jobs:
           out="$("$cc" --version)"
           echo "$out"
           case "$out" in "pelagoc ${{ inputs.version }}"*) ;; *) echo "wrong pelagoc version"; exit 1 ;; esac
-          # `build --tiered` with the runner beside the driver (not every system has one).
+          # `build --jit` with the runner beside the driver (not every system has one).
           case "${{ inputs.target }}" in
             x86_64-macos) ;;
             *)
-              printf 'fn main() {\n    print("tiered")\n}\n' > tiered.pel
-              "$exe" build --tiered -o tiered-smoke.exe tiered.pel
-              [ "$(./tiered-smoke.exe)" = "tiered" ] || { echo "the tiered executable failed"; exit 1; }
+              printf 'fn main() {\n    print("jit")\n}\n' > jit.pel
+              "$exe" build --jit -o jit-smoke.exe jit.pel
+              [ "$(./jit-smoke.exe)" = "jit" ] || { echo "the JIT executable failed"; exit 1; }
               ;;
           esac
       - name: Package

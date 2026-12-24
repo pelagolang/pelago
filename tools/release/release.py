@@ -69,7 +69,7 @@ def archive_name(version, target):
 
 
 def companions(binary):
-    """The programs built beside the driver that travel with it (the compiler, the `build --tiered` runner)."""
+    """The programs built beside the driver that travel with it (the compiler, the `build --jit` runner)."""
     end = ".exe" if binary.endswith(".exe") else ""
     folder = os.path.dirname(os.path.abspath(binary))
     paths = [os.path.join(folder, name + end) for name in ("pelagoc", "pelago-runner")]
@@ -174,7 +174,7 @@ def deb(binary, target, version, out):
         "Section: devel\nPriority: optional\n"
         "Homepage: https://pelagolang.github.io/\n"
         f"Description: {SUMMARY}\n"
-        " Static binaries: the pelago driver (run, format, language server, self update) the pelagoc compiler and the build --tiered runner.\n"
+        " Static binaries: the pelago driver (run, format, language server, self update) the pelagoc compiler and the build --jit runner.\n"
     ).encode()
     entries = [("./usr/bin/pelago", exe, 0o755)]
     for name, data_of in others:

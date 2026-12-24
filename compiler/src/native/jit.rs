@@ -140,6 +140,111 @@ fn reachable(m: &Module, root: usize) -> Vec<usize> {
     (0..m.funcs.len()).filter(|i| seen[*i]).collect()
 }
 
+/// Lays out a window: constants at `base`, then the data (and on Windows the import table), then the
+/// code. The data and what comes before it are made writable and the data copied in. Gives where the
+/// data, the import table and the code are.
+fn map_data(base: u64, data: &Blob, bss: usize) -> Result<(u64, u64, u64), String> {
+    let data_at = base + RO_CAPACITY;
+    let data_len = data.bytes.len() as u64 + bss as u64;
+    // Windows: the words the runtime's calls into the system go through (the import address table).
+    let idata_at = up(data_at + data_len, PAGE);
+    let idata_len = if cfg!(windows) {
+        up(IDATA_BYTES, PAGE)
+    } else {
+        0
+    };
+    let code_at = up(idata_at + idata_len, 0x1_0000);
+    if code_at + (1 << 20) > base + WINDOW_SIZE {
+        return Err("the program's data does not fit its window".into());
+    }
+    protect(base, code_at - base, PROT_R | PROT_W)?;
+    // SAFETY: the data pages were just made writable inside our window; the blob fits (checked above).
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.bytes.as_ptr(), data_at as *mut u8, data.bytes.len());
+    }
+    #[cfg(windows)]
+    fill_imports(idata_at)?;
+    Ok((data_at, idata_at, code_at))
+}
+
+/// Compiles a whole program into the window at `base`, as `build` compiles it (callees before callers, so
+/// that a call knows what its callee writes; direct calls), and gives the address of its start. Nothing
+/// runs. This is what a `build --jit` executable does when it starts. `process` is as in [`JitOptions`].
+pub fn load_whole(m: &Module, base: u64, process: bool) -> Result<usize, String> {
+    if !process && super::uses_process(m) {
+        return Err(super::PROCESS_REFUSED.to_string());
+    }
+    let main_fn = m
+        .funcs
+        .iter()
+        .position(|f| f.name == "main")
+        .ok_or("no function `main`")?;
+    let mut g = Gen::new(m);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        g.win = true;
+    }
+    // As `build`, whatever the environment of the program says: its variables are not the compiler's.
+    g.limit = Some(usize::MAX);
+    g.quiet = true;
+    let main_label = g.funcs[main_fn];
+    let rt = rt_arch::emit_for(
+        &mut g.a,
+        &mut g.ro,
+        &mut g.data,
+        main_label,
+        false,
+        HOST_OS,
+        super::Uses::of_for(m, HOST_OS),
+        &used_files(m),
+    );
+    g.rt = Some(rt);
+    let bss = g.place_data(!cfg!(windows));
+    let mut sets: Vec<Option<super::mir::RegSet>> = vec![None; m.funcs.len()];
+    let mut mfuncs: Vec<Option<super::mir::MFunc>> = (0..m.funcs.len()).map(|_| None).collect();
+    for i in super::clobber::order(m) {
+        let (mf, w) = g.prepare(&m.funcs[i], &sets)?;
+        sets[i] = Some(w);
+        mfuncs[i] = Some(mf);
+    }
+    for (i, mf) in mfuncs.into_iter().enumerate() {
+        let mf = mf.ok_or("a function was not prepared")?;
+        #[cfg(target_arch = "x86_64")]
+        super::gen::align_function(&mut g.a, &m.funcs[i].name, &mf);
+        #[cfg(target_arch = "aarch64")]
+        g.a.align(16);
+        g.function(i, mf);
+    }
+    #[cfg(target_arch = "x86_64")]
+    g.stop_stubs();
+    if g.ro.bytes.len() as u64 > RO_CAPACITY {
+        return Err("out of room for constants".into());
+    }
+    let (data_at, idata_at, code_at) = map_data(base, &g.data, bss)?;
+    // SAFETY: the constants' pages are writable and large enough (checked above).
+    unsafe {
+        std::ptr::copy_nonoverlapping(g.ro.bytes.as_ptr(), base as *mut u8, g.ro.bytes.len());
+    }
+    let code = g.a.finish(SectAddrs {
+        front: (0, 0),
+        text: code_at,
+        rodata: base,
+        data: data_at,
+        idata: idata_at,
+    })?;
+    let len = up(code.len().max(1) as u64, PAGE);
+    if code_at + len > base + WINDOW_SIZE {
+        return Err("out of room for code".into());
+    }
+    protect(code_at, len, PROT_R | PROT_W)?;
+    // SAFETY: the pages are in our window and writable until the protect below.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_at as *mut u8, code.len()) };
+    protect(code_at, len, PROT_R | PROT_X)?;
+    // The constants are never written again.
+    protect(base, RO_CAPACITY, PROT_R)?;
+    Ok(code_at as usize)
+}
+
 /// What every chunk is compiled against.
 struct Shared {
     rt: Runtime,
@@ -361,31 +466,8 @@ impl Jit {
             g.a.br(super::a64::X16);
         }
 
+        let (data_at, idata_at, code_at) = map_data(base, &g.data, bss)?;
         let ro_at = base;
-        let data_at = base + RO_CAPACITY;
-        let data_len = g.data.bytes.len() as u64 + bss as u64;
-        // Windows: the words the runtime's calls into the system go through (the import address table).
-        let idata_at = up(data_at + data_len, PAGE);
-        let idata_len = if cfg!(windows) {
-            up(IDATA_BYTES, PAGE)
-        } else {
-            0
-        };
-        let code_at = up(idata_at + idata_len, 0x1_0000);
-        if code_at + (1 << 20) > base + WINDOW_SIZE {
-            return Err("the program's data does not fit its window".into());
-        }
-        protect(base, code_at - base, PROT_R | PROT_W)?;
-        // SAFETY: the data pages were just made writable inside our window; the blob fits (checked above).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                g.data.bytes.as_ptr(),
-                data_at as *mut u8,
-                g.data.bytes.len(),
-            );
-        }
-        #[cfg(windows)]
-        fill_imports(idata_at)?;
         let addrs = SectAddrs {
             front: (0, 0),
             text: code_at,

@@ -31,7 +31,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--lib-path=",
             "--cache",
             "--profile-use=",
-            "--tiered",
+            "--jit",
         ],
     ),
     (
@@ -345,7 +345,6 @@ pub fn ir_or_run(
         !flags.contains(&"--no-opt")
             && !flags.contains(&"--tier=1")
             && !flags.contains(&"--tier=auto")
-            && !flags.contains(&"--tiered")
     } else {
         flags.contains(&"--opt")
     };
@@ -670,8 +669,8 @@ fn jit_handed_back(why: &str) {
     eprintln!("note: the JIT cannot run this program ({why}); building it ahead of time instead");
 }
 
-/// `build --tiered`: the runner with the program's IR behind it ([`crate::embed`]).
-fn build_tiered(
+/// `build --jit`: the runner with the program's IR behind it ([`crate::embed`]).
+fn build_jit(
     module: &crate::ir::Module,
     path: &str,
     flags: &[&str],
@@ -679,29 +678,24 @@ fn build_tiered(
     out_name: Option<String>,
 ) {
     let fail = |why: String| -> ! {
-        eprintln!("cannot build with `--tiered`: {why}");
+        eprintln!("cannot build with `--jit`: {why}");
         std::process::exit(1);
     };
     if !crate::embed::SUPPORTED {
-        fail("there is no tiered runner for this system yet".to_string());
+        fail("there is no JIT runner for this system yet".to_string());
     }
     if (Some(target.0), Some(target.1)) != (crate::native::Os::host(), crate::native::Arch::host())
     {
         fail("it builds for this machine only for now".to_string());
     }
-    if let Some(flag) = [
-        "--lib",
-        "--leak-check",
-        "--cache",
-        "--profile-use",
-        "--heap=pelago",
-    ]
-    .iter()
-    .find(|no| {
-        flags
-            .iter()
-            .any(|f| f == *no || f.starts_with(&format!("{no}=")))
-    }) {
+    if let Some(flag) = ["--lib", "--leak-check", "--cache", "--profile-use"]
+        .iter()
+        .find(|no| {
+            flags
+                .iter()
+                .any(|f| f == *no || f.starts_with(&format!("{no}=")))
+        })
+    {
         fail(format!("it does not go with `{flag}`"));
     }
     let program = crate::ir::image::write(module).unwrap_or_else(|e| fail(e));
@@ -762,8 +756,8 @@ fn native_build(
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
     }
-    if build && flags.contains(&"--tiered") {
-        build_tiered(module, path, flags, (os, arch), out_name);
+    if build && flags.contains(&"--jit") {
+        build_jit(module, path, flags, (os, arch), out_name);
         timer.lap("write executable");
         timer.report();
         return;

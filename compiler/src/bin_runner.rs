@@ -1,4 +1,4 @@
-//! `pelago-runner`: what an executable built with `build --tiered` is, before the program is appended.
+//! `pelago-runner`: what an executable built with `build --jit` is, before the program is appended.
 
 fn main() {
     let why = pelago::embed::run_self();

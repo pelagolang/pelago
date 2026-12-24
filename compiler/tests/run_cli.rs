@@ -1331,7 +1331,7 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
     }
 }
 
-/// `build --tiered`: the executable compiles its program while it runs and behaves as a built one does.
+/// `build --jit`: the executable compiles its program when it starts and behaves as a built one does.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1340,8 +1340,8 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
 #[test]
-fn a_tiered_executable_behaves_as_a_built_one() {
-    let dir = std::env::temp_dir().join(format!("pelago-tiered-{}", std::process::id()));
+fn a_jit_executable_behaves_as_a_built_one() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("p.pel"),
@@ -1359,14 +1359,13 @@ fn a_tiered_executable_behaves_as_a_built_one() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     };
     build(&["-o", exe("aot").to_str().unwrap(), "p.pel"]);
-    build(&["--tiered", "-o", exe("tiered").to_str().unwrap(), "p.pel"]);
-    let ran = |name: &str, eager: bool| {
+    build(&["--jit", "-o", exe("jit").to_str().unwrap(), "p.pel"]);
+    let ran = |name: &str, noisy: bool| {
         let mut c = std::process::Command::new(exe(name));
         c.arg("two words").env("GREETING", "hey");
-        if eager {
-            c.env("PELAGO_TIER_EAGER", "1");
-        } else {
-            c.env("PELAGO_TIER2_AFTER", "2");
+        // The compiler's debugging variables are not the program's to obey.
+        if noisy {
+            c.env("PELAGO_MIR_DUMP", "1").env("PELAGO_REG_LIMIT", "1");
         }
         let o = c.output().unwrap();
         (
@@ -1376,16 +1375,16 @@ fn a_tiered_executable_behaves_as_a_built_one() {
     };
     let built = ran("aot", false);
     assert_eq!(built.1, Some(3));
-    assert_eq!(ran("tiered", false), built);
-    assert_eq!(ran("tiered", true), built);
+    assert_eq!(ran("jit", false), built);
+    assert_eq!(ran("jit", true), built);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// macOS: the engine runs a program that does not use arguments or files.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn a_tiered_executable_runs_on_macos() {
-    let dir = std::env::temp_dir().join(format!("pelago-tiered-{}", std::process::id()));
+fn a_jit_executable_runs_on_macos() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("p.pel"),
@@ -1393,7 +1392,7 @@ fn a_tiered_executable_runs_on_macos() {
     )
     .unwrap();
     let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
-        .args(["build", "--tiered", "-o", "p", "p.pel"])
+        .args(["build", "--jit", "-o", "p", "p.pel"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -1402,10 +1401,7 @@ fn a_tiered_executable_runs_on_macos() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let o = std::process::Command::new(dir.join("p"))
-        .env("PELAGO_TIER2_AFTER", "2")
-        .output()
-        .unwrap();
+    let o = std::process::Command::new(dir.join("p")).output().unwrap();
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "13483502\n");
     let _ = std::fs::remove_dir_all(&dir);

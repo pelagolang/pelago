@@ -1,10 +1,12 @@
-//! Executables that carry their program as IR and compile it while they run (`build --tiered`).
+//! Executables that carry their program as IR and compile it when they start (`build --jit`).
 //!
-//! Such a file is the **runner** (`pelago-runner`: the engine and no front end) followed by the program
-//! ([`crate::ir::image`]), its length and a mark. `build` copies the runner and appends; the runner reads
-//! its own file, and runs the program as `pelago run --tier=auto` would: the baseline tier first, hot
-//! functions and loops optimised on a second thread. Arguments, the environment and the standard streams
-//! are those of the process.
+//! Such a file is the **runner** (`pelago-runner`: the code generator and no front end) followed by the
+//! program ([`crate::ir::image`], already optimised), its length and a mark. `build` copies the runner and
+//! appends; the runner reads its own file, compiles the whole program as `build` would and jumps to it.
+//! Arguments, the environment and the standard streams are those of the process.
+//!
+//! There are no tiers here: the program is complete and optimised at build time, so compiling it again
+//! while it runs could only give worse code for longer.
 
 use std::path::{Path, PathBuf};
 
@@ -43,17 +45,12 @@ pub const PROCESS: bool = cfg!(not(target_os = "macos"));
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
 pub fn check(module: &crate::ir::Module) -> Result<(), String> {
-    let options = crate::native::jit::JitOptions {
-        limit: usize::MAX,
-        tiered: true,
-        process: PROCESS,
-    };
     let base = crate::native::load::reserve()?;
     let compiled = std::panic::catch_unwind(|| {
-        crate::native::jit::Jit::start(module, base, options).map(drop)
+        crate::native::jit::load_whole(module, base, PROCESS).map(drop)
     });
     crate::native::load::release(base);
-    compiled.unwrap_or_else(|_| Err("the engine failed while compiling it".to_string()))
+    compiled.unwrap_or_else(|_| Err("the compiler failed while compiling it".to_string()))
 }
 
 #[cfg(not(any(
@@ -65,7 +62,7 @@ pub fn check(module: &crate::ir::Module) -> Result<(), String> {
     all(target_os = "macos", target_arch = "aarch64"),
 )))]
 pub fn check(_module: &crate::ir::Module) -> Result<(), String> {
-    Err("there is no tiered runner for this system".to_string())
+    Err("there is no JIT runner for this system".to_string())
 }
 
 /// The program appended to an executable, if it has one.
@@ -118,12 +115,18 @@ pub fn write_executable(program: &[u8], out: &Path) -> Result<u64, String> {
 
 /// The runner's work: finds the program in its own file and runs it. Returns only on failure.
 pub fn run_self() -> String {
-    let file = match std::env::current_exe().and_then(std::fs::read) {
+    // On Linux the file that is running, also if its path now holds another one.
+    let this = if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    };
+    let file = match this.and_then(std::fs::read) {
         Ok(f) => f,
         Err(e) => return format!("cannot read this executable: {e}"),
     };
     let Some(program) = payload(&file) else {
-        return "this is the pelago runner; `pelago build --tiered` uses it".to_string();
+        return "this is the pelago runner; `pelago build --jit` uses it".to_string();
     };
     match crate::ir::image::read(program) {
         Ok(module) => run(&module),
@@ -140,35 +143,37 @@ pub fn run_self() -> String {
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
 fn run(module: &crate::ir::Module) -> String {
-    let problems = crate::ir::verify_module(module);
-    if !problems.is_empty() {
-        return "the program in this executable is damaged".to_string();
-    }
-    // `std.signal` refuses to start once there is a second thread, so a program with it gets no compiling
-    // thread: everything is optimised before it starts.
-    let alone = module.files.iter().any(|f| f == "signal");
-    let options = crate::native::jit::JitOptions {
-        limit: usize::MAX,
-        tiered: !alone,
-        process: PROCESS,
-    };
-    let base = match crate::native::load::reserve() {
-        Ok(b) => b,
+    let entry = match load(module) {
+        Ok(entry) => entry,
         Err(e) => return e,
     };
-    let mut jit = match crate::native::jit::Jit::start(module, base, options) {
-        Ok(j) => j,
-        Err(e) => return e,
-    };
-    if alone || std::env::var_os("PELAGO_TIER_EAGER").is_some() {
-        if let Err(e) = jit.force_tier2() {
-            return e;
-        }
-    }
-    let entry = jit.entry;
-    jit.watch();
-    // SAFETY: the entry is the runtime's start in memory made executable by `Jit::start`; it never returns.
+    // SAFETY: the entry is the runtime's start in memory made executable by `load_whole`; it never returns.
     unsafe { enter(entry) }
+}
+
+/// Checks a program read from a file and compiles it into memory, giving the address of its start. A file
+/// someone made by hand can hold what no build would: that is an error here too, not a crash.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
+fn load(module: &crate::ir::Module) -> Result<usize, String> {
+    const DAMAGED: &str = "the program in this executable is damaged";
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let loaded = std::panic::catch_unwind(|| {
+        if !crate::ir::verify_module(module).is_empty() {
+            return Err(DAMAGED.to_string());
+        }
+        let base = crate::native::load::reserve()?;
+        crate::native::jit::load_whole(module, base, PROCESS)
+    });
+    std::panic::set_hook(hook);
+    loaded.unwrap_or_else(|_| Err(DAMAGED.to_string()))
 }
 
 #[cfg(not(any(
@@ -180,7 +185,7 @@ fn run(module: &crate::ir::Module) -> String {
     all(target_os = "macos", target_arch = "aarch64"),
 )))]
 fn run(_module: &crate::ir::Module) -> String {
-    "this system has no tiered runner".to_string()
+    "this system has no JIT runner".to_string()
 }
 
 /// Windows: the runtime asks the system for the command line itself.
@@ -245,22 +250,23 @@ unsafe fn enter(entry: usize) -> ! {
     );
     #[cfg(target_arch = "aarch64")]
     std::arch::asm!(
-        "mov {at}, sp",
-        "sub {at}, {at}, {size}",
-        "and {at}, {at}, #-16",
-        "mov sp, {at}",
+        "mov x9, sp",
+        "sub x9, x9, x16",
+        "and x9, x9, #-16",
+        "mov sp, x9",
+        "mov x10, x14",
+        "mov x11, x15",
         "2:",
-        "ldr {word}, [{from}], #8",
-        "str {word}, [{at}], #8",
-        "subs {words}, {words}, #1",
+        "ldr x12, [x10], #8",
+        "str x12, [x9], #8",
+        "subs x11, x11, #1",
         "b.ne 2b",
-        "br {entry}",
-        at = out(reg) _,
-        word = out(reg) _,
-        from = inout(reg) block.as_ptr() => _,
-        words = inout(reg) block.len() => _,
-        size = in(reg) block.len() * 8,
-        entry = in(reg) entry,
+        "br x13",
+        // Fixed registers, so that none of them is one the lines above write.
+        in("x13") entry,
+        in("x14") block.as_ptr(),
+        in("x15") block.len(),
+        in("x16") block.len() * 8,
         options(noreturn)
     );
 }
@@ -307,5 +313,57 @@ mod tests {
         }
         assert!(crate::ir::image::read(&bytes[..bytes.len() / 2]).is_err());
         assert!(crate::ir::image::read(&[]).is_err());
+    }
+
+    /// Changes a few bytes of a program, gives it a correct checksum again (as someone making a file by
+    /// hand would) and loads it: every outcome but a crash of the loader is fine. Nothing is run.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_made_up_program_does_not_crash_the_loader() {
+        let mut program = crate::package::Program::with_core();
+        program.add_package(
+            "app",
+            &[("main", "fn main() {\n    var xs = [1, 2, 3]\n    xs.push!(4)\n    var m = [\"a\": 1]\n    for x in xs { print(\"#(x) #(m.len())\") }\n}\n")],
+        );
+        let resolved = crate::resolve::resolve(&program);
+        let typed = crate::typecheck::check(&program, &resolved);
+        let mut module = crate::lower::lower(&program, &resolved, &typed).module;
+        crate::ir::opt::optimize(&mut module, crate::ir::opt::Options::default());
+        crate::ir::opt::prune(&mut module, &["main"]);
+        let bytes = crate::ir::image::write(&module).unwrap();
+        let body = bytes.len() - 8;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let rounds = std::env::var("PELAGO_FUZZ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        for _ in 0..rounds {
+            let mut bad = bytes[..body].to_vec();
+            for _ in 0..1 + next(4) {
+                // Past the magic number and the format, which are checked first.
+                let at = 12 + next(body - 12);
+                bad[at] = match next(3) {
+                    0 => bad[at].wrapping_add(1),
+                    1 => bad[at] ^ (1 << next(8)),
+                    _ => next(256) as u8,
+                };
+            }
+            let sum = crate::ir::image::fnv_all(&bad);
+            bad.extend_from_slice(&sum.to_le_bytes());
+            if let Ok(module) = crate::ir::image::read(&bad) {
+                if let Ok(entry) = load(&module) {
+                    assert!(entry != 0);
+                }
+            }
+        }
     }
 }

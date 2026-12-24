@@ -32,7 +32,7 @@ cargo run -- run <path>          # build machine code and run `main` (`--interp`
 # `run --sandbox` runs untrusted code in a child: no files, `--fuel=`, `--memory-mb=`, `--timeout-ms=`, a JSON outcome
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
-# `build --tiered` makes an executable that compiles its program while it runs (`embed.rs`, the `pelago-runner` binary)
+# `build --jit` makes an executable that compiles its program when it starts (`embed.rs`, the `pelago-runner` binary)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
 python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [name ...]   # full benchmark harness (gcc, clang, tcc, g++, rustc; time, compile time, size, memory)
 cargo run -- fmt [--check] <path>   # format .pel files in place (`-` filters stdin)
