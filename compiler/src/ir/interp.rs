@@ -1788,8 +1788,13 @@ impl Machine<'_> {
             OsKind::Argv => {
                 if self.os.block == 0 {
                     let (argv, env) = (self.os.argv.clone(), self.os.env.clone());
-                    let words = 1 + argv.len() + 1 + env.len() + 1;
+                    // macOS puts `executable_path=` behind the environment; `std.os` reads it there.
+                    let exe = std::env::current_exe()
+                        .map(|p| format!("executable_path={}", p.display()))
+                        .unwrap_or_default();
+                    let words = 1 + argv.len() + 1 + env.len() + 1 + 2;
                     let text: usize = argv.iter().chain(&env).map(|s| s.len() + 1).sum();
+                    let text = text + exe.len() + 1;
                     let base = self.alloc(words * 8 + text);
                     let mut at = base + words * 8;
                     let mut put = |m: &mut Self, slot: usize, s: &str| {
@@ -1804,6 +1809,7 @@ impl Machine<'_> {
                     for (i, s) in env.iter().enumerate() {
                         put(self, base + 8 * (2 + argv.len() + i), s);
                     }
+                    put(self, base + 8 * (3 + argv.len() + env.len()), &exe);
                     self.os.block = base;
                 }
                 self.os.block as i64

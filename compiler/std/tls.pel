@@ -1,0 +1,2196 @@
+/// TLS 1.3 (RFC 9846) and TLS 1.2 (RFC 5246, ECDHE with an AEAD only), client and server, with no C library
+/// underneath. TLS 1.3 uses the post-quantum hybrid X25519MLKEM768 when both sides have it.
+///
+/// ```
+/// import std.io
+/// import std.net.dns
+/// import std.tls
+///
+/// fn main() -> void ! error {
+///     var socket = dns.connect("example.com", 443)?
+///     var c = tls.client(socket!!, "example.com")?            /// checks the certificate and the name
+///     io.writeAll(c!, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n".bytes().toList())?
+///     const answer = io.readToEnd(c!)?
+///     print(answer.len())
+/// }
+/// ```
+///
+/// **Experimental.** No cryptography reviewer outside the project has read this yet. Revocation is not checked.
+/// There is no switch that turns certificate checking off: trust a test server's certificate as a root instead.
+///
+/// The protocol is in `engine`, a value with no input or output of its own: give it the bytes that arrive and send
+/// the bytes it has to say. `stream` is an engine joined to a TCP connection.
+
+import std.aead
+import std.aes
+import std.csprng
+import std.der
+import std.ed25519
+import std.hash
+import std.io
+import std.mac
+import std.mlkem
+import std.net.ip
+import std.net.tcp
+import std.p256
+import std.p384
+import std.pem
+import std.random
+import std.rsa
+import std.secret
+import std.sha2
+import std.time
+import std.x25519
+import std.x509
+import { sha256, sha512 } = std.sha2
+
+/// ---- Errors -----------------------------------------------------------------------------------
+
+pub enum tls_kind {
+    //~ The connection underneath failed.
+    io
+    //~ The connection ended without `close_notify`, so data may have been cut off.
+    truncated
+    //~ The other side broke the protocol.
+    protocol
+    noCommonVersion
+    noCommonSuite
+    noCommonProtocol
+    //~ The other side reported an error; `alert` holds its number.
+    peerAlert
+    //~ The certificate was refused; the message says why.
+    certificate
+    certificateRequired
+    badConfig
+}
+
+pub struct tls_error {
+    pub kind: tls_kind
+    pub message: string
+    //~ The alert number sent or received, or -1.
+    pub alert: int
+}
+
+impl show for tls_error {
+    fn show(self) -> string = "#(self.message)"
+}
+
+fn fault(kind: tls_kind, alert: int, message: str) -> tls_error =
+    tls_error { kind: kind, message: "#message", alert: alert }
+
+fn decodeError() -> tls_error = fault(tls_kind.protocol, 50, "a handshake message is malformed")
+fn unexpected() -> tls_error = fault(tls_kind.protocol, 10, "a message arrived out of order")
+fn illegal(what: str) -> tls_error = fault(tls_kind.protocol, 47, what)
+
+/// ---- Bytes ------------------------------------------------------------------------------------
+
+fn cut(data: [byte], from: int, to: int) -> [byte] = der.slice(data, from, to)
+
+fn put(inout out: [byte], value: int, size: int) {
+    var i = size - 1
+    while i >= 0 {
+        out.push!(((value >> (8 * i)) & 255).wrapToByte())
+        i -= 1
+    }
+}
+
+fn append(inout out: [byte], data: [byte]) {
+    for b of data { out.push!(b) }
+}
+
+/// `data` behind its length in `size` bytes.
+fn vector(inout out: [byte], size: int, data: [byte]) {
+    put(out!, data.len(), size)
+    append(out!, data)
+}
+
+/// Reads fields one after another; every read fails when the input is too short.
+struct reader {
+    data: [byte]
+    at: int
+
+    fn left(self) -> int = self.data.len() - self.at
+
+    fn number(inout self, size: int) -> int ! tls_error {
+        if self.left() < size { return err(decodeError()) }
+        var v = 0
+        for i of 0..size { v = (v << 8) | (self.data[self.at + i] to int) }
+        self.at += size
+        ok(v)
+    }
+
+    fn take(inout self, n: int) -> [byte] ! tls_error {
+        if n < 0 || self.left() < n { return err(decodeError()) }
+        const out = cut(self.data, self.at, self.at + n)
+        self.at += n
+        ok(out)
+    }
+
+    fn vec(inout self, size: int) -> [byte] ! tls_error {
+        const n = self.number!(size)?
+        self.take!(n)
+    }
+
+    fn done(self) -> void ! tls_error {
+        if self.left() != 0 { return err(decodeError()) }
+    }
+}
+
+fn readerOf(data: [byte]) -> reader = reader { data: copy data, at: 0 }
+
+/// ---- Key schedule -----------------------------------------------------------------------------
+
+//~ The hash of a suite, told apart by its length: 32 bytes for SHA-256, 48 for SHA-384.
+pub fn digest(size: int, data: [byte]) -> [byte] {
+    if size == 48 { return hash.digest(sha512.new384(), data) }
+    hash.digest(sha256.new(), data)
+}
+
+pub fn hmac(size: int, key: [byte], data: [byte]) -> [byte] {
+    if size == 48 { return mac.sign(sha512.new384(), key, data) }
+    mac.sign(sha256.new(), key, data)
+}
+
+fn zeros(n: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..n { out.push!(0) }
+    out
+}
+
+//~ HKDF-Extract.
+pub fn extract(size: int, salt: [byte], ikm: [byte]) -> [byte] = hmac(size, salt, ikm)
+
+//~ `HKDF-Expand-Label` of RFC 8446, section 7.1. `length` is at most one hash long.
+pub fn expandLabel(size: int, key: [byte], label: str, context: [byte], length: int) -> [byte] {
+    var info: [byte] = []
+    put(info!, length, 2)
+    const full = "tls13 #label".bytes().toList()
+    vector(info!, 1, full)
+    vector(info!, 1, context)
+    info.push!(1)
+    cut(hmac(size, key, info), 0, length)
+}
+
+//~ `Derive-Secret`, given the transcript hash.
+pub fn deriveSecret(size: int, key: [byte], label: str, transcriptHash: [byte]) -> [byte] =
+    expandLabel(size, key, label, transcriptHash, size)
+
+/// The secret that follows `key` in the schedule, mixing in `ikm`.
+fn nextSecret(size: int, key: [byte], ikm: [byte]) -> [byte] =
+    extract(size, deriveSecret(size, key, "derived", digest(size, [])), ikm)
+
+/// ---- Records ----------------------------------------------------------------------------------
+
+const chacha = 0x1303
+const aes128 = 0x1301
+const aes256 = 0x1302
+
+/// The TLS 1.2 suites: ECDHE with an AEAD, for ECDSA (and Ed25519) or RSA certificates.
+const ecdsaChacha = 0xcca9
+const ecdsaAes128 = 0xc02b
+const ecdsaAes256 = 0xc02c
+const rsaChacha = 0xcca8
+const rsaAes128 = 0xc02f
+const rsaAes256 = 0xc030
+
+fn hashSize(suite: int) -> int =
+    suite == aes256 || suite == ecdsaAes256 || suite == rsaAes256 ? 48 : 32
+
+fn isChacha(suite: int) -> bool = suite == chacha || suite == ecdsaChacha || suite == rsaChacha
+
+fn keySize(suite: int) -> int =
+    suite == aes128 || suite == ecdsaAes128 || suite == rsaAes128 ? 16 : 32
+
+fn forEcdsa(suite: int) -> bool = suite == ecdsaChacha ||
+    suite == ecdsaAes128 ||
+    suite == ecdsaAes256
+
+fn forRsa(suite: int) -> bool = suite == rsaChacha || suite == rsaAes128 || suite == rsaAes256
+
+struct keys {
+    on: bool
+    //~ TLS 1.2 record protection.
+    old: bool
+    suite: int
+    secret: [byte]
+    key: [byte]
+    iv: [byte]
+    seq: int
+
+    deinit {
+        secret.wipe(self.secret!)
+        secret.wipe(self.key!)
+        secret.wipe(self.iv!)
+    }
+
+    fn nonce(self) -> [byte] {
+        var n: [byte] = copy self.iv
+        for i of 0..8 {
+            n[11 - i] = n[11 - i] ^ ((self.seq >> (8 * i)) & 255).wrapToByte()
+        }
+        n
+    }
+
+    /// One protected record holding `data` of content type `kind`.
+    fn seal(inout self, kind: int, data: [byte]) -> [byte] {
+        if self.old { return self.sealOld!(kind, data) }
+        var inner: [byte] = copy data
+        inner.push!(kind.wrapToByte())
+        var out: [byte] = [23, 3, 3]
+        put(out!, inner.len() + 16, 2)
+        const sealed = isChacha(self.suite)
+            ? aead.seal(self.key, self.nonce(), inner, out)
+            : aes.seal(self.key, self.nonce(), inner, out)
+        append(out!, sealed)
+        self.seq += 1
+        out
+    }
+
+    /// TLS 1.2: the content type stays in the header, and AES-GCM sends part of the nonce with each record.
+    fn additional(self, kind: int, length: int) -> [byte] {
+        var out: [byte] = []
+        put(out!, self.seq, 8)
+        out.push!(kind.wrapToByte())
+        put(out!, 0x0303, 2)
+        put(out!, length, 2)
+        out
+    }
+
+    fn sealOld(inout self, kind: int, data: [byte]) -> [byte] {
+        const aad = self.additional(kind, data.len())
+        var body: [byte] = []
+        var sealed: [byte] = []
+        if isChacha(self.suite) {
+            sealed = aead.seal(self.key, self.nonce(), data, aad)
+        } else {
+            put(body!, self.seq, 8)
+            var nonce: [byte] = copy self.iv
+            append(nonce!, body)
+            sealed = aes.seal(self.key, nonce, data, aad)
+        }
+        append(body!, sealed)
+        var out: [byte] = [kind.wrapToByte(), 3, 3]
+        vector(out!, 2, body)
+        self.seq += 1
+        out
+    }
+
+    fn openOld(inout self, header: [byte], body: [byte]) -> [byte]? {
+        const explicit = isChacha(self.suite) ? 0 : 8
+        if body.len() < explicit + 16 { return none }
+        const aad = self.additional(header[0] to int, body.len() - explicit - 16)
+        var plain: [byte]? = none
+        if isChacha(self.suite) {
+            plain = aead.open(self.key, self.nonce(), body, aad)
+        } else {
+            var nonce: [byte] = copy self.iv
+            append(nonce!, cut(body, 0, 8))
+            plain = aes.open(self.key, nonce, cut(body, 8, body.len()), aad)
+        }
+        self.seq += 1
+        plain
+    }
+
+    fn open(inout self, header: [byte], body: [byte]) -> [byte]? {
+        if self.old { return self.openOld!(header, body) }
+        const plain = isChacha(self.suite)
+            ? aead.open(self.key, self.nonce(), body, header)
+            : aes.open(self.key, self.nonce(), body, header)
+        self.seq += 1
+        plain
+    }
+}
+
+fn noKeys() -> keys = keys { on: false, old: false, suite: 0, secret: [], key: [], iv: [], seq: 0 }
+
+fn keysFrom(suite: int, trafficSecret: [byte]) -> keys {
+    const size = hashSize(suite)
+    const length = keySize(suite)
+    keys {
+        on: true,
+        old: false,
+        suite: suite,
+        secret: copy trafficSecret,
+        key: expandLabel(size, trafficSecret, "key", [], length),
+        iv: expandLabel(size, trafficSecret, "iv", [], 12),
+        seq: 0,
+    }
+}
+
+/// The TLS 1.2 pseudorandom function (RFC 5246, section 5).
+fn prf(size: int, key: [byte], label: str, seed: [byte], length: int) -> [byte] {
+    var full = "#label".bytes().toList()
+    append(full!, seed)
+    var a = hmac(size, key, full)
+    var out: [byte] = []
+    while out.len() < length {
+        var data: [byte] = copy a
+        append(data!, full)
+        append(out!, hmac(size, key, data))
+        a = hmac(size, key, a)
+    }
+    cut(out, 0, length)
+}
+
+/// ---- Identity ---------------------------------------------------------------------------------
+
+enum secret_kind {
+    none_
+    ed25519
+    p256
+    rsa
+}
+
+//~ A certificate chain and the private key of its first certificate.
+pub struct identity {
+    chain: [[byte]]
+    kind: secret_kind
+    scalar: [byte]
+    rsaParts: [[byte]]
+
+    deinit {
+        secret.wipe(self.scalar!)
+        for i of 0..self.rsaParts.len() { secret.wipe(self.rsaParts[i]!) }
+    }
+
+    //~ From PEM texts: the chain, leaf first, and its key (PKCS #8, or the older RSA and EC forms).
+    fn fromPem(chainText: str, keyText: str) -> identity ! tls_error {
+        const bad = fault(
+            tls_kind.badConfig,
+            -1,
+            "the private key or certificate chain cannot be read",
+        )
+        var out = identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [] }
+        if pem.decode(chainText) is some(blocks) {
+            for b of blocks {
+                if b.label == "CERTIFICATE" { out.chain.push!(copy b.data) }
+            }
+        }
+        if pem.decode(keyText) is some(blocks) {
+            for b of blocks {
+                if b.label == "PRIVATE KEY" {
+                    readPkcs8(out!, b.data)?
+                } else if b.label == "RSA PRIVATE KEY" {
+                    readRsaKey(out!, b.data)?
+                } else if b.label == "EC PRIVATE KEY" {
+                    readEcKey(out!, b.data)?
+                }
+            }
+        }
+        if out.chain.len() == 0 || out.kind == secret_kind.none_ { return err(bad) }
+        ok(out)
+    }
+}
+
+fn field(data: [byte], at: int, limit: int, tag: int) -> der.part ! tls_error {
+    if der.read(data, at, limit) is some(p) {
+        if p.tag == tag { return ok(p) }
+    }
+    err(fault(tls_kind.badConfig, -1, "the private key is not in a form that is understood"))
+}
+
+fn readPkcs8(inout id: identity, data: [byte]) -> void ! tls_error {
+    const outer = field(data, 0, data.len(), der.sequence)?
+    const version = field(data, outer.body, outer.end, der.integer)?
+    const algorithm = field(data, version.end, outer.end, der.sequence)?
+    const oid = field(data, algorithm.body, algorithm.end, der.objectId)?
+    const wrapped = field(data, algorithm.end, outer.end, der.octetString)?
+    const inner = der.contents(data, wrapped)
+    const name = hash.hex(der.contents(data, oid))
+    if name == "2b6570" {
+        const seed = field(inner, 0, inner.len(), der.octetString)?
+        id.scalar = der.contents(inner, seed)
+        if id.scalar.len() == 32 { id.kind = secret_kind.ed25519 }
+    } else if name == "2a8648ce3d0201" {
+        readEcKey(id!, inner)?
+    } else if name == "2a864886f70d010101" {
+        readRsaKey(id!, inner)?
+    }
+}
+
+/// SEC 1 `ECPrivateKey`; only P-256 keys are used.
+fn readEcKey(inout id: identity, data: [byte]) -> void ! tls_error {
+    const outer = field(data, 0, data.len(), der.sequence)?
+    const version = field(data, outer.body, outer.end, der.integer)?
+    const key = field(data, version.end, outer.end, der.octetString)?
+    id.scalar = der.contents(data, key)
+    if id.scalar.len() == 32 { id.kind = secret_kind.p256 }
+}
+
+/// PKCS #1 `RSAPrivateKey`: n, e, d, p, q, dp, dq, qinv.
+fn readRsaKey(inout id: identity, data: [byte]) -> void ! tls_error {
+    const outer = field(data, 0, data.len(), der.sequence)?
+    const version = field(data, outer.body, outer.end, der.integer)?
+    var at = version.end
+    var parts: [[byte]] = []
+    for i of 0..8 {
+        const p = field(data, at, outer.end, der.integer)?
+        if der.unsigned(data, p) is some(value) {
+            parts.push!(copy value)
+        } else {
+            return err(fault(tls_kind.badConfig, -1, "the RSA key is malformed"))
+        }
+        at = p.end
+    }
+    id.rsaParts = parts
+    id.kind = secret_kind.rsa
+}
+
+/// ---- Signatures -------------------------------------------------------------------------------
+
+const sigEcdsa256 = 0x0403
+const sigEcdsa384 = 0x0503
+const sigEd25519 = 0x0807
+const sigRsa256 = 0x0804
+const sigRsa384 = 0x0805
+const sigRsa512 = 0x0806
+
+fn signedContent(server: bool, transcriptHash: [byte]) -> [byte] {
+    var out: [byte] = []
+    for i of 0..64 { out.push!(32) }
+    append(
+        out!,
+        (server ? "TLS 1.3, server CertificateVerify" : "TLS 1.3, client CertificateVerify").bytes().toList(),
+    )
+    out.push!(0)
+    append(out!, transcriptHash)
+    out
+}
+
+/// DER `SEQUENCE { r, s }` to the fixed `r || s`.
+fn rawSignature(data: [byte], size: int) -> [byte] {
+    var out: [byte] = []
+    if der.read(data, 0, data.len()) is some(all) {
+        if all.tag != der.sequence || all.end != data.len() { return [] }
+        var at = all.body
+        for i of 0..2 {
+            if der.read(data, at, all.end) is some(n) {
+                if der.unsigned(data, n) is some(value) {
+                    if value.len() > size { return [] }
+                    for k of value.len()..size { out.push!(0) }
+                    append(out!, value)
+                } else {
+                    return []
+                }
+                at = n.end
+            } else {
+                return []
+            }
+        }
+        if at != all.end { return [] }
+    }
+    out
+}
+
+fn derSignature(raw: [byte]) -> [byte] {
+    var body: [byte] = []
+    const half = raw.len() / 2
+    for part of 0..2 {
+        var from = part * half
+        const to = from + half
+        while from < to - 1 && raw[from] == 0 { from += 1 }
+        body.push!(2)
+        const pad = (raw[from] to int) >= 128
+        body.push!((to - from + (pad ? 1 : 0)).wrapToByte())
+        if pad { body.push!(0) }
+        append(body!, cut(raw, from, to))
+    }
+    var out: [byte] = [48]
+    out.push!(body.len().wrapToByte())
+    append(out!, body)
+    out
+}
+
+fn checkSignature(
+    leaf: x509.certificate,
+    scheme: int,
+    content: [byte],
+    signature: [byte],
+) -> void ! tls_error {
+    var good = false
+    if scheme == sigEd25519 {
+        good = leaf.keyKind == x509.key_kind.ed25519 && signature.len() == 64 &&
+            ed25519.verify(leaf.publicKey, content, signature)
+    } else if scheme == sigEcdsa256 {
+        good = leaf.keyKind == x509.key_kind.p256 &&
+            p256.verify(leaf.publicKey, digest(32, content), rawSignature(signature, 32))
+    } else if scheme == sigEcdsa384 {
+        good = leaf.keyKind == x509.key_kind.p384 &&
+            p384.verify(leaf.publicKey, digest(48, content), rawSignature(signature, 48))
+    } else if scheme == sigRsa256 || scheme == sigRsa384 || scheme == sigRsa512 {
+        const hashed = scheme == sigRsa512 ? hash.digest(sha512.new(), content) : digest(
+            scheme == sigRsa384 ? 48 : 32,
+            content,
+        )
+        good = leaf.keyKind == x509.key_kind.rsa &&
+            rsa.verifyPss(leaf.publicKey, leaf.exponent, hashed, signature)
+    } else {
+        return err(illegal("the certificate was signed with a scheme that was not offered"))
+    }
+    if !good { return err(fault(tls_kind.protocol, 51, "the handshake signature is wrong")) }
+}
+
+/// The scheme this identity signs with, among those the peer offers; 0 when there is none.
+fn chooseScheme(kind: secret_kind, offered: [int]) -> int {
+    var mine: [int] = []
+    switch kind {
+        case secret_kind.ed25519: mine = [sigEd25519]
+        case secret_kind.p256: mine = [sigEcdsa256]
+        case secret_kind.rsa: mine = [sigRsa256, sigRsa384]
+        case secret_kind.none_: mine = []
+    }
+    for m of mine {
+        for o of offered { if o == m { return m } }
+    }
+    0
+}
+
+fn sign(id: identity, scheme: int, content: [byte], entropy: [byte]) -> [byte] ! tls_error {
+    const failed = fault(tls_kind.badConfig, 80, "signing with the private key failed")
+    if scheme == sigEd25519 { return ok(ed25519.sign(id.scalar, content)) }
+    if scheme == sigEcdsa256 {
+        if p256.sign(id.scalar, digest(32, content)) is some(raw) { return ok(derSignature(raw)) }
+        return err(failed)
+    }
+    const key = rsa.privateKey {
+        n: copy id.rsaParts[0],
+        e: copy id.rsaParts[1],
+        p: copy id.rsaParts[3],
+        q: copy id.rsaParts[4],
+        dp: copy id.rsaParts[5],
+        dq: copy id.rsaParts[6],
+        qinv: copy id.rsaParts[7],
+    }
+    if rsa.signPss(
+        key,
+        digest(scheme == sigRsa384 ? 48 : 32, content),
+        entropy,
+    ) is some(out) { return ok(out) }
+    err(failed)
+}
+
+/// ---- Configuration ----------------------------------------------------------------------------
+
+pub struct client_config {
+    //~ Whom to trust; `x509.roots.system()?` for the usual web.
+    pub roots: x509.roots
+    //~ Protocols to offer, best first, such as `["h2", "http/1.1"]`; empty for none.
+    pub alpn: [string]
+}
+
+pub struct server_config {
+    pub identity: identity
+    //~ Protocols this server speaks, best first; empty accepts any client and picks none.
+    pub alpn: [string]
+}
+
+/// ---- Engine -----------------------------------------------------------------------------------
+
+const groupX25519 = 0x001d
+const groupP256 = 0x0017
+//~ X25519MLKEM768 (RFC 10024): safe while either X25519 or ML-KEM holds.
+const groupHybrid = 0x11ec
+
+enum stage {
+    //~ A client waiting for the server's hello; a server waiting for the client's.
+    hello
+    encryptedExtensions
+    certificate
+    certificateVerify
+    //~ Waiting for the other side's `Finished`.
+    finished
+    //~ TLS 1.2, a client: the server's certificate, its key exchange, and the end of its hello.
+    certificateOld
+    keyExchange
+    helloDone
+    //~ TLS 1.2, a server: the client's key exchange.
+    clientKeyExchange
+    //~ TLS 1.2: waiting for `change_cipher_spec`.
+    changeCipher
+    open
+}
+
+fn retryRandom() -> [byte] =
+    hash.fromHex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c") ?? []
+
+//~ One side of a connection, without the connection. Feed it with `received!`, send what `takeOutgoing!` gives,
+//~ and use `write!` and `read!` for the application's bytes.
+pub struct engine {
+    isServer: bool
+    name: string
+    roots: x509.roots
+    offeredAlpn: [string]
+    id: identity
+    random: csprng.csrng
+    now: time.moment
+
+    at: stage
+    retried: bool
+    suite: int
+    group: int
+    share: [byte]
+    helloRandom: [byte]
+    sessionId: [byte]
+    transcript: [byte]
+    masterSecret: [byte]
+    clientSecret: [byte]
+    serverSecret: [byte]
+    readKeys: keys
+    writeKeys: keys
+    nextRead: keys
+    leaf: [x509.certificate]
+    certificateAsked: bool
+    requestContext: [byte]
+
+    input: [byte]
+    pending: [byte]
+    output: [byte]
+    data: [byte]
+    dataAt: int
+    alpnChosen: string
+    serverName: string
+    closed: bool
+    sentClose: bool
+    //~ TLS 1.2 was agreed.
+    old: bool
+    serverRandom: [byte]
+    peerShare: [byte]
+    //~ A client that offers nothing above TLS 1.2.
+    capped: bool
+    //~ A client's ML-KEM secret key, until the server answers.
+    kemSecret: [byte]
+    failed: bool
+    failure: tls_error
+    quiet: int
+
+    //~ A client that will check the server's certificate for `name` (a DNS name or an IP address) at time `now`.
+    //~ `entropy` is 32 fresh random bytes. The first bytes to send are ready at once.
+    fn client(
+        name: str,
+        sink config: client_config,
+        entropy: [byte],
+        now: time.moment,
+    ) -> engine ! tls_error =
+        engine.clientUpTo(0x0304, name, config!!, entropy, now)
+
+    //~ As `client`, offering no version above `highest` (0x0303 for TLS 1.2), for talking to a server that
+    //~ fails on a newer hello.
+    fn clientUpTo(
+        highest: int,
+        name: str,
+        sink config: client_config,
+        entropy: [byte],
+        now: time.moment,
+    ) -> engine ! tls_error {
+        if entropy.len() != 32 { return err(fault(tls_kind.badConfig, -1, "the entropy must be 32 bytes")) }
+        if name.len() == 0 ||
+            name.len() > 253 { return err(fault(tls_kind.badConfig, -1, "bad server name")) }
+        var e = blankEngine(entropy, now)
+        e.name = "#name"
+        e.roots = copy config.roots
+        e.offeredAlpn = copy config.alpn
+        e.helloRandom = e.random.bytes!(32)
+        e.sessionId = e.random.bytes!(32)
+        e.group = groupX25519
+        e.capped = highest <= 0x0303
+        sendClientHello(e!, [])
+        ok(e)
+    }
+
+    //~ A server that answers one client with `config`.
+    fn server(sink config: server_config, entropy: [byte], now: time.moment) -> engine ! tls_error {
+        if entropy.len() != 32 { return err(fault(tls_kind.badConfig, -1, "the entropy must be 32 bytes")) }
+        var e = blankEngine(entropy, now)
+        e.isServer = true
+        e.id = copy config.identity
+        e.offeredAlpn = copy config.alpn
+        ok(e)
+    }
+
+    //~ Takes bytes from the other side. After an error the connection is dead; send what `takeOutgoing!` still
+    //~ holds (the alert) and close.
+    fn received(inout self, bytes: [byte..]) -> void ! tls_error {
+        if self.failed { return err(copy self.failure) }
+        for b of bytes { self.input.push!(b) }
+        switch processInput(self!) {
+            case ok(_): {}
+            case err(e): {
+                self.failed = true
+                self.failure = copy e
+                if e.kind != tls_kind.peerAlert && e.alert >= 0 {
+                    sendAlert(self!, 2, e.alert)
+                }
+                return err(e)
+            }
+        }
+    }
+
+    //~ The bytes to send now; they are taken out of the engine.
+    fn takeOutgoing(inout self) -> [byte] {
+        const out = copy self.output
+        self.output = []
+        out
+    }
+
+    //~ Whether the handshake is done and application bytes may be written.
+    fn established(self) -> bool = self.at == stage.open && !self.failed
+
+    //~ Whether the other side has said it will send no more.
+    fn peerFinished(self) -> bool = self.closed
+
+    //~ Protects `plain` for sending. Only after the handshake.
+    fn write(inout self, plain: [byte..]) -> void ! tls_error {
+        if self.failed { return err(copy self.failure) }
+        if self.at != stage.open || self.sentClose {
+            return err(fault(tls_kind.badConfig, -1, "the connection is not open for writing"))
+        }
+        var from = 0
+        while from < plain.len() {
+            const to = from + 16384 < plain.len() ? from + 16384 : plain.len()
+            var chunk: [byte] = []
+            for i of from..to { chunk.push!(plain[i]) }
+            if self.writeKeys.seq >= 16000000 && !self.old { updateWriteKeys(self!, false) }
+            const record = self.writeKeys.seal!(23, chunk)
+            append(self.output!, record)
+            from = to
+        }
+    }
+
+    //~ Copies decrypted bytes into `buf`, giving how many; 0 when none are waiting.
+    fn read(inout self, buf!: [byte..]) -> int {
+        var n = 0
+        while n < buf.len() && self.dataAt < self.data.len() {
+            buf[n] = self.data[self.dataAt]
+            n += 1
+            self.dataAt += 1
+        }
+        if self.dataAt >= self.data.len() {
+            self.data = []
+            self.dataAt = 0
+        }
+        n
+    }
+
+    //~ Whether `read!` has something to say: decrypted bytes, or the end.
+    fn hasInput(self) -> bool = self.dataAt < self.data.len() || self.closed || self.failed
+
+    //~ Says that nothing more will be written (`close_notify`).
+    fn close(inout self) {
+        if !self.sentClose && !self.failed {
+            sendAlert(self!, 1, 0)
+            self.sentClose = true
+        }
+    }
+
+    //~ The protocol both sides agreed on through ALPN, or "".
+    fn alpn(self) -> string = copy self.alpnChosen
+
+    //~ On a server, the name the client asked for, or "".
+    fn requestedName(self) -> string = copy self.serverName
+
+    //~ The cipher suite in use: 0x1301, 0x1302 or 0x1303.
+    fn cipherSuite(self) -> int = self.suite
+
+    //~ The key exchange group in use: 0x11ec (X25519MLKEM768), 0x001d (X25519) or 0x0017 (P-256).
+    fn keyGroup(self) -> int = self.group
+
+    //~ The protocol version in use: 0x0303 for TLS 1.2 or 0x0304 for TLS 1.3.
+    fn protocolVersion(self) -> int = self.old ? 0x0303 : 0x0304
+}
+
+fn blankEngine(entropy: [byte], now: time.moment) -> engine =
+    engine {
+        isServer: false,
+        name: "",
+        roots: x509.roots.empty(),
+        offeredAlpn: [],
+        id: identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [] },
+        random: csprng.csrng.fromKey(entropy),
+        now: now,
+        at: stage.hello,
+        retried: false,
+        suite: 0,
+        group: 0,
+        share: [],
+        helloRandom: [],
+        sessionId: [],
+        transcript: [],
+        masterSecret: [],
+        clientSecret: [],
+        serverSecret: [],
+        readKeys: noKeys(),
+        writeKeys: noKeys(),
+        nextRead: noKeys(),
+        leaf: [],
+        certificateAsked: false,
+        requestContext: [],
+        input: [],
+        pending: [],
+        output: [],
+        data: [],
+        dataAt: 0,
+        alpnChosen: "",
+        serverName: "",
+        closed: false,
+        sentClose: false,
+        old: false,
+        serverRandom: [],
+        peerShare: [],
+        capped: false,
+        kemSecret: [],
+        failed: false,
+        failure: decodeError(),
+        quiet: 0,
+    }
+
+/// ---- Sending ----------------------------------------------------------------------------------
+
+fn sendRecords(inout e: engine, kind: int, data: [byte]) {
+    var from = 0
+    while from < data.len() {
+        const to = from + 16384 < data.len() ? from + 16384 : data.len()
+        const chunk = cut(data, from, to)
+        if e.writeKeys.on {
+            const record = e.writeKeys.seal!(kind, chunk)
+            append(e.output!, record)
+        } else {
+            e.output.push!(kind.wrapToByte())
+            put(e.output!, 0x0303, 2)
+            vector(e.output!, 2, chunk)
+        }
+        from = to
+    }
+}
+
+fn sendAlert(inout e: engine, level: int, description: int) {
+    sendRecords(e!, 21, [level.wrapToByte(), description.wrapToByte()])
+}
+
+/// Adds a handshake message to the transcript and sends it.
+fn sendHandshake(inout e: engine, kind: int, body: [byte]) {
+    var message: [byte] = [kind.wrapToByte()]
+    vector(message!, 3, body)
+    append(e.transcript!, message)
+    sendRecords(e!, 22, message)
+}
+
+fn extension(inout out: [byte], kind: int, body: [byte]) {
+    put(out!, kind, 2)
+    vector(out!, 2, body)
+}
+
+fn publicShare(inout e: engine) -> [byte] {
+    if e.group == groupX25519 {
+        e.share = e.random.bytes!(32)
+        return x25519.publicKey(e.share)
+    }
+    while true {
+        e.share = e.random.bytes!(32)
+        if p256.publicKey(e.share) is some(public) { return copy public }
+    }
+    []
+}
+
+fn isAddress(name: str) -> bool = ip.parse(name) is some(_)
+
+fn sendClientHello(inout e: engine, cookie: [byte]) {
+    var body: [byte] = [3, 3]
+    append(body!, e.helloRandom)
+    vector(body!, 1, e.sessionId)
+    put(body!, e.capped ? 12 : 18, 2)
+    if !e.capped {
+        put(body!, chacha, 2)
+        put(body!, aes128, 2)
+        put(body!, aes256, 2)
+    }
+    for s of [
+        ecdsaChacha,
+        rsaChacha,
+        ecdsaAes128,
+        rsaAes128,
+        ecdsaAes256,
+        rsaAes256,
+    ] { put(body!, s, 2) }
+    body.push!(1)
+    body.push!(0)
+
+    var ext: [byte] = []
+    if !isAddress(e.name) {
+        var entry: [byte] = [0]
+        vector(entry!, 2, e.name.bytes().toList())
+        var list: [byte] = []
+        vector(list!, 2, entry)
+        extension(ext!, 0, list)
+    }
+    var groups: [byte] = []
+    if e.capped {
+        vector(groups!, 2, [0, 29, 0, 23])
+    } else {
+        vector(groups!, 2, [17, 236, 0, 29, 0, 23])
+    }
+    extension(ext!, 10, groups)
+    var schemes: [byte] = []
+    var offered: [byte] = []
+    for s of [
+        sigEcdsa256,
+        sigEcdsa384,
+        sigEd25519,
+        sigRsa256,
+        sigRsa384,
+        sigRsa512,
+        0x0401,
+        0x0501,
+        0x0601,
+    ] {
+        put(offered!, s, 2)
+    }
+    vector(schemes!, 2, offered)
+    extension(ext!, 13, schemes)
+    if e.capped {
+        extension(ext!, 43, [2, 3, 3])
+    } else {
+        extension(ext!, 43, [4, 3, 4, 3, 3])
+    }
+    extension(ext!, 11, [1, 0])
+    extension(ext!, 23, [])
+    extension(ext!, 0xff01, [0])
+    extension(ext!, 45, [1, 1])
+    if e.offeredAlpn.len() > 0 {
+        var names: [byte] = []
+        for p of e.offeredAlpn { vector(names!, 1, p.bytes().toList()) }
+        var list: [byte] = []
+        vector(list!, 2, names)
+        extension(ext!, 16, list)
+    }
+    if cookie.len() > 0 { extension(ext!, 44, cookie) }
+    var list: [byte] = []
+    const mine = publicShare(e!)
+    /// The first hello offers the hybrid and X25519 alone, with one X25519 key for both.
+    if e.group == groupX25519 && !e.capped && !e.retried {
+        if mlkem.keyPair(e.random.bytes!(64)) is some(pair) {
+            e.kemSecret = copy pair.1
+            put(list!, groupHybrid, 2)
+            vector(list!, 2, joined(pair.0, mine))
+        }
+    }
+    put(list!, e.group, 2)
+    vector(list!, 2, mine)
+    var shares: [byte] = []
+    vector(shares!, 2, list)
+    extension(ext!, 51, shares)
+    vector(body!, 2, ext)
+    sendHandshake(e!, 1, body)
+}
+
+fn sendFinished(inout e: engine, trafficSecret: [byte]) {
+    const size = hashSize(e.suite)
+    const key = expandLabel(size, trafficSecret, "finished", [], size)
+    sendHandshake(e!, 20, hmac(size, key, digest(size, e.transcript)))
+}
+
+fn sendCertificate(inout e: engine, context: [byte], chain: [[byte]]) {
+    var body: [byte] = []
+    vector(body!, 1, context)
+    var list: [byte] = []
+    for c of chain {
+        vector(list!, 3, c)
+        put(list!, 0, 2)
+    }
+    vector(body!, 3, list)
+    sendHandshake(e!, 11, body)
+}
+
+fn updateWriteKeys(inout e: engine, requestPeer: bool) {
+    const next = expandLabel(
+        hashSize(e.suite),
+        e.writeKeys.secret,
+        "traffic upd",
+        [],
+        hashSize(e.suite),
+    )
+    sendHandshakeAfter(e!, 24, [requestPeer ? 1 : 0])
+    e.writeKeys = keysFrom(e.suite, next)
+}
+
+/// A message after the handshake: not part of the transcript.
+fn sendHandshakeAfter(inout e: engine, kind: int, body: [byte]) {
+    var message: [byte] = [kind.wrapToByte()]
+    vector(message!, 3, body)
+    sendRecords(e!, 22, message)
+}
+
+/// ---- Receiving --------------------------------------------------------------------------------
+
+fn processInput(inout e: engine) -> void ! tls_error {
+    var at = 0
+    while e.input.len() - at >= 5 {
+        const kind = e.input[at] to int
+        const length = ((e.input[at + 3] to int) << 8) | (e.input[at + 4] to int)
+        if kind < 20 || kind > 23 || (e.input[at + 1] to int) != 3 {
+            return err(fault(tls_kind.protocol, 10, "the other side does not speak TLS"))
+        }
+        if length > (kind == 23 || e.readKeys.on ? 16640 : 16384) {
+            return err(fault(tls_kind.protocol, 22, "a record is too long"))
+        }
+        if e.input.len() - at < 5 + length { break }
+        const header = cut(e.input, at, at + 5)
+        const body = cut(e.input, at + 5, at + 5 + length)
+        at += 5 + length
+        processRecord(e!, kind, header, body)?
+    }
+    e.input = cut(e.input, at, e.input.len())
+}
+
+fn processRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void ! tls_error {
+    if !e.closed { openRecord(e!, kind, header, body)? }
+}
+
+fn openRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void ! tls_error {
+    if kind == 20 {
+        if body.len() != 1 || body[0] != 1 { return err(unexpected()) }
+        if e.old {
+            /// In TLS 1.2 this message switches the keys on, exactly once.
+            if e.at != stage.changeCipher || e.pending.len() > 0 { return err(unexpected()) }
+            e.readKeys = oldKeys(e, !e.isServer)
+            e.at = stage.finished
+        } else {
+            /// The change_cipher_spec that middleboxes expect is ignored during the handshake.
+            if e.at == stage.open { return err(unexpected()) }
+            quietRecord(e!)?
+        }
+    } else if e.old && e.readKeys.on {
+        if e.readKeys.open!(header, body) is some(plain) {
+            if plain.len() > 16384 { return err(fault(tls_kind.protocol, 22, "a record is too long")) }
+            takeContent(e!, kind, plain)?
+        } else {
+            return err(fault(tls_kind.protocol, 20, "a record could not be decrypted"))
+        }
+    } else {
+        readRecord(e!, kind, header, body)?
+    }
+}
+
+fn readRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void ! tls_error {
+    var content = kind
+    var payload: [byte] = copy body
+    if e.readKeys.on {
+        if kind != 23 {
+            /// A client that failed before it had the server's keys sends its alert in clear.
+            if !(kind == 21 && e.isServer && e.at != stage.open && e.readKeys.seq == 0) { return err(unexpected()) }
+        } else {
+            if e.readKeys.open!(header, body) is some(plain) {
+                var end = plain.len()
+                while end > 0 && plain[end - 1] == 0 { end -= 1 }
+                if end == 0 { return err(unexpected()) }
+                content = plain[end - 1] to int
+                if end -
+                    1 > 16384 { return err(fault(tls_kind.protocol, 22, "a record is too long")) }
+                payload = cut(plain, 0, end - 1)
+            } else {
+                return err(fault(tls_kind.protocol, 20, "a record could not be decrypted"))
+            }
+        }
+    } else if kind == 23 {
+        return err(unexpected())
+    }
+    takeContent(e!, content, payload)?
+}
+
+/// What a record held, once any protection is off.
+fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_error {
+    if e.pending.len() > 0 && content != 22 { return err(unexpected()) }
+    if content == 23 {
+        if e.at != stage.open { return err(unexpected()) }
+        if payload.len() == 0 { quietRecord(e!)? } else { e.quiet = 0 }
+        append(e.data!, payload)
+    } else if content == 21 {
+        if payload.len() != 2 { return err(decodeError()) }
+        const description = payload[1] to int
+        if description == 0 {
+            e.closed = true
+        } else if description == 90 {
+            quietRecord(e!)?
+        } else {
+            return err(fault(tls_kind.peerAlert, description, "the other side reported alert #description (#(alertName(description)))"))
+        }
+    } else if content == 22 {
+        if payload.len() == 0 { return err(unexpected()) }
+        append(e.pending!, payload)
+        var from = 0
+        while e.pending.len() - from >= 4 {
+            const length = ((e.pending[from + 1] to int) << 16) | ((e.pending[from + 2] to int) << 8) |
+                (e.pending[from + 3] to int)
+            if length > 65536 { return err(fault(tls_kind.protocol, 50, "a handshake message is too long")) }
+            if e.pending.len() - from < 4 + length { break }
+            const message = cut(e.pending, from, from + 4 + length)
+            from += 4 + length
+            const epochBefore = copy e.readKeys.secret
+            handleMessage(e!, message)?
+            /// Keys may only change at the end of a record.
+            if e.readKeys.secret != epochBefore &&
+                from != e.pending.len() { return err(unexpected()) }
+        }
+        e.pending = cut(e.pending, from, e.pending.len())
+    } else {
+        return err(unexpected())
+    }
+}
+
+fn quietRecord(inout e: engine) -> void ! tls_error {
+    e.quiet += 1
+    if e.quiet > 32 { return err(fault(tls_kind.protocol, 10, "too many records with nothing in them")) }
+}
+
+fn alertName(n: int) -> string {
+    switch n {
+        case 10: "unexpected message"
+        case 20: "bad record"
+        case 40: "handshake failure"
+        case 42: "bad certificate"
+        case 45: "certificate expired"
+        case 46: "certificate unknown"
+        case 47: "illegal parameter"
+        case 48: "unknown authority"
+        case 50: "decode error"
+        case 51: "decrypt error"
+        case 70: "protocol version"
+        case 80: "internal error"
+        case 112: "unrecognised name"
+        case 116: "certificate required"
+        case 120: "no application protocol"
+        case _: "see RFC 8446, section 6"
+    }
+}
+
+fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
+    const kind = message[0] to int
+    var r = readerOf(cut(message, 4, message.len()))
+    if e.at == stage.open { return handleLate(e!, kind, r!) }
+    if e.old { return handleOld(e!, kind, message, r!) }
+    if e.isServer {
+        if e.at == stage.hello && kind == 1 { return onClientHello(e!, message, r!) }
+        if e.at == stage.finished && kind == 20 { return onClientFinished(e!, message, r!) }
+        return err(unexpected())
+    }
+    if e.at == stage.hello && kind == 2 { return onServerHello(e!, message, r!) }
+    if e.at == stage.encryptedExtensions && kind == 8 {
+        onEncryptedExtensions(e!, r!)?
+        e.at = stage.certificate
+    } else if e.at == stage.certificate && kind == 13 && !e.certificateAsked {
+        e.requestContext = r.vec!(1)?
+        r.vec!(2)?
+        r.done()?
+        e.certificateAsked = true
+    } else if e.at == stage.certificate && kind == 11 {
+        onCertificate(e!, r!)?
+        e.at = stage.certificateVerify
+    } else if e.at == stage.certificateVerify && kind == 15 {
+        const scheme = r.number!(2)?
+        const signature = r.vec!(2)?
+        r.done()?
+        const content = signedContent(true, digest(hashSize(e.suite), e.transcript))
+        checkSignature(e.leaf[0], scheme, content, signature)?
+        e.at = stage.finished
+    } else if e.at == stage.finished && kind == 20 {
+        return onServerFinished(e!, message, r!)
+    } else {
+        return err(unexpected())
+    }
+    append(e.transcript!, message)
+}
+
+fn checkFinished(e: engine, trafficSecret: [byte], value: [byte]) -> void ! tls_error {
+    const size = hashSize(e.suite)
+    const key = expandLabel(size, trafficSecret, "finished", [], size)
+    if !hash.equalConstTime(hmac(size, key, digest(size, e.transcript)), value) {
+        return err(fault(tls_kind.protocol, 51, "the Finished message does not match the handshake"))
+    }
+}
+
+/// The handshake secrets from the key exchange, with the transcript up to the server's hello.
+fn startHandshakeKeys(inout e: engine, shared: [byte]) {
+    const size = hashSize(e.suite)
+    const early = extract(size, zeros(size), zeros(size))
+    const handshake = nextSecret(size, early, shared)
+    const th = digest(size, e.transcript)
+    e.clientSecret = deriveSecret(size, handshake, "c hs traffic", th)
+    e.serverSecret = deriveSecret(size, handshake, "s hs traffic", th)
+    e.masterSecret = nextSecret(size, handshake, zeros(size))
+}
+
+fn sharedSecret(group: int, mine: [byte], theirs: [byte]) -> [byte] ! tls_error {
+    if group == groupX25519 {
+        if theirs.len() == 32 {
+            if x25519.shared(mine, theirs) is some(s) { return ok(copy s) }
+        }
+    } else {
+        if theirs.len() == 65 {
+            if p256.shared(mine, theirs) is some(s) { return ok(copy s) }
+        }
+    }
+    err(illegal("the key share is not valid"))
+}
+
+/// The client's end of the hybrid: the server sent an ML-KEM ciphertext and an X25519 key, and the secret is the
+/// two shared secrets in that order.
+fn openHybrid(kemSecret: [byte], mine: [byte], theirs: [byte]) -> [byte] ! tls_error {
+    if theirs.len() == mlkem.ciphertextSize + 32 {
+        if mlkem.decapsulate(kemSecret, cut(theirs, 0, mlkem.ciphertextSize)) is some(first) {
+            const second = sharedSecret(
+                groupX25519,
+                mine,
+                cut(theirs, mlkem.ciphertextSize, theirs.len()),
+            )?
+            return ok(joined(first, second))
+        }
+    }
+    err(illegal("the key share is not valid"))
+}
+
+/// The server's end: what to send, and the secret.
+fn sealHybrid(inout e: engine, theirs: [byte]) -> ([byte], [byte]) ! tls_error {
+    if theirs.len() == mlkem.publicKeySize + 32 {
+        if mlkem.encapsulate(
+            cut(theirs, 0, mlkem.publicKeySize),
+            e.random.bytes!(32),
+        ) is some(made) {
+            e.group = groupX25519
+            const public = publicShare(e!)
+            const second = sharedSecret(
+                groupX25519,
+                e.share,
+                cut(theirs, mlkem.publicKeySize, theirs.len()),
+            )?
+            e.group = groupHybrid
+            return ok((joined(made.0, public), joined(made.1, second)))
+        }
+    }
+    err(illegal("the key share is not valid"))
+}
+
+/// The extensions of a message as (type, body) in order, refusing a type that appears twice.
+struct extensions {
+    kinds: [int]
+    bodies: [[byte]]
+
+    fn find(self, kind: int) -> int {
+        for i of 0..self.kinds.len() { if self.kinds[i] == kind { return i } }
+        -1
+    }
+}
+
+fn readExtensions(data: [byte]) -> extensions ! tls_error {
+    var r = readerOf(data)
+    var out = extensions { kinds: [], bodies: [] }
+    while r.left() > 0 {
+        const kind = r.number!(2)?
+        const body = r.vec!(2)?
+        if out.find(kind) >= 0 { return err(illegal("an extension appears twice")) }
+        out.kinds.push!(kind)
+        out.bodies.push!(copy body)
+        if out.kinds.len() > 64 { return err(decodeError()) }
+    }
+    ok(out)
+}
+
+/// ---- Client -----------------------------------------------------------------------------------
+
+fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
+    const legacy = r.number!(2)?
+    const random = r.take!(32)?
+    const session = r.vec!(1)?
+    const suite = r.number!(2)?
+    const compression = r.number!(1)?
+    const ext = readExtensions(r.vec!(2)?)?
+    r.done()?
+    const v = ext.find(43)
+    if v < 0 {
+        if e.retried || legacy != 0x0303 || compression != 0 {
+            return err(fault(tls_kind.noCommonVersion, 70, "the server speaks neither TLS 1.3 nor 1.2"))
+        }
+        return acceptOldHello(e!, message, random, session, suite, ext)
+    }
+    if ext.bodies[v] != [3, 4] {
+        return err(fault(tls_kind.noCommonVersion, 70, "the server chose a version that was not offered"))
+    }
+    if legacy != 0x0303 ||
+        session != e.sessionId ||
+        compression != 0 { return err(illegal("the server hello is wrong")) }
+    if suite != chacha &&
+        suite != aes128 &&
+        suite != aes256 { return err(illegal("the server chose a suite that was not offered")) }
+    const retry = random == retryRandom()
+    const k = ext.find(51)
+    for kind of ext.kinds {
+        if kind != 43 && kind != 51 && !(retry && kind == 44) {
+            return err(fault(tls_kind.protocol, 110, "the server hello has an extension that was not asked for"))
+        }
+    }
+    if retry {
+        if e.retried { return err(unexpected()) }
+        e.retried = true
+        e.suite = suite
+        var cookie: [byte] = []
+        const c = ext.find(44)
+        if c >= 0 { cookie = copy ext.bodies[c] }
+        if k >= 0 {
+            var g = readerOf(ext.bodies[k])
+            const group = g.number!(2)?
+            g.done()?
+            if group != groupP256 ||
+                e.group == groupP256 { return err(illegal("the server asked for a group that was not offered")) }
+            e.group = group
+        } else if cookie.len() == 0 {
+            return err(illegal("the server asked again for nothing new"))
+        }
+        replaceFirstHello(e!)
+        append(e.transcript!, message)
+        sendClientHello(e!, cookie)
+    } else {
+        acceptServerHello(e!, message, suite, k, ext)?
+    }
+}
+
+fn acceptServerHello(
+    inout e: engine,
+    message: [byte],
+    suite: int,
+    k: int,
+    ext: extensions,
+) -> void ! tls_error {
+    if e.retried && suite != e.suite { return err(illegal("the server changed its suite")) }
+    e.suite = suite
+    if k < 0 { return err(illegal("the server sent no key share")) }
+    var s = readerOf(ext.bodies[k])
+    const group = s.number!(2)?
+    const theirs = s.vec!(2)?
+    s.done()?
+    var shared: [byte] = []
+    if group == groupHybrid && e.kemSecret.len() > 0 && !e.retried {
+        shared = openHybrid(e.kemSecret, e.share, theirs)?
+    } else {
+        if group != e.group { return err(illegal("the server answered with another group")) }
+        shared = sharedSecret(group, e.share, theirs)?
+    }
+    secret.wipe(e.kemSecret!)
+    secret.wipe(e.share!)
+    e.group = group
+    append(e.transcript!, message)
+    startHandshakeKeys(e!, shared)
+    e.readKeys = keysFrom(e.suite, e.serverSecret)
+    e.writeKeys = keysFrom(e.suite, e.clientSecret)
+    e.at = stage.encryptedExtensions
+}
+
+/// After a retry request the first hello is replaced in the transcript by its hash.
+fn replaceFirstHello(inout e: engine) {
+    const h = digest(hashSize(e.suite), e.transcript)
+    var out: [byte] = [254]
+    vector(out!, 3, h)
+    e.transcript = out
+}
+
+fn onEncryptedExtensions(inout e: engine, inout r: reader) -> void ! tls_error {
+    const ext = readExtensions(r.vec!(2)?)?
+    r.done()?
+    for i of 0..ext.kinds.len() {
+        const kind = ext.kinds[i]
+        if kind == 16 {
+            chosenProtocol(e!, ext.bodies[i])?
+        } else if kind != 0 && kind != 10 {
+            return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
+        }
+    }
+}
+
+/// The protocol list of an ALPN extension with one name in it.
+fn protocolList(name: str) -> [byte] {
+    var one: [byte] = []
+    vector(one!, 1, "#name".bytes().toList())
+    var out: [byte] = []
+    vector(out!, 2, one)
+    out
+}
+
+/// The server's answer to our ALPN offer: one protocol, one that was offered.
+fn chosenProtocol(inout e: engine, body: [byte]) -> void ! tls_error {
+    var a = readerOf(body)
+    var list = readerOf(a.vec!(2)?)
+    a.done()?
+    const chosen = list.vec!(1)?
+    list.done()?
+    var found = false
+    for p of e.offeredAlpn {
+        if p.bytes().toList() == chosen {
+            e.alpnChosen = copy p
+            found = true
+        }
+    }
+    if !found { return err(illegal("the server chose a protocol that was not offered")) }
+}
+
+fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
+    /// TLS 1.3 has a request context, and extensions after each certificate.
+    var context: [byte] = []
+    if !e.old { context = r.vec!(1)? }
+    var list = readerOf(r.vec!(3)?)
+    r.done()?
+    if context.len() != 0 { return err(illegal("the certificate message is wrong")) }
+    var chain: [x509.certificate] = []
+    var count = 0
+    while list.left() > 0 {
+        const raw = list.vec!(3)?
+        if !e.old { list.vec!(2)? }
+        count += 1
+        if count > 16 { return err(fault(tls_kind.certificate, 42, "the server sent too many certificates")) }
+        switch x509.parse(raw) {
+            case ok(c): chain.push!(copy c)
+            case err(problem): {
+                /// An extra certificate that cannot be read is left out; the leaf must be readable.
+                if chain.len() == 0 { return err(refused(problem)) }
+            }
+        }
+    }
+    if chain.len() == 0 { return err(fault(tls_kind.certificate, 50, "the server sent no certificate")) }
+    switch x509.verify(chain, e.roots, e.name, e.now, x509.usage.server) {
+        case ok(_): {}
+        case err(problem): return err(refused(problem))
+    }
+    e.leaf = [copy chain[0]]
+}
+
+fn refused(problem: x509.x509_error) -> tls_error {
+    var alert = 42
+    if problem.kind == x509.x509_kind.expired { alert = 45 }
+    if problem.kind == x509.x509_kind.unknownIssuer { alert = 48 }
+    fault(tls_kind.certificate, alert, problem.message)
+}
+
+fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
+    checkFinished(e, e.serverSecret, r.data)?
+    append(e.transcript!, message)
+    const size = hashSize(e.suite)
+    const th = digest(size, e.transcript)
+    const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
+    const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
+    e.readKeys = keysFrom(e.suite, serverData)
+    /// Middleboxes expect this before the client's encrypted flight.
+    if !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
+    const context = copy e.requestContext
+    if e.certificateAsked { sendCertificate(e!, context, []) }
+    const clientSecret = copy e.clientSecret
+    sendFinished(e!, clientSecret)
+    e.writeKeys = keysFrom(e.suite, clientData)
+    finishHandshake(e!)
+}
+
+fn finishHandshake(inout e: engine) {
+    e.at = stage.open
+    e.transcript = []
+    secret.wipe(e.masterSecret!)
+    secret.wipe(e.clientSecret!)
+    secret.wipe(e.serverSecret!)
+}
+
+/// ---- Server -----------------------------------------------------------------------------------
+
+fn numbers(data: [byte]) -> [int] ! tls_error {
+    if data.len() % 2 != 0 { return err(decodeError()) }
+    var out: [int] = []
+    var r = readerOf(data)
+    while r.left() > 0 { out.push!(r.number!(2)?) }
+    ok(out)
+}
+
+fn has(list: [int], value: int) -> bool {
+    for v of list { if v == value { return true } }
+    false
+}
+
+fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
+    const legacy = r.number!(2)?
+    e.helloRandom = r.take!(32)?
+    e.sessionId = r.vec!(1)?
+    const suites = numbers(r.vec!(2)?)?
+    const compression = r.vec!(1)?
+    const ext = readExtensions(r.vec!(2)?)?
+    r.done()?
+    if e.sessionId.len() > 32 { return err(decodeError()) }
+
+    var versions: [int] = []
+    const v = ext.find(43)
+    if v >= 0 {
+        var vr = readerOf(ext.bodies[v])
+        versions = numbers(vr.vec!(1)?)?
+        vr.done()?
+    }
+    const old = !has(versions, 0x0304)
+    if legacy < 0x0303 || (old && v >= 0 && !has(versions, 0x0303)) {
+        return err(fault(tls_kind.noCommonVersion, 70, "the client speaks neither TLS 1.3 nor 1.2"))
+    }
+    if old {
+        if e.retried ||
+            !has0(compression) { return err(illegal("the client hello changed or offers no plain records")) }
+        readNames(e!, ext)?
+        return answerOldHello(e!, message, suites, ext)
+    }
+    if compression != [0] { return err(illegal("compression was offered")) }
+
+    /// The client's order decides between suites.
+    var suite = 0
+    for s of suites {
+        if suite == 0 && (s == chacha || s == aes128 || s == aes256) { suite = s }
+    }
+    if suite == 0 { return err(fault(tls_kind.noCommonSuite, 40, "no cipher suite in common")) }
+    if e.retried && suite != e.suite { return err(illegal("the client changed its suites")) }
+    e.suite = suite
+
+    const g = ext.find(10)
+    const s = ext.find(13)
+    const k = ext.find(51)
+    if g < 0 ||
+        s < 0 ||
+        k < 0 { return err(fault(tls_kind.protocol, 109, "the client hello lacks an extension")) }
+    var gr = readerOf(ext.bodies[g])
+    const groups = numbers(gr.vec!(2)?)?
+    var sr = readerOf(ext.bodies[s])
+    const schemes = numbers(sr.vec!(2)?)?
+    const scheme = chooseScheme(e.id.kind, schemes)
+    if scheme == 0 { return err(fault(tls_kind.noCommonSuite, 40, "the client accepts no signature this key can make")) }
+
+    var kr = readerOf(ext.bodies[k])
+    var list = readerOf(kr.vec!(2)?)
+    kr.done()?
+    var group = 0
+    var theirs: [byte] = []
+    while list.left() > 0 {
+        const offered = list.number!(2)?
+        const key = list.vec!(2)?
+        if !has(
+            groups,
+            offered,
+        ) { return err(illegal("a key share is for a group that was not offered")) }
+        const usable = offered == groupHybrid || offered == groupX25519 || offered == groupP256
+        /// The hybrid wins wherever it stands in the list.
+        if usable && (group == 0 || offered == groupHybrid) {
+            group = offered
+            theirs = copy key
+        }
+    }
+
+    readNames(e!, ext)?
+
+    if group == 0 {
+        if e.retried { return err(illegal("the client did not send the share that was asked for")) }
+        const want = has(
+            groups,
+            groupX25519,
+        ) ? groupX25519 : (has(groups, groupP256) ? groupP256 : 0)
+        if want == 0 { return err(fault(tls_kind.noCommonSuite, 40, "no key exchange group in common")) }
+        append(e.transcript!, message)
+        replaceFirstHello(e!)
+        e.retried = true
+        e.group = want
+        var retryExt: [byte] = []
+        extension(retryExt!, 43, [3, 4])
+        var chosen: [byte] = []
+        put(chosen!, want, 2)
+        extension(retryExt!, 51, chosen)
+        sendServerHello(e!, retryRandom(), retryExt)
+        if e.sessionId.len() > 0 { append(e.output!, [20, 3, 3, 0, 1, 1]) }
+    } else {
+        answerClientHello(e!, message, group, theirs, scheme)?
+    }
+}
+
+fn answerClientHello(
+    inout e: engine,
+    message: [byte],
+    group: int,
+    theirs: [byte],
+    scheme: int,
+) -> void ! tls_error {
+    if e.retried &&
+        group != e.group { return err(illegal("the client sent another group than the one asked for")) }
+    e.group = group
+
+    var mine: [byte] = []
+    var shared: [byte] = []
+    if group == groupHybrid {
+        const answer = sealHybrid(e!, theirs)?
+        mine = copy answer.0
+        shared = copy answer.1
+    } else {
+        mine = publicShare(e!)
+        shared = sharedSecret(group, e.share, theirs)?
+    }
+    secret.wipe(e.share!)
+    append(e.transcript!, message)
+
+    var helloExt: [byte] = []
+    extension(helloExt!, 43, [3, 4])
+    var share: [byte] = []
+    put(share!, group, 2)
+    vector(share!, 2, mine)
+    extension(helloExt!, 51, share)
+    sendServerHello(e!, e.random.bytes!(32), helloExt)
+    if e.sessionId.len() > 0 && !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
+
+    startHandshakeKeys(e!, shared)
+    e.writeKeys = keysFrom(e.suite, e.serverSecret)
+    e.readKeys = keysFrom(e.suite, e.clientSecret)
+
+    var encrypted: [byte] = []
+    if e.alpnChosen.len() > 0 { extension(encrypted!, 16, protocolList(e.alpnChosen)) }
+    var body: [byte] = []
+    vector(body!, 2, encrypted)
+    sendHandshake(e!, 8, body)
+    const chain = copy e.id.chain
+    sendCertificate(e!, [], chain)
+    const size = hashSize(e.suite)
+    const signature = sign(
+        e.id,
+        scheme,
+        signedContent(true, digest(size, e.transcript)),
+        e.random.bytes!(64),
+    )?
+    var verify: [byte] = []
+    put(verify!, scheme, 2)
+    vector(verify!, 2, signature)
+    sendHandshake(e!, 15, verify)
+    const serverSecret = copy e.serverSecret
+    sendFinished(e!, serverSecret)
+
+    const th = digest(size, e.transcript)
+    const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
+    const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
+    e.writeKeys = keysFrom(e.suite, serverData)
+    e.nextRead = keysFrom(e.suite, clientData)
+    e.at = stage.finished
+}
+
+/// The server name and the application protocol of a client hello.
+fn readNames(inout e: engine, ext: extensions) -> void ! tls_error {
+    const n = ext.find(0)
+    if n >= 0 {
+        var nr = readerOf(ext.bodies[n])
+        var names = readerOf(nr.vec!(2)?)
+        const nameKind = names.number!(1)?
+        const host = names.vec!(2)?
+        if nameKind == 0 {
+            var text = ""
+            for b of host {
+                if (b to int) <= 32 ||
+                    (b to int) >= 127 { return err(illegal("the server name is not a host name")) }
+                text.pushByte!(b)
+            }
+            e.serverName = text
+        }
+    }
+
+    const a = ext.find(16)
+    if a >= 0 && e.offeredAlpn.len() > 0 {
+        var ar = readerOf(ext.bodies[a])
+        var names = readerOf(ar.vec!(2)?)
+        ar.done()?
+        var wanted: [[byte]] = []
+        while names.left() > 0 {
+            const p = names.vec!(1)?
+            wanted.push!(copy p)
+        }
+        for mine of e.offeredAlpn {
+            for w of wanted {
+                if e.alpnChosen.len() == 0 &&
+                    mine.bytes().toList() == w { e.alpnChosen = copy mine }
+            }
+        }
+        if e.alpnChosen.len() == 0 { return err(fault(tls_kind.noCommonProtocol, 120, "no application protocol in common")) }
+    }
+}
+
+fn has0(data: [byte]) -> bool {
+    for b of data { if b == 0 { return true } }
+    false
+}
+
+fn sendServerHello(inout e: engine, random: [byte], ext: [byte]) {
+    var body: [byte] = [3, 3]
+    append(body!, random)
+    vector(body!, 1, e.sessionId)
+    put(body!, e.suite, 2)
+    body.push!(0)
+    vector(body!, 2, ext)
+    sendHandshake(e!, 2, body)
+}
+
+fn onClientFinished(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
+    checkFinished(e, e.clientSecret, r.data)?
+    e.readKeys = keysFrom(e.suite, e.nextRead.secret)
+    e.nextRead = noKeys()
+    finishHandshake(e!)
+}
+
+/// ---- TLS 1.2 ----------------------------------------------------------------------------------
+
+/// The server marks its random this way when it could have spoken 1.3, so a downgrade is noticed.
+const downgrade = "444f574e47524401"
+
+fn joined(a: [byte], b: [byte]) -> [byte] {
+    var out: [byte] = copy a
+    append(out!, b)
+    out
+}
+
+/// The record keys of one side, cut from the key block.
+fn oldKeys(e: engine, server: bool) -> keys {
+    const k = keySize(e.suite)
+    const v = isChacha(e.suite) ? 12 : 4
+    const block = prf(
+        hashSize(e.suite),
+        e.masterSecret,
+        "key expansion",
+        joined(e.serverRandom, e.helloRandom),
+        2 * (k + v),
+    )
+    const side = server ? 1 : 0
+    keys {
+        on: true,
+        old: true,
+        suite: e.suite,
+        secret: [],
+        key: cut(block, side * k, side * k + k),
+        iv: cut(block, 2 * k + side * v, 2 * k + side * v + v),
+        seq: 0,
+    }
+}
+
+/// Only the extended master secret: it binds the secret to the whole handshake.
+fn oldMaster(inout e: engine, shared: [byte]) {
+    const size = hashSize(e.suite)
+    e.masterSecret = prf(size, shared, "extended master secret", digest(size, e.transcript), 48)
+}
+
+fn oldFinished(e: engine, label: str) -> [byte] =
+    prf(hashSize(e.suite), e.masterSecret, label, digest(hashSize(e.suite), e.transcript), 12)
+
+fn sendOldFinished(inout e: engine) {
+    append(e.output!, [20, 3, 3, 0, 1, 1])
+    e.writeKeys = oldKeys(e, e.isServer)
+    const value = oldFinished(e, e.isServer ? "server finished" : "client finished")
+    sendHandshake(e!, 20, value)
+}
+
+fn acceptOldHello(
+    inout e: engine,
+    message: [byte],
+    random: [byte],
+    session: [byte],
+    suite: int,
+    ext: extensions,
+) -> void ! tls_error {
+    const mark = hash.hex(cut(random, 24, 32))
+    if !e.capped && (mark == downgrade || mark == "444f574e47524400") {
+        return err(illegal("the server speaks TLS 1.3, so this downgrade was forced by someone in between"))
+    }
+    if !forEcdsa(suite) &&
+        !forRsa(suite) { return err(illegal("the server chose a suite that was not offered")) }
+    if session.len() > 32 ||
+        session == e.sessionId { return err(illegal("the server resumed a session that does not exist")) }
+    var master = false
+    for i of 0..ext.kinds.len() {
+        const kind = ext.kinds[i]
+        if kind == 23 {
+            master = true
+        } else if kind == 0xff01 {
+            if ext.bodies[i] != [0] { return err(illegal("the server sent renegotiation data")) }
+        } else if kind == 16 {
+            chosenProtocol(e!, ext.bodies[i])?
+        } else if kind != 0 && kind != 11 {
+            return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
+        }
+    }
+    if !master { return err(fault(tls_kind.protocol, 40, "the server lacks the extended master secret")) }
+    e.old = true
+    e.suite = suite
+    e.serverRandom = copy random
+    secret.wipe(e.share!)
+    append(e.transcript!, message)
+    e.at = stage.certificateOld
+}
+
+/// The 1.2 handshake after the hellos, for both sides.
+fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> void ! tls_error {
+    if e.at == stage.finished && kind == 20 {
+        const label = e.isServer ? "client finished" : "server finished"
+        if !hash.equalConstTime(oldFinished(e, label), r.data) {
+            return err(fault(tls_kind.protocol, 51, "the Finished message does not match the handshake"))
+        }
+        if e.isServer {
+            append(e.transcript!, message)
+            sendOldFinished(e!)
+        }
+        finishHandshake(e!)
+    } else if e.isServer && e.at == stage.clientKeyExchange && kind == 16 {
+        const theirs = r.vec!(1)?
+        r.done()?
+        const shared = sharedSecret(e.group, e.share, theirs)?
+        secret.wipe(e.share!)
+        append(e.transcript!, message)
+        oldMaster(e!, shared)
+        e.at = stage.changeCipher
+    } else if !e.isServer && e.at == stage.certificateOld && kind == 11 {
+        onCertificate(e!, r!)?
+        const rsaKey = e.leaf[0].keyKind == x509.key_kind.rsa
+        if rsaKey != forRsa(e.suite) { return err(illegal("the certificate does not fit the suite")) }
+        append(e.transcript!, message)
+        e.at = stage.keyExchange
+    } else if !e.isServer && e.at == stage.keyExchange && kind == 12 {
+        onKeyExchange(e!, r!)?
+        append(e.transcript!, message)
+        e.at = stage.helloDone
+    } else if !e.isServer && e.at == stage.helloDone && kind == 13 && !e.certificateAsked {
+        e.certificateAsked = true
+        append(e.transcript!, message)
+    } else if !e.isServer && e.at == stage.helloDone && kind == 14 {
+        r.done()?
+        append(e.transcript!, message)
+        sendClientFlight(e!)?
+    } else {
+        return err(unexpected())
+    }
+}
+
+fn onKeyExchange(inout e: engine, inout r: reader) -> void ! tls_error {
+    const curveType = r.number!(1)?
+    const group = r.number!(2)?
+    const point = r.vec!(1)?
+    const scheme = r.number!(2)?
+    const signature = r.vec!(2)?
+    r.done()?
+    if curveType != 3 || (group != groupX25519 && group != groupP256) {
+        return err(illegal("the server chose a group that was not offered"))
+    }
+    var content = joined(e.helloRandom, e.serverRandom)
+    append(content!, cut(r.data, 0, 4 + point.len()))
+    checkOldSignature(e.leaf[0], scheme, content, signature)?
+    e.group = group
+    e.peerShare = copy point
+}
+
+/// TLS 1.2 also signs with PKCS #1 v1.5, and its ECDSA schemes do not name a curve.
+fn checkOldSignature(
+    leaf: x509.certificate,
+    scheme: int,
+    content: [byte],
+    signature: [byte],
+) -> void ! tls_error {
+    const size = scheme >> 8 == 6 ? 64 : (scheme >> 8 == 5 ? 48 : 32)
+    const hashed = size == 64 ? hash.digest(sha512.new(), content) : digest(size, content)
+    var good = false
+    if scheme == 0x0401 || scheme == 0x0501 || scheme == 0x0601 {
+        good = leaf.keyKind == x509.key_kind.rsa && rsa.verifyPkcs1(
+            leaf.publicKey,
+            leaf.exponent,
+            hashed,
+            signature,
+        )
+    } else if (scheme == sigEcdsa256 || scheme == sigEcdsa384) &&
+        leaf.keyKind == x509.key_kind.p256 {
+        good = p256.verify(leaf.publicKey, hashed, rawSignature(signature, 32))
+    } else if (scheme == sigEcdsa256 || scheme == sigEcdsa384) &&
+        leaf.keyKind == x509.key_kind.p384 {
+        good = p384.verify(leaf.publicKey, hashed, rawSignature(signature, 48))
+    } else {
+        return checkSignature(leaf, scheme, content, signature)
+    }
+    if !good { return err(fault(tls_kind.protocol, 51, "the handshake signature is wrong")) }
+}
+
+fn sendClientFlight(inout e: engine) -> void ! tls_error {
+    const mine = publicShare(e!)
+    const shared = sharedSecret(e.group, e.share, e.peerShare)?
+    secret.wipe(e.share!)
+    if e.certificateAsked { sendHandshake(e!, 11, [0, 0, 0]) }
+    var body: [byte] = []
+    vector(body!, 1, mine)
+    sendHandshake(e!, 16, body)
+    oldMaster(e!, shared)
+    sendOldFinished(e!)
+    e.at = stage.changeCipher
+}
+
+fn answerOldHello(
+    inout e: engine,
+    message: [byte],
+    suites: [int],
+    ext: extensions,
+) -> void ! tls_error {
+    const refuse = fault(
+        tls_kind.noCommonSuite,
+        40,
+        "nothing in common with the client for TLS 1.2",
+    )
+    if ext.find(23) < 0 { return err(fault(tls_kind.protocol, 40, "the client lacks the extended master secret")) }
+    const reneg = ext.find(0xff01)
+    if reneg >= 0 &&
+        ext.bodies[reneg] != [0] { return err(illegal("the client sent renegotiation data")) }
+    const g = ext.find(10)
+    const s = ext.find(13)
+    if g < 0 ||
+        s < 0 { return err(fault(tls_kind.protocol, 109, "the client hello lacks an extension")) }
+    var gr = readerOf(ext.bodies[g])
+    const groups = numbers(gr.vec!(2)?)?
+    var sr = readerOf(ext.bodies[s])
+    const scheme = chooseScheme(e.id.kind, numbers(sr.vec!(2)?)?)
+    var group = 0
+    for offered of groups {
+        if group == 0 && (offered == groupX25519 || offered == groupP256) { group = offered }
+    }
+    var suite = 0
+    for offered of suites {
+        const fits = e.id.kind == secret_kind.rsa ? forRsa(offered) : forEcdsa(offered)
+        if suite == 0 && fits { suite = offered }
+    }
+    if scheme == 0 || group == 0 || suite == 0 { return err(refuse) }
+    e.old = true
+    e.suite = suite
+    e.group = group
+    var random = e.random.bytes!(24)
+    append(random!, hash.fromHex(downgrade) ?? [])
+    e.serverRandom = copy random
+    append(e.transcript!, message)
+
+    var helloExt: [byte] = []
+    extension(helloExt!, 0xff01, [0])
+    extension(helloExt!, 23, [])
+    if ext.find(11) >= 0 { extension(helloExt!, 11, [1, 0]) }
+    if e.alpnChosen.len() > 0 { extension(helloExt!, 16, protocolList(e.alpnChosen)) }
+    /// A new session id would offer resumption; echoing the client's would claim it.
+    e.sessionId = []
+    sendServerHello(e!, random, helloExt)
+
+    var list: [byte] = []
+    for c of e.id.chain { vector(list!, 3, c) }
+    var certificates: [byte] = []
+    vector(certificates!, 3, list)
+    sendHandshake(e!, 11, certificates)
+
+    const mine = publicShare(e!)
+    var params: [byte] = [3]
+    put(params!, group, 2)
+    vector(params!, 1, mine)
+    var content = joined(e.helloRandom, e.serverRandom)
+    append(content!, params)
+    const signature = sign(e.id, scheme, content, e.random.bytes!(64))?
+    put(params!, scheme, 2)
+    vector(params!, 2, signature)
+    sendHandshake(e!, 12, params)
+    sendHandshake(e!, 14, [])
+    e.at = stage.clientKeyExchange
+}
+
+/// ---- After the handshake ----------------------------------------------------------------------
+
+fn handleLate(inout e: engine, kind: int, inout r: reader) -> void ! tls_error {
+    quietRecord(e!)?
+    if e.old {
+        /// Renegotiation is refused: a server's request is turned down, a client's new hello ends the connection.
+        if e.isServer || kind != 0 {
+            return err(fault(tls_kind.protocol, 100, "renegotiation is not supported"))
+        }
+        sendAlert(e!, 1, 100)
+    } else if kind != 4 || e.isServer {
+        keyUpdate(e!, kind, r!)?
+    }
+}
+
+fn keyUpdate(inout e: engine, kind: int, inout r: reader) -> void ! tls_error {
+    if kind != 24 { return err(unexpected()) }
+    const request = r.number!(1)?
+    r.done()?
+    if request > 1 { return err(illegal("a key update is wrong")) }
+    const size = hashSize(e.suite)
+    const next = expandLabel(size, e.readKeys.secret, "traffic upd", [], size)
+    e.readKeys = keysFrom(e.suite, next)
+    if request == 1 && !e.sentClose { updateWriteKeys(e!, false) }
+}
+
+/// ---- Streams ----------------------------------------------------------------------------------
+
+//~ A TLS connection over TCP. It is an `io.reader` and an `io.writer`.
+pub struct stream {
+    socket: tcp.stream
+    state: engine
+    //~ What went wrong last, when a read or write fails with `invalidData`.
+    problem: [tls_error]
+}
+
+impl stream {
+    //~ A time limit for every read and write that follows.
+    fn deadline(inout self, at: time.instant?) { self.socket.deadline!(at) }
+
+    fn peer(self) -> ip.endpoint ! io_error = self.socket.peer()
+
+    fn local(self) -> ip.endpoint ! io_error = self.socket.local()
+
+    //~ The protocol agreed through ALPN, or "".
+    fn alpn(self) -> string = self.state.alpn()
+
+    //~ On a server, the name the client asked for, or "".
+    fn requestedName(self) -> string = self.state.requestedName()
+
+    //~ The detail behind the last `invalidData` error.
+    fn lastError(self) -> tls_error? {
+        if self.problem.len() == 0 { return none }
+        copy self.problem[0]
+    }
+
+    //~ Waits until a `read!` would not wait: there are bytes, or the other side has finished or gone. The
+    //~ socket's deadline applies.
+    fn readable(inout self) -> void ! io_error {
+        while !self.state.hasInput() {
+            flushEngine(self!)?
+            self.socket.readable!()?
+            pump(self!)?
+        }
+    }
+
+    //~ Whether the connection is open and quiet, fit to be used again: false once the other side has closed it
+    //~ or sent something nobody asked for. It takes in what has already arrived and does not wait.
+    fn isIdle(inout self) -> bool {
+        while !self.state.hasInput() && !self.socket.isIdle() {
+            switch pump(self!) {
+                case ok(_): {}
+                case err(_): return false
+            }
+        }
+        !self.state.hasInput()
+    }
+
+    //~ Ends the sending side, telling the other side that nothing was cut off.
+    fn finish(inout self) -> void ! io_error {
+        self.state.close!()
+        flushEngine(self!)?
+        self.socket.finish!()
+    }
+}
+
+fn flushEngine(inout s: stream) -> void ! io_error {
+    const out = s.state.takeOutgoing!()
+    if out.len() > 0 { io.writeAll(s.socket!, out)? }
+}
+
+fn broken(message: str) -> io_error =
+    io_error { kind: io_kind.invalidData, code: 0, message: "#message" }
+
+/// Reads once from the socket into the engine. A socket that ends without `close_notify` is an error.
+fn pump(inout s: stream) -> void ! io_error {
+    var chunk: [byte] = []
+    for i of 0..16709 { chunk.push!(0) }
+    const n = s.socket.read!(chunk[..]!)?
+    if n == 0 {
+        return err(io_error { kind: io_kind.unexpectedEof, code: 0, message: "the connection ended without close_notify" })
+    }
+    var got = cut(chunk, 0, n)
+    switch s.state.received!(got) {
+        case ok(_): flushEngine(s!)?
+        case err(e): {
+            s.problem = [copy e]
+            switch flushEngine(s!) {
+                case ok(_): {}
+                case err(_): {}
+            }
+            return err(broken(e.message))
+        }
+    }
+}
+
+impl io.reader for stream {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error {
+        while true {
+            const n = self.state.read!(buf[..]!)
+            if n > 0 { return ok(n) }
+            if self.state.peerFinished() || buf.len() == 0 { return ok(0) }
+            flushEngine(self!)?
+            pump(self!)?
+        }
+        ok(0)
+    }
+}
+
+impl io.writer for stream {
+    fn write(inout self, data: [byte..]) -> int ! io_error {
+        switch self.state.write!(data) {
+            case ok(_): {}
+            case err(e): {
+                self.problem = [copy e]
+                return err(broken(e.message))
+            }
+        }
+        flushEngine(self!)?
+        ok(data.len())
+    }
+    fn flush(inout self) -> void ! io_error {}
+}
+
+fn handshake(sink socket: tcp.stream, sink state: engine) -> stream ! tls_error {
+    var s = stream { socket: socket, state: state, problem: [] }
+    while true {
+        switch flushEngine(s!) {
+            case ok(_): {}
+            case err(e): return err(fault(tls_kind.io, -1, "the TLS handshake failed: #e"))
+        }
+        if s.state.established() { break }
+        if s.state.peerFinished() {
+            return err(fault(tls_kind.truncated, -1, "the other side closed during the handshake"))
+        }
+        switch pump(s!) {
+            case ok(_): {}
+            case err(e): {
+                if s.problem.len() > 0 { return err(copy s.problem[0]) }
+                const kind = e.kind == io_kind.unexpectedEof ? tls_kind.truncated : tls_kind.io
+                return err(fault(kind, -1, "the TLS handshake failed: #e"))
+            }
+        }
+    }
+    ok(s)
+}
+
+fn entropy() -> [byte] ! tls_error {
+    switch random.bytes(32) {
+        case ok(b): ok(copy b)
+        case err(e): err(fault(tls_kind.io, -1, "no random bytes: #e"))
+    }
+}
+
+fn wall() -> time.moment ! tls_error {
+    switch time.wallNow() {
+        case ok(m): ok(m)
+        case err(e): err(fault(tls_kind.io, -1, "the clock cannot be read: #e"))
+    }
+}
+
+//~ Speaks TLS as a client over `socket`, trusting what the computer trusts, and checks that the certificate is
+//~ for `name`. A deadline set on the socket covers the handshake.
+pub fn client(sink socket: tcp.stream, name: str) -> stream ! tls_error {
+    switch x509.roots.system() {
+        case ok(roots): clientWith(socket!!, name, client_config { roots: copy roots, alpn: [] })
+        case err(e): err(fault(tls_kind.badConfig, -1, "#e"))
+    }
+}
+
+//~ As `client`, with your own roots and ALPN protocols.
+pub fn clientWith(
+    sink socket: tcp.stream,
+    name: str,
+    sink config: client_config,
+) -> stream ! tls_error {
+    const state = engine.client(name, config!!, entropy()?, wall()?)?
+    handshake(socket!!, state!!)
+}
+
+//~ Answers the client on `socket`. Call it in the task that serves the connection, not in the accept loop.
+pub fn serve(sink socket: tcp.stream, sink config: server_config) -> stream ! tls_error {
+    const state = engine.server(config!!, entropy()?, wall()?)?
+    handshake(socket!!, state!!)
+}
