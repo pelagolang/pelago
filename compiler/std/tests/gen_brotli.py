@@ -28,6 +28,9 @@ good = [
     ("page", page, brotli(page, "-q", "11")),
     ("mixed", mixed, brotli(mixed, "-q", "9", "--lgwin=10")),
 ]
+# Much more comes out than goes in: a reader has used up its input while the decoder still holds output.
+zeros = bytes(70000)
+packed_zeros = brotli(zeros, "-q", "11")
 base = good[5][2]
 bad = [
     ("cut", base[:-3], "the stream is cut short"),
@@ -71,6 +74,7 @@ fn pieces(data: [byte], chunk: int) -> [byte] ! compress_error {
 }
 
 fn main() -> void ! error {"""]
+out[0] = out[0].replace("fn main()", "fn zeros() -> [byte] = " + lit(packed_zeros) + "\n\nfn main()")
 expected = []
 for i, (name, data, packed) in enumerate(good):
     out.append(f"    const g{i}: [byte] = {lit(packed)}")
@@ -94,6 +98,15 @@ out.append("""    var small = brotli.decoder()
     var r = brotli.reader(io.cursorOf(copy g4))
     const all = io.readToEnd(r!)?
     show("reader", ok(all))
+    var z = brotli.reader(io.cursorOf(zeros()))
+    var part = [0 to byte; 4096]
+    var total = 0
+    while true {
+        const k = z.read!(part[..]!)?
+        if k == 0 { break }
+        total += k
+    }
+    print("small input, large output: #(total)")
     /// A cut or a flipped bit is refused or gives bytes, and never stops the program.
     var refused = 0
     var cuts = 0
@@ -110,6 +123,6 @@ out.append("""    var small = brotli.decoder()
     }
     print("done")
 }""")
-expected += ["the window is over the limit", f"reader: {len(prose)} {zlib.crc32(prose)}", "true", "done"]
+expected += ["the window is over the limit", f"reader: {len(prose)} {zlib.crc32(prose)}", f"small input, large output: {len(zeros)}", "true", "done"]
 open("brotli.pel", "w").write("\n".join(out) + "\n")
 open("brotli.out", "w").write("\n".join(expected) + "\n")

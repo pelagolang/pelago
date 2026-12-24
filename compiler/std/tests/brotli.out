@@ -15,5 +15,6 @@ window: not a window size
 limit: the output is over the limit
 the window is over the limit
 reader: 787 3584067561
+small input, large output: 70000
 true
 done
