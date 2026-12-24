@@ -105,10 +105,12 @@ fn talk(
     at: int,
     broken: fault_kind,
     where: int,
+    highest: int,
 ) -> int ! error {
     var roots = x509.roots.empty()
     roots.addPem!(trust)?
-    var c = tls.engine.client(
+    var c = tls.engine.clientUpTo(
+        highest,
         name,
         tls.client_config { roots: copy roots, alpn: copy alpn },
         entropy(3),
@@ -159,6 +161,17 @@ fn talk(
             return ok(0)
         }
     }
+    /// TLS 1.2 takes one more flight.
+    const tail = s.takeOutgoing!()
+    if tail.len() > 0 {
+        switch give(c!, tail, slow) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }
+        }
+    }
     if !c.established() || !s.established() {
         print("#label: not finished")
         return ok(0)
@@ -178,8 +191,35 @@ fn talk(
     give(c!, back, slow)?
     var answer: [byte; 16] = [0; 16]
     const m = c.read!(answer[..]!)
-    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())'")
+    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())', version #(c.protocolVersion()) #(s.protocolVersion()), group #(c.keyGroup()) #(s.keyGroup())")
     ok(0)
+}
+
+/// A client that speaks 1.3 is given what the server says to a 1.2 one.
+fn downgraded() -> void ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var old = tls.engine.clientUpTo(
+        771,
+        "pelago.test",
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    var new_ = tls.engine.client(
+        "pelago.test",
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config { identity: id, alpn: [] }, entropy(4), at)?
+    s.received!(old.takeOutgoing!())?
+    switch new_.received!(s.takeOutgoing!()) {
+        case ok(_): print("WRONG downgrade accepted")
+        case err(e): print("downgrade: #(describe(e))")
+    }
 }
 
 fn garbage(label: str, bytes: str) -> void ! error {
@@ -199,16 +239,40 @@ fn main() -> void ! error {
     schedule()
     const now = 1800000000
     const none_ = fault_kind.none_
-    talk("plain", "pelago.test", caPem, [], now, none_, 0)?
-    talk("alpn", "pelago.test", caPem, ["spdy", "http/1.1"], now, none_, 0)?
-    talk("byte by byte", "pelago.test", caPem, ["h2"], now, fault_kind.slow, 0)?
-    talk("no common protocol", "pelago.test", caPem, ["spdy"], now, none_, 0)?
-    talk("wrong name", "other.test", caPem, [], now, none_, 0)?
-    talk("expired", "pelago.test", caPem, [], 2100000000, none_, 0)?
-    talk("unknown issuer", "pelago.test", otherPem, [], now, none_, 0)?
-    talk("changed server hello", "pelago.test", caPem, [], now, fault_kind.flipServer, 50)?
-    talk("changed server flight", "pelago.test", caPem, [], now, fault_kind.flipServer, -1)?
-    talk("changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1)?
+    talk("plain", "pelago.test", caPem, [], now, none_, 0, 772)?
+    talk("alpn", "pelago.test", caPem, ["spdy", "http/1.1"], now, none_, 0, 772)?
+    talk("byte by byte", "pelago.test", caPem, ["h2"], now, fault_kind.slow, 0, 772)?
+    talk("no common protocol", "pelago.test", caPem, ["spdy"], now, none_, 0, 772)?
+    talk("wrong name", "other.test", caPem, [], now, none_, 0, 772)?
+    talk("expired", "pelago.test", caPem, [], 2100000000, none_, 0, 772)?
+    talk("unknown issuer", "pelago.test", otherPem, [], now, none_, 0, 772)?
+    talk("changed server hello", "pelago.test", caPem, [], now, fault_kind.flipServer, 50, 772)?
+    talk("changed server flight", "pelago.test", caPem, [], now, fault_kind.flipServer, -1, 772)?
+    talk("changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1, 772)?
+    talk("1.2", "pelago.test", caPem, ["h2"], now, none_, 0, 771)?
+    talk("1.2 byte by byte", "pelago.test", caPem, [], now, fault_kind.slow, 0, 771)?
+    talk("1.2 wrong name", "other.test", caPem, [], now, none_, 0, 771)?
+    talk(
+        "1.2 changed server signature",
+        "pelago.test",
+        caPem,
+        [],
+        now,
+        fault_kind.flipServer,
+        -12,
+        771,
+    )?
+    talk(
+        "1.2 changed client finished",
+        "pelago.test",
+        caPem,
+        [],
+        now,
+        fault_kind.flipClient,
+        -1,
+        771,
+    )?
+    downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
     garbage("empty handshake", "1603030000")?

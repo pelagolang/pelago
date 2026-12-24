@@ -1,0 +1,22 @@
+/// Written by `gen_tls.py`; do not edit.
+import std.time
+import std.x509
+
+fn judge(label: str, chain: [x509.certificate], roots: x509.roots, name: str) {
+    switch x509.verify(chain, roots, name, time.fromUnix(1800000000), x509.usage.server) {
+        case ok(_): print("#label: ok")
+        case err(e): print("#label: #(e.message)")
+    }
+}
+
+fn main() -> void ! error {
+    const leaf = x509.parsePem("-----BEGIN CERTIFICATE-----\nMIIBZDCCAQqgAwIBAgICUOIwCgYIKoZIzj0EAwIwITEfMB0GA1UEAwwWcGVsYWdv\nIHdpbmRvd3MgdGVzdCBjYTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBa\nMBYxFDASBgNVBAMMC3BlbGFnby50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD\nQgAEpi8EjzZzWYCcLUbCBJ19e/Jow8BzxHJ1PLGKJKitILHKzPgQS2ZnlcfzXayd\nxESzwsYZeBmMSYWZVbmZVtpe26M9MDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzAN\nggtwZWxhZ28udGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNI\nADBFAiEA5anZJaOUgPKu0kJRE5dtB9kZPPKb7OijyJgJebsUcXQCIBVKhnuSgQOA\nN+AvaD4l85K18C2qbeIzCNzRmbR/srrO\n-----END CERTIFICATE-----\n")?
+    var chain = copy leaf
+    for c of x509.parsePem("-----BEGIN CERTIFICATE-----\nMIIBQzCB66ADAgECAgJQ4TAKBggqhkjOPQQDAjAhMR8wHQYDVQQDDBZwZWxhZ28g\nd2luZG93cyB0ZXN0IGNhMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFow\nITEfMB0GA1UEAwwWcGVsYWdvIHdpbmRvd3MgdGVzdCBjYTBZMBMGByqGSM49AgEG\nCCqGSM49AwEHA0IABA3MdkjHijEY8mEoZv6D7xn0AwT2IzmeEhGhDys9HAXPMOgC\ndne8uRKUPpn/cRQOqbwkcTvht1wx/0BUckxPnQCjEzARMA8GA1UdEwEB/wQFMAMB\nAf8wCgYIKoZIzj0EAwIDRwAwRAIgNWy5WZsodAg1r1iH2d0ZULuKlEV3yMG6duHr\nfFGc3GwCIDgem0IvhpCnooVbxdBCwz8Lb1k84amgkDAbC9sQhnut\n-----END CERTIFICATE-----\n")? { chain.push!(copy c) }
+    const system = x509.roots.system()?
+    judge("system roots", chain, system, "pelago.test")
+    judge("wrong name", chain, system, "other.test")
+    var added = x509.roots.system()?
+    added.addPem!("-----BEGIN CERTIFICATE-----\nMIIBQzCB66ADAgECAgJQ4TAKBggqhkjOPQQDAjAhMR8wHQYDVQQDDBZwZWxhZ28g\nd2luZG93cyB0ZXN0IGNhMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFow\nITEfMB0GA1UEAwwWcGVsYWdvIHdpbmRvd3MgdGVzdCBjYTBZMBMGByqGSM49AgEG\nCCqGSM49AwEHA0IABA3MdkjHijEY8mEoZv6D7xn0AwT2IzmeEhGhDys9HAXPMOgC\ndne8uRKUPpn/cRQOqbwkcTvht1wx/0BUckxPnQCjEzARMA8GA1UdEwEB/wQFMAMB\nAf8wCgYIKoZIzj0EAwIDRwAwRAIgNWy5WZsodAg1r1iH2d0ZULuKlEV3yMG6duHr\nfFGc3GwCIDgem0IvhpCnooVbxdBCwz8Lb1k84amgkDAbC9sQhnut\n-----END CERTIFICATE-----\n")?
+    judge("added root", chain, added, "pelago.test")
+}
