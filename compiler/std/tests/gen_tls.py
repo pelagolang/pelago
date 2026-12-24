@@ -164,10 +164,11 @@ fn give(inout to: tls.engine, bytes: [byte], slow: bool) -> void ! tls.tls_error
     }}
 }}
 
-fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: fault_kind, where: int) -> int ! error {{
+fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: fault_kind, where: int, highest: int) -> int ! error {{
     var roots = x509.roots.empty()
     roots.addPem!(trust)?
-    var c = tls.engine.client(
+    var c = tls.engine.clientUpTo(
+        highest,
         name,
         tls.client_config {{ roots: copy roots, alpn: copy alpn }},
         entropy(3),
@@ -218,6 +219,17 @@ fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: faul
             return ok(0)
         }}
     }}
+    /// TLS 1.2 takes one more flight.
+    const tail = s.takeOutgoing!()
+    if tail.len() > 0 {{
+        switch give(c!, tail, slow) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
     if !c.established() || !s.established() {{
         print("#label: not finished")
         return ok(0)
@@ -237,8 +249,24 @@ fn talk(label: str, name: str, trust: str, alpn: [string], at: int, broken: faul
     give(c!, back, slow)?
     var answer: [byte; 16] = [0; 16]
     const m = c.read!(answer[..]!)
-    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())'")
+    print("#label: #n bytes #same, answer #m, closed #(c.peerFinished()), alpn '#(c.alpn())', name '#(s.requestedName())', version #(c.protocolVersion()) #(s.protocolVersion()), group #(c.keyGroup()) #(s.keyGroup())")
     ok(0)
+}}
+
+/// A client that speaks 1.3 is given what the server says to a 1.2 one.
+fn downgraded() -> void ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var old = tls.engine.clientUpTo(771, "pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }}, entropy(3), at)?
+    var new_ = tls.engine.client("pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }}, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [] }}, entropy(4), at)?
+    s.received!(old.takeOutgoing!())?
+    switch new_.received!(s.takeOutgoing!()) {{
+        case ok(_): print("WRONG downgrade accepted")
+        case err(e): print("downgrade: #(describe(e))")
+    }}
 }}
 
 fn garbage(label: str, bytes: str) -> void ! error {{
@@ -254,16 +282,22 @@ fn main() -> void ! error {{
     schedule()
     const now = 1800000000
     const none_ = fault_kind.none_
-    talk("plain", "pelago.test", caPem, [], now, none_, 0)?
-    talk("alpn", "pelago.test", caPem, ["spdy", "http/1.1"], now, none_, 0)?
-    talk("byte by byte", "pelago.test", caPem, ["h2"], now, fault_kind.slow, 0)?
-    talk("no common protocol", "pelago.test", caPem, ["spdy"], now, none_, 0)?
-    talk("wrong name", "other.test", caPem, [], now, none_, 0)?
-    talk("expired", "pelago.test", caPem, [], 2100000000, none_, 0)?
-    talk("unknown issuer", "pelago.test", leafPem.len() > 0 ? otherPem : caPem, [], now, none_, 0)?
-    talk("changed server hello", "pelago.test", caPem, [], now, fault_kind.flipServer, 50)?
-    talk("changed server flight", "pelago.test", caPem, [], now, fault_kind.flipServer, -1)?
-    talk("changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1)?
+    talk("plain", "pelago.test", caPem, [], now, none_, 0, 772)?
+    talk("alpn", "pelago.test", caPem, ["spdy", "http/1.1"], now, none_, 0, 772)?
+    talk("byte by byte", "pelago.test", caPem, ["h2"], now, fault_kind.slow, 0, 772)?
+    talk("no common protocol", "pelago.test", caPem, ["spdy"], now, none_, 0, 772)?
+    talk("wrong name", "other.test", caPem, [], now, none_, 0, 772)?
+    talk("expired", "pelago.test", caPem, [], 2100000000, none_, 0, 772)?
+    talk("unknown issuer", "pelago.test", leafPem.len() > 0 ? otherPem : caPem, [], now, none_, 0, 772)?
+    talk("changed server hello", "pelago.test", caPem, [], now, fault_kind.flipServer, 50, 772)?
+    talk("changed server flight", "pelago.test", caPem, [], now, fault_kind.flipServer, -1, 772)?
+    talk("changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1, 772)?
+    talk("1.2", "pelago.test", caPem, ["h2"], now, none_, 0, 771)?
+    talk("1.2 byte by byte", "pelago.test", caPem, [], now, fault_kind.slow, 0, 771)?
+    talk("1.2 wrong name", "other.test", caPem, [], now, none_, 0, 771)?
+    talk("1.2 changed server signature", "pelago.test", caPem, [], now, fault_kind.flipServer, -12, 771)?
+    talk("1.2 changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1, 771)?
+    downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
     garbage("empty handshake", "1603030000")?
@@ -349,3 +383,57 @@ fn main() -> void ! error {{
 
 
 main()
+
+
+def windows():
+    """A P-256 chain for Windows' own checker, which does not know Ed25519."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    start, end = dt.datetime(2025, 1, 1), dt.datetime(2035, 1, 1)
+
+    def name(n):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, n)])
+
+    ca_key = ec.derive_private_key(0x1111, ec.SECP256R1())
+    key = ec.derive_private_key(0x2222, ec.SECP256R1())
+    pem = serialization.Encoding.PEM
+
+    def build(subject, public, ca):
+        b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("pelago windows test ca"))
+             .public_key(public).serial_number(0x50e1 if ca else 0x50e2).not_valid_before(start).not_valid_after(end)
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+        if not ca:
+            b = (b.add_extension(x509.SubjectAlternativeName([x509.DNSName("pelago.test")]), False)
+                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
+        return b.sign(ca_key, hashes.SHA256()).public_bytes(pem).decode()
+
+    ca = build("pelago windows test ca", ca_key.public_key(), True)
+    leaf = build("pelago.test", key.public_key(), False)
+    here = pathlib.Path(__file__).parent / "system"
+    (here / "x509_windows_ca.pem").write_text(ca)
+    (here / "x509_windows.pel").write_text(f'''/// Written by `gen_tls.py`; do not edit.
+import std.time
+import std.x509
+
+fn judge(label: str, chain: [x509.certificate], roots: x509.roots, name: str) {{
+    switch x509.verify(chain, roots, name, time.fromUnix(1800000000), x509.usage.server) {{
+        case ok(_): print("#label: ok")
+        case err(e): print("#label: #(e.message)")
+    }}
+}}
+
+fn main() -> void ! error {{
+    const leaf = x509.parsePem({lit(leaf)})?
+    var chain = copy leaf
+    for c of x509.parsePem({lit(ca)})? {{ chain.push!(copy c) }}
+    const system = x509.roots.system()?
+    judge("system roots", chain, system, "pelago.test")
+    judge("wrong name", chain, system, "other.test")
+    var added = x509.roots.system()?
+    added.addPem!({lit(ca)})?
+    judge("added root", chain, added, "pelago.test")
+}}
+''')
+
+
+windows()
