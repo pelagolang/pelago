@@ -934,7 +934,7 @@ fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
     // The first query read the disk; a file added now is not seen until the next edit, which is
     // what keeps a hover from walking the whole workspace again.
     s.handle(&request(2, "textDocument/hover", at(&main_uri, 0, 4)));
-    assert!(s.disk.borrow().is_some());
+    assert!(!s.disk.borrow().is_empty());
     s.handle(&note(
         "textDocument/didChange",
         obj(vec![
@@ -946,7 +946,7 @@ fn the_workspace_walk_skips_tool_folders_and_reads_the_disk_once_per_edit() {
         ]),
     ));
     s.handle(&request(3, "textDocument/hover", at(&main_uri, 0, 4)));
-    assert!(s.disk.borrow().is_some());
+    assert!(!s.disk.borrow().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1393,4 +1393,119 @@ fn comments_above_a_declaration_are_its_documentation() {
         comment_above(block, block.find("g()").unwrap()),
         "A block\nof docs."
     );
+}
+
+/// A monorepo as `islet install` leaves it: `apps/cli` imports the member `packages/vault` and the
+/// installed package `units`; `apps/other` imports nothing.
+fn monorepo(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("pelago-lsp-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let user = "import vault.digest\nimport units.length\n\nfn main() {\n    print(digest.size() + length.one())\n}\n";
+    for (path, text) in [
+        ("deps/map.yaml", "format: 1\n\npackages:\n  units@1.0.0:\n    dir: units@1.0.0\n\nmembers:\n  apps/cli:\n    imports:\n      units: units@1.0.0\n      vault: member:packages/vault\n  apps/other: {}\n  packages/vault: {}\n"),
+        ("deps/units@1.0.0/length.pel", "pub fn one() -> int {\n    1\n}\n"),
+        ("packages/vault/digest.pel", "pub fn size() -> int {\n    32\n}\n"),
+        ("apps/cli/main.pel", user),
+        ("apps/other/main.pel", user),
+    ] {
+        let p = d.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    d
+}
+
+fn started_in(root: &std::path::Path) -> Server {
+    let mut s = Server::new();
+    s.handle(&request(
+        1,
+        "initialize",
+        obj(vec![("rootUri", text(path_to_uri(root)))]),
+    ));
+    s
+}
+
+fn open_file(s: &mut Server, path: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let src = std::fs::read_to_string(path).unwrap();
+    diagnostics(&open(s, &path_to_uri(path), &src))
+}
+
+#[test]
+fn a_member_is_checked_with_what_it_imports() {
+    let d = monorepo("member");
+    for root in [d.clone(), d.join("apps/cli")] {
+        let mut s = started_in(&root);
+        assert_eq!(open_file(&mut s, &d.join("apps/cli/main.pel")), Vec::new());
+    }
+    // Go to definition opens the file of the imported package.
+    let mut s = started_in(&d);
+    let uri = path_to_uri(&d.join("apps/cli/main.pel"));
+    open_file(&mut s, &d.join("apps/cli/main.pel"));
+    for (col, file) in [
+        (17, "packages/vault/digest.pel"),
+        (35, "deps/units@1.0.0/length.pel"),
+    ] {
+        let r = result(s.handle(&request(2, "textDocument/definition", at(&uri, 4, col))));
+        assert_eq!(
+            r.get("uri").and_then(Json::str),
+            Some(path_to_uri(&d.join(file)).as_str())
+        );
+    }
+}
+
+#[test]
+fn a_member_cannot_use_what_it_does_not_declare() {
+    let d = monorepo("undeclared");
+    let mut s = started_in(&d);
+    let other = open_file(&mut s, &d.join("apps/other/main.pel"));
+    assert!(
+        other[0]
+            .1
+            .iter()
+            .any(|m| m.contains("no module or package `vault`")),
+        "{other:?}"
+    );
+    // Another package's check leaves those in place.
+    let shown = open_file(&mut s, &d.join("apps/cli/main.pel"));
+    let cli = path_to_uri(&d.join("apps/cli/main.pel"));
+    let other = path_to_uri(&d.join("apps/other/main.pel"));
+    assert!(
+        shown
+            .iter()
+            .all(|(u, m)| *u != cli && (*u != other || !m.is_empty())),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn an_edit_in_a_sibling_rechecks_its_users() {
+    let d = monorepo("sibling");
+    let mut s = started_in(&d);
+    open_file(&mut s, &d.join("apps/cli/main.pel"));
+    // Unsaved: `size` is renamed away in the editor only.
+    let vault = path_to_uri(&d.join("packages/vault/digest.pel"));
+    let shown = diagnostics(&open(
+        &mut s,
+        &vault,
+        "pub fn length() -> int {\n    32\n}\n",
+    ));
+    let cli = path_to_uri(&d.join("apps/cli/main.pel"));
+    assert!(
+        shown
+            .iter()
+            .any(|(u, m)| *u == cli && m.iter().any(|m| m.contains("size"))),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_stale_deps_folder_is_reported_until_installed() {
+    let d = monorepo("stale");
+    std::fs::write(d.join("islet.lock"), "packages:\n  gone@1.0.0: {}\n").unwrap();
+    let mut s = started_in(&d);
+    let shown = open_file(&mut s, &d.join("apps/cli/main.pel"));
+    assert!(shown[0].1[0].contains("run `islet install`"), "{shown:?}");
+    std::fs::remove_file(d.join("islet.lock")).unwrap();
+    let shown = diagnostics(&s.handle(&note("workspace/didChangeWatchedFiles", obj(vec![]))));
+    assert!(shown.iter().all(|(_, m)| m.is_empty()), "{shown:?}");
 }

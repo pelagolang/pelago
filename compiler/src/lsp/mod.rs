@@ -8,7 +8,9 @@
 //!
 //! The server holds the text of the open documents and re-checks the whole package of a document when
 //! something changed (the checker has no incremental mode yet). The package is the workspace folder
-//! when the document is inside it, otherwise the single file.
+//! when the document is inside it, otherwise the single file. Under a `deps/map.yaml` it is instead
+//! the workspace member (or installed package) that holds the document, checked with what that
+//! member imports, just as `pelago check` of the member's folder would.
 
 pub mod analysis;
 pub mod docs;
@@ -16,33 +18,73 @@ pub mod json;
 #[cfg(test)]
 mod tests;
 
+use crate::deps::{members_below, project_of, Tree};
 use analysis::{
-    analyze, path_to_uri, uri_to_path, Analysis, LineMap, SourceFile, TOKEN_MODIFIERS, TOKEN_TYPES,
+    analyze, path_to_uri, uri_to_path, Analysis, Dependencies, LineMap, SourceFile,
+    TOKEN_MODIFIERS, TOKEN_TYPES,
 };
 use json::{num, obj, text, Json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The files read from disk: module path and text.
 type DiskFiles = Rc<Vec<(String, String)>>;
 
+/// One package as it is about to be checked.
+struct Package {
+    /// The package's folder, or the uri of a lone file.
+    key: String,
+    name: String,
+    files: Vec<SourceFile>,
+    deps: Dependencies,
+    /// Why the dependencies could not be read (`deps/` out of date, say).
+    problem: Option<String>,
+}
+
+impl Package {
+    /// A hash of everything the check reads.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for f in self.files.iter().chain(self.deps.files.iter().flatten()) {
+            f.uri.hash(&mut h);
+            f.module.hash(&mut h);
+            f.text.hash(&mut h);
+        }
+        self.deps.tree.hash(&mut h);
+        self.problem.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// A finished check: the package's key, what was wrong with its dependencies, and the result.
+#[derive(Clone)]
+struct Checked {
+    key: String,
+    problem: Option<String>,
+    analysis: Rc<Analysis>,
+}
+
 pub struct Server {
     root: Option<PathBuf>,
     /// Open documents by normalised uri: the uri the client used and the text.
     docs: HashMap<String, (String, String)>,
-    /// The check of each package for the documents as they are now (dropped on every edit).
-    cache: HashMap<String, Rc<Analysis>>,
+    /// The check of each document's package for the documents as they are now (dropped on every
+    /// edit).
+    cache: HashMap<String, Checked>,
     /// The latest checks, newest last: a check is found again by its package and a fingerprint
     /// of every file's text, so opening, closing and undoing back to a text already checked
     /// costs nothing.
-    history: Vec<(String, u64, Rc<Analysis>)>,
-    /// The `.pel` files under the workspace root as read from disk (module, text). Read once per
-    /// edit, not once per request; dropped whenever the documents change.
-    disk: std::cell::RefCell<Option<DiskFiles>>,
-    /// The uris that currently have diagnostics shown.
-    published: HashSet<String>,
+    history: Vec<(u64, Checked)>,
+    /// The `.pel` files under each package folder as read from disk (module, text). Read once
+    /// per edit, not once per request; dropped whenever the documents change.
+    disk: std::cell::RefCell<HashMap<PathBuf, DiskFiles>>,
+    /// The uris that currently have diagnostics shown, each with the key of its package.
+    published: HashMap<String, String>,
+    /// Can the client watch files for us?
+    watches_files: bool,
     shutting_down: bool,
     pub exited: bool,
     /// When set, an edit does not re-check the package at once: the document is marked as
@@ -59,19 +101,7 @@ impl Default for Server {
 }
 
 /// How many checks the server keeps (the last few states of a package, or of a few packages).
-const CACHE_SIZE: usize = 4;
-
-/// A hash of the module paths and texts of a package.
-fn fingerprint(files: &[SourceFile]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for f in files {
-        f.uri.hash(&mut h);
-        f.module.hash(&mut h);
-        f.text.hash(&mut h);
-    }
-    h.finish()
-}
+const CACHE_SIZE: usize = 8;
 
 fn norm(uri: &str) -> String {
     uri_to_path(uri).map_or_else(|| uri.to_string(), |p| path_to_uri(&p))
@@ -135,8 +165,9 @@ impl Server {
             docs: HashMap::new(),
             cache: HashMap::new(),
             history: Vec::new(),
-            disk: std::cell::RefCell::new(None),
-            published: HashSet::new(),
+            disk: Default::default(),
+            published: HashMap::new(),
+            watches_files: false,
             shutting_down: false,
             exited: false,
             debounce: false,
@@ -164,7 +195,19 @@ impl Server {
                             .and_then(Json::str)
                     })
                     .and_then(uri_to_path);
+                self.watches_files = params
+                    .get("capabilities")
+                    .and_then(|c| c.get("workspace"))
+                    .and_then(|c| c.get("didChangeWatchedFiles"))
+                    .and_then(|c| c.get("dynamicRegistration"))
+                    .is_some_and(|b| *b == Json::Bool(true));
                 out.push(reply(id, self.capabilities()));
+            }
+            // `islet install` rewrites these behind the editor's back.
+            ("initialized", _) if self.watches_files => out.push(watch_dependencies()),
+            ("workspace/didChangeWatchedFiles", _) => {
+                self.invalidate();
+                out.extend(self.diagnostics_for_open(None));
             }
             ("shutdown", Some(id)) => {
                 self.shutting_down = true;
@@ -179,7 +222,7 @@ impl Server {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
                     self.invalidate();
-                    out.extend(self.diagnostics_for(uri));
+                    out.extend(self.diagnostics_for_open(Some(uri)));
                 }
             }
             ("textDocument/didChange", _) => {
@@ -206,7 +249,7 @@ impl Server {
                             self.pending.push(norm(uri));
                         }
                     } else {
-                        out.extend(self.diagnostics_for(uri));
+                        out.extend(self.diagnostics_for_open(Some(uri)));
                     }
                 }
             }
@@ -218,7 +261,7 @@ impl Server {
                 {
                     self.docs.remove(&norm(uri));
                     self.invalidate();
-                    out.extend(self.diagnostics_for(uri));
+                    out.extend(self.diagnostics_for_open(Some(uri)));
                 }
             }
             ("workspace/symbol", Some(id)) => {
@@ -303,7 +346,7 @@ impl Server {
     /// Drops the checked packages and the files read from disk: the documents changed.
     fn invalidate(&mut self) {
         self.cache.clear();
-        *self.disk.borrow_mut() = None;
+        self.disk.borrow_mut().clear();
     }
 
     /// Is a package check waiting for the edits to stop?
@@ -314,10 +357,13 @@ impl Server {
     /// Checks the packages of the edited documents and gives their diagnostics.
     pub fn flush(&mut self) -> Vec<Json> {
         let mut out = Vec::new();
-        for uri in std::mem::take(&mut self.pending) {
-            // Documents of one package share one check (the cache holds it).
-            out.extend(self.diagnostics_for(&uri));
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return out;
         }
+        // Another open package may import the edited one, so every open one is looked at again.
+        // Documents of one package share one check (the cache holds it).
+        out.extend(self.diagnostics_for_open(pending.first().map(String::as_str)));
         out
     }
 
@@ -354,7 +400,8 @@ impl Server {
             .docs
             .get(&norm(uri))
             .map_or(uri.to_string(), |(orig, _)| orig.clone());
-        self.published.insert(norm(uri));
+        let key = self.published.get(&norm(uri)).cloned().unwrap_or_default();
+        self.published.insert(norm(uri), key);
         vec![publish(&shown, list)]
     }
 
@@ -448,107 +495,164 @@ impl Server {
 
     /// The checked package that holds `uri`.
     fn analysis_for(&mut self, uri: &str) -> Option<Rc<Analysis>> {
+        Some(self.checked(uri)?.analysis)
+    }
+
+    fn checked(&mut self, uri: &str) -> Option<Checked> {
         // The cache is asked before the files are gathered: a request that follows an earlier one
         // (hover after semantic colours, say) must not read the whole workspace again.
-        let path = uri_to_path(uri)?;
-        let early = match &self.root {
-            Some(root) if path.starts_with(root) => root.to_string_lossy().into_owned(),
-            _ => norm(uri),
-        };
-        if let Some(a) = self.cache.get(&early) {
-            return Some(a.clone());
+        let n = norm(uri);
+        if let Some(c) = self.cache.get(&n) {
+            return Some(c.clone());
         }
-        let (key, name, files) = self.package_of(uri)?;
-        let fp = fingerprint(&files);
-        if let Some(i) = self
+        let package = self.package_of(uri)?;
+        let fp = package.fingerprint();
+        let found = self
             .history
             .iter()
-            .position(|(k, f, _)| *k == key && *f == fp)
-        {
+            .position(|(f, c)| c.key == package.key && *f == fp);
+        let checked = match found {
             // Most recently used last.
-            let hit = self.history.remove(i);
-            let a = hit.2.clone();
-            self.history.push(hit);
-            self.cache.insert(key, a.clone());
-            return Some(a);
-        }
-        let a = Rc::new(analyze(&name, &files));
-        self.history.push((key.clone(), fp, a.clone()));
+            Some(i) => self.history.remove(i).1,
+            None => Checked {
+                analysis: Rc::new(analyze(&package.name, &package.files, &package.deps)),
+                key: package.key,
+                problem: package.problem,
+            },
+        };
+        self.history.push((fp, checked.clone()));
         if self.history.len() > CACHE_SIZE {
             self.history.remove(0);
         }
-        self.cache.insert(key, a.clone());
-        Some(a)
+        self.cache.insert(n, checked.clone());
+        Some(checked)
     }
 
-    /// The cache key, the name and the files (open documents over what is on disk) of the package
-    /// that holds `uri`.
-    fn package_of(&self, uri: &str) -> Option<(String, String, Vec<SourceFile>)> {
-        let path = uri_to_path(uri)?;
-        let (key, name, files) = match &self.root {
-            Some(root) if path.starts_with(root) => {
-                let found = {
-                    let mut slot = self.disk.borrow_mut();
-                    slot.get_or_insert_with(|| {
-                        let mut found: Vec<(String, String)> = Vec::new();
-                        let _ = crate::package::collect_files(root, root, &mut found);
-                        Rc::new(found)
-                    })
-                    .clone()
-                };
-                let mut files: Vec<SourceFile> = found
-                    .iter()
-                    .cloned()
-                    .map(|(module, text)| SourceFile {
-                        uri: path_to_uri(&root.join(format!("{}.pel", module.replace('.', "/")))),
-                        module,
-                        text,
-                    })
-                    .collect();
-                // Open documents replace what is on disk (and may be new files).
-                for (u, (_, t)) in &self.docs {
-                    let Some(p) = uri_to_path(u) else { continue };
-                    let Ok(rel) = p.strip_prefix(root) else {
-                        continue;
-                    };
-                    if p.extension().and_then(|e| e.to_str()) != Some("pel") {
-                        continue;
-                    }
-                    let module = rel
-                        .with_extension("")
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    match files.iter_mut().find(|f| f.module == module) {
-                        Some(f) => f.text = t.clone(),
-                        None => files.push(SourceFile {
-                            uri: u.clone(),
-                            module,
-                            text: t.clone(),
-                        }),
-                    }
-                }
-                files.sort_by(|a, b| a.module.cmp(&b.module));
-                let name = root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("main")
-                    .to_string();
-                (root.to_string_lossy().into_owned(), name, files)
+    /// The `.pel` files of the package in `dir`, without those below `skip`: the open documents
+    /// over what is on disk.
+    fn sources(&self, dir: &Path, skip: &[PathBuf]) -> Vec<SourceFile> {
+        let found = self
+            .disk
+            .borrow_mut()
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let mut found: Vec<(String, String)> = Vec::new();
+                let _ = crate::package::collect_files(dir, dir, &mut found);
+                Rc::new(found)
+            })
+            .clone();
+        let skipped = |p: &Path| skip.iter().any(|s| p.starts_with(s));
+        let mut files: Vec<SourceFile> = found
+            .iter()
+            .filter_map(|(module, text)| {
+                let path = dir.join(format!("{}.pel", module.replace('.', "/")));
+                (!skipped(&path)).then(|| SourceFile {
+                    uri: path_to_uri(&path),
+                    module: module.clone(),
+                    text: text.clone(),
+                })
+            })
+            .collect();
+        // Open documents replace what is on disk (and may be new files).
+        for (u, (_, t)) in &self.docs {
+            let Some(p) = uri_to_path(u) else { continue };
+            let Ok(rel) = p.strip_prefix(dir) else {
+                continue;
+            };
+            if p.extension().and_then(|e| e.to_str()) != Some("pel") || skipped(&p) {
+                continue;
             }
+            // An installed package is not part of the project around it.
+            let installed = p.ancestors().take_while(|a| *a != dir).any(|a| {
+                a.file_name().is_some_and(|n| n == "deps") && a.join("map.yaml").is_file()
+            });
+            if installed {
+                continue;
+            }
+            let module = rel
+                .with_extension("")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(".");
+            match files.iter_mut().find(|f| f.module == module) {
+                Some(f) => f.text = t.clone(),
+                None => files.push(SourceFile {
+                    uri: u.clone(),
+                    module,
+                    text: t.clone(),
+                }),
+            }
+        }
+        files.sort_by(|a, b| a.module.cmp(&b.module));
+        files
+    }
+
+    /// The package in the folder `dir`, with what it imports.
+    fn folder_package(&self, dir: &Path, skip: &[PathBuf]) -> Package {
+        let mut deps = Dependencies::default();
+        let mut problem = None;
+        match Tree::read(dir) {
+            Ok(tree) => deps.tree = tree,
+            Err(e) => problem = Some(e),
+        }
+        if let Some(tree) = &deps.tree {
+            for p in &tree.packages {
+                if !p.dir.is_dir() {
+                    problem = Some(format!(
+                        "{} is missing ({}); run `islet install`",
+                        p.target,
+                        p.dir.display()
+                    ));
+                }
+                deps.files.push(self.sources(&p.dir, &[]));
+            }
+        }
+        Package {
+            key: dir.to_string_lossy().into_owned(),
+            name: dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("main")
+                .to_string(),
+            files: self.sources(dir, skip),
+            deps,
+            problem,
+        }
+    }
+
+    /// The package that holds `uri`: the member of a `deps/map.yaml`, else the workspace folder,
+    /// else the file alone.
+    fn package_of(&self, uri: &str) -> Option<Package> {
+        let path = uri_to_path(uri)?;
+        let mut problem = None;
+        match path.parent().map(project_of) {
+            Some(Ok(Some(project))) => {
+                return Some(self.folder_package(&project.dir, &project.nested));
+            }
+            Some(Err(e)) => problem = Some(e),
+            _ => {}
+        }
+        let mut package = match &self.root {
+            Some(root) if path.starts_with(root) => self.folder_package(root, &members_below(root)),
             _ => {
                 let stem = path.file_stem()?.to_str()?.to_string();
                 let src = self.text_of(uri)?;
-                let files = vec![SourceFile {
-                    uri: norm(uri),
-                    module: stem.clone(),
-                    text: src,
-                }];
-                (norm(uri), stem, files)
+                Package {
+                    key: norm(uri),
+                    name: stem.clone(),
+                    files: vec![SourceFile {
+                        uri: norm(uri),
+                        module: stem,
+                        text: src,
+                    }],
+                    deps: Dependencies::default(),
+                    problem: None,
+                }
             }
         };
-        Some((key, name, files))
+        package.problem = problem.or(package.problem);
+        Some(package)
     }
 
     /// Would the package still check after the edits? `Err` names the first new error.
@@ -559,7 +663,13 @@ impl Server {
         edits: &[(String, Vec<(usize, usize)>)],
         new: &str,
     ) -> Result<(), String> {
-        let Some((_, name, mut files)) = self.package_of(uri) else {
+        let Some(Package {
+            name,
+            mut files,
+            deps,
+            ..
+        }) = self.package_of(uri)
+        else {
             return Ok(());
         };
         for (file_uri, spans) in edits {
@@ -575,7 +685,7 @@ impl Server {
                 }
             }
         }
-        let after = analyze(&name, &files);
+        let after = analyze(&name, &files, &deps);
         let mut old: Vec<&str> = before
             .diags
             .iter()
@@ -595,11 +705,37 @@ impl Server {
 
     // ---- Diagnostics -------------------------------------------------------------------------------
 
-    /// Sends the diagnostics of the package that holds `uri`, and clears those that went away.
+    /// The diagnostics of the package of `first`, then of every other package with an open
+    /// document.
+    fn diagnostics_for_open(&mut self, first: Option<&str>) -> Vec<Json> {
+        let mut uris: Vec<String> = self.docs.keys().cloned().collect();
+        uris.sort();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for uri in first.map(str::to_string).into_iter().chain(uris) {
+            let Some(c) = self.checked(&uri) else {
+                continue;
+            };
+            if done.insert(c.key) {
+                out.extend(self.diagnostics_for(&uri));
+            }
+        }
+        out
+    }
+
+    /// Sends the diagnostics of the package that holds `uri`, and clears those of it that went
+    /// away.
     fn diagnostics_for(&mut self, uri: &str) -> Vec<Json> {
         let mut out = Vec::new();
         let mut now: HashSet<String> = HashSet::new();
-        if let Some(a) = self.analysis_for(uri) {
+        let mut key = None;
+        if let Some(Checked {
+            key: k,
+            problem,
+            analysis: a,
+        }) = self.checked(uri)
+        {
+            key = Some(k);
             for (u, m) in &a.modules {
                 let src = &a.program.module(*m).src;
                 let map = LineMap::new(src);
@@ -621,6 +757,17 @@ impl Server {
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
                 let mut list = list;
+                if let Some(why) = problem.as_ref().filter(|_| self.docs.contains_key(u)) {
+                    list.insert(
+                        0,
+                        obj(vec![
+                            ("range", range_json(&map, 0, 0)),
+                            ("severity", num(1)),
+                            ("source", text("pelago")),
+                            ("message", text(why.clone())),
+                        ]),
+                    );
+                }
                 list.extend(a.unused_imports(*m).iter().map(|f| {
                     obj(vec![
                         (
@@ -637,24 +784,36 @@ impl Server {
                 if !list.is_empty() {
                     now.insert(u.clone());
                 }
-                if !list.is_empty() || self.published.contains(u) {
+                if !list.is_empty() || self.published.contains_key(u) {
                     let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
                     out.push(publish(&shown, list));
                 }
             }
         }
-        // The document itself was closed or its package is gone: clear what is left.
-        for u in self.published.iter().filter(|u| !now.contains(*u)) {
+        // The document itself was closed or its package is gone: clear what is left. What other
+        // packages show stays.
+        let stale: Vec<String> = self
+            .published
+            .iter()
+            .filter(|(u, k)| {
+                !now.contains(*u) && (Some(*k) == key.as_ref() || k.is_empty() || *u == &norm(uri))
+            })
+            .map(|(u, _)| u.clone())
+            .collect();
+        for u in stale {
+            self.published.remove(&u);
             if !out.iter().any(|m| {
                 m.get("params")
                     .and_then(|p| p.get("uri"))
                     .and_then(Json::str)
-                    == Some(u)
+                    == Some(&u)
             }) {
-                out.push(publish(u, Vec::new()));
+                out.push(publish(&u, Vec::new()));
             }
         }
-        self.published = now;
+        for u in now {
+            self.published.insert(u, key.clone().unwrap_or_default());
+        }
         out
     }
 
@@ -685,8 +844,12 @@ impl Server {
         let location = |fm: crate::package::ModuleId, s: crate::span::Span| -> Option<Json> {
             let shown = match a.modules.iter().find(|(_, x)| *x == fm) {
                 Some((u, _)) => self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone()),
-                // A library module: its source is written to a cache folder so the editor can open it.
-                None => library_uri(&a.program, fm)?,
+                // An imported package's file, or a library module, whose source is written to a
+                // cache folder so the editor can open it.
+                None => match a.external.iter().find(|(_, x)| *x == fm) {
+                    Some((u, _)) => u.clone(),
+                    None => library_uri(&a.program, fm)?,
+                },
             };
             let text = &a.program.module(fm).src;
             let lm = LineMap::new(text);
@@ -897,7 +1060,10 @@ impl Server {
                             LineMap::new(&a.program.module(item.module).src),
                         ),
                         None => (
-                            library_uri(&a.program, item.module)?,
+                            match a.external.iter().find(|(_, x)| *x == item.module) {
+                                Some((u, _)) => u.clone(),
+                                None => library_uri(&a.program, item.module)?,
+                            },
                             LineMap::new(&a.program.module(item.module).src),
                         ),
                     };
@@ -1284,6 +1450,31 @@ fn library_uri(program: &crate::package::Program, m: crate::package::ModuleId) -
         std::fs::write(&path, &module.src).ok()?;
     }
     Some(path_to_uri(&path))
+}
+
+/// Asks the client to report changes of the files `islet install` writes.
+fn watch_dependencies() -> Json {
+    let watchers = ["**/deps/map.yaml", "**/islet.lock"]
+        .iter()
+        .map(|g| obj(vec![("globPattern", text(*g))]))
+        .collect();
+    let registration = obj(vec![
+        ("id", text("pelago-dependencies")),
+        ("method", text("workspace/didChangeWatchedFiles")),
+        (
+            "registerOptions",
+            obj(vec![("watchers", Json::Arr(watchers))]),
+        ),
+    ]);
+    obj(vec![
+        ("jsonrpc", text("2.0")),
+        ("id", text("pelago-watch")),
+        ("method", text("client/registerCapability")),
+        (
+            "params",
+            obj(vec![("registrations", Json::Arr(vec![registration]))]),
+        ),
+    ])
 }
 
 fn rename_refused(msg: &str) -> Json {

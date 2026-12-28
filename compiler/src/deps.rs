@@ -145,6 +145,161 @@ fn stale(root: &Path, map: &DepMap) -> Option<String> {
     Some(parts.join("; "))
 }
 
+/// The map above `start`, read: its path, the folder that holds `deps/`, and its contents.
+fn read_map(start: &Path) -> Result<Option<(PathBuf, PathBuf, DepMap)>, String> {
+    let Some(map_path) = find_map(start) else {
+        return Ok(None);
+    };
+    let text =
+        std::fs::read_to_string(&map_path).map_err(|e| format!("{}: {e}", map_path.display()))?;
+    let map = DepMap::parse(&text).map_err(|e| format!("{}:{e}", map_path.display()))?;
+    let root = map_path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    Ok(Some((map_path, root, map)))
+}
+
+/// The folder of a member (`.` or `apps/cli`) below `root`.
+fn member_dir(root: &Path, member: &str) -> PathBuf {
+    member
+        .split('/')
+        .filter(|p| *p != ".")
+        .fold(root.to_path_buf(), |d, p| d.join(p))
+}
+
+/// The project that a source file in folder `dir` belongs to, when a map says so.
+pub(crate) struct Project {
+    /// The member's folder, or the folder of an installed package.
+    pub dir: PathBuf,
+    /// The folders of the other members below `dir`: their files are not this project's.
+    pub nested: Vec<PathBuf>,
+}
+
+/// Finds the deepest member (or installed package) of the closest map that holds `dir`. `None` when there is no
+/// map, or nothing in it holds `dir`.
+pub(crate) fn project_of(dir: &Path) -> Result<Option<Project>, String> {
+    let Some((_, root, map)) = read_map(dir)? else {
+        return Ok(None);
+    };
+    let deps = root.join("deps");
+    let found = if dir.starts_with(&deps) {
+        map.packages
+            .values()
+            .map(|(d, _)| member_dir(&deps, d))
+            .filter(|d| dir.starts_with(d))
+            .max_by_key(|d| d.components().count())
+    } else {
+        map.members
+            .keys()
+            .map(|m| member_dir(&root, m))
+            .filter(|d| dir.starts_with(d))
+            .max_by_key(|d| d.components().count())
+    };
+    Ok(found.map(|found| Project {
+        nested: map
+            .members
+            .keys()
+            .map(|m| member_dir(&root, m))
+            .filter(|d| *d != found && d.starts_with(&found))
+            .collect(),
+        dir: found,
+    }))
+}
+
+/// The folders of every member of the closest map above `dir`, other than the root itself.
+pub(crate) fn members_below(dir: &Path) -> Vec<PathBuf> {
+    match read_map(dir) {
+        Ok(Some((_, root, map))) => map
+            .members
+            .keys()
+            .map(|m| member_dir(&root, m))
+            .filter(|d| *d != root && d.starts_with(dir))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// One package that a project needs.
+#[derive(Clone, Debug, Hash)]
+pub(crate) struct TreePackage {
+    /// `json@1.5.0` or `member:libs/core`.
+    pub target: String,
+    pub dir: PathBuf,
+    imports: Imports,
+}
+
+/// Everything one project imports, directly or not.
+#[derive(Clone, Debug, Hash)]
+pub(crate) struct Tree {
+    own: Imports,
+    pub packages: Vec<TreePackage>,
+}
+
+impl Tree {
+    /// What the project in the folder `start` needs, from the `deps/map.yaml` above it. `None` without a map,
+    /// or when the map does not know the folder.
+    pub(crate) fn read(start: &Path) -> Result<Option<Tree>, String> {
+        let Some((map_path, root, map)) = read_map(start)? else {
+            return Ok(None);
+        };
+        if let Some(why) = stale(&root, &map) {
+            return Err(format!(
+                "{}: deps/ is out of date with islet.lock ({why}); run `islet install`",
+                map_path.display()
+            ));
+        }
+        let rel = start
+            .strip_prefix(&root)
+            .map_err(|_| "the project is not below its deps folder".to_string())?;
+        let member = if rel.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let deps_dir = root.join("deps");
+        // A member, or one of the installed packages itself (an editor opens those too).
+        let own = map.members.get(&member).or_else(|| {
+            map.packages
+                .values()
+                .find(|(d, _)| member_dir(&deps_dir, d) == start)
+                .map(|(_, i)| i)
+        });
+        let Some(own) = own.cloned() else {
+            return Ok(None);
+        };
+        // Every distinct target once.
+        let mut packages: Vec<TreePackage> = Vec::new();
+        let mut queue: VecDeque<String> = own.values().cloned().collect();
+        while let Some(target) = queue.pop_front() {
+            if packages.iter().any(|p| p.target == target) {
+                continue;
+            }
+            let (dir, imports) = match target.strip_prefix("member:") {
+                Some(m) => (
+                    member_dir(&root, m),
+                    map.members.get(m).cloned().unwrap_or_default(),
+                ),
+                None => match map.packages.get(&target) {
+                    Some((d, i)) => (member_dir(&deps_dir, d), i.clone()),
+                    None => return Err(format!("{target} is not in deps/map.yaml")),
+                },
+            };
+            queue.extend(imports.values().cloned());
+            packages.push(TreePackage {
+                target,
+                dir,
+                imports,
+            });
+        }
+        Ok(Some(Tree { own, packages }))
+    }
+}
+
 impl Program {
     /// Adds the packages the project at `project` (already added as `pid`) imports, if a `deps/map.yaml` is found
     /// above it, and fills each package's import table. Without a map nothing changes.
@@ -167,95 +322,71 @@ impl Program {
         } else {
             abs.parent().map(Path::to_path_buf).unwrap_or(abs)
         };
-        let Some(map_path) = find_map(&start) else {
+        let Some(tree) = Tree::read(&start)? else {
             return Ok(());
         };
-        let text = std::fs::read_to_string(&map_path)
-            .map_err(|e| format!("{}: {e}", map_path.display()))?;
-        let map = DepMap::parse(&text).map_err(|e| format!("{}:{e}", map_path.display()))?;
-        let deps_dir = map_path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let root = deps_dir.parent().unwrap_or(Path::new(".")).to_path_buf();
-        if let Some(why) = stale(&root, &map) {
-            return Err(format!(
-                "{}: deps/ is out of date with islet.lock ({why}); run `islet install`",
-                map_path.display()
-            ));
-        }
-        let rel = start
-            .strip_prefix(&root)
-            .map_err(|_| "the project is not below its deps folder".to_string())?;
-        let member = if rel.as_os_str().is_empty() {
-            ".".to_string()
-        } else {
-            rel.components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/")
-        };
-        let Some(first) = map.members.get(&member) else {
-            return Ok(());
-        };
-        let imports_of = |target: &str| -> Result<Imports, String> {
-            match target.strip_prefix("member:") {
-                Some(m) => Ok(map.members.get(m).cloned().unwrap_or_default()),
-                None => match map.packages.get(target) {
-                    Some((_, i)) => Ok(i.clone()),
-                    None => Err(format!("{target} is not in deps/map.yaml")),
-                },
-            }
-        };
-        // Load every distinct target once.
-        let mut loaded: BTreeMap<String, PackageId> = BTreeMap::new();
-        let mut queue: VecDeque<String> = first.values().cloned().collect();
-        while let Some(target) = queue.pop_front() {
-            if loaded.contains_key(&target) {
-                continue;
-            }
-            let next = imports_of(&target)?;
-            let dir = match target.strip_prefix("member:") {
-                Some(m) => root.join(m),
-                None => deps_dir.join(&map.packages[&target].0),
-            };
-            let same = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        self.add_tree(pid, &tree, shared, |_, dir| {
+            let mut files = Vec::new();
+            collect_files(dir, dir, &mut files)?;
+            files.sort();
+            Ok(files)
+        })?;
+        Ok(())
+    }
+
+    /// Adds the packages of `tree`, taking the sources of each from `files_of` (the language server puts the
+    /// open documents over what is on disk). Gives the package made or reused for each of `tree.packages`.
+    pub(crate) fn add_tree(
+        &mut self,
+        pid: PackageId,
+        tree: &Tree,
+        shared: &mut BTreeMap<PathBuf, PackageId>,
+        mut files_of: impl FnMut(usize, &Path) -> Result<Vec<(String, String)>, String>,
+    ) -> Result<Vec<PackageId>, String> {
+        let mut loaded: BTreeMap<&str, PackageId> = BTreeMap::new();
+        let mut ids = Vec::new();
+        for (i, package) in tree.packages.iter().enumerate() {
+            let same = std::fs::canonicalize(&package.dir).unwrap_or_else(|_| package.dir.clone());
             let id = match shared.get(&same) {
                 Some(id) => *id,
                 None => {
-                    let mut files = Vec::new();
-                    collect_files(&dir, &dir, &mut files)?;
-                    files.sort();
+                    let files = files_of(i, &package.dir)?;
                     let refs: Vec<(&str, &str)> = files
                         .iter()
                         .map(|(p, s)| (p.as_str(), s.as_str()))
                         .collect();
-                    let id = self.add_package(&target, &refs);
-                    self.packages[id.0 as usize].dependency = !target.starts_with("member:");
+                    let id = self.add_package(&package.target, &refs);
+                    self.packages[id.0 as usize].dependency =
+                        !package.target.starts_with("member:");
                     shared.insert(same, id);
                     id
                 }
             };
-            loaded.insert(target, id);
-            queue.extend(next.into_values());
+            loaded.insert(&package.target, id);
+            ids.push(id);
         }
         // Each package's table: key to package, and a second major under (name, major).
-        let mut owners: Vec<(PackageId, Imports)> = vec![(pid, first.clone())];
-        for (target, id) in &loaded {
-            owners.push((*id, imports_of(target)?));
-        }
+        let owners = std::iter::once((pid, &tree.own)).chain(
+            tree.packages
+                .iter()
+                .zip(&ids)
+                .map(|(p, id)| (*id, &p.imports)),
+        );
         for (owner, imports) in owners {
             for (key, target) in imports {
-                let dep = loaded[&target];
+                let dep = loaded[target.as_str()];
                 let p = &mut self.packages[owner.0 as usize];
                 match key.split_once('/') {
                     Some((base, major)) => {
                         p.majors.insert((base.to_string(), major.to_string()), dep);
                     }
                     None => {
-                        p.imports.insert(key, dep);
+                        p.imports.insert(key.clone(), dep);
                     }
                 }
             }
         }
-        Ok(())
+        Ok(ids)
     }
 }
 
