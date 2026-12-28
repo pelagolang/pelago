@@ -338,6 +338,13 @@ impl Analysis {
             .copied()
     }
 
+    /// Is the name at `off` a local variable, which no other package can see?
+    pub fn is_local(&self, m: ModuleId, off: usize) -> bool {
+        self.ident_at(m, off)
+            .and_then(|id| self.def_of_name(m, id.start))
+            .is_some_and(|d| self.resolved.def(d).kind == DefKind::Local)
+    }
+
     pub fn definition(&self, m: ModuleId, off: usize) -> Option<(ModuleId, Span)> {
         let id = self.ident_at(m, off)?;
         let def = self.resolved.def(self.def_of_name(m, id.start)?);
@@ -378,12 +385,18 @@ impl Analysis {
     }
 
     /// The name under the cursor if it can be renamed: it must be declared in a file of the package
-    /// (not the library, not a built-in).
+    /// or of another member it imports (not the library, an installed package or a built-in).
     pub fn prepare_rename(&self, m: ModuleId, off: usize) -> Option<(String, Span)> {
         let id = self.ident_at(m, off)?;
         let def = self.resolved.def(self.def_of_name(m, id.start)?);
         let file = def.file?;
-        if !self.modules.iter().any(|(_, x)| *x == file) || def.kind == DefKind::Module {
+        let ours = self.modules.iter().any(|(_, x)| *x == file)
+            || self.external.iter().any(|(_, x)| *x == file)
+                && !self
+                    .program
+                    .package(self.program.module(file).package)
+                    .dependency;
+        if !ours || def.kind == DefKind::Module {
             return None;
         }
         Some((def.name.clone(), id))

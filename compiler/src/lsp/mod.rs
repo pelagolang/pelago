@@ -18,13 +18,14 @@ pub mod json;
 #[cfg(test)]
 mod tests;
 
-use crate::deps::{members_below, project_of, Tree};
+use crate::deps::{dependents, members_below, project_of, Tree};
+use crate::package::ModuleId;
 use analysis::{
     analyze, path_to_uri, uri_to_path, Analysis, Dependencies, LineMap, SourceFile,
     TOKEN_MODIFIERS, TOKEN_TYPES,
 };
 use json::{num, obj, text, Json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -143,6 +144,18 @@ fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
                 item.name_span.end as usize,
             ),
         ),
+    ])
+}
+
+fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+    obj(vec![
+        (
+            "range",
+            range_json(map, d.span.start as usize, d.span.end as usize),
+        ),
+        ("severity", num(if d.warning { 2 } else { 1 })),
+        ("source", text("pelago")),
+        ("message", text(d.message.clone())),
     ])
 }
 
@@ -655,52 +668,92 @@ impl Server {
         Some(package)
     }
 
-    /// Would the package still check after the edits? `Err` names the first new error.
-    fn rename_breaks(
-        &self,
-        uri: &str,
-        before: &Analysis,
-        edits: &[(String, Vec<(usize, usize)>)],
+    /// The edits of each file that rename the name at `off` to `new`: in the package that declares
+    /// it and in every workspace member that imports that package.
+    fn rename(
+        &mut self,
+        a: &Analysis,
+        m: ModuleId,
+        off: usize,
         new: &str,
-    ) -> Result<(), String> {
-        let Some(Package {
-            name,
-            mut files,
-            deps,
-            ..
-        }) = self.package_of(uri)
-        else {
-            return Ok(());
+    ) -> Result<Vec<(String, Vec<Json>)>, String> {
+        // Refuses a bad name, or one that is not ours to change.
+        a.rename(m, off, new)?;
+        let refused = || "this name cannot be renamed".to_string();
+        let (file, span) = a.definition(m, off).ok_or_else(refused)?;
+        let declared = a
+            .modules
+            .iter()
+            .chain(&a.external)
+            .find(|(_, x)| *x == file)
+            .map(|(u, _)| u.clone())
+            .ok_or_else(refused)?;
+        let local = a.is_local(m, off);
+        let path = uri_to_path(&declared).ok_or_else(refused)?;
+        let project = match path.parent().map(project_of) {
+            Some(found) => found?,
+            None => None,
         };
-        for (file_uri, spans) in edits {
-            let Some(f) = files.iter_mut().find(|f| norm(&f.uri) == norm(file_uri)) else {
+        let mut packages = vec![self.package_of(&declared).ok_or_else(refused)?];
+        if let Some(project) = project.filter(|_| !local) {
+            for user in dependents(&project.dir)? {
+                packages.push(self.folder_package(&user.dir, &user.nested));
+            }
+        }
+        let mut edits: BTreeMap<String, BTreeSet<(usize, usize)>> = BTreeMap::new();
+        let mut sources: HashMap<String, String> = HashMap::new();
+        let mut checks = Vec::new();
+        for package in packages {
+            if let Some(why) = &package.problem {
+                return Err(why.clone());
+            }
+            let checked = analyze(&package.name, &package.files, &package.deps);
+            let find = |list: &[(String, ModuleId)]| {
+                list.iter().find(|(u, _)| *u == declared).map(|(_, x)| *x)
+            };
+            let Some(at) = find(&checked.modules).or_else(|| find(&checked.external)) else {
                 continue;
             };
-            // Back to front, so the earlier offsets stay valid.
-            let mut spans = spans.clone();
-            spans.sort_by_key(|s| std::cmp::Reverse(s.0));
-            for (s, e) in spans {
-                if e <= f.text.len() && f.text.is_char_boundary(s) && f.text.is_char_boundary(e) {
-                    f.text.replace_range(s..e, new);
-                }
+            // Each package changes its own files; the one that declares the name, its
+            // declaration too.
+            let own = find(&checked.modules).is_some();
+            for (f, s) in checked.references(at, span.start as usize, own) {
+                let Some((u, _)) = checked.modules.iter().find(|(_, x)| *x == f) else {
+                    continue;
+                };
+                sources
+                    .entry(u.clone())
+                    .or_insert_with(|| checked.program.module(f).src.clone());
+                edits
+                    .entry(u.clone())
+                    .or_default()
+                    .insert((s.start as usize, s.end as usize));
             }
+            checks.push((package, checked));
         }
-        let after = analyze(&name, &files, &deps);
-        let mut old: Vec<&str> = before
-            .diags
-            .iter()
-            .filter(|d| !d.warning)
-            .map(|d| d.message.as_str())
-            .collect();
-        for d in after.diags.iter().filter(|d| !d.warning) {
-            match old.iter().position(|m| *m == d.message) {
-                Some(i) => {
-                    old.swap_remove(i);
-                }
-                None => return Err(format!("renaming to `{new}` would cause: {}", d.message)),
-            }
+        for (package, before) in checks {
+            rename_breaks(package, &before, &edits, new)?;
         }
-        Ok(())
+        Ok(edits
+            .into_iter()
+            .map(|(u, spans)| {
+                let lm = LineMap::new(&sources[&u]);
+                let list = spans
+                    .into_iter()
+                    .map(|(s, e)| {
+                        obj(vec![
+                            ("range", range_json(&lm, s, e)),
+                            ("newText", text(new)),
+                        ])
+                    })
+                    .collect();
+                let shown = self
+                    .docs
+                    .get(&u)
+                    .map_or(u.clone(), |(orig, _)| orig.clone());
+                (shown, list)
+            })
+            .collect())
     }
 
     // ---- Diagnostics -------------------------------------------------------------------------------
@@ -729,6 +782,7 @@ impl Server {
         let mut out = Vec::new();
         let mut now: HashSet<String> = HashSet::new();
         let mut key = None;
+        let mut shown_analysis = None;
         if let Some(Checked {
             key: k,
             problem,
@@ -736,6 +790,7 @@ impl Server {
         }) = self.checked(uri)
         {
             key = Some(k);
+            shown_analysis = Some(a.clone());
             for (u, m) in &a.modules {
                 let src = &a.program.module(*m).src;
                 let map = LineMap::new(src);
@@ -743,17 +798,7 @@ impl Server {
                     .diags
                     .iter()
                     .filter(|d| d.module == *m)
-                    .map(|d| {
-                        obj(vec![
-                            (
-                                "range",
-                                range_json(&map, d.span.start as usize, d.span.end as usize),
-                            ),
-                            ("severity", num(if d.warning { 2 } else { 1 })),
-                            ("source", text("pelago")),
-                            ("message", text(d.message.clone())),
-                        ])
-                    })
+                    .map(|d| diagnostic_json(&map, d))
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
                 let mut list = list;
@@ -785,6 +830,24 @@ impl Server {
                     now.insert(u.clone());
                 }
                 if !list.is_empty() || self.published.contains_key(u) {
+                    let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
+                    out.push(publish(&shown, list));
+                }
+            }
+        }
+        // Errors in what the package imports show too, without those files being open.
+        if let Some(a) = &shown_analysis {
+            for (u, m) in &a.external {
+                let src = &a.program.module(*m).src;
+                let map = LineMap::new(src);
+                let list: Vec<Json> = a
+                    .diags
+                    .iter()
+                    .filter(|d| d.module == *m && !d.warning)
+                    .map(|d| diagnostic_json(&map, d))
+                    .collect();
+                if !list.is_empty() {
+                    now.insert(u.clone());
                     let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
                     out.push(publish(&shown, list));
                 }
@@ -900,55 +963,21 @@ impl Server {
             }
             "textDocument/rename" => {
                 let new = params.get("newName").and_then(Json::str)?;
-                let edits = match a.rename(m, off()?, new) {
-                    Ok(e) => e,
+                let by_file = match self.rename(&a, m, off()?, new) {
+                    Ok(f) => f,
                     Err(msg) => return Some(rename_refused(&msg)),
                 };
-                // Rename on a copy of the package first: a clash with another name, or a
-                // shorthand that would stop matching, shows up as a new error.
-                let by_uri: Vec<(String, Vec<(usize, usize)>)> = {
-                    let mut v: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-                    for (f, s) in &edits {
-                        let Some((u, _)) = a.modules.iter().find(|(_, x)| x == f) else {
-                            continue;
-                        };
-                        match v.iter_mut().find(|(k, _)| k == u) {
-                            Some((_, l)) => l.push((s.start as usize, s.end as usize)),
-                            None => v.push((u.clone(), vec![(s.start as usize, s.end as usize)])),
-                        }
-                    }
-                    v
-                };
-                if let Err(msg) = self.rename_breaks(&uri, &a, &by_uri, new) {
-                    return Some(rename_refused(&msg));
-                }
-                // One list of edits per file.
-                let mut by_file: Vec<(String, Vec<Json>)> = Vec::new();
-                for (f, s) in edits {
-                    let Some((u, _)) = a.modules.iter().find(|(_, x)| *x == f) else {
-                        continue;
-                    };
-                    let shown = self.docs.get(u).map_or(u.clone(), |(orig, _)| orig.clone());
-                    let lm = LineMap::new(&a.program.module(f).src);
-                    let edit = obj(vec![
-                        ("range", range_json(&lm, s.start as usize, s.end as usize)),
-                        ("newText", text(new)),
-                    ]);
-                    match by_file.iter_mut().find(|(k, _)| *k == shown) {
-                        Some((_, list)) => list.push(edit),
-                        None => by_file.push((shown, vec![edit])),
-                    }
-                }
                 Some(obj(vec![(
                     "changes",
                     Json::Obj(
                         by_file
                             .into_iter()
-                            .map(|(k, v)| (k, Json::Arr(v)))
+                            .map(|(u, l)| (u, Json::Arr(l)))
                             .collect(),
                     ),
                 )]))
             }
+
             "textDocument/signatureHelp" => {
                 let (label, params_at, active) = a.signature_help(m, off()?)?;
                 // Label offsets are in UTF-16 units; labels here are ASCII except for type names.
@@ -1475,6 +1504,46 @@ fn watch_dependencies() -> Json {
             obj(vec![("registrations", Json::Arr(vec![registration]))]),
         ),
     ])
+}
+
+/// Would the package still check after the edits? `Err` names the first new error.
+fn rename_breaks(
+    mut package: Package,
+    before: &Analysis,
+    edits: &BTreeMap<String, BTreeSet<(usize, usize)>>,
+    new: &str,
+) -> Result<(), String> {
+    let files = package
+        .files
+        .iter_mut()
+        .chain(package.deps.files.iter_mut().flatten());
+    for f in files {
+        let Some(spans) = edits.get(&f.uri) else {
+            continue;
+        };
+        // Back to front, so the earlier offsets stay valid.
+        for &(s, e) in spans.iter().rev() {
+            if e <= f.text.len() && f.text.is_char_boundary(s) && f.text.is_char_boundary(e) {
+                f.text.replace_range(s..e, new);
+            }
+        }
+    }
+    let after = analyze(&package.name, &package.files, &package.deps);
+    let mut old: Vec<&str> = before
+        .diags
+        .iter()
+        .filter(|d| !d.warning)
+        .map(|d| d.message.as_str())
+        .collect();
+    for d in after.diags.iter().filter(|d| !d.warning) {
+        match old.iter().position(|m| *m == d.message) {
+            Some(i) => {
+                old.swap_remove(i);
+            }
+            None => return Err(format!("renaming to `{new}` would cause: {}", d.message)),
+        }
+    }
+    Ok(())
 }
 
 fn rename_refused(msg: &str) -> Json {

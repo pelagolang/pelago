@@ -1509,3 +1509,43 @@ fn a_stale_deps_folder_is_reported_until_installed() {
     let shown = diagnostics(&s.handle(&note("workspace/didChangeWatchedFiles", obj(vec![]))));
     assert!(shown.iter().all(|(_, m)| m.is_empty()), "{shown:?}");
 }
+
+#[test]
+fn rename_reaches_the_members_that_use_the_name() {
+    let d = monorepo("member-rename");
+    let mut s = started_in(&d);
+    let cli = d.join("apps/cli/main.pel");
+    let vault = d.join("packages/vault/digest.pel");
+    open_file(&mut s, &cli);
+    open_file(&mut s, &vault);
+    // From the declaration (`pub fn size`) and from a use in the other member.
+    for (uri, line, col) in [(path_to_uri(&vault), 0, 8), (path_to_uri(&cli), 4, 18)] {
+        let mut params = at(&uri, line, col);
+        if let Json::Obj(fields) = &mut params {
+            fields.push(("newName".to_string(), text("length")));
+        }
+        let r = result(s.handle(&request(3, "textDocument/rename", params)));
+        let changes = r.get("changes").expect("changes");
+        for file in [&vault, &cli] {
+            let edits = changes.get(&path_to_uri(file)).and_then(Json::arr);
+            assert_eq!(edits.map(|e| e.len()), Some(1), "{r:?}");
+        }
+    }
+}
+
+#[test]
+fn errors_in_an_imported_file_show_without_opening_it() {
+    let d = monorepo("dep-errors");
+    std::fs::write(
+        d.join("packages/vault/digest.pel"),
+        "pub fn size() -> int {\n    nothing\n}\n",
+    )
+    .unwrap();
+    let mut s = started_in(&d);
+    let shown = open_file(&mut s, &d.join("apps/cli/main.pel"));
+    let vault = path_to_uri(&d.join("packages/vault/digest.pel"));
+    assert!(
+        shown.iter().any(|(u, m)| *u == vault && !m.is_empty()),
+        "{shown:?}"
+    );
+}

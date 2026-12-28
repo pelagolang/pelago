@@ -221,6 +221,26 @@ pub(crate) fn members_below(dir: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// The folders of the members that import the member in `dir`, directly or not. An error when one of them
+/// cannot be read: a rename must not leave it behind.
+pub(crate) fn dependents(dir: &Path) -> Result<Vec<Project>, String> {
+    let Some((_, root, map)) = read_map(dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for member in map.members.keys() {
+        let other = member_dir(&root, member);
+        if other == dir {
+            continue;
+        }
+        let uses = Tree::read(&other)?.is_some_and(|t| t.packages.iter().any(|p| p.dir == dir));
+        if uses {
+            out.extend(project_of(&other)?);
+        }
+    }
+    Ok(out)
+}
+
 /// One package that a project needs.
 #[derive(Clone, Debug, Hash)]
 pub(crate) struct TreePackage {
