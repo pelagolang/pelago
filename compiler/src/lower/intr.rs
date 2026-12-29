@@ -27,7 +27,8 @@ impl<'a> Lowerer<'a> {
                 || matches!(
                     name.as_str(),
                     "print" | "assert" | "panic" | "todo" | "unreachable"
-                ))
+                )
+                || crate::embedfile::Kind::of(name).is_some())
     }
 
     /// An intrinsic that is used as a function value would need a real body; none do yet.
@@ -91,6 +92,27 @@ impl<'a> Lowerer<'a> {
                 };
                 self.intr_soa(&name, e, t, args, dst)
             }
+            "embedText" | "embedBytes" | "embedDir" => self.embed(e, dst),
+            "rtStaticStr" | "rtStaticBytes" => {
+                let (Some(p), Some(n), Some(t)) = (
+                    self.arg_scalar(args, 0),
+                    self.arg_scalar(args, 1),
+                    self.ty_of(e),
+                ) else {
+                    return self.unsupported(sp, "a view of static data");
+                };
+                let d = dst.unwrap_or_else(|| self.slot_for(t));
+                self.store_at(d, 0, p);
+                self.store_at(d, 8, n);
+                if name == "rtStaticBytes" {
+                    let z = self.i64c(0);
+                    self.store_at(d, 16, z);
+                }
+                match dst {
+                    Some(_) => Res::Unit,
+                    None => Res::Val(d),
+                }
+            }
             "rtNull" => {
                 let z = self.i64c(0);
                 self.wrap(Op::Cast(CastKind::IntToPtr, z, ptr), ptr, sp)
@@ -120,7 +142,7 @@ impl<'a> Lowerer<'a> {
             | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep"
             | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait"
             | "rtFutexWake" | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord"
-            | "rtSyscall" => self.intr_os(&name, args, sp),
+            | "rtCpuBits" | "rtSyscall" => self.intr_os(&name, args, sp),
             "rtPow5Table" => {
                 let d = self.module.add_data(&crate::lower::pow5::table());
                 let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
@@ -591,7 +613,12 @@ impl<'a> Lowerer<'a> {
                     _ => GlueKind::Show,
                 };
                 match self.glue_fn(kind, t) {
-                    Some(f) => self.wrap(Op::FuncAddr(f), ptr, sp),
+                    Some(f) => {
+                        if matches!(kind, GlueKind::Drop) {
+                            self.glue_in_table(crate::ir::glue_slot::RAW_DROP, f);
+                        }
+                        self.wrap(Op::FuncAddr(f), ptr, sp)
+                    }
                     None => {
                         let z = self.i64c(0);
                         self.wrap(Op::Cast(CastKind::IntToPtr, z, ptr), ptr, sp)
@@ -618,7 +645,13 @@ impl<'a> Lowerer<'a> {
                 } else {
                     (IrTy::I64, Some(IrTy::I64))
                 };
-                match self.emit(Op::CallPtr(ps, ret, f, vals), res, sp) {
+                let result = self.emit(Op::CallPtr(ps, ret, f, vals), res, sp);
+                // The library only calls its own drop functions this way. A program may pass anything.
+                let package = self.program.module(self.f.file).package;
+                if name == "rtCallVoid1" && self.program.package(package).name == "core" {
+                    self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::RAW_DROP));
+                }
+                match result {
                     Some(v) => Res::Val(v),
                     None => Res::Unit,
                 }
@@ -647,6 +680,30 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A built-in function reached by its name only (when the resolver gave it no definition in `core`).
+    /// An `embed` call: the file the checker read, as static data, viewed by the result.
+    fn embed(&mut self, e: &'a Expr, dst: Option<Value>) -> Res {
+        let key = (self.f.file, e.span.start, e.span.end);
+        let (Some(found), Some(t)) = (self.typed.embeds.get(&key).cloned(), self.ty_of(e)) else {
+            return self.unsupported(e.span, "an embedded file that was not read");
+        };
+        let d = dst.unwrap_or_else(|| self.slot_for(t));
+        let (p, n) = self.static_bytes(&found.data);
+        self.store_at(d, 0, p);
+        match found.kind {
+            crate::embedfile::Kind::Dir => {}
+            crate::embedfile::Kind::Text => self.store_at(d, 8, n),
+            crate::embedfile::Kind::Bytes => {
+                self.store_at(d, 8, n);
+                let z = self.i64c(0);
+                self.store_at(d, 16, z);
+            }
+        }
+        match dst {
+            Some(_) => Res::Unit,
+            None => Res::Val(d),
+        }
+    }
+
     pub(crate) fn intrinsic_by_name(
         &mut self,
         e: &'a Expr,
@@ -769,6 +826,7 @@ impl<'a> Lowerer<'a> {
             "rtOsState" => crate::ir::OsKind::State,
             "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
+            "rtCpuBits" => crate::ir::OsKind::CpuBits,
             "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };

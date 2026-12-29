@@ -6,6 +6,7 @@
 pub mod api;
 pub mod ast;
 pub mod ast_print;
+mod braidgen;
 pub mod capabilities;
 pub mod check;
 pub mod cli;
@@ -19,6 +20,7 @@ pub mod diag;
 pub mod driver;
 pub mod editors;
 pub mod embed;
+pub mod embedfile;
 pub mod fmt;
 mod followon;
 pub mod generator;

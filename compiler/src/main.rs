@@ -143,6 +143,8 @@ fn real_main() {
         }
         Some("check") => {
             let mut paths: Vec<String> = args.collect();
+            let outside = paths.iter().any(|p| p == "--allow-embed-outside");
+            paths.retain(|p| p != "--allow-embed-outside");
             let deny = paths.iter().any(|p| p == "--deny-deprecated");
             paths.retain(|p| p != "--deny-deprecated");
             if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
@@ -155,16 +157,19 @@ fn real_main() {
                     std::process::exit(2);
                 }
                 [one] => {
-                    let mut args = vec!["--check", one];
-                    if deny {
-                        args.push("--deny-deprecated");
+                    let mut handed = vec!["--check", one.as_str()];
+                    if outside {
+                        handed.push("--allow-embed-outside");
                     }
-                    if let Some(code) = pelago::driver::hand_off(&args) {
+                    if deny {
+                        handed.push("--deny-deprecated");
+                    }
+                    if let Some(code) = pelago::driver::hand_off(&handed) {
                         std::process::exit(code);
                     }
-                    pelago::cli::check_path(one, deny)
+                    pelago::cli::check_path(one, outside, deny)
                 }
-                many => pelago::cli::check_paths(many, deny),
+                many => pelago::cli::check_paths(many, outside, deny),
             }
         }
         Some(cmd @ ("ir" | "run" | "build")) => {

@@ -54,6 +54,12 @@ impl Parser<'_> {
         ty
     }
 
+    fn note_cycle(&mut self, len: usize) {
+        if (7..=crate::braidgen::LONGEST).contains(&len) {
+            self.long_cycles.push(len);
+        }
+    }
+
     /// `braid<A, B; N>`: the same type as `(A, B; N)`, spelled out.
     fn parse_braid_type(&mut self) -> Type {
         let start = self.bump().span;
@@ -86,7 +92,10 @@ impl Parser<'_> {
             self.error_expected("`>`");
         }
         Type {
-            kind: TypeKind::FixedTuple(items, Box::new(count), true),
+            kind: {
+                self.note_cycle(items.len());
+                TypeKind::FixedTuple(items, Box::new(count), true)
+            },
             span: start.to(Span::new(at.start, self.prev_end.max(at.start))),
         }
     }
@@ -208,7 +217,10 @@ impl Parser<'_> {
                 let end = self.expect(Punct::RParen);
                 let span = t.span.to(end);
                 let kind = match fixed {
-                    Some(n) => TypeKind::FixedTuple(items, Box::new(n), false),
+                    Some(n) => {
+                        self.note_cycle(items.len());
+                        TypeKind::FixedTuple(items, Box::new(n), false)
+                    }
                     None if items.len() == 1 && !trailing_comma => {
                         // `(T)` is just `T` in parentheses.
                         return items.pop().unwrap_or(Type {

@@ -1,6 +1,7 @@
-//! `@noalloc`: a prototype check that a function and everything it calls never allocates or frees.
+//! `@noalloc`, `@nowait` and `@pure`: the check that a function and everything it calls never allocates or
+//! frees, never waits, or never touches the outside world or shared state.
 //!
-//! It runs on the IR before optimisation. The point of the prototype is calls through function values:
+//! It runs on the IR before optimisation, once for each promise the program makes. Calls through function values:
 //! `apply(xs, f)` must be judged by the `f` that each caller passes, not by every function in the program.
 //!
 //! Each function gets a summary: what it does itself (`bad`), the calls it makes through a value that came
@@ -14,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Const, DynCall, Func, FuncId, Module, Op, Term, Value};
+use super::{Const, DynCall, Func, FuncId, Module, Op, Promise, Term, Value};
 use crate::span::Span;
 
 /// How deep a value may nest (slots inside slots, loads of loads) before it is given up as `Unknown`.
@@ -104,8 +105,10 @@ struct Frame<'a> {
     mem: Mem,
     /// The integer constants, by value number.
     ints: HashMap<Value, i64>,
-    /// The signatures whose every function value is being looked at, so that they end.
-    expanding: Vec<Signature>,
+    /// The promise being checked.
+    promise: Promise,
+    /// The fallbacks being looked through, so that they end.
+    expanding: Vec<Fallback>,
 }
 
 type Signature = (Vec<super::IrTy>, super::IrTy);
@@ -288,13 +291,14 @@ fn live_blocks(f: &Func) -> Vec<bool> {
 }
 
 /// The summary of one function, given what is known about the others.
-fn sum_up(m: &Module, id: usize, all: &[Summary]) -> Summary {
+fn sum_up(m: &Module, promise: Promise, id: usize, all: &[Summary]) -> Summary {
     let f = &m.funcs[id];
     let mut fr = Frame {
         f,
         vals: vec![Set::new(); f.values.len()],
         mem: Mem::default(),
         expanding: Vec::new(),
+        promise,
         ints: f
             .insts
             .iter()
@@ -304,6 +308,10 @@ fn sum_up(m: &Module, id: usize, all: &[Summary]) -> Summary {
             })
             .collect(),
     };
+    // The runtime's own one-time set-up is not held against a caller that must not wait or share.
+    if f.boundary && promise != Promise::NoAlloc {
+        return Summary::default();
+    }
     for (i, p) in f.blocks[0].params.iter().enumerate() {
         fr.vals[p.0 as usize] = one(Atom::Param(i as u32, Vec::new(), 0));
     }
@@ -362,6 +370,58 @@ fn size(fr: &Frame) -> usize {
     vals + slots + params + fr.mem.clobbered.len()
 }
 
+/// What `op` does that breaks the promise, if anything. Calls are judged by what they reach.
+fn breaks(promise: Promise, op: &Op, mark: Option<DynCall>) -> Option<&'static str> {
+    use super::OsKind as Os;
+    let assumed = matches!(mark, Some(DynCall::Assumed(bits)) if bits & promise.bit() != 0);
+    match (promise, op) {
+        (Promise::NoAlloc, Op::Alloc(_)) => Some("allocates"),
+        (Promise::NoAlloc, Op::Realloc(..)) => Some("grows a heap block"),
+        (Promise::NoAlloc, Op::Free(..)) => Some("frees heap memory"),
+        (_, Op::CallForeign(..)) if !assumed => Some("calls C code"),
+        (_, Op::Os(Os::Syscall, ..)) => Some("makes a raw system call"),
+        (Promise::NoWait | Promise::Pure, Op::Print(..)) => Some("prints"),
+        (Promise::NoWait, Op::Os(Os::Sleep, ..)) => Some("sleeps"),
+        (Promise::NoWait, Op::Os(Os::FutexWait, ..)) => Some("waits for another thread"),
+        (Promise::NoWait, Op::CtxSwitch(..)) => Some("lets another task run"),
+        (
+            Promise::NoWait,
+            Op::Os(Os::Write | Os::Read | Os::Open | Os::Close | Os::Fs | Os::Dents | Os::Io, ..),
+        ) => Some("waits for a file or the console"),
+        (Promise::Pure, Op::Os(Os::Clock, ..)) => Some("reads the clock"),
+        (Promise::Pure, Op::Os(Os::Random, ..)) => Some("reads random bytes"),
+        (Promise::Pure, Op::Os(Os::AtomicCas | Os::AtomicAdd | Os::AtomicSwap, ..)) => {
+            Some("uses an atomic or a lock")
+        }
+        (
+            Promise::Pure,
+            Op::Os(Os::ThreadStart | Os::FutexWait | Os::FutexWake, ..)
+            | Op::CtxInit(..)
+            | Op::CtxSwitch(..),
+        ) => Some("works with tasks or threads"),
+        (
+            Promise::Pure,
+            Op::Os(
+                Os::Write
+                | Os::Read
+                | Os::Open
+                | Os::Close
+                | Os::Fs
+                | Os::Dents
+                | Os::Io
+                | Os::Exit
+                | Os::Sleep
+                | Os::Argv,
+                ..,
+            ),
+        ) => Some("does I/O"),
+        (Promise::Pure, _) if mark == Some(DynCall::ModuleVar) => {
+            Some("reads or writes a module `var`")
+        }
+        _ => None,
+    }
+}
+
 /// Runs one instruction over the abstract values.
 fn step(
     m: &Module,
@@ -373,6 +433,10 @@ fn step(
 ) -> Set {
     let func = fr.f;
     let op = &func.insts[inst].op;
+    let mark = func.dyn_calls.get(&inst).copied();
+    if let Some(what) = breaks(fr.promise, op, mark) {
+        out.fail(what, at, Vec::new());
+    }
     match op {
         Op::Const(_, Const::Int(0)) => one(Atom::Null),
         Op::Const(..) => Set::new(),
@@ -406,35 +470,19 @@ fn step(
             }
             Set::new()
         }
-        Op::Alloc(_) => {
-            out.fail("allocates", at, Vec::new());
-            one(Atom::Unknown)
-        }
-        Op::Realloc(..) => {
-            out.fail("grows a heap block", at, Vec::new());
-            one(Atom::Unknown)
-        }
-        Op::Free(..) => {
-            out.fail("frees heap memory", at, Vec::new());
-            Set::new()
-        }
-        Op::CallForeign(_, args) if func.dyn_calls.get(&inst) == Some(&DynCall::Assumed) => {
-            // The C function is taken at its word, but not what it may call back.
-            for &a in args {
-                for atom in fr.get(a) {
-                    if let Atom::Fn(g) = atom {
-                        call(m, fr, g, &[], at, all, out);
+        Op::Alloc(_) | Op::Realloc(..) => one(Atom::Unknown),
+        Op::Free(..) => Set::new(),
+        Op::CallForeign(_, args) => {
+            // A C function taken at its word is not taken for what it may call back.
+            if matches!(mark, Some(DynCall::Assumed(_))) {
+                for &a in args {
+                    for atom in fr.get(a) {
+                        if let Atom::Fn(g) = atom {
+                            call(m, fr, g, &[], at, all, out);
+                        }
                     }
                 }
             }
-            one(Atom::Unknown)
-        }
-        Op::CallForeign(..) => {
-            out.fail("calls C code", at, Vec::new());
-            one(Atom::Unknown)
-        }
-        Op::Os(super::OsKind::Syscall, ..) => {
-            out.fail("makes a raw system call", at, Vec::new());
             one(Atom::Unknown)
         }
         Op::Call(g, args) => {
@@ -444,30 +492,39 @@ fn step(
         }
         Op::CallPtr(_, _, code, args) => {
             let args: Vec<Set> = args.iter().map(|a| fr.get(*a)).collect();
-            match func.dyn_calls.get(&inst) {
+            match mark {
                 // Through a method table: every method the slot can hold.
-                Some(DynCall::Any(key)) => {
-                    for &g in m.methods.get(key).into_iter().flatten() {
+                Some(DynCall::Any(key)) if !super::glue_slot::is_glue(key) => {
+                    for &g in m.methods.get(&key).into_iter().flatten() {
                         call(m, fr, g, &args, at, all, out);
                     }
                 }
                 // A promised method: what each one does itself is its own error, but the function
                 // values passed to it are still this call's.
-                Some(DynCall::Promised(key)) => {
-                    for &g in m.methods.get(key).into_iter().flatten() {
+                Some(DynCall::Promised(key, bits)) => {
+                    let trusted = bits & fr.promise.bit() != 0;
+                    for &g in m.methods.get(&key).into_iter().flatten() {
                         let before = out.bad.clone();
-                        let own = all[g.0 as usize].bad.is_some();
+                        let own = trusted && all[g.0 as usize].bad.is_some();
                         call(m, fr, g, &args, at, all, out);
                         if own {
                             out.bad = before;
                         }
                     }
                 }
-                Some(DynCall::Frees) => out.fail("frees heap memory", at, Vec::new()),
-                kind @ (Some(DynCall::Assumed | DynCall::Value) | None) => {
+                Some(DynCall::Frees) if fr.promise == Promise::NoAlloc => {
+                    out.fail("frees heap memory", at, Vec::new())
+                }
+                Some(DynCall::Frees) => {
+                    let key = super::glue_slot::ANY_DROP;
+                    for &g in m.methods.get(&key).into_iter().flatten() {
+                        call(m, fr, g, &args, at, all, out);
+                    }
+                }
+                _ => {
                     let code = fr.get(*code);
-                    let origin =
-                        (kind == Some(&DynCall::Value)).then_some((id as u32, inst as u32));
+                    let origin = matches!(mark, Some(DynCall::Value | DynCall::Any(_)))
+                        .then_some((id as u32, inst as u32));
                     call_value(m, fr, &code, &args, origin, at, all, out, 0);
                 }
             }
@@ -574,8 +631,8 @@ fn call_value(
                     origin,
                 });
             }
-            _ => match origin.and_then(|o| signature(m, o)) {
-                Some(sig) => any_value(m, fr, sig, args, at, all, out),
+            _ => match origin.and_then(|o| fallback(m, o)) {
+                Some(f) => any_of(m, fr, f, args, at, all, out),
                 None => out.fail(
                     "calls through an address the compiler cannot trace",
                     at,
@@ -586,39 +643,68 @@ fn call_value(
     }
 }
 
-/// The signature of the call at `origin`.
-fn signature(m: &Module, (f, inst): (u32, u32)) -> Option<Signature> {
-    match &m.funcs[f as usize].insts[inst as usize].op {
-        Op::CallPtr(params, ret, ..) => Some((params.clone(), *ret)),
+/// What the call at `origin` may run when the address cannot be traced.
+#[derive(Clone, PartialEq, Eq)]
+enum Fallback {
+    Signature(Signature),
+    Glue((u32, u32)),
+}
+
+fn fallback(m: &Module, (f, inst): (u32, u32)) -> Option<Fallback> {
+    let func = &m.funcs[f as usize];
+    match (
+        func.dyn_calls.get(&(inst as usize)),
+        &func.insts[inst as usize].op,
+    ) {
+        (Some(DynCall::Value), Op::CallPtr(params, ret, ..)) => {
+            Some(Fallback::Signature((params.clone(), *ret)))
+        }
+        (Some(DynCall::Any(key)), _) => Some(Fallback::Glue(*key)),
         _ => None,
     }
 }
 
-/// A call of a function value that could be any of the program's with this signature.
-fn any_value(
+/// A call that could be any of what the fallback names.
+fn any_of(
     m: &Module,
     fr: &mut Frame,
-    sig: Signature,
+    what: Fallback,
     args: &[Set],
     at: Span,
     all: &[Summary],
     out: &mut Summary,
 ) {
-    if fr.expanding.contains(&sig) {
+    // Looked at already further up: one of them calling on in the same way adds nothing.
+    if fr.expanding.contains(&what) {
         return;
     }
-    fr.expanding.push(sig.clone());
-    for &g in &m.values {
-        let f = &m.funcs[g.0 as usize];
-        if f.params == sig.0 && f.ret == sig.1 {
-            call(m, fr, g, args, at, all, out);
-        }
+    // Bounded, so that many signatures calling into each other cannot take for ever.
+    if fr.expanding.len() >= DEPTH {
+        out.fail("passes on too many function values", at, Vec::new());
+        return;
+    }
+    let targets: Vec<FuncId> = match &what {
+        Fallback::Signature((params, ret)) => m
+            .values
+            .iter()
+            .copied()
+            .filter(|g| {
+                let f = &m.funcs[g.0 as usize];
+                f.params == *params && f.ret == *ret
+            })
+            .collect(),
+        Fallback::Glue(key) => m.methods.get(key).into_iter().flatten().copied().collect(),
+    };
+    fr.expanding.push(what);
+    for g in targets {
+        call(m, fr, g, args, at, all, out);
     }
     fr.expanding.pop();
 }
 
-/// A broken `@noalloc` promise.
+/// A broken promise.
 pub struct Broken {
+    pub promise: Promise,
     /// The function that promised, and where: the file's module number and the name's span.
     pub name: String,
     pub at: (u32, Span),
@@ -629,11 +715,18 @@ pub struct Broken {
 }
 
 pub fn check(m: &Module) -> Vec<Broken> {
-    if m.funcs.iter().all(|f| f.noalloc.is_none()) {
-        return Vec::new();
+    let mut out = Vec::new();
+    for (n, promise) in Promise::ALL.into_iter().enumerate() {
+        if m.funcs.iter().any(|f| f.promises[n].is_some()) {
+            check_one(m, n, promise, &mut out);
+        }
     }
+    out
+}
+
+fn check_one(m: &Module, n: usize, promise: Promise, out: &mut Vec<Broken>) {
     // Only what a promised function can reach is summed up.
-    let mut reach: Vec<bool> = m.funcs.iter().map(|f| f.noalloc.is_some()).collect();
+    let mut reach: Vec<bool> = m.funcs.iter().map(|f| f.promises[n].is_some()).collect();
     let mut todo: Vec<usize> = (0..m.funcs.len()).filter(|&i| reach[i]).collect();
     while let Some(i) = todo.pop() {
         for inst in &m.funcs[i].insts {
@@ -646,9 +739,10 @@ pub fn check(m: &Module) -> Vec<Broken> {
         }
         for call in m.funcs[i].dyn_calls.values() {
             let targets = match call {
-                DynCall::Any(key) | DynCall::Promised(key) => m.methods.get(key),
+                DynCall::Any(key) | DynCall::Promised(key, _) => m.methods.get(key),
                 DynCall::Value => Some(&m.values),
-                DynCall::Frees | DynCall::Assumed => None,
+                DynCall::Frees => m.methods.get(&super::glue_slot::ANY_DROP),
+                DynCall::Assumed(_) | DynCall::ModuleVar => None,
             };
             for g in targets.into_iter().flatten() {
                 if !reach[g.0 as usize] {
@@ -663,7 +757,7 @@ pub fn check(m: &Module) -> Vec<Broken> {
     for _ in 0..64 {
         let mut grew = false;
         for id in (0..m.funcs.len()).filter(|&i| reach[i]) {
-            let s = sum_up(m, id, &all);
+            let s = sum_up(m, promise, id, &all);
             if s.grew_from(&all[id]) {
                 grew = true;
             }
@@ -673,9 +767,8 @@ pub fn check(m: &Module) -> Vec<Broken> {
             break;
         }
     }
-    let mut out = Vec::new();
     for (f, s) in m.funcs.iter().zip(all) {
-        let (Some(at), Some(b)) = (f.noalloc, s.bad) else {
+        let (Some(at), Some(b)) = (f.promises[n], s.bad) else {
             continue;
         };
         let mut places: Vec<(Span, String)> = b
@@ -685,11 +778,11 @@ pub fn check(m: &Module) -> Vec<Broken> {
             .collect();
         places.push((b.at, format!("this {}", b.what)));
         out.push(Broken {
+            promise,
             name: f.name.clone(),
             at,
             what: b.what,
             places,
         });
     }
-    out
 }

@@ -8,7 +8,7 @@
 //! structs and enums.
 
 mod effects;
-pub use effects::{check as check_noalloc, Broken};
+pub use effects::{check as check_promises, Broken};
 pub mod image;
 mod interp;
 pub mod opt;
@@ -458,10 +458,14 @@ pub enum OsKind {
     LibraryLeave,
     /// The end of a function C called: a thread that C made gives its cached blocks back.
     CallbackLeave,
+    /// `()`: what the processor can do: `cpuid` leaf 1's `ecx` on x86-64, with the FMA bit cleared where the system
+    /// does not save the AVX registers, and bit 62 set so the answer is never 0. All ones elsewhere. Only `core`
+    /// reads it (`rtCpuHas`).
+    CpuBits,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 31] = [
+    pub const ALL: [OsKind; 32] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -493,6 +497,7 @@ impl OsKind {
         OsKind::LibraryEnter,
         OsKind::LibraryLeave,
         OsKind::CallbackLeave,
+        OsKind::CpuBits,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -548,6 +553,7 @@ impl OsKind {
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
             OsKind::CallbackLeave => "callback_leave",
+            OsKind::CpuBits => "os_cpu_bits",
         }
     }
 
@@ -559,7 +565,8 @@ impl OsKind {
             | OsKind::ThreadWord
             | OsKind::LibraryEnter
             | OsKind::LibraryLeave
-            | OsKind::CallbackLeave => 0,
+            | OsKind::CallbackLeave
+            | OsKind::CpuBits => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release
@@ -723,9 +730,12 @@ pub struct Func {
     /// Set for a function written `@leaf`: a promise that, once optimised, it makes no calls and keeps
     /// no stack slot, so the code generator needs no frame for it; the build fails otherwise.
     pub leaf: Option<(u32, Span)>,
-    /// Set for a function written `@noalloc`: the build fails if it, or anything it calls, can allocate or free
-    /// (`effects`).
-    pub noalloc: Option<(u32, Span)>,
+    /// Set for each `Promise` the function makes, in the order of `Promise::ALL`: the build fails if it, or
+    /// anything it calls, breaks it (`effects`).
+    pub promises: [Option<(u32, Span)>; 3],
+    /// A part of the runtime whose waiting and shared state do not count against a promise: the one-time
+    /// set-up of a module value and the arenas' epoch counter.
+    pub boundary: bool,
     /// The calls (instruction numbers) that go through a method table, for `effects`.
     pub dyn_calls: std::collections::BTreeMap<usize, DynCall>,
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
@@ -745,19 +755,65 @@ pub struct Func {
     pub vars: Vec<DebugVar>,
 }
 
-/// A call through a method table.
+/// The keys of `Module::methods` that are not a method: the glue a table or an environment holds.
+pub mod glue_slot {
+    const TABLE: u32 = u32::MAX;
+    pub const OBJ_DROP: (u32, u32) = (TABLE, 0);
+    pub const OBJ_CLONE: (u32, u32) = (TABLE, 1);
+    pub const ANY_DROP: (u32, u32) = (TABLE, 2);
+    pub const ENV_DROP: (u32, u32) = (TABLE, 3);
+    pub const ANY_EQ: (u32, u32) = (TABLE, 4);
+    pub const ANY_HASH: (u32, u32) = (TABLE, 5);
+    /// The drop functions the library keeps as raw addresses (an arena's records).
+    pub const RAW_DROP: (u32, u32) = (TABLE, 6);
+
+    /// Whether a key names glue, which is traced where it can be, and not a method.
+    pub fn is_glue(key: (u32, u32)) -> bool {
+        key.0 == TABLE
+    }
+}
+
+/// What a function can promise never to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promise {
+    NoAlloc,
+    NoWait,
+    Pure,
+}
+
+impl Promise {
+    pub const ALL: [Promise; 3] = [Promise::NoAlloc, Promise::NoWait, Promise::Pure];
+
+    /// The word of the attribute.
+    pub fn word(self) -> &'static str {
+        match self {
+            Promise::NoAlloc => "noalloc",
+            Promise::NoWait => "nowait",
+            Promise::Pure => "pure",
+        }
+    }
+
+    /// Its bit in a set of promises.
+    pub fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// What `effects` must know about an instruction beyond the instruction itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DynCall {
-    /// Any method in the slot `Module::methods` names.
+    /// A call through a method table: any method in the slot `Module::methods` names.
     Any((u32, u32)),
-    /// The same, for a method declared `@noalloc`: each of them is checked where it is written.
-    Promised((u32, u32)),
+    /// The same, for a method declared with these promises (bits): each is checked where it is written.
+    Promised((u32, u32), u8),
     /// The drop of a boxed value, which frees its heap copy.
     Frees,
-    /// A C function declared `@assume(noalloc)`.
-    Assumed,
+    /// A C function declared `@assume`, with the promises (bits) taken on trust.
+    Assumed(u8),
     /// A call of a function value: where it cannot be traced, it may be any of `Module::values`.
     Value,
+    /// The address of a module `var`.
+    ModuleVar,
 }
 
 /// How a debugger shows a variable.
@@ -958,7 +1014,8 @@ impl Func {
             checkfree: None,
             inline_always: None,
             leaf: None,
-            noalloc: None,
+            promises: [None; 3],
+            boundary: false,
             dyn_calls: Default::default(),
             c_callback: false,
             c_abi: None,
