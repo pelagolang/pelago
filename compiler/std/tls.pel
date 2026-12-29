@@ -1301,8 +1301,8 @@ fn sendEarly(inout e: engine, kept: session) {
     e.writeKeys = keysFrom(kept.suite, traffic)
     const data = copy e.early
     sendRecords(e!, 23, data)
+    /// They stay in use until the server's answer, so that an alert is one the server can read.
     e.earlyKeys = copy e.writeKeys
-    e.writeKeys = noKeys()
 }
 
 /// A ticket from the server. Only the latest is kept.
@@ -1629,7 +1629,7 @@ fn readRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void 
         }
     } else if kind == 23 {
         /// Early data ahead of the hello that a retry asked for.
-        if body.len() > e.skippable { return err(unexpected()) }
+        if e.skippable == 0 || body.len() > e.skippable { return err(unexpected()) }
         e.skippable -= body.len()
         skip = true
     }
@@ -1905,7 +1905,10 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         if e.retried || legacy != 0x0303 || compression != 0 {
             return err(fault(tls_kind.noCommonVersion, 70, "the server speaks neither TLS 1.3 nor 1.2"))
         }
-        if e.earlyKeys.on { return err(illegal("early data was sent, and the server speaks only TLS 1.2")) }
+        if e.earlyKeys.on {
+            e.writeKeys = noKeys()
+            return err(illegal("early data was sent, and the server speaks only TLS 1.2"))
+        }
         return acceptOldHello(e!, message, random, session, suite, ext)
     }
     if ext.bodies[v] != [3, 4] {
@@ -1929,6 +1932,7 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     }
     if retry {
         if e.retried { return err(unexpected()) }
+        e.writeKeys = noKeys()
         e.retried = true
         e.suite = suite
         var cookie: [byte] = []
@@ -1950,7 +1954,8 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         replaceFirstHello(e!)
         append(e.transcript!, message)
         if e.offer.len() > 0 && hashSize(e.offer[0].suite) != hashSize(suite) { e.offer = [] }
-        append(e.output!, [20, 3, 3, 0, 1, 1])
+        if !e.earlyKeys.on { append(e.output!, [20, 3, 3, 0, 1, 1]) }
+        e.earlyKeys = noKeys()
         sendClientHello(e!, cookie)
     } else {
         acceptServerHello(e!, message, suite, k, ext)?
@@ -1999,7 +2004,8 @@ fn acceptServerHello(
     /// Middleboxes expect this before the first protected record, an alert included. A retried hello was already
     /// preceded by one.
     if !e.retried && e.earlyKeys.on == false { append(e.output!, [20, 3, 3, 0, 1, 1]) }
-    e.writeKeys = keysFrom(e.suite, e.clientSecret)
+    /// With early data out, the server is still reading under the early keys: `onEncryptedExtensions` moves on.
+    if !e.earlyKeys.on { e.writeKeys = keysFrom(e.suite, e.clientSecret) }
     e.at = stage.encryptedExtensions
 }
 
@@ -2028,6 +2034,11 @@ fn onEncryptedExtensions(inout e: engine, inout r: reader) -> void ! tls_error {
         } else if kind != 10 {
             return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
         }
+    }
+    /// Refused: the early keys are finished with.
+    if e.earlyKeys.on && !e.earlyTaken {
+        e.earlyKeys = noKeys()
+        e.writeKeys = keysFrom(e.suite, e.clientSecret)
     }
 }
 
@@ -2146,10 +2157,9 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     const context = copy e.requestContext
     if e.earlyTaken {
         /// The last thing under the early keys says that they are done with.
-        const handshake = copy e.writeKeys
-        e.writeKeys = copy e.earlyKeys
         sendHandshake(e!, 5, [])
-        e.writeKeys = handshake
+        e.earlyKeys = noKeys()
+        e.writeKeys = keysFrom(e.suite, e.clientSecret)
     }
     if e.certificateAsked {
         const scheme = chooseScheme(e.id.kind, e.requestSchemes)
