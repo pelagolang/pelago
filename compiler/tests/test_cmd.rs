@@ -165,7 +165,8 @@ fn a_block_with_parameters_runs_with_generated_values_and_replays() {
         out.contains("FAIL  tests.props: short lists  (after "),
         "{out}"
     );
-    assert!(out.contains("      xs = ["), "{out}");
+    // Shrunk to the smallest list that fails.
+    assert!(out.contains("      xs = [0, 0, 0, 0, 0]"), "{out}");
     assert!(out.contains("`assume` threw away"), "{out}");
     let token = out
         .split("--replay ")
@@ -183,7 +184,7 @@ fn a_block_with_parameters_runs_with_generated_values_and_replays() {
     );
     let (json, _) = pelago(&["--json", "--filter", "short", "--seed", "7"], &dir);
     assert!(json.contains("\"inputs\":[{\"name\":\"xs\""), "{json}");
-    let (none, code) = pelago(&["--replay", "00000000-1-1"], &dir);
+    let (none, code) = pelago(&["--replay", "00000000-1.1"], &dir);
     assert_eq!(code, 1, "{none}");
     let _ = std::fs::remove_dir_all(&dir);
 }

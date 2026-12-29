@@ -2,8 +2,8 @@
 //! a driver that draws the values of one case after another from `std.gen` and calls it.
 //!
 //! All cases of a test run in one process, which announces each before it starts. When a case stops
-//! the process, that case is run again alone with its values reported, which its seed and number
-//! make possible.
+//! the process, that case is run again alone with its values and choices reported. To shrink it, the
+//! choices are edited and run again, which needs no knowledge of the types.
 
 use super::{json_str, Run};
 use crate::ast::{Expr, ExprKind, ItemKind, StmtKind, Type, TypeKind};
@@ -194,7 +194,7 @@ impl Appended {
                     func,
                     written,
                     &format!(
-                        "    var xs: {written} = []\n    for k of 0..tp__.length!() {{ xs.push!({item}) }}\n    xs\n"
+                        "    var xs: {written} = []\n    while tp__.another!(xs.len()) {{ xs.push!({item}) }}\n    xs\n"
                     ),
                 )
             }
@@ -203,7 +203,7 @@ impl Appended {
                 self.helper(
                     func,
                     written,
-                    &format!("    if tp__.below!(4) == 0 {{ return none }}\n    {inner}\n"),
+                    &format!("    if !tp__.present!() {{ return none }}\n    {inner}\n"),
                 )
             }
             TypeKind::Tuple(items) => {
@@ -281,26 +281,34 @@ impl Seed {
     }
 }
 
-/// `--replay`: which test, and which case of which seed.
+/// `--replay`: which test, and the choices its values are made from.
 pub struct Replay {
     test: u32,
-    seed: u64,
-    case: u32,
+    choices: Vec<u64>,
 }
 
 impl Replay {
+    /// `3f9a0c11-2.0.1f`: the test, then each choice in hexadecimal.
     pub fn parse(token: &str) -> Option<Replay> {
-        let mut parts = token.split('-');
-        let replay = Replay {
-            test: u32::from_str_radix(parts.next()?, 16).ok()?,
-            seed: parts.next()?.parse().ok()?,
-            case: parts.next()?.parse().ok()?,
-        };
-        parts.next().is_none().then_some(replay)
+        let (test, rest) = token.split_once('-')?;
+        let choices = rest
+            .split('.')
+            .filter(|c| !c.is_empty())
+            .map(|c| u64::from_str_radix(c, 16).ok())
+            .collect::<Option<_>>()?;
+        Some(Replay {
+            test: u32::from_str_radix(test, 16).ok()?,
+            choices,
+        })
     }
 
     pub fn names(&self, label: &str) -> bool {
         hash(label) as u32 == self.test
+    }
+
+    fn token(label: &str, choices: &[u64]) -> String {
+        let choices: Vec<String> = choices.iter().map(|c| format!("{c:x}")).collect();
+        format!("{:08x}-{}", hash(label) as u32, choices.join("."))
     }
 }
 
@@ -315,6 +323,7 @@ fn hash(text: &str) -> u64 {
 #[derive(Default)]
 pub struct Report {
     cases: Option<u32>,
+    shrunk: u32,
     pub values: Vec<(String, String)>,
     pub token: Option<String>,
 }
@@ -322,7 +331,15 @@ pub struct Report {
 impl Report {
     pub fn after(&self) -> String {
         self.cases.map_or_else(String::new, |n| {
-            format!("  (after {n} case{})", if n == 1 { "" } else { "s" })
+            let shrunk = match self.shrunk {
+                0 => String::new(),
+                1 => ", shrunk once".to_string(),
+                k => format!(", shrunk {k} times"),
+            };
+            format!(
+                "  (after {n} case{}{shrunk})",
+                if n == 1 { "" } else { "s" }
+            )
         })
     }
 
@@ -347,6 +364,7 @@ struct Said {
     case: Option<u32>,
     rejected: Option<u32>,
     values: Vec<(String, String)>,
+    choices: Vec<u64>,
     /// What the test itself printed.
     rest: String,
 }
@@ -365,6 +383,9 @@ fn read(output: &str) -> Said {
             all.case = n.parse().ok();
         } else if let Some(n) = said.strip_prefix("rejected ") {
             all.rejected = n.parse().ok();
+        } else if let Some(c) = said.strip_prefix("choice ") {
+            // The test prints an `int`; the choice is its bits.
+            all.choices.extend(c.parse::<i64>().ok().map(|c| c as u64));
         } else if let Some((name, value)) = said
             .strip_prefix("value ")
             .and_then(|v| v.split_once(" = "))
@@ -375,7 +396,159 @@ fn read(output: &str) -> Said {
     all
 }
 
-/// Runs one property: `count` cases, or the one `replay` names. `execute` starts the test's process.
+/// The most candidates tried while shrinking one failure.
+const ATTEMPTS: u32 = 1000;
+
+/// The most characters of choices passed to a process (Windows bounds a command line).
+const ARGUMENT: usize = 30_000;
+
+/// A case that stopped, with the choices that lead there.
+struct Failure {
+    run: Run,
+    values: Vec<(String, String)>,
+    choices: Vec<u64>,
+}
+
+/// Shorter is simpler, then smaller.
+fn simpler(a: &[u64], b: &[u64]) -> bool {
+    (a.len(), a) < (b.len(), b)
+}
+
+struct Shrinker<'a, F: Fn(Option<&[u64]>) -> Option<Failure>> {
+    attempt: F,
+    best: &'a mut Failure,
+    left: u32,
+    shrunk: u32,
+}
+
+impl<F: Fn(Option<&[u64]>) -> Option<Failure>> Shrinker<'_, F> {
+    /// Takes `choices` if the test still fails the same way on them and they end up simpler.
+    fn offer(&mut self, choices: &[u64]) -> bool {
+        if self.left == 0 || !simpler(choices, &self.best.choices) {
+            return false;
+        }
+        self.left -= 1;
+        let Some(found) = (self.attempt)(Some(choices)) else {
+            return false;
+        };
+        let same = found.run.message == self.best.run.message && found.run.at == self.best.run.at;
+        if !same || !simpler(&found.choices, &self.best.choices) {
+            return false;
+        }
+        *self.best = found;
+        self.shrunk += 1;
+        true
+    }
+
+    /// Offers the best choices with position `i` set to `v`.
+    fn set(&mut self, i: usize, v: u64) -> bool {
+        let mut c = self.best.choices.clone();
+        match c.get_mut(i) {
+            Some(at) => *at = v,
+            None => return false,
+        }
+        self.offer(&c)
+    }
+
+    /// Binary search for the smallest choice `i`, among those a multiple of `step` below it.
+    fn search(&mut self, i: usize, step: u64) {
+        let Some(&top) = self.best.choices.get(i) else {
+            return;
+        };
+        let mut low = top % step;
+        while let Some(&high) = self.best.choices.get(i) {
+            if high < low || (high - low) / step <= 1 || self.left == 0 {
+                break;
+            }
+            let mid = low + (high - low) / step / 2 * step;
+            if !self.set(i, mid) {
+                low = mid;
+            }
+        }
+        while let Some(&v) = self.best.choices.get(i) {
+            if v < step || !self.set(i, v - step) {
+                break;
+            }
+        }
+    }
+
+    fn pair(&mut self, i: usize, j: usize) {
+        for up in [false, true] {
+            let (Some(&a), Some(&b)) = (self.best.choices.get(i), self.best.choices.get(j)) else {
+                return;
+            };
+            // Even amounts keep the sign of a signed number.
+            let mut d = if up { a } else { a.min(b) } & !1;
+            while d >= 2 && self.left > 0 {
+                let mut c = self.best.choices.clone();
+                let Some(other) = (if up { b.checked_add(d) } else { Some(b - d) }) else {
+                    d /= 2;
+                    d &= !1;
+                    continue;
+                };
+                (c[i], c[j]) = (a - d, other);
+                if self.offer(&c) {
+                    break;
+                }
+                d = (d / 2) & !1;
+            }
+        }
+    }
+
+    fn shrink(&mut self) {
+        loop {
+            let before = self.shrunk;
+            // Drop runs of choices: list items, mostly.
+            for size in [16, 8, 4, 3, 2, 1] {
+                let mut end = self.best.choices.len();
+                while end >= size {
+                    let mut c = self.best.choices.clone();
+                    c.drain(end - size..end);
+                    end = if self.offer(&c) {
+                        self.best.choices.len().min(end - size)
+                    } else {
+                        end - 1
+                    };
+                }
+            }
+            // Lower each number: straight to 0, else by halving the gap to the last value that passed.
+            // Signed numbers alternate in their codes, so also search among those of the same sign.
+            let mut i = 0;
+            while i < self.best.choices.len() {
+                if self.best.choices[i] > 0 && !self.set(i, 0) {
+                    for step in [1, 2] {
+                        self.search(i, step);
+                    }
+                }
+                i += 1;
+            }
+            // Put neighbours in order, and lower equal numbers together.
+            let mut i = 1;
+            while i < self.best.choices.len() {
+                let mut c = self.best.choices.clone();
+                if c[i - 1] > c[i] {
+                    c.swap(i - 1, i);
+                    self.offer(&c);
+                }
+                i += 1;
+            }
+            // Two nearby numbers at once: both lower by the same amount (values that must stay equal),
+            // or one lower and the other higher (a sum that must stay large).
+            let mut i = 0;
+            while i < self.best.choices.len() {
+                for j in i + 1..i + 4 {
+                    self.pair(i, j);
+                }
+                i += 1;
+            }
+            if self.shrunk == before || self.left == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Runs one property: `count` cases, or the values `replay` names. `execute` starts the test's process.
 pub fn run(
     label: &str,
     seed: Option<u64>,
@@ -384,25 +557,58 @@ pub fn run(
     execute: impl Fn(&[String]) -> Run,
 ) -> (Run, Report) {
     // Without `--seed` the label gives the seed, so two runs of unchanged code are equal.
-    let seed = replay
-        .map(|r| r.seed)
-        .or(seed)
-        .unwrap_or_else(|| hash(label) >> 1);
-    let cases = |first: u32, count: u32, report: bool| {
+    let seed = seed.unwrap_or_else(|| hash(label) >> 1);
+    let start = |first: u32, count: u32, report: bool, choices: Option<&[u64]>| {
+        let given = choices.map_or_else(
+            || "-".to_string(),
+            |c| c.iter().map(|&c| format!("{},", c as i64)).collect(),
+        );
         execute(&[
             seed.to_string(),
             first.to_string(),
             count.to_string(),
             u32::from(report).to_string(),
+            given,
         ])
     };
-    let (first, count) = replay.map_or((0, count), |r| (r.case, 1));
-    let mut all = cases(first, count, false);
+    // One case with what it draws; `None` when it passes.
+    let alone = |case: u32, choices: Option<&[u64]>| {
+        let mut run = start(case, 1, true, choices);
+        let said = read(&run.output);
+        run.output = said.rest;
+        (!run.passed).then_some(Failure {
+            run,
+            values: said.values,
+            choices: said.choices,
+        })
+    };
+
+    if let Some(replay) = replay {
+        let Some(found) = alone(0, Some(&replay.choices)) else {
+            let mut run = start(0, 1, false, Some(&replay.choices));
+            run.output = read(&run.output).rest;
+            return (run, Report::default());
+        };
+        let report = Report {
+            cases: Some(1),
+            shrunk: 0,
+            token: Some(Replay::token(label, &found.choices)),
+            values: found.values,
+        };
+        let mut run = found.run;
+        if found.choices != replay.choices {
+            run.message
+                .push_str(" (the replay token no longer matches this test's parameters)");
+        }
+        return (run, report);
+    }
+
+    let mut all = start(0, count, false, None);
     let said = read(&all.output);
     all.output = said.rest;
     if all.passed {
         let rejected = said.rejected.unwrap_or(0);
-        if replay.is_none() && u64::from(rejected) * 10 > u64::from(count) * 9 {
+        if u64::from(rejected) * 10 > u64::from(count) * 9 {
             all.passed = false;
             all.message = format!(
                 "`assume` threw away {rejected} of {count} cases; narrow the values with `from`"
@@ -415,19 +621,31 @@ pub fn run(
     let Some(case) = said.case else {
         return (all, Report::default());
     };
-    let mut alone = cases(case, 1, true);
-    let said = read(&alone.output);
-    alone.output = said.rest;
-    let report = Report {
-        cases: Some(case - first + 1),
-        values: said.values,
-        token: Some(format!("{:08x}-{seed}-{case}", hash(label) as u32)),
-    };
-    if alone.passed {
+    let Some(mut best) = alone(case, None) else {
         all.message.push_str(
             " (it passed when run alone: it depends on earlier cases, or is not deterministic)",
         );
+        let report = Report {
+            cases: Some(case + 1),
+            ..Report::default()
+        };
         return (all, report);
-    }
-    (alone, report)
+    };
+    // The values are only simpler if running them again gets the same failure.
+    let room = best.choices.len() * 21 < ARGUMENT;
+    let mut shrinker = Shrinker {
+        attempt: |c: Option<&[u64]>| alone(0, c),
+        left: if room { ATTEMPTS } else { 0 },
+        shrunk: 0,
+        best: &mut best,
+    };
+    shrinker.shrink();
+    let shrunk = shrinker.shrunk;
+    let report = Report {
+        cases: Some(case + 1),
+        shrunk,
+        token: Some(Replay::token(label, &best.choices)),
+        values: best.values,
+    };
+    (best.run, report)
 }
