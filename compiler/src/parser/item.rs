@@ -2,6 +2,7 @@
 
 use super::Parser;
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::Keyword;
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
@@ -231,7 +232,11 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Mod) => self.parse_mod(),
             TokenKind::Keyword(Keyword::Import | Keyword::Use) => self.parse_import(),
             TokenKind::Keyword(k @ (Keyword::Pkg | Keyword::Macro)) => {
-                self.error(t.span, format!("`{}` is reserved for later", k.as_str()));
+                self.error(
+                    Code::ReservedWord,
+                    t.span,
+                    format!("`{}` is reserved for later", k.as_str()),
+                );
                 self.bump();
                 self.sync_stmt();
                 ItemKind::Test {

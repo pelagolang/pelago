@@ -33,7 +33,7 @@ impl Checked {
         self.typed
             .diagnostics
             .iter()
-            .filter(|d| Some(d.module) == main || d.module.0 == 0 || true)
+            .filter(|d| Some(d.module()) == main || d.module().0 == 0 || true)
             .map(|d| d.message.clone())
             .collect()
     }
