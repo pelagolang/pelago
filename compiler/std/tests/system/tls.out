@@ -6,9 +6,9 @@ ok master secret
 ok record key
 ok record iv
 ok server flight opens
-plain: 40000 bytes true, answer 4, closed true, alpn '', name 'pelago.test'
-alpn: 40000 bytes true, answer 4, closed true, alpn 'http/1.1', name 'pelago.test'
-byte by byte: 40000 bytes true, answer 4, closed true, alpn 'h2', name 'pelago.test'
+plain: 40000 bytes true, answer 4, closed true, alpn '', name 'pelago.test', version 772 772, group 4588 4588
+alpn: 40000 bytes true, answer 4, closed true, alpn 'http/1.1', name 'pelago.test', version 772 772, group 4588 4588
+byte by byte: 40000 bytes true, answer 4, closed true, alpn 'h2', name 'pelago.test', version 772 772, group 4588 4588
 no common protocol: server: no application protocol in common [120]
 wrong name: client: other.test: the certificate is for another name (CN=pelago.test) [42]
 wrong name: server: the other side reported alert 42 (bad certificate) [42]
@@ -21,6 +21,14 @@ changed server hello: server: the other side reported alert 47 (illegal paramete
 changed server flight: client: a record could not be decrypted [20]
 changed server flight: server: the other side reported alert 20 (bad record) [20]
 changed client finished: server: a record could not be decrypted [20]
+1.2: 40000 bytes true, answer 4, closed true, alpn 'h2', name 'pelago.test', version 771 771, group 29 29
+1.2 byte by byte: 40000 bytes true, answer 4, closed true, alpn '', name 'pelago.test', version 771 771, group 29 29
+1.2 wrong name: client: other.test: the certificate is for another name (CN=pelago.test) [42]
+1.2 wrong name: server: the other side reported alert 42 (bad certificate) [42]
+1.2 changed server signature: client: the handshake signature is wrong [51]
+1.2 changed server signature: server: the other side reported alert 51 (decrypt error) [51]
+1.2 changed client finished: server: a record could not be decrypted [20]
+downgrade: the server speaks TLS 1.3, so this downgrade was forced by someone in between [47]
 http: the other side does not speak TLS [10]
 huge record: a record is too long [22]
 empty handshake: a message arrived out of order [10]

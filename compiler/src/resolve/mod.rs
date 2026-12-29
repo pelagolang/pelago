@@ -826,6 +826,10 @@ impl<'p> Resolver<'p> {
             match m {
                 Member::Field(f) => {
                     let name = self.text(file, &f.name).to_string();
+                    // Padding between bit fields cannot be named.
+                    if name == "_" {
+                        continue;
+                    }
                     let d = self.new_def(
                         DefKind::Field,
                         &name,
@@ -1140,7 +1144,13 @@ impl<'p> Resolver<'p> {
                 // A dependency installed by Islet, as this package sees it.
                 cur = self.package_roots[p.0 as usize];
                 first = 1;
-            } else if let Some(p) = self.program.find_package(want) {
+            } else if let Some(p) = self
+                .program
+                .find_package(want)
+                // Another project in the same program (`pelago check a b`) is importable
+                // only where the map declares it, not by the name of its folder.
+                .filter(|p| !self.program.package(*p).project)
+            {
                 cur = self.package_roots[p.0 as usize];
                 first = 1;
             } else {
