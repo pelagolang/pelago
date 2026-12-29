@@ -655,6 +655,40 @@ fn rtLoop(until: int) {
     }
 }
 
+meta if target.os == windows {
+    /// Windows raises the exception on the stack that ran out: there is no other stack to name.
+    fn rtSignalStack() {}
+} else {
+    meta if target.os == macos {
+        const RT_SIGALTSTACK = 53
+        /// `stack_t` is the address, the size, then the flags.
+        const RT_SS_SIZE = 8
+    } else {
+        meta if target.arch == x86_64 {
+            const RT_SIGALTSTACK = 131
+        } else {
+            const RT_SIGALTSTACK = 132
+        }
+        /// `stack_t` is the address, the flags, then the size.
+        const RT_SS_SIZE = 16
+    }
+
+    //~ A stack of its own for this thread's signal handler, which reports a stack overflow and so cannot run on the
+    //~ stack that overflowed (`main`'s thread is given one when the program starts). It lives as long as the thread.
+    fn rtSignalStack() {
+        const size = 32768
+        const base = rtStackNew(2 * size)
+        /// Above it: the system call's seven words, then the `stack_t`.
+        const call = rtOffset(base, size)
+        const stack = rtOffset(call, 64)
+        rtStoreInt(stack, rtAddrInt(base))
+        rtStoreInt(rtOffset(stack, RT_SS_SIZE), size)
+        rtStoreInt(call, RT_SIGALTSTACK)
+        rtStoreInt(rtOffset(call, 8), rtAddrInt(stack))
+        const _ = rtSyscall(call)
+    }
+}
+
 //~ A worker thread's first code: finds its block, then runs tasks for ever.
 fn rtWorkerMain() {
     const sched = rtCast<int, ptr>(rtSched)
@@ -662,6 +696,7 @@ fn rtWorkerMain() {
     const w = rtOffset(rtCast<int, ptr>(rtRegion), 64 * (id + 1))
     rtStoreInt(rtOffset(w, 32), id)
     rtStoreInt(rtCast<int, ptr>(rtThreadWord()), rtAddrInt(w))
+    rtSignalStack()
     rtLock()
     rtLoop(0)
 }

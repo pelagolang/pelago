@@ -3155,6 +3155,8 @@ fn native_runaway_recursion_stops_cleanly() {
         // A task's stack is not `main`'s, on the thread it starts on or another.
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
+        // `main` is busy, so another thread runs the task.
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n const until = rtNow() + 500000000\n while rtNow() < until {}\n print(t.join!!()) }",
     ];
     for src in programs {
         // Not optimised, so the recursion stays a recursion.
