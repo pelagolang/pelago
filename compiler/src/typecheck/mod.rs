@@ -431,6 +431,9 @@ pub(crate) struct FnSig {
     pub self_mode: Option<Mode>,
 }
 
+/// Type parameter, the type it got, and the argument that settled it.
+type ChosenTypes = HashMap<(ModuleId, u32), Vec<(DefId, Ty, Span)>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct FnCtx {
     ret: Ty,
@@ -557,6 +560,8 @@ pub(crate) struct Checker<'p> {
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
     pending_bounds: Vec<iface::PendingBound>,
+    /// For a generic call, by where it starts: the argument that chose each type parameter.
+    chosen_at: ChosenTypes,
     core_ifaces: HashMap<String, DefId>,
     pat_ctors: HashMap<(ModuleId, u32, u32), exhaust::PatCtor>,
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
@@ -673,6 +678,7 @@ impl<'p> Checker<'p> {
             param_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
+            chosen_at: HashMap::new(),
             formats: Vec::new(),
             core_ifaces: HashMap::new(),
             pat_ctors: HashMap::new(),

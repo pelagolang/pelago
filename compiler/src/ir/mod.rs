@@ -870,6 +870,10 @@ pub struct Module {
     pub foreign: Vec<ForeignFn>,
     /// The `@export` functions (what a shared library gives its users).
     pub exports: Vec<Export>,
+    /// A shared library whose callers run at the same time (`build --lib --concurrent`): no export lock.
+    pub concurrent: bool,
+    /// The module `var`s the code reaches: their data block and who declares them.
+    pub shared_vars: Vec<SharedVar>,
     /// The `typedef`s of the `@c struct`s the exports use, each after those it holds.
     pub c_types: Vec<String>,
     /// Static data, such as string literals.
@@ -882,6 +886,15 @@ pub struct Module {
     /// What each method table slot can hold, by (interface or root `obj`, slot): filled in by lowering as
     /// it builds the tables, and read by `effects`.
     pub methods: std::collections::BTreeMap<(u32, u32), std::collections::BTreeSet<FuncId>>,
+}
+
+/// A module `var` in static data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedVar {
+    pub data: u32,
+    pub name: String,
+    /// The package that declares it (`core`, `std`, or one of the program's).
+    pub package: String,
 }
 
 /// The words `rtDataWord` can name: the library keeps its own state there (the heap's chunk lists).
