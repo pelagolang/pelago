@@ -392,6 +392,89 @@ fn main() {
 }
 "##;
 
+/// Two waits are cancelled together, round after round. The one told to lead may be giving up at that moment, and
+/// the next round's waits must still be watched.
+const CANCELLED_TOGETHER: &str = r#"
+import std.io
+import std.net.ip
+import std.net.tcp
+
+fn taker(sink server: tcp.listener) -> bool {
+    var l = server
+    return l.accept!().isOk()
+}
+
+fn reader(sink from: tcp.stream) -> bool {
+    var r = from
+    var buf: [byte; 4] = [0; 4]
+    return r.read!(buf[..]!).isOk()
+}
+
+fn round(i: int) -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    var a = tcp.connect(at)?
+    var b = server.accept!()?
+    var c = tcp.connect(at)?
+    var d = server.accept!()?
+    scope s {
+        const one = s.spawn([sink server] () ~> taker(server!!))
+        const two = s.spawn([sink b] () ~> reader(b!!))
+        for _ of 0..(i % 7) { yield_now() }
+        one.cancel()
+        two.cancel()
+        const _ = one.join!!()
+        const _ = two.join!!()
+    }
+}
+
+fn main() {
+    print(workers(4))
+    for i of 0..50 {
+        switch round(i) {
+            case ok(_): {}
+            case err(e): print(e)
+        }
+    }
+    print("done")
+}
+"#;
+
+#[test]
+fn a_lead_handed_to_a_cancelled_wait_goes_on() {
+    let dir = std::env::temp_dir().join(format!("pelago-net-lead-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), CANCELLED_TOGETHER).unwrap();
+    let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg("prog.pel")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // It hung about once in twenty runs.
+    for run in 0..100 {
+        let mut child = Command::new(&exe)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() >= 30 {
+                child.kill().unwrap();
+                panic!("run {run} hung");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 /// Connections one after another, each with a wait on both ends.
 const MANY_CONNECTIONS: &str = r#"
 import std.io

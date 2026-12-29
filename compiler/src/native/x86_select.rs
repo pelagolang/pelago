@@ -1095,6 +1095,13 @@ impl<'m> Sel<'m> {
             Op::CallPtr(_, _, fp, args) => {
                 self.call(args, Some(*fp), None, res);
             }
+            Op::ForeignAddr(id) => {
+                let d = self.reg_of(res.unwrap());
+                self.emit(MInst::new(
+                    op::FOREIGNADDR,
+                    vec![Operand::def(d), Operand::Imm(i64::from(*id))],
+                ));
+            }
             Op::CallForeign(id, args) => {
                 self.call_foreign(*id, args, res);
             }

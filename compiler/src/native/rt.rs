@@ -564,6 +564,10 @@ fn load_thread_block(a: &mut Asm, c_threads: bool) {
 /// The entry points of the runtime.
 #[derive(Clone)]
 pub struct Runtime {
+    /// What the system routines allocate and free with: on Windows with threads the locked entries, since two
+    /// threads can be in those routines at once; elsewhere the routines themselves.
+    pub os_alloc: Label,
+    pub os_free: Label,
     /// `rtWrite(fd = rdi, ptr = rsi, len = rdx)`: writes everything or gives up on an error.
     pub write_fd: Label,
     /// `rtPrint(ptr = rsi, len = rdx)`: appends to the output buffer; clobbers the argument registers.
@@ -650,7 +654,9 @@ pub fn emit_for(
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
         os_calls[os_index(OsKind::LibraryLeave)] = leave;
     }
-    let rt = Runtime {
+    let mut rt = Runtime {
+        os_alloc: a.new_label(),
+        os_free: a.new_label(),
         write_fd: a.new_label(),
         print: a.new_label(),
         stop: a.new_label(),
@@ -668,6 +674,11 @@ pub fn emit_for(
         ctx_switch: a.new_label(),
         library,
         os: os_calls,
+    };
+    (rt.os_alloc, rt.os_free) = if target == Os::Windows && uses.threads {
+        (rt.alloc_x, rt.free_x)
+    } else {
+        (rt.alloc, rt.free)
     };
     let flush = a.new_label();
     let fault = a.new_label();
@@ -3434,7 +3445,7 @@ fn emit_os(
             a.jmp(sl);
             a.bind(sd);
             a.lea(RDI, mem_idx(R13, R13, 1, 2));
-            a.call(rt.alloc);
+            a.call(rt.os_alloc);
             a.mov_rr(R14, RAX, 8);
             a.mov_ri(RCX, 65001); // CP_UTF8
             a.alu_rr(Alu::Xor, RDX, RDX, 4);
@@ -3498,7 +3509,7 @@ fn emit_os(
             win_call(a, IMP_GET_LAST_ERROR, |_| {});
             a.mov_rr(R13, RAX, 8);
             a.mov_rr(RDI, R14, 8);
-            a.call(rt.free);
+            a.call(rt.os_free);
             a.alu_ri(Alu::Cmp, RBX, -1, 8);
             a.jcc(Cc::E, failed);
             a.mov_rr(RAX, RBX, 8);
@@ -3657,7 +3668,7 @@ fn emit_os(
             a.jmp(wl);
             a.bind(wd);
             a.lea(RDI, mem_idx(R12, R12, 1, 2));
-            a.call(rt.alloc);
+            a.call(rt.os_alloc);
             a.mov_rr(R13, RAX, 8);
             a.mov_ri(RCX, 65001); // CP_UTF8
             a.alu_rr(Alu::Xor, RDX, RDX, 4);
@@ -3741,7 +3752,7 @@ fn emit_os(
             a.bind(cwd);
             a.mov_rr(R15, RSI, 8);
             a.lea(RDI, mem_idx(R13, R13, 1, 2));
-            a.call(rt.alloc);
+            a.call(rt.os_alloc);
             a.mov_rr(R14, RAX, 8);
             a.mov_rr(RCX, R13, 8);
             a.mov_rr(RDX, R14, 8);
@@ -3774,7 +3785,7 @@ fn emit_os(
             a.bind(host);
             a.mov_rr(R15, RSI, 8);
             a.mov_ri(RDI, 256);
-            a.call(rt.alloc);
+            a.call(rt.os_alloc);
             a.mov_rr(R14, RAX, 8);
             a.store_imm(mem(R14, 192), 64, 4);
             a.mov_rr(RCX, R14, 8);
@@ -3855,7 +3866,7 @@ fn emit_os(
             a.alu_ri(Alu::Cmp, R15, -1, 8);
             a.jcc(Cc::E, fail);
             a.mov_ri(RDI, 16400);
-            a.call(rt.alloc);
+            a.call(rt.os_alloc);
             a.mov_rr(R14, RAX, 8);
             a.mov_rr(RCX, R15, 8);
             a.mov_ri(RDX, 0x9_00A8); // FSCTL_GET_REPARSE_POINT
@@ -4004,12 +4015,12 @@ fn emit_os(
             a.bind(other);
             a.bind(freeing);
             a.mov_rr(RDI, RBX, 8);
-            a.call(rt.free);
+            a.call(rt.os_free);
             let no_free2 = a.new_label();
             a.test_rr(R14, R14, 8);
             a.jcc(Cc::E, no_free2);
             a.mov_rr(RDI, R14, 8);
-            a.call(rt.free);
+            a.call(rt.os_free);
             a.bind(no_free2);
             a.mov_rr(RAX, R12, 8);
             a.pop(R15);

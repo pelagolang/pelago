@@ -242,3 +242,70 @@ fn a_damaged_input_is_an_error_and_never_a_panic() {
         let _ = pelago::link::ar::members(&lib);
     }
 }
+
+/// Programs are position independent, so linked C data that holds addresses is adjusted at start: by the program
+/// itself when it is static, by the loader when it calls the C library.
+#[test]
+#[cfg(target_os = "linux")]
+fn linked_addresses_follow_a_program_that_moves() {
+    let c = "static const char *const names[] = {\"ab\", \"cde\"};\n\
+             static int inc(int a) { return a + 1; }\n\
+             static int dbl(int a) { return a * 2; }\n\
+             int (*ops[])(int) = {inc, dbl};\n\
+             int run(int i) { int k = 0; while (names[i & 1][k]) k++; return ops[i & 1](k); }\n";
+    let alone = "@link(\"t.o\")\next \"C\" fn run(i: int32) -> int32\n\
+                 fn main() {\n    print(unsafe { run(0) })\n    print(unsafe { run(1) })\n}\n";
+    let with_library = "@link(\"t.o\")\next \"C\" fn run(i: int32) -> int32\n\
+                        ext \"C\" fn abs(i: int32) -> int32\n\
+                        fn main() {\n    print(unsafe { run(0) })\n    print(unsafe { abs(-6) })\n}\n";
+    // `ET_DYN` is 3, `ET_EXEC` is 2: C built without `-fPIC` keeps the program at its usual address.
+    for (flags, kind) in [(&["-fPIC"][..], 3), (&["-fno-pic", "-fno-pie"], 2)] {
+        let dir = scratch(&format!("moves{kind}"));
+        if !cc(&dir, "t", c, flags) {
+            return;
+        }
+        for (src, want) in [(alone, "3\n6\n"), (with_library, "3\n6\n")] {
+            let (ok, out, err) = run(&dir, src, &[]);
+            assert!(ok, "{flags:?}: {err}");
+            assert_eq!(out, want, "{flags:?}");
+            let image = std::fs::read(dir.join("prog")).unwrap();
+            // x86-64 code built without `-fPIC` holds 4-byte addresses; AArch64 code does not.
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(image[16], kind, "{flags:?}");
+            }
+        }
+    }
+}
+
+/// Variables of a linked object: set ones, zeroed ones and tentative ones, seen alike from both sides.
+#[test]
+fn a_linked_objects_variables_are_shared() {
+    let dir = scratch("vars");
+    let c = "int set = 7; int zeroed; int common_one; static int here = 5; int *at = &here;\n\
+             long total(void) { return set + 10 * zeroed + 100 * common_one + 1000 * *at; }\n";
+    if !cc(&dir, "vars", c, &["-fcommon"]) {
+        return;
+    }
+    let src = r#"
+@link("vars.o") ext "C" var set: int32
+@link("vars.o") ext "C" var zeroed: int32
+@link("vars.o") ext "C" var common_one: int32
+@link("vars.o") ext "C" var at: ptr
+@link("vars.o") ext "C" fn total() -> int64
+
+fn main() {
+    unsafe {
+        print(set, zeroed, common_one, total())
+        set += 1
+        zeroed = 2
+        common_one = 3
+        print(set, total())
+    }
+}
+"#;
+    for flags in [&[][..], &["--no-opt"]] {
+        let (ok, out, err) = run(&dir, src, flags);
+        assert!(ok, "{flags:?}: {err}");
+        assert_eq!(out, "7 0 0 5007\n8 5328\n", "{flags:?}");
+    }
+}

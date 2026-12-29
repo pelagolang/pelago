@@ -826,6 +826,10 @@ impl<'p> Resolver<'p> {
             match m {
                 Member::Field(f) => {
                     let name = self.text(file, &f.name).to_string();
+                    // Padding between bit fields cannot be named.
+                    if name == "_" {
+                        continue;
+                    }
                     let d = self.new_def(
                         DefKind::Field,
                         &name,

@@ -592,6 +592,12 @@ impl<'p> Checker<'p> {
     }
 
     pub(crate) fn flush_sinks(&mut self) {
+        for (file, span) in std::mem::take(&mut self.pending_inouts) {
+            if self.bit_exprs.contains(&(file, span.start, span.end)) {
+                self.file = file;
+                self.err(span, "a bit field has no address, so it cannot be passed by `inout`; copy it to a variable and assign it back");
+            }
+        }
         let pending = std::mem::take(&mut self.pending_sinks);
         if pending.is_empty() {
             return;
