@@ -877,8 +877,8 @@ fn main() {{
     {start}
     const t = spawn(() ~> deep(1))
     /// `main` stays busy, so that with several workers another thread runs the task.
-    const until = rtNow() + 500000000
-    while rtNow() < until {{}}
+    const until = unsafe {{ rtNow() }} + 500000000
+    while unsafe {{ rtNow() }} < until {{}}
     print(t.join!!())
 }}
 "
@@ -1243,7 +1243,7 @@ fn a_sandboxed_run_is_limited_and_reports_an_outcome() {
     let out = run(spin, &["--timeout-ms=2000"]);
     assert!(out.contains("timed_out") && out.contains("start"), "{out}");
     // Large blocks reach the cap in a few steps; a slow build must not hit the time limit first.
-    let big = "fn main() {\n  while true {\n    const p = rtAlloc(1000000)\n  }\n}\n";
+    let big = "fn main() {\n  while true {\n    const p = unsafe { rtAlloc(1000000) }\n  }\n}\n";
     let out = run(big, &["--memory-mb=32"]);
     assert!(out.contains("out of memory"), "{out}");
     let files = "import std.fs\n\nfn main() {\n  print(fs.exists(\"prog.pel\"))\n}\n";
@@ -1283,7 +1283,7 @@ fn a_sandboxed_run_cannot_be_escaped_at_compile_time_or_flooded() {
     assert!(!target.exists());
     // Standard error counts as output and does not pile up in the child.
     let flood =
-        "fn main() {\n  const p = rtAlloc(100000)\n  while true { rtOsWrite(2, p, 100000) }\n}\n";
+        "fn main() {\n  unsafe {\n    const p = rtAlloc(100000)\n    while true { rtOsWrite(2, p, 100000) }\n  }\n}\n";
     let (out, _) = run(flood, &["--max-output=1000"]);
     assert!(out.contains("output_limit"), "{out}");
     // A misspelled limit is refused, not ignored.

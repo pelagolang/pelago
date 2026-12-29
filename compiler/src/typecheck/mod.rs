@@ -2047,6 +2047,7 @@ impl<'p> Checker<'p> {
     /// A call to an `unsafe fn` or a foreign function needs an `unsafe` block around it (the library
     /// packages `core` and `std` are trusted: they are the ones that write the wrappers).
     pub(crate) fn check_unsafe_call(&mut self, span: Span, def: DefId) {
+        self.check_core_internal(span, def);
         if self.unsafe_depth > 0 || !self.unsafe_fns.contains(&def) {
             return;
         }
@@ -2069,6 +2070,35 @@ impl<'p> Checker<'p> {
             span,
             format!(
                 "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
+            ),
+        );
+    }
+
+    /// The `rt*` functions of `core` are what the library is built from, and they check nothing: outside
+    /// `core` and `std`, using one needs `unsafe`. `rtBoxNew` is what `box(value)` calls, and only boxes.
+    pub(crate) fn check_core_internal(&mut self, span: Span, def: DefId) {
+        // Code an attribute writes (`@regex`) is the compiler's own, and follows the text of the module.
+        let generated = &self.program.module(self.file).generated;
+        if self.unsafe_depth > 0 || generated.iter().any(|b| b.start <= span.start as usize) {
+            return;
+        }
+        let name = &self.def(def).name;
+        let internal = name
+            .strip_prefix("rt")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()));
+        if !internal || name == "rtBoxNew" || !self.is_core_def(def) {
+            return;
+        }
+        let pkg = self.program.package(self.program.module(self.file).package);
+        if pkg.name == "core" || pkg.name == "std" {
+            return;
+        }
+        let name = self.def(def).name.clone();
+        self.err(
+            Code::UnsafeNeeded,
+            span,
+            format!(
+                "`{name}` is internal to the core library: use it inside `unsafe {{ ... }}`, or in an `unsafe fn`"
             ),
         );
     }

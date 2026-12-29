@@ -949,7 +949,7 @@ fn program_sp1() {
 /// Two contexts passing control back and forth (`rtCtxInit`, `rtCtxSwitch`), the base of tasks and coroutines.
 #[test]
 fn program_ctx1() {
-    let src = "var g_main: ptr = rtNull()\nvar g_co: ptr = rtNull()\nfn body() {\n for k of 0..3 {\n  print(\"co #k\")\n  rtCtxSwitch(g_co, rtLoadPtr(g_main))\n }\n print(\"co done\")\n rtCtxSwitch(g_co, rtLoadPtr(g_main))\n}\nfn main() {\n const stack = rtAlloc(65536)\n g_main = rtAlloc(8)\n g_co = rtAlloc(8)\n const blk = rtAlloc(16)\n const f: once fn() = () ~> body()\n rtWrite<once fn()>(blk, sink f)\n var co = rtCtxInit(stack, 65536, rtLoadPtr(blk), rtLoadPtr(rtOffset(blk, 8)))\n for k of 0..4 {\n  print(\"main #k\")\n  rtCtxSwitch(g_main, co)\n  co = rtLoadPtr(g_co)\n }\n const back = rtRead<once fn()>(blk)\n rtFree(stack)\n rtFree(g_main)\n rtFree(g_co)\n rtFree(blk)\n}\n";
+    let src = "var g_main: ptr = unsafe { rtNull() }\nvar g_co: ptr = unsafe { rtNull() }\nunsafe fn body() {\n for k of 0..3 {\n  print(\"co #k\")\n  rtCtxSwitch(g_co, rtLoadPtr(g_main))\n }\n print(\"co done\")\n rtCtxSwitch(g_co, rtLoadPtr(g_main))\n}\nunsafe fn main() {\n const stack = rtAlloc(65536)\n g_main = rtAlloc(8)\n g_co = rtAlloc(8)\n const blk = rtAlloc(16)\n const f: once fn() = () ~> unsafe { body() }\n rtWrite<once fn()>(blk, sink f)\n var co = rtCtxInit(stack, 65536, rtLoadPtr(blk), rtLoadPtr(rtOffset(blk, 8)))\n for k of 0..4 {\n  print(\"main #k\")\n  rtCtxSwitch(g_main, co)\n  co = rtLoadPtr(g_co)\n }\n const back = rtRead<once fn()>(blk)\n rtFree(stack)\n rtFree(g_main)\n rtFree(g_co)\n rtFree(blk)\n}\n";
     assert_eq!(
         output_of(src),
         "main 0\nco 0\nmain 1\nco 1\nmain 2\nco 2\nmain 3\nco done\n"
@@ -1959,29 +1959,31 @@ fn native_stop_names_its_place() {
 #[test]
 fn windows_command_lines_split() {
     let src = r##"fn split(text: str) {
-    const n = text.len()
-    const from = rtHdrData(rtAddrOf(text))
-    const p = rtAlloc(n + 1)
-    var i = 0
-    while i < n {
-        rtStoreByte(rtOffset(p, i), rtLoadByte(rtOffset(from, i)))
-        i += 1
+    unsafe {
+        const n = text.len()
+        const from = rtHdrData(rtAddrOf(text))
+        const p = rtAlloc(n + 1)
+        var i = 0
+        while i < n {
+            rtStoreByte(rtOffset(p, i), rtLoadByte(rtOffset(from, i)))
+            i += 1
+        }
+        const count = rtWinSplit(p)
+        var out = "#count"
+        var s = p
+        var k = 0
+        while k < count {
+            var len = 0
+            while rtLoadByte(rtOffset(s, len)) != 0 { len += 1 }
+            out.pushStr!(" [")
+            rtStrPush(rtAddrOf(out), s, len)
+            out.pushStr!("]")
+            s = rtOffset(s, len + 1)
+            k += 1
+        }
+        print(out)
+        rtFree(p)
     }
-    const count = rtWinSplit(p)
-    var out = "#count"
-    var s = p
-    var k = 0
-    while k < count {
-        var len = 0
-        while rtLoadByte(rtOffset(s, len)) != 0 { len += 1 }
-        out.pushStr!(" [")
-        rtStrPush(rtAddrOf(out), s, len)
-        out.pushStr!("]")
-        s = rtOffset(s, len + 1)
-        k += 1
-    }
-    print(out)
-    rtFree(p)
 }
 
 fn main() {
@@ -4051,7 +4053,7 @@ fn pool_native_agrees() {
 
 #[test]
 fn pool_links_are_narrow_and_a_full_pool_stops() {
-    let size = "struct n { a: link<n, uint16>, b: link<n, uint16>, k: int32 }\nfn main() {\n print(rtSizeOf<n>()) }\n";
+    let size = "struct n { a: link<n, uint16>, b: link<n, uint16>, k: int32 }\nfn main() {\n print(unsafe { rtSizeOf<n>() }) }\n";
     assert_eq!(output_of(size), "8\n");
     let full = "fn main() {\n var p: pool<int, uint8> = pool()\n for i in 0..300 { p.add!(i) } }\n";
     let o = run_main(full);
