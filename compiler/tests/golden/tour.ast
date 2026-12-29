@@ -72,6 +72,14 @@
   (const index (?? (call find names (str "Dennis")) (neg 1)))
   (fn (@ inline_always) square ((x : int)) -> int = (* x x))
   (fn
+    (@ deprecated (str "use `square`") (named since (str "0.3.0")))
+    squared
+    ((x : int))
+    ->
+    int
+    =
+    (call square x))
+  (fn
     (@ checkfree)
     dot
     ((a : (list int)) (b : (list int)))
