@@ -43,6 +43,9 @@ mod marks;
 pub mod osr;
 mod peel;
 mod promote;
+/// Promotion on its own, for the native backends' tests of what it makes.
+#[cfg(test)]
+pub(crate) use promote::run as promote_only;
 mod rangecheck;
 mod ranges;
 mod sccp;

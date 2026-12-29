@@ -444,8 +444,8 @@ fn unreachable_arms_are_warnings() {
     assert!(typed
         .diagnostics
         .iter()
-        .any(|d| d.warning && d.message.contains("can never match")));
-    assert!(typed.diagnostics.iter().all(|d| d.warning));
+        .any(|d| !d.is_error() && d.message.contains("can never match")));
+    assert!(typed.diagnostics.iter().all(|d| !d.is_error()));
 }
 
 #[test]
@@ -893,4 +893,73 @@ fn borrowed_by_something_still_running() {
     );
     flagged("fn t(f: fn()) { spawn(f) }", "may point at variables");
     clean("fn t() { const xs = [1]\n spawn([sink xs] () ~> print(xs)) }");
+}
+
+#[test]
+fn a_braid_is_not_used_while_a_strand_changes_it() {
+    let braid = "var b: (int, int; 4) = (1, 2, 3, 4)\n const s = b.firstStrandMut!()\n";
+    let used = "cannot be used while `s` is still needed";
+    flagged(
+        &format!("fn t() {{ {braid} print(b)\n s.set(0, 5) }}"),
+        used,
+    );
+    flagged(
+        &format!("fn t() {{ {braid} const x = b[1]\n s.set(0, x) }}"),
+        used,
+    );
+    // Writing a slot in place reads nothing; the strand sees the new value.
+    clean(&format!("fn t() {{ {braid} b[1] = 9\n s.set(0, 5) }}"));
+    flagged(
+        &format!("fn t() {{ {braid} for i in 0..2 {{ s.set(i, 0)\n print(b) }} }}"),
+        used,
+    );
+    clean(&format!("fn t() {{ {braid} s.set(0, 5)\n print(b) }}"));
+    // Two strands at once are fine: each reads and writes its slots by copy.
+    clean(&format!(
+        "fn t() {{ {braid} const u = b.secondStrandMut!()\n s.set(0, 5)\n u.set(0, 6)\n s.set(1, 7) }}"
+    ));
+    flagged(
+        "fn t() { var b: (int, int; 4) = (1, 2, 3, 4)\n for inout x of b.firstStrandMut!() { x += b[1] } }",
+        "inside a `for` loop over its `strand_mut`",
+    );
+    let take = "fn f(x: (int, int; 4), s: strand_mut<int>) {}\n";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    flagged(
+        &format!(
+            "{take}fn t() {{ var b: (int, int; 4) = (1, 2, 3, 4)\n f(b, b.firstStrandMut!()) }}"
+        ),
+        both,
+    );
+    flagged(&format!("{take}fn t() {{ {braid} f(b, s) }}"), both);
+    clean(&format!(
+        "{take}fn t() {{ {braid} var c: (int, int; 4) = (1, 2, 3, 4)\n f(c, s) }}"
+    ));
+}
+
+#[test]
+fn a_view_of_a_slot_cannot_outlive_a_write_through_the_strand() {
+    let head = "fn f(v: str, s: strand_mut<string>) {}\n\
+        fn t() { var b: (int, string; 3) = (1, \"a\" + \"b\", 2)\n const s = b.secondStrandMut!()\n ";
+    let used = "is still needed";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    // A view taken from the braid ends the strand, also through a closure that holds it.
+    for held in [
+        "const v: str = b[1][0..1]\n s.set(0, v.toString())",
+        "const h = () ~> s.set(0, \"z\")\n const v: str = b[1][0..1]\n h()",
+        "const h = () ~> s.set(0, \"z\")\n const p = (h, 1)\n const v: str = b[1][0..1]\n p.0()",
+    ] {
+        flagged(&format!("{head}{held} }}"), used);
+    }
+    for call in [
+        "f(b[1][0..1], s)",
+        "f(b[1][0..1], b.secondStrandMut!())",
+        "const v: str = b[1][0..1]\n f(v, b.secondStrandMut!())",
+    ] {
+        flagged(&format!("{head}{call} }}"), both);
+    }
+    // Writing the slot in place ends the view, as for any other value.
+    flagged(
+        &format!("{head}const v: str = b[1][0..1]\n b[1] = \"z\"\n print(v) }}"),
+        "`v` points into `b`",
+    );
 }

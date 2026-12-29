@@ -1,0 +1,6 @@
+error[E0110]: expected `)`, found `}`
+ --> unclosed.pel:3:1
+  |
+3 | }
+  | ^
+  |

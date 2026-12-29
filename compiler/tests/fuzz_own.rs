@@ -254,7 +254,7 @@ fn accepted_programs_free_everything_once() {
         let src = program(seed);
         std::fs::write(&path, &src).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
-            .args(["run", "--interp"])
+            .args(["run", "--interp", "--error-format=short"])
             .arg(&path)
             .output()
             .unwrap();
@@ -268,13 +268,13 @@ fn accepted_programs_free_everything_once() {
                 err.lines()
                     .next()
                     .unwrap_or("")
-                    .split_once(": error: ")
+                    .split_once(": error[")
                     .map_or(String::new(), |x| x.1.to_string()),
             )
             .or_insert(0) += 1;
         // A program the checker refuses is fine; one that goes wrong while running is not.
         assert!(
-            err.contains(": error: ") && !err.contains("stopped"),
+            err.contains(": error[") && !err.contains("stopped"),
             "seed {seed}:\n{err}\n{src}"
         );
     }

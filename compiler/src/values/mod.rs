@@ -29,6 +29,7 @@
 //! in the next. Code after `return`, `break` and `continue` is not checked.
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::package::{Diagnostic, ModuleId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};
 use crate::span::Span;
@@ -238,6 +239,17 @@ struct Walker<'a> {
     /// For each stale name, the variable whose change left it behind.
     stale_roots: HashMap<DefId, DefId>,
     lending: HashSet<DefId>,
+    /// Names whose `strand_mut` went stale because the braid it changes was used, not changed.
+    braid_reused: HashSet<DefId>,
+    /// The braid whose strand is being taken: that use does not end the strands already out.
+    taking_strand: Option<DefId>,
+    /// Closures that captured a `strand_mut` (by where they start), and the names that hold one of them.
+    strand_closures: HashSet<u32>,
+    strand_fns: HashSet<DefId>,
+    /// Set while gathering borrows when one of those names is met.
+    met_strand_fn: std::cell::Cell<bool>,
+    /// Braids a `for` loop is changing through a `strand_mut`; the body may not use them.
+    lent_braids: Vec<DefId>,
     lending_closures: HashSet<u32>,
     /// What the current function returns, or what the current generator yields.
     ret: Option<Ty>,
@@ -296,6 +308,12 @@ impl<'a> Walker<'a> {
             views: HashMap::new(),
             stale_roots: HashMap::new(),
             lending: HashSet::new(),
+            braid_reused: HashSet::new(),
+            taking_strand: None,
+            lent_braids: Vec::new(),
+            strand_closures: HashSet::new(),
+            strand_fns: HashSet::new(),
+            met_strand_fn: Default::default(),
             lending_closures: HashSet::new(),
             ret: None,
             strand_views: HashSet::new(),
@@ -320,16 +338,12 @@ impl<'a> Walker<'a> {
 
     // ---- Small helpers --------------------------------------------------------------------------
 
-    fn report(&mut self, span: Span, key: &'static str, message: String) {
+    fn report(&mut self, code: Code, span: Span, key: &'static str, message: String) {
         if self.state.dead || !self.seen.insert((span.start, key)) {
             return;
         }
-        self.diags.push(Diagnostic {
-            module: self.file,
-            span,
-            message,
-            warning: false,
-        });
+        self.diags
+            .push(Diagnostic::error(code, self.file, span, message));
     }
 
     fn src(&self) -> &'a str {
@@ -584,7 +598,7 @@ impl<'a> Walker<'a> {
         for d in vars {
             if self.state.held.contains(d) && !self.state.dead {
                 let n = self.name_of(*d);
-                self.report(
+                self.report(Code::LinearNotConsumed,
                     at,
                     "linear",
                     format!("`{n}` is a `linear` value and must be consumed before {why}; consume it with a `!!` call or pass it with `sink`"),
@@ -620,7 +634,7 @@ impl<'a> Walker<'a> {
         if let Some(d) = gone {
             if self.holds_closure(e) {
                 let n = self.name_of(d);
-                self.report(
+                self.report(Code::EscapingBorrow,
                     e.span,
                     "escape",
                     format!("this holds a closure that uses `{n}`, which is gone when the function ends; move it in with `[sink {n}]`"),
@@ -676,9 +690,9 @@ impl<'a> Walker<'a> {
                 TyKind::Str | TyKind::Adt(..) => format!("this `{what}` points into `{n}`, which is gone when the function ends; {fix}"),
                 _ => format!("this value points into `{n}`, which is gone when the function ends; give it its own copy"),
             };
-            self.report(e.span, "escape", text);
+            self.report(Code::EscapingBorrow, e.span, "escape", text);
         } else if let Some(t) = found.temp {
-            self.report(t, "escape", "this view points into a temporary value, which is gone at once; keep a `string` of your own".to_string());
+            self.report(Code::EscapingBorrow, t, "escape", "this view points into a temporary value, which is gone at once; keep a `string` of your own".to_string());
         }
     }
 
@@ -792,6 +806,9 @@ impl<'a> Walker<'a> {
             ExprKind::Name(id) => {
                 if let Some(d) = self.def_at_use(id.span.start) {
                     out.extend(self.borrows.get(&d).into_iter().flatten().copied());
+                    if self.strand_fns.contains(&d) {
+                        self.met_strand_fn.set(true);
+                    }
                 }
             }
             _ => {
@@ -812,7 +829,9 @@ impl<'a> Walker<'a> {
 
     /// `value` goes into the variable `root` (or a part of it): nothing it points at may be gone before `root` is.
     fn store(&mut self, root: DefId, value: &Expr) {
+        self.met_strand_fn.set(false);
         let mut into = self.borrowed(value);
+        self.mark_strand_fn(root, value);
         let want = self.kept_ty(root, value);
         let found = want.map(|t| self.sources(value, t)).unwrap_or_default();
         into.extend(
@@ -834,7 +853,7 @@ impl<'a> Walker<'a> {
         inner.sort_by_key(|d| self.res.def(*d).span.start);
         if let Some(&d) = inner.first() {
             let (n, r) = (self.name_of(d), self.name_of(root));
-            self.report(
+            self.report(Code::EscapingBorrow,
                 value.span,
                 "escape",
                 format!("this points into `{n}`, which is gone before `{r}` is; give `{r}` its own copy (`[sink {n}]` for a closure, `to string` for text), or declare `{n}` further out"),
@@ -873,7 +892,7 @@ impl<'a> Walker<'a> {
 
     fn report_temp(&mut self, found: &borrow::Sources) {
         if let Some(t) = found.temp {
-            self.report(
+            self.report(Code::EscapingBorrow,
                 t,
                 "escape",
                 "this view points into a temporary value, which is gone at the end of the statement; keep the value in a variable first, or keep a `string`".to_string(),
@@ -936,6 +955,7 @@ impl<'a> Walker<'a> {
                     .is_some_and(|t| self.typed.is_linear(*t));
                 if linear && !matches!(Self::strip(e).kind, ExprKind::Name(_)) {
                     self.report(
+                        Code::LinearNotConsumed,
                         e.span,
                         "linear",
                         "this produces a `linear` value that is thrown away; it must be consumed"
@@ -983,7 +1003,9 @@ impl<'a> Walker<'a> {
         if let (PatternKind::Binding { name, .. }, Some(init)) = (&d.pattern.kind, &d.init) {
             if let Some(&def) = self.res.decls.get(&(self.file, name.span.start)) {
                 self.track_view(def, init);
+                self.met_strand_fn.set(false);
                 let mut into = self.borrowed(init);
+                self.mark_strand_fn(def, init);
                 into.extend(
                     self.views
                         .get(&def)
@@ -1152,6 +1174,10 @@ impl<'a> Walker<'a> {
             }
         }
         self.check_lent(d, span, false);
+        // Moving the braid away is reported by what it leaves behind, not as a use.
+        if !(owning && ctx == Ctx::Consume) {
+            self.braid_used(d, span);
+        }
         // Using a closure that changes what a loop walks is a change.
         for root in self.changers.get(&d).cloned().unwrap_or_default() {
             let whole = PlaceKey {
@@ -1163,7 +1189,7 @@ impl<'a> Walker<'a> {
         }
         if let Some(&at) = self.state.moved.get(&d) {
             let (n, line) = (self.name_of(d), self.line_of(at));
-            self.report(
+            self.report(Code::UseAfterMove,
                 span,
                 "moved",
                 format!("`{n}` was moved on line {line} and cannot be used again; write `copy {n}` there to keep it"),
@@ -1177,11 +1203,12 @@ impl<'a> Walker<'a> {
                 .get(&d)
                 .map(|r| self.name_of(*r))
                 .unwrap_or("its source");
-            self.report(
-                span,
-                "stale",
-                format!("`{n}` points into `{src}`, which was changed or moved on line {line}; use `{n}` before that, or keep a copy of your own (`to string` for text, `.toList()` for a strand)"),
-            );
+            let message = if self.braid_reused.contains(&d) {
+                format!("`{n}` changes the slots of `{src}`, so `{src}` cannot be used while `{n}` is still needed, and it was used on line {line}; finish with `{n}` first, or take the strand again")
+            } else {
+                format!("`{n}` points into `{src}`, which was changed or moved on line {line}; use `{n}` before that, or keep a copy of your own (`to string` for text, `.toList()` for a strand)")
+            };
+            self.report(Code::StaleView, span, "stale", message);
             return;
         }
         if ctx == Ctx::Consume && owning {
@@ -1228,6 +1255,7 @@ impl<'a> Walker<'a> {
         self.lending.remove(&name);
         self.state.stale.remove(&name);
         self.strand_views.remove(&name);
+        self.braid_reused.remove(&name);
         let Some(&ty) = self.typed.local_tys.get(&name) else {
             return;
         };
@@ -1250,7 +1278,7 @@ impl<'a> Walker<'a> {
             .any(|w| overlap(w, changed) && (owns || changed.segs.len() <= w.segs.len()));
         if hit {
             let n = self.name_of(changed.root);
-            self.report(
+            self.report(Code::ChangedWhileLooping,
                 span,
                 "walked",
                 format!("`{n}` cannot be changed while a `for` loop goes over it; collect the changes and make them after the loop, or loop over `copy {n}`"),
@@ -1452,7 +1480,7 @@ impl<'a> Walker<'a> {
 
     fn report_element(&mut self, d: DefId, span: Span) {
         let n = self.name_of(d);
-        self.report(
+        self.report(Code::MoveOfBorrowed,
             span,
             "take",
             format!("`{n}` is an element of what the loop goes over, so it cannot be moved out; write `copy {n}`"),
@@ -1488,7 +1516,7 @@ impl<'a> Walker<'a> {
                     && !self.ty_owning(b) =>
             {
                 let text = self.text(b.span).to_string();
-                self.report(
+                self.report(Code::MoveOfBorrowed,
                     b.span,
                     "part",
                     format!("`{text}` stays where it is, so `!!` cannot use it up; take it out first (`pop!` or `remove!`)"),
@@ -1513,6 +1541,7 @@ impl<'a> Walker<'a> {
         }
         if self.viewed_parts.contains(&d) {
             self.report(
+                Code::MoveOfBorrowed,
                 span,
                 "take",
                 format!(
@@ -1522,17 +1551,17 @@ impl<'a> Walker<'a> {
             return;
         }
         match bind {
-            Bind::Let => self.report(
+            Bind::Let => self.report(Code::MoveOfBorrowed,
                 span,
                 "take",
                 format!("`{n}` is read-only here, so it cannot be moved out; write `copy {n}`, or take the parameter with `sink`"),
             ),
-            Bind::Inout => self.report(
+            Bind::Inout => self.report(Code::MoveOfBorrowed,
                 span,
                 "take",
                 format!("`{n}` is `inout`, so it cannot be moved out; write `copy {n}`"),
             ),
-            Bind::Part => self.report(
+            Bind::Part => self.report(Code::MoveOfBorrowed,
                 span,
                 "take",
                 format!("`{n}` is part of another value, so it cannot be moved out; write `copy {n}`"),
@@ -1543,7 +1572,7 @@ impl<'a> Walker<'a> {
                     c.caps.iter().any(|(cd, m)| *cd == d && *m == Some(Mode::Sink))
                 });
                 if self.declared_outside_closure(d) && self.is_linear_def(d) && !captured_by_sink {
-                    self.report(
+                    self.report(Code::LinearNotConsumed,
                         span,
                         "linear",
                         format!("`{n}` is a `linear` value from outside this closure; capture it with `[sink {n}]` to consume it here"),
@@ -1587,7 +1616,7 @@ impl<'a> Walker<'a> {
                     "`{n}` only views part of another value; bind it with `inout {n}` to change it"
                 ),
             };
-            self.report(span, "change", msg);
+            self.report(Code::ReadOnly, span, "change", msg);
             return;
         }
         if self.declared_outside_closure(d) {
@@ -1598,6 +1627,7 @@ impl<'a> Walker<'a> {
             });
             if !ok {
                 self.report(
+                    Code::ClosureCapture,
                     span,
                     "capture",
                     format!("this closure changes `{n}`; capture it with `[inout {n}]`"),
@@ -1928,6 +1958,7 @@ impl<'a> Walker<'a> {
                     let text = self.text(e.span).to_string();
                     let root = self.name_of(p.root);
                     self.report(
+                        Code::MoveOfBorrowed,
                         e.span,
                         "part",
                         format!("`{text}` cannot be taken out of `{root}`; write `copy {text}`"),
@@ -1968,6 +1999,7 @@ impl<'a> Walker<'a> {
                 if self.state.held.contains(&p.root) {
                     let n = self.name_of(p.root);
                     self.report(
+                        Code::LinearNotConsumed,
                         Self::strip(lhs).span,
                         "linear",
                         format!(
@@ -1979,8 +2011,12 @@ impl<'a> Walker<'a> {
                 self.track_linear(p.root);
                 return;
             }
+            // Writing a slot in place reads nothing, so a `strand_mut` of the braid lives on.
+            let outer = self.taking_strand;
+            self.taking_strand = self.place_of(lhs).map(|p| p.root);
             self.place_read(lhs);
             self.change_place(lhs);
+            self.taking_strand = outer;
             if let Some(p) = self.place_of(lhs) {
                 self.store(p.root, rhs);
             }
@@ -2054,6 +2090,7 @@ impl<'a> Walker<'a> {
                 let walked = self.walked_places(iter, lends);
                 let depth = self.walked.len();
                 self.walked.extend(walked);
+                let lent = self.lend_braids(iter);
                 self.run_loop(false, label, |w| {
                     for p in pats {
                         w.bind_element(p, lends);
@@ -2062,6 +2099,7 @@ impl<'a> Walker<'a> {
                     w.block(&f.body, Ctx::Read);
                 });
                 self.walked.truncate(depth);
+                self.lent_braids.truncate(lent);
             }
             ForHead::In { pat, iter } => {
                 self.place_read(iter);
@@ -2069,12 +2107,14 @@ impl<'a> Walker<'a> {
                 let walked = self.walked_places(iter, lends);
                 let depth = self.walked.len();
                 self.walked.extend(walked);
+                let lent = self.lend_braids(iter);
                 self.run_loop(false, label, |w| {
                     w.bind_element(pat, lends);
                     w.view_elements(pat, iter);
                     w.block(&f.body, Ctx::Read);
                 });
                 self.walked.truncate(depth);
+                self.lent_braids.truncate(lent);
             }
             ForHead::C { init, cond, step } => {
                 if let Some(s) = init {
@@ -2211,7 +2251,7 @@ impl<'a> Walker<'a> {
             });
             if let Some(d) = eaten {
                 let n = self.name_of(d);
-                self.report(
+                self.report(Code::CalledTwice,
                     e.span,
                     "once",
                     format!("this closure consumes `{n}`, so it can be called only once; use it where a `once fn` is expected, or consume `{n}` with `sink {n}`"),
@@ -2233,6 +2273,7 @@ impl<'a> Walker<'a> {
         if let Some(f) = self.closures.pop() {
             let mut into = HashSet::new();
             let mut points = false;
+            let holds_strand = f.uses.iter().any(|d| self.changes_slots(*d));
             for d in f.uses {
                 if f.caps
                     .iter()
@@ -2259,6 +2300,9 @@ impl<'a> Walker<'a> {
                 self.lending_closures.insert(e.span.start);
             }
             self.closure_borrows.insert(e.span.start, into);
+            if holds_strand {
+                self.strand_closures.insert(e.span.start);
+            }
         }
         self.state = after_captures;
     }
@@ -2266,7 +2310,7 @@ impl<'a> Walker<'a> {
     /// `become f(args)` replaces this function's frame, so nothing local may be lent to the call.
     fn check_become(&mut self, call: &Expr) {
         if self.defers > 0 {
-            self.report(
+            self.report(Code::BecomeLocal,
                 call.span,
                 "become",
                 "`become` cannot follow a `defer`: the deferred code would have to run after the call".to_string(),
@@ -2296,7 +2340,7 @@ impl<'a> Walker<'a> {
             );
             if local && (changes || self.ty_owning(x)) {
                 let n = self.name_of(p.root);
-                self.report(
+                self.report(Code::BecomeLocal,
                     Self::strip(x).span,
                     "become",
                     format!("`{n}` is a local variable and would be gone when `become` replaces this call; pass `sink {n}` or `copy {n}`"),
@@ -2358,7 +2402,7 @@ impl<'a> Walker<'a> {
                 .iter()
                 .find(|cap| self.def_at_use(cap.name.span.start) == Some(d));
             match cap.map(|cp| cp.mode) {
-                Some(Some(Mode::Inout)) => self.report(
+                Some(Some(Mode::Inout)) => self.report(Code::SharedAcrossThreads,
                     closure.span,
                     "spawn",
                     format!("`{n}` is captured with `inout`, but another thread cannot change what this one can see; move it in with `sink {n}` or use `lock`"),
@@ -2371,7 +2415,7 @@ impl<'a> Walker<'a> {
                         .get(&d)
                         .is_some_and(|t| self.typed.may_own(*t));
                     if owning {
-                        self.report(
+                        self.report(Code::SharedAcrossThreads,
                             closure.span,
                             "spawn",
                             format!("the new thread may outlive this function, so `{n}` must be moved in: capture it with `[sink {n}]` (`copy {n}` first to keep your own)"),
@@ -2407,7 +2451,7 @@ impl<'a> Walker<'a> {
                     .def_at_use(id.span.start)
                     .is_some_and(|d| self.res.def(d).kind == DefKind::Fn));
                 if !named_fn {
-                    self.report(
+                    self.report(Code::SharedAcrossThreads,
                         body.span,
                         "par_for",
                         "`par_for` runs its body on several threads: write the closure in the call, or name a function".to_string(),
@@ -2419,7 +2463,7 @@ impl<'a> Walker<'a> {
         for cap in &c.captures {
             if matches!(cap.mode, Some(Mode::Inout | Mode::Sink)) {
                 let n = self.text(cap.name.span).to_string();
-                self.report(
+                self.report(Code::SharedAcrossThreads,
                     body.span,
                     "par_for",
                     format!("`{n}` is captured to be changed, but `par_for` runs its body on several threads at once; use `atomic`, `lock` or a channel"),
@@ -2445,7 +2489,7 @@ impl<'a> Walker<'a> {
                 .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Fn(..)));
             if is_closure {
                 let n = self.name_of(d);
-                self.report(
+                self.report(Code::SharedAcrossThreads,
                     body.span,
                     "par_for",
                     format!("`{n}` is a closure, which may change what it uses, so `par_for`'s threads cannot share it"),
@@ -2486,7 +2530,7 @@ impl<'a> Walker<'a> {
                 };
                 if self.task_scopes[idx].taken.contains(&d) {
                     let n = self.name_of(d);
-                    self.report(
+                    self.report(Code::SharedAcrossThreads,
                         cap.name.span,
                         "spawn",
                         format!("`{n}` is captured by two tasks, and at least one of them changes or consumes it"),
@@ -2540,7 +2584,7 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let n = self.name_of(d);
-            self.report(
+            self.report(Code::SharedAcrossThreads,
                 closure,
                 "spawn",
                 format!("`{n}` is gone when its block ends, but the task may still be running: move it in with `[sink {n}]` (`copy` it first to keep your own), or declare it directly in the `scope` block"),
@@ -2574,6 +2618,10 @@ impl<'a> Walker<'a> {
         match receiver {
             Some(base) => match mark {
                 CallMark::Changes => {
+                    let outer = self.taking_strand;
+                    if self.is_strand_mut(e) {
+                        self.taking_strand = self.place_of(base).map(|p| p.root);
+                    }
                     self.check_window_length(callee, base);
                     if let ExprKind::Field { name, .. } = &Self::strip(callee).kind {
                         let stores = ["push", "insert", "pushFront", "pushBack", "add", "append"];
@@ -2589,6 +2637,7 @@ impl<'a> Walker<'a> {
                     self.place_read(base);
                     self.change_place(base);
                     self.access(base, true, &mut accesses);
+                    self.taking_strand = outer;
                 }
                 CallMark::Consumes => {
                     self.check_consumed_element(base);
@@ -2639,6 +2688,7 @@ impl<'a> Walker<'a> {
         self.filled(receiver.filter(|_| mark == CallMark::Changes), args);
         self.exclusive(&accesses);
         self.closure_aliases(receiver, args);
+        self.strand_aliases(receiver, args);
         self.kept_closures(e, callee, args);
         self.lend_to_task(callee, args);
         self.module_borrows(e, callee, receiver, args);
@@ -2670,6 +2720,161 @@ impl<'a> Walker<'a> {
                 if a.mode.is_none() {
                     let found = self.sources(&a.value, ty);
                     self.keep(t.root, found.places);
+                }
+            }
+        }
+    }
+
+    /// Does this name hold a `strand_mut`?
+    fn changes_slots(&self, name: DefId) -> bool {
+        self.strand_fns.contains(&name)
+            || self
+                .typed
+                .local_tys
+                .get(&name)
+                .is_some_and(|t| self.holds_strand_mut(*t))
+    }
+
+    /// `name` holds `value`: remember it if that is, or contains, a closure with a `strand_mut`.
+    fn mark_strand_fn(&mut self, name: DefId, value: &Expr) {
+        let span = value.span;
+        if self.met_strand_fn.get()
+            || self
+                .strand_closures
+                .iter()
+                .any(|at| (span.start..span.end).contains(at))
+        {
+            self.strand_fns.insert(name);
+        }
+    }
+
+    fn is_strand_mut(&self, e: &Expr) -> bool {
+        self.typed
+            .tys
+            .get(&(self.file, e.span.start, e.span.end))
+            .is_some_and(|t| self.holds_strand_mut(*t))
+    }
+
+    /// The variables whose slots `e` can change: a `strand_mut`, or a closure that has one.
+    fn strand_sources(&self, e: &Expr) -> Vec<DefId> {
+        let inner = Self::strip(e);
+        let held = match &inner.kind {
+            ExprKind::Closure(_) if self.strand_closures.contains(&inner.span.start) => {
+                self.closure_borrows.get(&inner.span.start)
+            }
+            ExprKind::Name(id) => self
+                .def_at_use(id.span.start)
+                .filter(|d| self.strand_fns.contains(d))
+                .and_then(|d| self.borrows.get(&d)),
+            _ => None,
+        };
+        if let Some(found) = held {
+            return found.iter().copied().collect();
+        }
+        match self.typed.tys.get(&(self.file, e.span.start, e.span.end)) {
+            Some(&t) if self.holds_strand_mut(t) => {
+                self.sources(e, t).places.iter().map(|p| p.root).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The variables a view argument (a `str`, a window, an iterator) points into. A strand is left out: it
+    /// reads its slots by copy.
+    fn view_sources(&self, e: &Expr) -> Vec<DefId> {
+        match self.typed.tys.get(&(self.file, e.span.start, e.span.end)) {
+            Some(&t)
+                if self.holds_view(t)
+                    && !self.holds_strand_mut(t)
+                    && !matches!(self.typed.types.kind_of(t), TyKind::Adt(d, _) if self.res.def(*d).name == "strand") =>
+            {
+                self.sources(e, t).places.iter().map(|p| p.root).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The variable `d` is used: a `strand_mut` into it that is used again after this is an error, and so is
+    /// this use inside a loop that goes over one.
+    fn braid_used(&mut self, d: DefId, span: Span) {
+        if self.taking_strand == Some(d) {
+            return;
+        }
+        if self.lent_braids.contains(&d) {
+            let n = self.name_of(d);
+            self.report(Code::ExclusiveAccess, span, "exclusive",
+                format!("`{n}` cannot be used inside a `for` loop over its `strand_mut`; use it before or after the loop, or take what you need first"),
+            );
+        }
+        let holders: Vec<DefId> = self
+            .views
+            .iter()
+            .filter(|(v, o)| **v != d && o.iter().any(|p| p.root == d) && self.changes_slots(**v))
+            .map(|(v, _)| *v)
+            .chain(
+                self.strand_fns
+                    .iter()
+                    .filter(|f| self.borrows.get(*f).is_some_and(|b| b.contains(&d)))
+                    .copied(),
+            )
+            .collect();
+        for v in holders {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.state.stale.entry(v) {
+                slot.insert(span);
+                self.stale_roots.insert(v, d);
+                self.braid_reused.insert(v);
+            }
+        }
+    }
+
+    /// A `for` loop over a `strand_mut` lends its braid to the loop. Returns how many were lent before.
+    fn lend_braids(&mut self, iter: &Expr) -> usize {
+        let before = self.lent_braids.len();
+        let found = self.strand_sources(iter);
+        self.lent_braids.extend(found);
+        before
+    }
+
+    /// A `strand_mut` handed to the same call as its braid: the callee could read the braid while it
+    /// changes its slots.
+    fn strand_aliases(&mut self, receiver: Option<&Expr>, args: &[Arg]) {
+        let operands: Vec<&Expr> = receiver
+            .into_iter()
+            .chain(args.iter().map(|a| &a.value))
+            .collect();
+        for (i, strand) in operands.iter().enumerate() {
+            let braids = self.strand_sources(strand);
+            if braids.is_empty() {
+                continue;
+            }
+            for (j, other) in operands.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let closure = Self::strip(other).span.start;
+                let captured = matches!(Self::strip(other).kind, ExprKind::Closure(_))
+                    .then(|| {
+                        let read = self.closure_borrows.get(&closure).into_iter().flatten();
+                        let changed = self.closure_changes.get(&closure).into_iter().flatten();
+                        read.copied()
+                            .chain(changed.copied())
+                            .find(|d| braids.contains(d))
+                    })
+                    .flatten();
+                let place = self
+                    .place_of(other)
+                    .filter(|p| braids.contains(&p.root))
+                    .filter(|p| p.segs.is_empty() || self.ty_owning(other))
+                    .map(|p| p.root);
+                let viewed = self
+                    .view_sources(other)
+                    .into_iter()
+                    .find(|d| braids.contains(d));
+                if let Some(d) = place.or(captured).or(viewed) {
+                    let n = self.name_of(d);
+                    self.report(Code::ExclusiveAccess, other.span, "exclusive",
+                        format!("`{n}` cannot be passed to a call that is also given its `strand_mut`; pass `copy {n}`"),
+                    );
                 }
             }
         }
@@ -2720,13 +2925,13 @@ impl<'a> Walker<'a> {
             }
             let n = self.name_of(p.root);
             if changed.contains(&p.root) {
-                self.report(
+                self.report(Code::ExclusiveAccess,
                     e.span,
                     "exclusive",
                     format!("`{n}` is used by this call and changed by the closure it is given; pass `copy {n}`"),
                 );
             } else if mode.is_some() && read.contains(&p.root) {
-                self.report(
+                self.report(Code::ExclusiveAccess,
                     e.span,
                     "exclusive",
                     format!("`{n}` is changed or given away by this call and also used by the closure it is given; give the closure a copy"),
@@ -2771,7 +2976,7 @@ impl<'a> Walker<'a> {
                 .is_some_and(|d| self.binds.get(&d) == Some(&Bind::Let)
                     && self.res.def(d).kind == DefKind::Param));
             if self.lends(v) || param {
-                self.report(
+                self.report(Code::SharedAcrossThreads,
                     v.span,
                     "spawn",
                     "this closure may point at variables that are gone before the call is done with it; capture them with `[sink x]`, or take it as a `sink` parameter".to_string(),
@@ -2847,7 +3052,7 @@ impl<'a> Walker<'a> {
             .any(|(l, writes)| *l == d && (changing || *writes));
         if lent {
             let n = self.name_of(d);
-            self.report(
+            self.report(Code::SharedAcrossThreads,
                 span,
                 "spawn",
                 format!("`{n}` is still used by a task of this `scope`; wait for the scope to end, or give the task its own copy (`[sink {n}]`)"),
@@ -2874,6 +3079,7 @@ impl<'a> Walker<'a> {
                     let n = self.name_of(v);
                     let f = self.text(callee.span).to_string();
                     self.report(
+                        Code::ModuleValueMoved,
                         a.span,
                         "module",
                         format!(
@@ -2931,7 +3137,7 @@ impl<'a> Walker<'a> {
                 | "reserve"
         ) {
             let m = m.to_string();
-            self.report(
+            self.report(Code::WindowResize,
                 Self::strip(base).span,
                 "window",
                 format!("`{m}!` changes the length, but a window (`xs[a..b]` or a `[T..]` parameter) only borrows part of a list; call it on the list itself"),
@@ -2964,7 +3170,7 @@ impl<'a> Walker<'a> {
             return;
         }
         let m = m.to_string();
-        self.report(
+        self.report(Code::WindowResize,
             base.span,
             "window",
             format!("`{m}!` may change the length, but a fixed array has a fixed size: only `sort!`, `sortBy!`, `reverse!`, `swap!` and `a[i] = v` change one; copy it into a list first with `a.toList()`"),
@@ -2990,7 +3196,7 @@ impl<'a> Walker<'a> {
             for a in &accesses[..j] {
                 if (a.changes || b.changes) && overlap(&a.place, &b.place) {
                     let n = self.name_of(b.place.root);
-                    self.report(
+                    self.report(Code::ExclusiveAccess,
                         b.span,
                         "exclusive",
                         format!("`{n}` is changed or given away by this call and also used by another argument of it; copy one of them first"),

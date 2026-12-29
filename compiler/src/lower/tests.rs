@@ -14,7 +14,7 @@ fn lowered(src: &str) -> Lowered {
     let errs: Vec<&str> = typed
         .diagnostics
         .iter()
-        .filter(|d| !d.warning)
+        .filter(|d| d.is_error())
         .map(|d| d.message.as_str())
         .collect();
     assert!(errs.is_empty(), "the source does not check: {errs:?}");
@@ -254,7 +254,7 @@ fn floats() {
 fn what_is_not_lowered_yet_is_reported_and_stops() {
     let l = lowered("fn f() -> int { const x = 1 >> 0\n 5 }\nfn g() -> int = 1");
     assert_eq!(run(&l.module, "g", &[]), Ok(Val::int(1)));
-    assert!(l.diagnostics.is_empty() || l.diagnostics.iter().all(|d| d.warning));
+    assert!(l.diagnostics.is_empty() || l.diagnostics.iter().all(|d| !d.is_error()));
 }
 
 #[test]
@@ -1227,7 +1227,7 @@ fn example_programs_run() {
         let res = resolve(&program);
         let typed = check(&program, &res);
         assert!(
-            typed.diagnostics.iter().all(|d| d.warning),
+            typed.diagnostics.iter().all(|d| !d.is_error()),
             "{name} does not check"
         );
         let l = lower(&program, &res, &typed);
@@ -1553,7 +1553,7 @@ fn lowered_diags(src: &str) -> Vec<(String, bool)> {
     let l = lower(&program, &res, &typed);
     l.diagnostics
         .iter()
-        .map(|d| (d.message.clone(), d.warning))
+        .map(|d| (d.message.clone(), !d.is_error()))
         .collect()
 }
 
@@ -3616,12 +3616,12 @@ fn spawn_refuses_a_closure_that_borrows_the_frame() {
     program.add_package("app", &[("main", bad)]);
     let res = resolve(&program);
     let typed = check(&program, &res);
-    assert!(typed.diagnostics.iter().all(|d| d.warning), "checks");
+    assert!(typed.diagnostics.iter().all(|d| !d.is_error()), "checks");
     let l = lower(&program, &res, &typed);
     let errs: Vec<&str> = l
         .diagnostics
         .iter()
-        .filter(|d| !d.warning)
+        .filter(|d| d.is_error())
         .map(|d| d.message.as_str())
         .collect();
     assert_eq!(errs.len(), 1, "{errs:?}");

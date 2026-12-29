@@ -75,9 +75,9 @@ mod tests {
         diags.extend(crate::values::check(&program, &resolved, &typed));
         let said: Vec<String> = diags
             .iter()
-            .map(|d| format!("{}:{}: {}", d.module.0, d.span.start, d.message))
+            .map(|d| format!("{}:{}: {}", d.module().0, d.span().start, d.message))
             .collect();
-        let ir = if diags.iter().all(|d| d.warning) {
+        let ir = if diags.iter().all(|d| !d.is_error()) {
             crate::ir::print_module(&crate::lower::lower(&program, &resolved, &typed).module)
         } else {
             String::new()

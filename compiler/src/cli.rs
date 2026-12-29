@@ -1,6 +1,8 @@
 //! The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
 
-use crate::span::{LineIndex, Span};
+use crate::codes::Code;
+use crate::package::Diagnostic;
+use crate::span::Span;
 
 /// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
 const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
@@ -126,17 +128,11 @@ pub fn check_path(path: &str) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
-    for d in &diags {
-        let module = program.module(d.module);
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
-        eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
-    }
-    let warnings = diags.iter().filter(|d| d.warning).count();
-    let diags: Vec<_> = diags.into_iter().filter(|d| !d.warning).collect();
+    crate::diag::emit(&program, &diags);
+    let warnings = diags.iter().filter(|d| !d.is_error()).count();
+    let diags: Vec<_> = diags.into_iter().filter(|d| d.is_error()).collect();
     let modules = program.modules.len();
     println!(
         "{} module{}, {} definitions, {} error{}",
@@ -191,22 +187,12 @@ pub fn check_paths(paths: &[String]) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     let mut broken = BTreeSet::new();
-    for d in &diags {
-        let module = program.module(d.module);
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
-        let package = &program.package(module.package).name;
-        eprintln!(
-            "{package}: {}:{line}:{col}: {kind}: {}",
-            module.path, d.message
-        );
-        if !d.warning {
-            broken.insert(module.package.0);
-        }
+    crate::diag::emit(&program, &diags);
+    for d in diags.iter().filter(|d| d.is_error()) {
+        broken.insert(program.module(d.module()).package.0);
     }
     let mut failed = false;
     for (path, root) in paths.iter().zip(&roots) {
@@ -310,30 +296,16 @@ pub fn ir_or_run(
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
     timer.lap("value checks");
-    let mut failed = false;
-    for d in diags.iter().filter(|d| !d.warning) {
-        let module = program.module(d.module);
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        eprintln!("{}:{line}:{col}: error: {}", module.path, d.message);
-        failed = true;
-    }
+    crate::diag::emit(&program, diags.iter().filter(|d| d.is_error()));
+    let mut failed = diags.iter().any(|d| d.is_error());
     if failed {
         std::process::exit(1);
     }
     let language_heap = language_heap(&program.target.os, native, flags);
     let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap);
     timer.lap("lower to IR");
-    for d in &lowered.diagnostics {
-        let module = program.module(d.module);
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "note" } else { "error" };
-        eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
-        if !d.warning {
-            failed = true;
-        }
-    }
+    crate::diag::emit(&program, &lowered.diagnostics);
+    failed |= lowered.diagnostics.iter().any(|d| d.is_error());
     for e in crate::ir::verify_module(&lowered.module) {
         eprintln!("ir error: {e}");
         failed = true;
@@ -386,14 +358,14 @@ pub fn ir_or_run(
         }
         // `@inline_always` and `@leaf` are promises checked on the optimised code.
         for (fi, f) in module.funcs.iter().enumerate() {
-            let mut report = |at: Option<(u32, Span)>, what: &str| {
+            let mut report = |at: Option<(u32, Span)>, code: Code, what: &str| {
                 let Some((file, span)) = at else {
                     return;
                 };
-                let module = program.module(crate::package::ModuleId(file));
-                let index = LineIndex::new(&module.src);
-                let (line, col) = index.line_col(&module.src, span.start);
-                eprintln!("{}:{line}:{col}: error: `{}` {what}", module.path, f.name);
+                let message = format!("`{}` {what}", f.name);
+                let module = crate::package::ModuleId(file);
+                let d = Diagnostic::error(code, module, span, message);
+                crate::diag::emit(&program, [&d]);
                 failed = true;
             };
             if f.inline_always.is_some() {
@@ -403,12 +375,17 @@ pub fn ir_or_run(
                 if called || crate::ir::opt::calls(f, crate::ir::FuncId(fi as u32)) {
                     report(
                         f.inline_always,
+                        Code::InlineAlwaysBroken,
                         "is `@inline_always` but a call to it is left (it is recursive)",
                     );
                 }
             }
             if f.leaf.is_some() && !crate::ir::opt::is_leaf(f) {
-                report(f.leaf, "is `@leaf` but makes a call or keeps a stack slot");
+                report(
+                    f.leaf,
+                    Code::LeafBroken,
+                    "is `@leaf` but makes a call or keeps a stack slot",
+                );
             }
         }
         let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
@@ -422,13 +399,13 @@ pub fn ir_or_run(
             };
             let kept = crate::ir::opt::kept_checks(f);
             if kept > 0 {
-                let module = program.module(crate::package::ModuleId(file));
-                let index = LineIndex::new(&module.src);
-                let (line, col) = index.line_col(&module.src, span.start);
-                eprintln!(
-                    "{}:{line}:{col}: error: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
-                    module.path, f.name
+                let message = format!(
+                    "`{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
+                    f.name
                 );
+                let module = crate::package::ModuleId(file);
+                let d = Diagnostic::error(Code::CheckfreeBroken, module, span, message);
+                crate::diag::emit(&program, [&d]);
                 failed = true;
             }
         }
