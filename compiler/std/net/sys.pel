@@ -1615,7 +1615,6 @@ fn settle(tag: int, rx: receiver<int>, leads: bool, fd: int, op: ptr, deadline: 
             }
             /// Its message is on the way.
             said = rx.recv() ?? woken
-            said = rx.recv() ?? woken
         }
         if said == woken { return reason }
     }
