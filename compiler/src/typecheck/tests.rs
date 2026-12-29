@@ -1929,6 +1929,17 @@ fn packed_and_aligned_c_structs() {
     );
     flagged("@c @align(3)\nstruct s { a: uint8 }", "`@align` takes");
     flagged("@c @align\nstruct s { a: uint8 }", "`@align` takes");
+    for kind in ["@c struct", "struct", "obj"] {
+        flagged(
+            &format!("{kind} s {{ @align(3) a: int32 }}"),
+            "`@align` takes",
+        );
+        flagged(&format!("{kind} s {{ @align a: int32 }}"), "`@align` takes");
+        flagged(
+            &format!("{kind} s {{ @packed a: int32 }}"),
+            "not on one field",
+        );
+    }
 }
 
 #[test]
