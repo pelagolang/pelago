@@ -1086,6 +1086,15 @@ impl<'a> Lowerer<'a> {
                 return self.rvalue_expr(e);
             }
         }
+        if self
+            .ty_of(lhs)
+            .is_some_and(|t| matches!(self.kind(t), TyKind::Ptr))
+        {
+            let Some(a) = self.scalar(lhs) else {
+                return Res::Never;
+            };
+            return self.ptr_arith(e.span, op, a, rhs);
+        }
         let Some(ty) = self.scalar_ty_of(e) else {
             return self.unsupported(e.span, "this operand type");
         };
@@ -1103,6 +1112,35 @@ impl<'a> Lowerer<'a> {
             b
         };
         self.arith(e.span, op, ty, signed, a, b)
+    }
+
+    /// `p + n`, `p - n` (bytes) and `p - q` (the bytes between). Addresses wrap, as in `ffi.offset`.
+    fn ptr_arith(&mut self, span: Span, op: Punct, p: Value, rhs: &'a Expr) -> Res {
+        let other_is_ptr = self
+            .ty_of(rhs)
+            .is_some_and(|t| matches!(self.kind(t), TyKind::Ptr));
+        let Some(b) = self.scalar(rhs) else {
+            return Res::Never;
+        };
+        if other_is_ptr {
+            let int = IrTy::I64;
+            let (Some(a), Some(b)) = (
+                self.emit(Op::Cast(CastKind::PtrToInt, p, int), Some(int), span),
+                self.emit(Op::Cast(CastKind::PtrToInt, b, int), Some(int), span),
+            ) else {
+                return Res::Never;
+            };
+            return self.arith(span, Punct::MinusPercent, int, true, a, b);
+        }
+        let mut n = b;
+        if op == Punct::Minus {
+            let zero = self.konst(IrTy::I64, Const::Int(0), span);
+            match self.arith(span, Punct::MinusPercent, IrTy::I64, true, zero, n) {
+                Res::Val(v) => n = v,
+                other => return other,
+            }
+        }
+        self.wrap(Op::PtrAdd(p, n), IrTy::Ptr, span)
     }
 
     /// Operators on memory types: joining text.
@@ -1530,6 +1568,18 @@ impl<'a> Lowerer<'a> {
             Punct::StarPercentEq => Punct::StarPercent,
             _ => return self.unsupported(e.span, "this assignment operator"),
         };
+        if matches!(self.kind(lt), TyKind::Ptr) {
+            let Some(cur) = self.emit(Op::Load(ty, p), Some(ty), e.span) else {
+                return Res::Never;
+            };
+            return match self.ptr_arith(e.span, base, cur, rhs) {
+                Res::Val(v) => {
+                    self.emit(Op::Store(p, v), None, e.span);
+                    Res::Unit
+                }
+                other => other,
+            };
+        }
         let signed = self.is_signed(lt);
         let Some(rv) = self.scalar(rhs) else {
             return Res::Never;
