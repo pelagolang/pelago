@@ -556,8 +556,12 @@ fn a_kept_str_view_stops_being_usable_when_its_text_changes() {
     clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n print(w)\n s = \"x\"\n w = s[0..1]\n print(w) }");
     clean("fn t() { var s = \"a\" + \"b\"\n var o = \"c\"\n const w = s[0..1]\n o = \"d\"\n print(w, o) }");
     clean("struct p { a: string\n b: string }\nfn t() { var x = p { a: \"a\", b: \"b\" }\n const w = x.a[0..1]\n x.b = \"z\"\n print(w) }");
-    // Copying out a `string` keeps the text.
-    clean("fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }");
+    // `copy` of a `str` is another `str` on the same text; `to string` makes a text of its own.
+    flagged(
+        "fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }",
+        stale,
+    );
+    clean("fn t() { var s = \"a\" + \"b\"\n const w = s[0..1] to string\n s = \"x\"\n print(w) }");
 }
 
 #[test]
@@ -893,6 +897,58 @@ fn borrowed_by_something_still_running() {
     );
     flagged("fn t(f: fn()) { spawn(f) }", "may point at variables");
     clean("fn t() { const xs = [1]\n spawn([sink xs] () ~> print(xs)) }");
+}
+
+#[test]
+fn views_are_followed_through_calls_copies_and_closures() {
+    const PRE: &str =
+        "fn mk() -> string = \"a\" + \"b\"\nfn keep(inout out: [str], x: str) { out.push!(x) }\n";
+    for body in [
+        "const a = [s[0..]]\n var h: [[str]] = []\n h.push!(copy a)",
+        "var h: [str] = []\n keep(h!, s)",
+        "const f = () ~> s[0..]\n const h = f()",
+        "var h: [str] = []\n const f = [inout h] (x: str) ~> h.push!(x)\n f(s)",
+        "const h: str? = s",
+        "const h: str ! int = ok(s)",
+        "const h = loop { break s[0..] }",
+    ] {
+        flagged(
+            &format!("{PRE}fn t() {{ var s = mk()\n {body}\n s = mk()\n print(h) }}"),
+            "points into `s`",
+        );
+    }
+    flagged(
+        &format!("{PRE}fn t() {{ const f = () ~> {{ const s = mk()\n s[0..] }}\n print(f()) }}"),
+        "points into `s`",
+    );
+    flagged(
+        &format!("{PRE}fn t(inout o: [str]) {{ const s = mk()\n keep(o!, s) }}"),
+        "points into `s`",
+    );
+}
+
+#[test]
+fn a_view_and_a_change_of_its_owner_do_not_share_a_call() {
+    const PRE: &str = "fn f(w: str, inout xs: [string]) { print(w) }\nfn g(w: str, sink xs: [string]) { print(w) }\nfn h(w: str, c: fn()) { c()\n print(w) }\nstruct p { a: [string] }\n";
+    for call in [
+        "f(xs[0][0..1], xs!)",
+        "const w = xs[0][0..1]\n f(w, xs!)",
+        "g(xs[0][0..1], sink xs)",
+        "h(xs[0][0..1], [inout xs] () ~> { xs.clear!() })",
+        "var q = p { a: [\"x\"] }\n f(q.a[0][0..1], q.a!)",
+    ] {
+        let e = errors(&format!(
+            "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n {call} }}"
+        ));
+        assert!(
+            e.iter()
+                .any(|m| m.contains("by this call") || m.contains("moved")),
+            "{call}: {e:?}"
+        );
+    }
+    clean(&format!(
+        "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n var ys = [\"c\"]\n f(xs[0][0..1], ys!)\n print(xs) }}"
+    ));
 }
 
 #[test]
