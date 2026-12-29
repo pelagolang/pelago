@@ -234,12 +234,53 @@ impl int {
     }
 }
 
+//~ Bits of `rtCpuBits`: what baseline x86-64 lacks and the library asks about.
+pub const cpu_ssse3 = 512
+const cpu_sse41 = 524288
+/// FMA, OSXSAVE and AVX: the instruction is VEX encoded, so the system has to save the registers.
+const cpu_fma = 402657280
+
+//~ Whether the processor has all of `bits`. Asked once, then kept in word 62 of `rtDataWord`.
+pub fn rtCpuHas(bits: int) -> bool {
+    var have = rtLoadInt(rtDataWord(62))
+    if have == 0 {
+        have = rtCpuBits()
+        rtStoreInt(rtDataWord(62), have)
+    }
+    have & bits == bits
+}
+
+//~ `floor` without SSE4.1. From 2^52 up, and for NaN and the infinities, a float is its own floor; zero keeps its sign.
+pub fn softFloor(x: float) -> float {
+    if x == 0.0 || !(x < 4503599627370496.0 && x > -4503599627370496.0) { return x }
+    const t = x.truncInt() to float
+    t > x ? t - 1.0 : t
+}
+
+//~ `ceil` without SSE4.1; a value between -1 and 0 gives -0.0, as the instruction does.
+pub fn softCeil(x: float) -> float {
+    if x == 0.0 || !(x < 4503599627370496.0 && x > -4503599627370496.0) { return x }
+    const t = x.truncInt() to float
+    const up = t < x ? t + 1.0 : t
+    up == 0.0 ? 0.0 * -1.0 : up
+}
+
+//~ `a * b + c` rounded once, for a processor without FMA3.
+pub fn softFma(a: float, b: float, c: float) -> float {
+    var x = a
+    var y = b
+    var z = c
+    var out = 0.0
+    rtFloatFma(rtAddrOf(out), rtAddrOf(x), rtAddrOf(y), rtAddrOf(z), 1, 11, 52)
+    out
+}
+
 impl float {
     //~ The value without its sign.
     fn abs(self) -> float = self < 0.0 ? 0.0 - self : self
     //~ `self * b + c` rounded once, not twice: the same result on every target and in the interpreter.
     //~ Plain `a * b + c` is never fused, so it keeps rounding after the product.
-    fn fma(self, b: float, c: float) -> float = rtFma(self, b, c)
+    fn fma(self, b: float, c: float) -> float = rtCpuHas(cpu_fma) ? rtFma(self, b, c) : softFma(self, b, c)
     //~ The smaller of `self` and `other`.
     fn min(self, other: float) -> float = self < other ? self : other
     //~ The larger of `self` and `other`.
@@ -249,14 +290,14 @@ impl float {
     fn sqrt(self) -> float = rtSqrt(self)
 
     //~ The largest whole number not above `self`; exact for every float, and NaN and infinities stay as they are.
-    fn floor(self) -> float = rtFloor(self)
+    fn floor(self) -> float = rtCpuHas(cpu_sse41) ? rtFloor(self) : softFloor(self)
 
     //~ The smallest whole number not below `self`.
-    fn ceil(self) -> float = rtCeil(self)
+    fn ceil(self) -> float = rtCpuHas(cpu_sse41) ? rtCeil(self) : softCeil(self)
 
     //~ The nearest whole number; a half goes away from zero. `self - floor` is exact, so no rounding error creeps in.
     fn round(self) -> float {
-        const f = rtFloor(self)
+        const f = self.floor()
         const d = self - f
         (self < 0.0 ? d > 0.5 : d >= 0.5) ? f + 1.0 : f
     }
