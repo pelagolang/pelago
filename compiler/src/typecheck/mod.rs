@@ -309,6 +309,13 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     c.check_arena_types();
     let mut typed = c.finish();
     crate::followon::tidy(program, &mut typed.diagnostics);
+    crate::deprecation::explain_removed(
+        program,
+        &mut typed.diagnostics,
+        crate::deprecation::REMOVED,
+    );
+    let warnings = crate::deprecation::check(program, resolved, &typed);
+    typed.diagnostics.extend(warnings);
     typed
 }
 

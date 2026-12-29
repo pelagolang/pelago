@@ -183,6 +183,9 @@ codes! {
     BadRegex = "E0704", "a `@regex` pattern that cannot work";
     BadRegexStruct = "E0705", "a `@regex` struct that does not fit its pattern";
     CannotExport = "E0706", "something that cannot be exported to C";
+    Deprecated = "W0201", "a use of a deprecated name";
+    DeprecatedComment = "W0202", "`@deprecated` written in a comment, where it does nothing";
+    UnusedAllow = "W0203", "a `pelago.yaml` setting that does nothing";
     UnreachableCase = "W0401", "a case that can never match";
     MetaNote = "W0701", "a note printed by compile-time code";
     RegexBudget = "W0702", "a `@regex` pattern that needs the budgeted search";

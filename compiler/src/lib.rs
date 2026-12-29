@@ -13,6 +13,7 @@ pub mod codes;
 pub mod config;
 pub mod dap;
 pub mod deps;
+pub mod deprecation;
 pub mod derive;
 pub mod diag;
 pub mod driver;
