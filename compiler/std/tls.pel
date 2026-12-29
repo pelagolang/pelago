@@ -534,7 +534,17 @@ fn checkSignature(
 /// The signature schemes this module verifies, as `signature_algorithms` lists them.
 fn signatureSchemes() -> [byte] {
     var offered: [byte] = []
-    for s of [sigEcdsa256, sigEcdsa384, sigEd25519, sigRsa256, sigRsa384, sigRsa512, 0x0401, 0x0501, 0x0601] {
+    for s of [
+        sigEcdsa256,
+        sigEcdsa384,
+        sigEd25519,
+        sigRsa256,
+        sigRsa384,
+        sigRsa512,
+        0x0401,
+        0x0501,
+        0x0601,
+    ] {
         put(offered!, s, 2)
     }
     var out: [byte] = []
@@ -589,6 +599,21 @@ pub struct client_config {
     pub alpn: [string]
     //~ The certificate to answer with when the server asks who the client is.
     pub identity: identity? = none
+    //~ A session from an earlier connection to the same name, to resume it without certificates (TLS 1.3 only).
+    pub session: session? = none
+}
+
+//~ What a client keeps to resume a connection. It holds a secret key: protect it like one.
+pub struct session {
+    name: string
+    suite: int
+    psk: [byte]
+    ticket: [byte]
+    ageAdd: int
+    //~ Seconds since 1970 when the client received it.
+    received: int
+    lifetime: int
+    leaf: [x509.certificate]
 }
 
 pub struct server_config {
@@ -597,6 +622,9 @@ pub struct server_config {
     pub alpn: [string]
     //~ Set, every client must show a certificate that leads to one of these; `peerCertificate` says whose.
     pub clientRoots: x509.roots? = none
+    //~ 32 secret random bytes, shared by the connections that may resume each other; empty for no resumption.
+    //~ A server that asks for client certificates never resumes.
+    pub ticketKey: [byte] = []
 }
 
 /// ---- Engine -----------------------------------------------------------------------------------
@@ -660,6 +688,15 @@ pub struct engine {
     requestSchemes: [int]
     /// A server that wants a client certificate: whom to trust for it.
     clientRoots: [x509.roots]
+    /// Resumption: the client's offer, the key in use, what arrived, and the server's ticket state.
+    offer: [session]
+    psk: [byte]
+    resumedSession: bool
+    resumptionSecret: [byte]
+    tickets: [session]
+    ticketKey: [byte]
+    ticketWanted: bool
+    ticketBorn: int
 
     input: [byte]
     pending: [byte]
@@ -709,6 +746,13 @@ pub struct engine {
         e.roots = copy config.roots
         e.offeredAlpn = copy config.alpn
         if config.identity is some(mine) { e.id = copy mine }
+        if config.session is some(kept) {
+            const age = now.unixSeconds() - kept.received
+            if highest >= 0x0304 &&
+                kept.name == e.name &&
+                age >= 0 &&
+                age < kept.lifetime { e.offer.push!(copy kept) }
+        }
         e.helloRandom = e.random.bytes!(32)
         e.sessionId = e.random.bytes!(32)
         e.group = groupX25519
@@ -725,6 +769,10 @@ pub struct engine {
         e.id = copy config.identity
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
+        if config.ticketKey.len() != 0 && config.ticketKey.len() != 32 {
+            return err(fault(tls_kind.badConfig, -1, "the ticket key must be 32 bytes"))
+        }
+        e.ticketKey = copy config.ticketKey
         ok(e)
     }
 
@@ -810,6 +858,16 @@ pub struct engine {
     fn requestedName(self) -> string = copy self.serverName
 
     //~ The certificate the other side showed: the server's on a client, the client's on a server that asked.
+    //~ What to pass as `client_config.session` next time. A server sends it after the handshake, so it is here
+    //~ once something has been read.
+    fn session(self) -> session? {
+        if self.tickets.len() == 0 { return none }
+        copy self.tickets[0]
+    }
+
+    //~ Whether this connection resumed an earlier one.
+    fn resumed(self) -> bool = self.resumedSession
+
     fn peerCertificate(self) -> x509.certificate? {
         if self.leaf.len() == 0 || !self.established() { return none }
         copy self.leaf[0]
@@ -853,6 +911,14 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         requestContext: [],
         requestSchemes: [],
         clientRoots: [],
+        offer: [],
+        psk: [],
+        resumedSession: false,
+        resumptionSecret: [],
+        tickets: [],
+        ticketKey: [],
+        ticketWanted: false,
+        ticketBorn: 0,
         input: [],
         pending: [],
         output: [],
@@ -968,6 +1034,7 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     extension(ext!, 11, [1, 0])
     extension(ext!, 23, [])
     extension(ext!, 0xff01, [0])
+    /// A ticket is only used with a fresh key share, so a stolen ticket key does not open recorded traffic.
     extension(ext!, 45, [1, 1])
     if e.offeredAlpn.len() > 0 {
         var names: [byte] = []
@@ -992,8 +1059,167 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     var shares: [byte] = []
     vector(shares!, 2, list)
     extension(ext!, 51, shares)
+    if e.offer.len() > 0 {
+        offerSession(e!, body, ext)
+    } else {
+        vector(body!, 2, ext)
+        sendHandshake(e!, 1, body)
+    }
+}
+
+/// ---- Resumption -------------------------------------------------------------------------------
+
+/// The proof that the client holds the key of the ticket it offers, over the hello up to that proof.
+fn binder(suite: int, psk: [byte], hello: [byte]) -> [byte] {
+    const size = hashSize(suite)
+    const early = extract(size, zeros(size), psk)
+    const key = deriveSecret(size, early, "res binder", digest(size, []))
+    const finished = expandLabel(size, key, "finished", [], size)
+    hmac(size, finished, digest(size, hello))
+}
+
+/// Ends the client hello with the offer of a ticket, which has to be the last extension, and sends it.
+fn offerSession(inout e: engine, hello: [byte], extensions: [byte]) {
+    var body: [byte] = copy hello
+    var ext: [byte] = copy extensions
+    const kept = copy e.offer[0]
+    const size = hashSize(kept.suite)
+    var identity: [byte] = []
+    vector(identity!, 2, kept.ticket)
+    const age = (e.now.unixSeconds() - kept.received) * 1000
+    put(identity!, (age + kept.ageAdd) & 0xffffffff, 4)
+    var offered: [byte] = []
+    vector(offered!, 2, identity)
+    put(offered!, size + 1, 2)
+    offered.push!(size.wrapToByte())
+    append(offered!, zeros(size))
+    extension(ext!, 41, offered)
     vector(body!, 2, ext)
+    var covered: [byte] = copy e.transcript
+    var message: [byte] = [1]
+    vector(message!, 3, body)
+    append(covered!, cut(message, 0, message.len() - size - 3))
+    const proof = binder(kept.suite, kept.psk, covered)
+    for i of 0..size { body[body.len() - size + i] = proof[i] }
     sendHandshake(e!, 1, body)
+}
+
+/// A ticket from the server. Only the latest is kept.
+fn readTicket(inout e: engine, inout r: reader) -> void ! tls_error {
+    const lifetime = r.number!(4)?
+    const ageAdd = r.number!(4)?
+    const nonce = r.vec!(1)?
+    const ticket = r.vec!(2)?
+    readExtensions(r.vec!(2)?)?
+    r.done()?
+    if ticket.len() == 0 { return err(decodeError()) }
+    if lifetime > 604800 { return err(illegal("a ticket lives longer than a week")) }
+    /// A lifetime of zero means the ticket is not to be kept.
+    if lifetime > 0 { keepTicket(e!, lifetime, ageAdd, nonce, ticket) }
+}
+
+fn keepTicket(inout e: engine, lifetime: int, ageAdd: int, nonce: [byte], ticket: [byte]) {
+    const size = hashSize(e.suite)
+    const kept = session {
+        name: copy e.name,
+        suite: e.suite,
+        psk: expandLabel(size, e.resumptionSecret, "resumption", nonce, size),
+        ticket: copy ticket,
+        ageAdd: ageAdd,
+        received: e.now.unixSeconds(),
+        lifetime: lifetime,
+        leaf: copy e.leaf,
+    }
+    e.tickets = [kept]
+}
+
+/// How long a server's ticket lasts, counted from the last full handshake.
+const ticketSeconds = 86400
+
+/// The ticket a server hands out: everything it needs to resume, sealed with its ticket key.
+fn sendTicket(inout e: engine) {
+    const size = hashSize(e.suite)
+    const nonce: [byte] = [0]
+    const psk = expandLabel(size, e.resumptionSecret, "resumption", nonce, size)
+    var state: [byte] = []
+    put(state!, e.suite, 2)
+    put(state!, e.ticketBorn, 8)
+    vector(state!, 1, psk)
+    vector(state!, 1, e.serverName.bytes().toList())
+    const seed = e.random.bytes!(24)
+    var ticket: [byte] = copy seed
+    append(ticket!, aead.sealExtended(e.ticketKey, seed, state, []))
+    const mask = e.random.bytes!(4)
+    const left = ticketSeconds - (e.now.unixSeconds() - e.ticketBorn)
+    var body: [byte] = []
+    put(body!, left > 0 ? left : 0, 4)
+    append(body!, mask)
+    vector(body!, 1, nonce)
+    vector(body!, 2, ticket)
+    vector(body!, 2, [])
+    sendHandshakeAfter(e!, 4, body)
+}
+
+/// Takes the client's offered ticket when it is one of ours, still good and fits this handshake. A wrong proof
+/// ends the connection; anything else falls back to a full handshake.
+fn takeTicket(inout e: engine, message: [byte], ext: extensions) -> void ! tls_error {
+    const at = ext.find(41)
+    const modes = ext.find(45)
+    if modes >= 0 {
+        var mr = readerOf(ext.bodies[modes])
+        const offered = mr.vec!(1)?
+        mr.done()?
+        for m of offered { if m == 1 { e.ticketWanted = true } }
+    }
+    if at >= 0 {
+        if modes < 0 { return err(fault(tls_kind.protocol, 109, "a ticket came without the way to use it")) }
+        var r = readerOf(ext.bodies[at])
+        var identities = readerOf(r.vec!(2)?)
+        var binders = readerOf(r.vec!(2)?)
+        r.done()?
+        const covered = binders.data.len() + 2
+        /// Only the first ticket is considered.
+        const ticket = identities.vec!(2)?
+        identities.take!(4)?
+        const proof = binders.vec!(1)?
+        if e.ticketKey.len() == 32 &&
+            e.clientRoots.len() == 0 &&
+            e.ticketWanted &&
+            ticket.len() > 24 {
+            openTicket(e!, ticket, cut(message, 0, message.len() - covered), proof)?
+        }
+    }
+}
+
+fn openTicket(inout e: engine, ticket: [byte], hello: [byte], proof: [byte]) -> void ! tls_error {
+    var opened: [byte] = []
+    const sealed = cut(ticket, 24, ticket.len())
+    if aead.openExtended(
+        e.ticketKey,
+        cut(ticket, 0, 24),
+        sealed,
+        [],
+    ) is some(plain) { opened = copy plain }
+    if opened.len() > 0 {
+        var state = readerOf(opened)
+        const suite = state.number!(2)?
+        const born = state.number!(8)?
+        const psk = state.vec!(1)?
+        const name = state.vec!(1)?
+        state.done()?
+        const age = e.now.unixSeconds() - born
+        if age >= 0 && age < ticketSeconds && hashSize(suite) == hashSize(e.suite) &&
+            name == e.serverName.bytes().toList() {
+            var seen: [byte] = copy e.transcript
+            append(seen!, hello)
+            if !hash.equalConstTime(binder(suite, psk, seen), proof) {
+                return err(fault(tls_kind.protocol, 51, "the proof for the ticket is wrong"))
+            }
+            e.psk = copy psk
+            e.ticketBorn = born
+            e.resumedSession = true
+        }
+    }
 }
 
 fn sendFinished(inout e: engine, trafficSecret: [byte]) {
@@ -1189,7 +1415,8 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
     if e.at == stage.hello && kind == 2 { return onServerHello(e!, message, r!) }
     if e.at == stage.encryptedExtensions && kind == 8 {
         onEncryptedExtensions(e!, r!)?
-        e.at = stage.certificate
+        /// A resumed handshake has no certificates.
+        e.at = e.resumedSession ? stage.finished : stage.certificate
     } else if e.at == stage.certificate && kind == 13 && !e.certificateAsked {
         e.requestContext = r.vec!(1)?
         const ext = readExtensions(r.vec!(2)?)?
@@ -1218,7 +1445,12 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
 }
 
 /// What a server takes after its flight: the client's certificate and proof when asked for, then `Finished`.
-fn onClientFlight(inout e: engine, kind: int, message: [byte], inout r: reader) -> void ! tls_error {
+fn onClientFlight(
+    inout e: engine,
+    kind: int,
+    message: [byte],
+    inout r: reader,
+) -> void ! tls_error {
     if e.at == stage.finished && kind == 20 { return onClientFinished(e!, message, r!) }
     if e.at == stage.certificate && kind == 11 {
         onCertificate(e!, r!)?
@@ -1248,7 +1480,7 @@ fn checkFinished(e: engine, trafficSecret: [byte], value: [byte]) -> void ! tls_
 /// The handshake secrets from the key exchange, with the transcript up to the server's hello.
 fn startHandshakeKeys(inout e: engine, shared: [byte]) {
     const size = hashSize(e.suite)
-    const early = extract(size, zeros(size), zeros(size))
+    const early = extract(size, zeros(size), e.resumedSession ? e.psk : zeros(size))
     const handshake = nextSecret(size, early, shared)
     const th = digest(size, e.transcript)
     e.clientSecret = deriveSecret(size, handshake, "c hs traffic", th)
@@ -1362,7 +1594,10 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     const retry = random == retryRandom()
     const k = ext.find(51)
     for kind of ext.kinds {
-        if kind != 43 && kind != 51 && !(retry && kind == 44) {
+        if kind != 43 &&
+            kind != 51 &&
+            !(retry && kind == 44) &&
+            !(!retry && kind == 41 && e.offer.len() > 0) {
             return err(fault(tls_kind.protocol, 110, "the server hello has an extension that was not asked for"))
         }
     }
@@ -1385,6 +1620,7 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         }
         replaceFirstHello(e!)
         append(e.transcript!, message)
+        if e.offer.len() > 0 && hashSize(e.offer[0].suite) != hashSize(suite) { e.offer = [] }
         sendClientHello(e!, cookie)
     } else {
         acceptServerHello(e!, message, suite, k, ext)?
@@ -1401,6 +1637,18 @@ fn acceptServerHello(
     if e.retried && suite != e.suite { return err(illegal("the server changed its suite")) }
     e.suite = suite
     if k < 0 { return err(illegal("the server sent no key share")) }
+    const chosen = ext.find(41)
+    if chosen >= 0 {
+        var cr = readerOf(ext.bodies[chosen])
+        const index = cr.number!(2)?
+        cr.done()?
+        if index != 0 || hashSize(suite) != hashSize(e.offer[0].suite) {
+            return err(illegal("the server resumed what was not offered"))
+        }
+        e.psk = copy e.offer[0].psk
+        e.leaf = copy e.offer[0].leaf
+        e.resumedSession = true
+    }
     var s = readerOf(ext.bodies[k])
     const group = s.number!(2)?
     const theirs = s.vec!(2)?
@@ -1543,6 +1791,12 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     }
     const clientSecret = copy e.clientSecret
     sendFinished(e!, clientSecret)
+    e.resumptionSecret = deriveSecret(
+        size,
+        e.masterSecret,
+        "res master",
+        digest(size, e.transcript),
+    )
     e.writeKeys = keysFrom(e.suite, clientData)
     finishHandshake(e!)
 }
@@ -1663,6 +1917,11 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         sendServerHello(e!, retryRandom(), retryExt)
         if e.sessionId.len() > 0 { append(e.output!, [20, 3, 3, 0, 1, 1]) }
     } else {
+        const at = ext.find(41)
+        if at >= 0 &&
+            at != ext.kinds.len() -
+                1 { return err(illegal("the ticket offer is not the last extension")) }
+        takeTicket(e!, message, ext)?
         answerClientHello(e!, message, group, theirs, scheme)?
     }
 }
@@ -1697,6 +1956,7 @@ fn answerClientHello(
     put(share!, group, 2)
     vector(share!, 2, mine)
     extension(helloExt!, 51, share)
+    if e.resumedSession { extension(helloExt!, 41, [0, 0]) }
     sendServerHello(e!, e.random.bytes!(32), helloExt)
     if e.sessionId.len() > 0 && !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
 
@@ -1709,6 +1969,21 @@ fn answerClientHello(
     var body: [byte] = []
     vector(body!, 2, encrypted)
     sendHandshake(e!, 8, body)
+    if !e.resumedSession { proveIdentity(e!, scheme)? }
+    const serverSecret = copy e.serverSecret
+    sendFinished(e!, serverSecret)
+
+    const size = hashSize(e.suite)
+    const th = digest(size, e.transcript)
+    const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
+    const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
+    e.writeKeys = keysFrom(e.suite, serverData)
+    e.nextRead = keysFrom(e.suite, clientData)
+    e.at = e.clientRoots.len() > 0 ? stage.certificate : stage.finished
+}
+
+/// A server's certificate and proof, after asking for the client's when it wants one.
+fn proveIdentity(inout e: engine, scheme: int) -> void ! tls_error {
     if e.clientRoots.len() > 0 {
         /// No context, and the one extension that is required.
         var wanted: [byte] = []
@@ -1719,26 +1994,16 @@ fn answerClientHello(
     }
     const chain = copy e.id.chain
     sendCertificate(e!, [], chain)
-    const size = hashSize(e.suite)
     const signature = sign(
         e.id,
         scheme,
-        signedContent(true, digest(size, e.transcript)),
+        signedContent(true, digest(hashSize(e.suite), e.transcript)),
         e.random.bytes!(64),
     )?
     var verify: [byte] = []
     put(verify!, scheme, 2)
     vector(verify!, 2, signature)
     sendHandshake(e!, 15, verify)
-    const serverSecret = copy e.serverSecret
-    sendFinished(e!, serverSecret)
-
-    const th = digest(size, e.transcript)
-    const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
-    const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
-    e.writeKeys = keysFrom(e.suite, serverData)
-    e.nextRead = keysFrom(e.suite, clientData)
-    e.at = e.clientRoots.len() > 0 ? stage.certificate : stage.finished
 }
 
 /// The server name and the application protocol of a client hello.
@@ -1800,6 +2065,18 @@ fn sendServerHello(inout e: engine, random: [byte], ext: [byte]) {
 
 fn onClientFinished(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
     checkFinished(e, e.clientSecret, r.data)?
+    if e.ticketWanted && e.ticketKey.len() == 32 && e.clientRoots.len() == 0 {
+        append(e.transcript!, message)
+        const size = hashSize(e.suite)
+        e.resumptionSecret = deriveSecret(
+            size,
+            e.masterSecret,
+            "res master",
+            digest(size, e.transcript),
+        )
+        if !e.resumedSession { e.ticketBorn = e.now.unixSeconds() }
+        sendTicket(e!)
+    }
     e.readKeys = keysFrom(e.suite, e.nextRead.secret)
     e.nextRead = noKeys()
     finishHandshake(e!)
@@ -1906,7 +2183,10 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
             sendOldFinished(e!)
         }
         finishHandshake(e!)
-    } else if e.isServer && e.at == stage.clientKeyExchange && kind == 11 && e.clientRoots.len() > 0 &&
+    } else if e.isServer &&
+        e.at == stage.clientKeyExchange &&
+        kind == 11 &&
+        e.clientRoots.len() > 0 &&
         e.leaf.len() == 0 {
         onCertificate(e!, r!)?
         append(e.transcript!, message)
@@ -2120,7 +2400,9 @@ fn handleLate(inout e: engine, kind: int, inout r: reader) -> void ! tls_error {
             return err(fault(tls_kind.protocol, 100, "renegotiation is not supported"))
         }
         sendAlert(e!, 1, 100)
-    } else if kind != 4 || e.isServer {
+    } else if kind == 4 && !e.isServer {
+        readTicket(e!, r!)?
+    } else {
         keyUpdate(e!, kind, r!)?
     }
 }
@@ -2162,6 +2444,12 @@ impl stream {
 
     //~ The certificate the other side showed.
     fn peerCertificate(self) -> x509.certificate? = self.state.peerCertificate()
+
+    //~ As `engine.session`.
+    fn session(self) -> session? = self.state.session()
+
+    //~ As `engine.resumed`.
+    fn resumed(self) -> bool = self.state.resumed()
 
     //~ The detail behind the last `invalidData` error.
     fn lastError(self) -> tls_error? {

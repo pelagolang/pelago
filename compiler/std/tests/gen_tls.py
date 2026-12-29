@@ -318,6 +318,71 @@ fn mutual(label: str, show: bool, trust: str, highest: int) -> int ! error {{
     ok(0)
 }}
 
+/// One connection, offering `kept`; returns the session the server gave for the next one.
+fn again(label: str, kept: tls.session?, key: [byte], at: int, highest: int, ask: bool, forge: bool) -> tls.session? ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var wanted: x509.roots? = none
+    if ask {{ wanted = copy roots }}
+    const now = time.fromUnix(at)
+    var config = tls.client_config {{ roots: copy roots, alpn: [] }}
+    config.identity = tls.identity.fromPem(clientPem, keyPem)?
+    config.session = copy kept
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), now)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config {{ identity: id, alpn: [], clientRoots: copy wanted, ticketKey: copy key }},
+        entropy(at % 251),
+        now,
+    )?
+    for i of 0..4 {{
+        var sent = c.takeOutgoing!()
+        /// The proof for the ticket is the last thing in the client's hello.
+        if forge && i == 0 {{
+            const last = sent.len() - 1
+            sent[last] = sent[last] ^ 1
+        }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+    }}
+    c.write!([1, 2, 3])?
+    s.received!(c.takeOutgoing!())?
+    var got = [0; 8].toList()
+    const n = s.read!(got[..]!)
+    print(
+        "#label: #(s.established() && c.established()), resumed #(c.resumed()) #(s.resumed()), server seen #(c.peerCertificate() != none), #n bytes, ticket #(c.session() != none)",
+    )
+    ok(c.session())
+}}
+
+fn resumption() -> int ! error {{
+    const key = entropy(9)
+    const at = 1800000000
+    const first = again("first", none, key, at, 772, false, false)?
+    const second = again("resumed", copy first, key, at + 60, 772, false, false)?
+    again("resumed again", copy second, key, at + 120, 772, false, false)?
+    again("other ticket key", copy first, entropy(10), at + 60, 772, false, false)?
+    again("a day later", copy first, key, at + 90000, 772, false, false)?
+    again("renewed ticket, a day after the first", copy second, key, at + 86410, 772, false, false)?
+    again("capped at 1.2", copy first, key, at + 60, 771, false, false)?
+    again("no ticket key", copy first, [], at + 60, 772, false, false)?
+    again("certificate wanted", copy first, key, at + 60, 772, true, false)?
+    again("forged proof", copy first, key, at + 60, 772, false, true)?
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -342,6 +407,7 @@ fn main() -> void ! error {{
     mutual("no client certificate", false, caPem, 772)?
     mutual("no client certificate 1.2", false, caPem, 771)?
     mutual("untrusted client certificate", true, otherPem, 772)?
+    resumption()?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
