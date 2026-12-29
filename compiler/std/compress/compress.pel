@@ -195,6 +195,8 @@ impl<R: io.reader, D: coder> io.reader for stream_reader<R, D> {
         if self.failed is some(e) { return err(readError(e)) }
         if buf.len() == 0 || self.over { return ok(0) }
         while true {
+            /// The inner reader has nothing more. The decoder may still hold output of what it was given.
+            var dry = false
             if self.pos == self.end {
                 const k = self.inner.read!(self.buf[..]!)?
                 self.pos = 0
@@ -204,12 +206,7 @@ impl<R: io.reader, D: coder> io.reader for stream_reader<R, D> {
                         self.over = true
                         return ok(0)
                     }
-                    switch self.decoder.finished() {
-                        case ok(_):
-                        case err(e):
-                            const why = copy e
-                            return err(self.refuse!(sink why))
-                    }
+                    dry = true
                 }
             }
             if self.between {
@@ -242,6 +239,16 @@ impl<R: io.reader, D: coder> io.reader for stream_reader<R, D> {
             }
             self.given += p.produced
             if p.produced > 0 { return ok(p.produced) }
+            if dry && p.status != status.done {
+                switch self.decoder.finished() {
+                    case ok(_):
+                        self.over = true
+                        return ok(0)
+                    case err(e):
+                        const why = copy e
+                        return err(self.refuse!(sink why))
+                }
+            }
         }
         ok(0)
     }

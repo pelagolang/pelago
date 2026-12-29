@@ -349,6 +349,74 @@ fn x509_chains_are_judged_as_expected() {
 }
 
 #[test]
+fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
+    // Public-key work is beyond the interpreter's step limit, so this runs as machine code.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn tls_streams_work_over_a_socket() {
+    // No leak check: a plain `tcp` exchange between two tasks already reports allocations left over.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("tls_socket.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("tls_socket.out")).unwrap();
+    let (out, err, code) = run_with(&["--native"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert_eq!(code, 0);
+}
+
+/// The chain goes to Windows' own checker. The test root is put in the machine's store only on CI, where the
+/// runner is thrown away afterwards; elsewhere only the refusal is checked.
+#[cfg(windows)]
+#[test]
+fn x509_windows_checker_judges_chains() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509_windows.pel")).unwrap();
+    let certutil = |args: &[&str]| {
+        std::process::Command::new("certutil")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let judge = |want: &[&str]| {
+        let (out, err, code) = run_with(&["--native"], &src, &[], "");
+        assert_eq!(code, 0, "{out}{err}");
+        for (line, start) in out.lines().zip(want) {
+            assert!(line.starts_with(start), "{out}{err}");
+        }
+        assert_eq!(out.lines().count(), want.len(), "{out}{err}");
+    };
+    let untrusted = "system roots: pelago.test: issued by an authority that is not trusted";
+    judge(&[
+        untrusted,
+        "wrong name: other.test: the certificate is for another name",
+        "added root: ok",
+    ]);
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    let ca = dir.join("x509_windows_ca.pem");
+    assert!(certutil(&["-f", "-addstore", "Root", ca.to_str().unwrap()]));
+    let result = std::panic::catch_unwind(|| {
+        judge(&[
+            "system roots: ok",
+            "wrong name: other.test: the certificate is for another name",
+            "added root: ok",
+        ]);
+    });
+    certutil(&["-delstore", "Root", "pelago windows test ca"]);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
 fn the_system_root_certificates_load() {
     let src = "import std.x509\nfn main() -> void ! io_error {\n    const r = x509.roots.system()?\n    print(r.len() > 20)\n}\n";
     let (out, err, code) = run_with(&["--leak-check"], src, &[], "");
@@ -1329,6 +1397,74 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
         assert_eq!(out, "ready x19999\n", "{flags:?}: {err}");
         assert_eq!(code, 0, "{flags:?}");
     }
+}
+
+#[test]
+fn unsigned_integers_convert_to_floats_with_their_value() {
+    let src = r#"fn f8(a: uint8) -> float64 = a to float64
+fn f16(a: uint16) -> float64 = a to float64
+fn f32(a: uint32) -> float64 = a to float64
+fn f64u(a: uint64) -> float64 = a to float64
+fn g64(a: uint64) -> float32 = a to float32
+fn i8_(a: int8) -> float64 = a to float64
+fn main() {
+    print(f8(203), f16(60000), f32(4000000000), f64u(18000000000000000000), i8_(-5))
+    print(f64u(9223372036854775808), f64u(9223372036854776833), f64u(18446744073709551615), g64(9223372586610589697), f64u(7))
+}
+"#;
+    let want = "203 60000 4000000000 18000000000000000000 -5\n9223372036854776000 9223372036854778000 18446744073709552000 9223373000000000000 7\n";
+    for flags in [["--interp"], ["--native"]] {
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(out, want, "{flags:?}: {err}");
+        assert_eq!(code, 0, "{err}");
+    }
+}
+
+#[test]
+fn temporary_texts_inside_an_else_are_dropped_each_time() {
+    let src = r#"fn text() -> string {
+    var s = ""
+    s.pushByte!(65 to byte)
+    s
+}
+
+fn size(s: str) -> int = s.len()
+
+fn main() {
+    var n = 0
+    if n > 0 { print(n) } else if n == 0 {
+        while n < 10 {
+            const k = size(text())
+            n += k
+        }
+        var m = 0
+        while m < 10 {
+            m += 1
+            n += size(text())
+        }
+        for _ of 0..10 { n += size(text()) }
+    }
+    print(n)
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("pelago-else-temps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.pel");
+    std::fs::write(&file, src).unwrap();
+    for how in ["--interp", "--native"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", how, "--leak-check"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "30\n", "{how}");
+        assert!(
+            out.status.success(),
+            "{how}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Leaving with `?` half-way through building a value drops the parts already made.

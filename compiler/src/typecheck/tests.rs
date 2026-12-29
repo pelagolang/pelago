@@ -799,6 +799,9 @@ fn objects_and_inheritance() {
         &format!("{src}struct other {{}}\nfn t(a: animal) {{ a to? other }}"),
         "not a kind of",
     );
+    flagged("fn t(n: int) { n to? uint8 }", "is not an object");
+    flagged("fn t() { 5 to? uint8 }", "is not an object");
+    flagged("struct p {}\nfn t(v: p) { v to? p }", "is not an object");
     clean(&format!(
         "{src}fn t(a: animal) {{ switch a {{ case d is dog: d.fetch()\n default: 0 }} }}"
     ));

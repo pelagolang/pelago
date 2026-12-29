@@ -114,6 +114,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("mlkem", include_str!("../std/mlkem.pel")),
     ("der", include_str!("../std/der.pel")),
     ("x509", include_str!("../std/x509.pel")),
+    ("tls", include_str!("../std/tls.pel")),
     ("field25519", include_str!("../std/field25519.pel")),
     ("x25519", include_str!("../std/x25519.pel")),
     ("ed25519", include_str!("../std/ed25519.pel")),
@@ -186,6 +187,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "Certificates",
         "X.509 certificates and the DER they are written in",
         &["x509", "der"],
+    ),
+    (
+        "tls",
+        "TLS",
+        "encrypted connections, client and server",
+        &["tls"],
     ),
     (
         "ciphers",
@@ -339,6 +346,8 @@ pub struct Package {
     /// Installed code the program uses, as opposed to the program's own (the project, and the other
     /// members of its repository).
     pub dependency: bool,
+    /// One of several projects checked together: its name is no import path for the others.
+    pub project: bool,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -492,6 +501,7 @@ impl Program {
             imports: BTreeMap::new(),
             majors: BTreeMap::new(),
             dependency: false,
+            project: false,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.

@@ -59,13 +59,20 @@ impl Aff {
     }
 }
 
+/// Weighing a rewrite copies the whole function and removes its dead code, so this pass would take
+/// time with the square of a function's size. A run spends at most about this many instructions on
+/// copies; past it the remaining loops stay as they are.
+const WORK: usize = 400_000;
+
 pub fn run(f: &mut Func) -> bool {
     let mut changed = false;
+    let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+    let mut left = (WORK / size.max(1)).max(8);
     // Loops already found not worth rewriting. Rewriting another loop does not change the answer,
     // and asking again means copying the whole function again.
     let mut rejected: HashSet<BlockId> = HashSet::default();
     for _ in 0..16 {
-        if !once(f, &mut rejected) {
+        if !once(f, &mut rejected, &mut left) {
             break;
         }
         changed = true;
@@ -73,7 +80,7 @@ pub fn run(f: &mut Func) -> bool {
     changed
 }
 
-fn once(f: &mut Func, rejected: &mut HashSet<BlockId>) -> bool {
+fn once(f: &mut Func, rejected: &mut HashSet<BlockId>, left: &mut usize) -> bool {
     let dom = Dom::new(f);
     // Nothing changes until a loop is rewritten, so every loop shares these.
     let preds = f.predecessors();
@@ -85,7 +92,10 @@ fn once(f: &mut Func, rejected: &mut HashSet<BlockId>) -> bool {
         if lp.header.0 == 0 || rejected.contains(&lp.header) {
             continue;
         }
-        if try_loop(f, &lp, &dom, &preds, &defs, &uses, &mut base) {
+        if *left == 0 {
+            break;
+        }
+        if try_loop(f, &lp, &dom, &preds, &defs, &uses, (&mut base, left)) {
             return true;
         }
         rejected.insert(lp.header);
@@ -100,8 +110,9 @@ fn try_loop(
     preds: &[Vec<BlockId>],
     defs: &[Option<usize>],
     uses: &Uses,
-    base: &mut Option<Func>,
+    work: (&mut Option<Func>, &mut usize),
 ) -> bool {
+    let (base, left) = work;
     let h = lp.header;
     let latches: Vec<BlockId> = preds[h.0 as usize]
         .iter()
@@ -238,6 +249,10 @@ fn try_loop(
         lp,
     );
     for (terms, members) in groups {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
         let mut g = f.clone();
         let mut level = false;
         if let [(p, 1)] = terms.as_slice() {

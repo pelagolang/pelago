@@ -28,6 +28,14 @@ meta if target.os == windows {
     pub ext "C" fn stdHandle(which: uint32) -> int
 
     @link("kernel32")
+    @symbol("GetModuleFileNameW")
+    pub ext "C" fn modulePath(module: int, out: ptr, room: uint32) -> uint32
+
+    @link("kernel32")
+    @symbol("WideCharToMultiByte")
+    pub ext "C" fn utf16ToUtf8(codePage: uint32, flags: uint32, text: ptr, units: int32, out: ptr, room: int32, otherwise: int, used: int) -> int32
+
+    @link("kernel32")
     @symbol("CloseHandle")
     pub ext "C" fn closeHandle(handle: int) -> int32
 }

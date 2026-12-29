@@ -1,0 +1,17 @@
+/// `std.os`: the arguments, the executable and the system the program was built for.
+import std.os
+
+fn main(args: [string]) {
+    const again = os.args()
+    /// A program started with no arguments at all (as the compiler's own tests do) has an empty list.
+    print(again.len() == args.len(), args.len() == 0 || again[0] == args[0])
+    print(os.args().len() == args.len())
+    print(os.name == "linux" || os.name == "macos" || os.name == "windows")
+    print(os.arch == "x86_64" || os.arch == "aarch64")
+    print(os.pathSeparator == (os.name == "windows" ? "\\" : "/"), os.lineEnding.len() > 0)
+    print(os.success, os.failure)
+    switch os.executablePath() {
+        case ok(path): print(path.len() > 1, path.contains(os.pathSeparator))
+        case err(e): print(e.message)
+    }
+}

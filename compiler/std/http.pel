@@ -250,16 +250,21 @@ impl wire {
                     if seen == 0 || (self.buf[self.start + seen - 1] to int) != 13 {
                         return err(fault(http_kind.badMessage, "a line ends in a bare LF"))
                     }
-                    var out = ""
+                    var out: [byte] = []
                     for i in 0..seen - 1 {
                         const c = self.buf[self.start + i]
                         if (c to int) == 13 || (c to int) == 0 {
                             return err(fault(http_kind.badMessage, "a CR or NUL inside a line"))
                         }
-                        out.pushByte!(c)
+                        out.push!(c)
                     }
                     self.start += seen + 1
-                    return ok(out)
+                    /// A string that is not UTF-8 would stop the program when it is sliced.
+                    switch textFrom(out) {
+                        case ok(s): return ok(s)
+                        case err(_):
+                            return err(fault(http_kind.badMessage, "a line is not UTF-8"))
+                    }
                 }
                 seen += 1
                 if seen > limit { return err(fault(http_kind.headTooLarge, "a line is too long")) }
