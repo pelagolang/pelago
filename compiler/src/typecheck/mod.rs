@@ -2762,12 +2762,12 @@ impl<'p> Checker<'p> {
         // The body of an `async fn` gives the value itself; the call starts it as a task and gives a `future`.
         if let Some(inner) = self.async_inner.get(&def) {
             sig.ret = *inner;
-            // The body runs on a stack of its own, so what it takes must move in: a borrow cannot cross.
+            // The body runs on a stack of its own, so what it takes must move in: a view cannot cross.
             for p in &f.params {
                 if p.mode == Some(Mode::Inout) {
                     self.err(Code::BadParameterList,
                         p.name.span,
-                        "an `async fn` runs as a task, so it cannot borrow `inout`: take it with `sink` and return what changed",
+                        "an `async fn` runs as a task, so it cannot take `inout`: take it with `sink` and return what changed",
                     );
                 }
             }
