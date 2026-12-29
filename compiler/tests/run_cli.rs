@@ -1478,6 +1478,48 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_void_body_that_is_one_expression_still_reports_success() {
+    let src = r#"fn fails(n: int) -> void ! string {
+    if n > 0 { return err("bad number #n, long enough to be on the heap") }
+}
+
+fn pick(n: int) -> void ! string = n > 0 ? fails(n) : fails(0)
+fn branch(n: int) -> void ! string = if n > 0 { fails(n) } else { fails(0) }
+fn arms(n: int) -> void ! string = switch n {
+    case 0: fails(0)
+    case _: fails(n)
+}
+fn direct(n: int) -> void ! string = fails(n)
+
+fn show(r: void ! string) {
+    switch r { case ok(_): print("ok") case err(e): print(e) }
+}
+
+fn main() {
+    for n of [2, 0, 3, 0] {
+        show(pick(n))
+        show(branch(n))
+        show(arms(n))
+        show(direct(n))
+    }
+}
+"#;
+    let want: String = [2, 0, 3, 0]
+        .iter()
+        .map(|&n| match n {
+            0 => "ok\n".repeat(4),
+            _ => format!("bad number {n}, long enough to be on the heap\n").repeat(4),
+        })
+        .collect();
+    for flags in [["--interp", "--leak-check"], ["--native", "--leak-check"]] {
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(out, want, "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}: {err}");
+        assert!(!err.contains("leaked"), "{flags:?}: {err}");
+    }
+}
+
 /// Leaving with `?` half-way through building a value drops the parts already made.
 #[test]
 fn a_value_left_unfinished_drops_its_parts() {

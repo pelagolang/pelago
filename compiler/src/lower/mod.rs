@@ -1043,12 +1043,13 @@ impl<'a> Lowerer<'a> {
                 self.write_ok_value(sig.ret, tmp, st);
             }
         }
-        // A body that ends in a `void ! E` value writes it straight into the place of the result, as
-        // an expression body does. A generator's list is already in place.
+        // A body that is itself a `void ! E` value writes it straight into the place of the result. One of
+        // plain `void` (an `if` or `switch` whose calls pass their errors on) leaves success to be written
+        // here. A generator's list is already in place.
         self.body_placed = generated.is_some()
             || (sig.ret_pass == RetPass::Sret
                 && match &decl.body {
-                    FnBody::Expr(_) => true,
+                    FnBody::Expr(e) => self.is_result(e),
                     FnBody::Block(b) => b.tail.as_ref().is_some_and(|t| self.is_result(t)),
                     FnBody::None => false,
                 });
