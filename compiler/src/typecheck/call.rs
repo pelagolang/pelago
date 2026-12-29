@@ -480,7 +480,17 @@ impl<'p> Checker<'p> {
             }
             return self.tt.unknown;
         };
-        let def = path.segments.last().and_then(|l| self.used(l));
+        let mut def = path.segments.last().and_then(|l| self.used(l));
+        // Through a `type` alias: the struct it names, with the type arguments it fixes.
+        let mut fixed: Option<Vec<Ty>> = None;
+        if let Some(alias) = def.filter(|d| self.def(*d).kind == DefKind::TypeAlias) {
+            let written = self.lower_generic_args(args);
+            let t = self.alias_instance(alias, written, e.span);
+            if let TyKind::Adt(d, targs) = self.kind_of(t) {
+                def = Some(d);
+                fixed = Some(targs);
+            }
+        }
         let Some(def) = def.filter(|d| matches!(self.def(*d).kind, DefKind::Struct | DefKind::Obj))
         else {
             for f in fields {
@@ -502,7 +512,9 @@ impl<'p> Checker<'p> {
             );
         }
         let gens = self.adt_generics(def);
-        let map: HashMap<DefId, Ty> = if args.is_empty() {
+        let map: HashMap<DefId, Ty> = if let Some(targs) = fixed {
+            gens.iter().copied().zip(targs).collect()
+        } else if args.is_empty() {
             self.fresh_map(&gens, e.span)
         } else {
             let lowered = self.lower_generic_args(args);
