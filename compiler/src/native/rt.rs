@@ -2755,6 +2755,8 @@ fn emit_os(
         a.bind(ro);
         a.mov_ri(RSI, 0); // O_RDONLY
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.alu_ri(Alu::Or, RSI, 0x80000, 8);
         a.mov_ri(RDX, 0o666);
         a.mov_ri(RAX, 2);
         a.syscall();

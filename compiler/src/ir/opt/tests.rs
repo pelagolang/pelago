@@ -122,6 +122,60 @@ fn loop_counters_become_registers() {
     );
 }
 
+/// An inlined callee's slot sits in its caller's loop, and every turn starts from zero.
+#[test]
+fn a_slot_in_a_loop_is_zero_on_every_turn() {
+    // for i in 0..3 { var s = 0 (the slot); if i == 0 { s = 7 }; t += s }
+    let mut f = Func::new("main", &[], IrTy::I64);
+    let e = f.entry();
+    let head = f.new_block(&[IrTy::I64, IrTy::I64]);
+    let body = f.new_block(&[]);
+    let set = f.new_block(&[]);
+    let add = f.new_block(&[]);
+    let done = f.new_block(&[]);
+    let int = |f: &mut Func, b, n| {
+        f.emit(b, Op::Const(IrTy::I64, Const::Int(n)), Some(IrTy::I64))
+            .unwrap()
+    };
+    let to = |block, args| Target { block, args };
+    let zero = int(&mut f, e, 0);
+    f.terminate(e, Term::Jump(to(head, vec![zero, zero])));
+    let (i, t) = (f.block_params(head)[0], f.block_params(head)[1]);
+    let three = int(&mut f, head, 3);
+    let more = f
+        .emit(head, Op::Cmp(CmpOp::Lt, i, three), Some(IrTy::Bool))
+        .unwrap();
+    f.terminate(head, Term::Branch(more, to(body, vec![]), to(done, vec![])));
+    let s = f.emit(body, Op::Slot(8, 8), Some(IrTy::Ptr)).unwrap();
+    let none = int(&mut f, body, 0);
+    let first = f
+        .emit(body, Op::Cmp(CmpOp::Eq, i, none), Some(IrTy::Bool))
+        .unwrap();
+    f.terminate(body, Term::Branch(first, to(set, vec![]), to(add, vec![])));
+    let seven = int(&mut f, set, 7);
+    f.emit(set, Op::Store(s, seven), None);
+    f.terminate(set, Term::Jump(to(add, vec![])));
+    let v = f
+        .emit(add, Op::Load(IrTy::I64, s), Some(IrTy::I64))
+        .unwrap();
+    let sum = f
+        .emit(add, Op::Bin(BinOp::Add, t, v), Some(IrTy::I64))
+        .unwrap();
+    let one = int(&mut f, add, 1);
+    let next = f
+        .emit(add, Op::Bin(BinOp::Add, i, one), Some(IrTy::I64))
+        .unwrap();
+    f.terminate(add, Term::Jump(to(head, vec![next, sum])));
+    f.terminate(done, Term::Return(Some(t)));
+    let mut promoted = f.clone();
+    assert!(promote::run(&mut promoted));
+    let m = module_of(promoted);
+    assert!(verify_module(&m).is_empty(), "{}", print_module(&m));
+    assert_eq!(run_full(&m, "main", &[]).result.ok(), Some(Val::int(7)));
+    let (_, before, after) = both(&module_of(f));
+    assert_eq!((before, after), (Val::int(7), Val::int(7)));
+}
+
 #[test]
 fn a_slot_whose_address_escapes_stays() {
     let mut f = Func::new("main", &[], IrTy::I64);
@@ -2214,4 +2268,56 @@ fn a_chain_of_single_calls_does_not_become_one_huge_function() {
     let biggest = m.funcs.iter().map(size).max().unwrap();
     assert!(biggest < 9000, "{biggest} instructions in one function");
     assert!(biggest > 7000, "{biggest}: nothing was inlined");
+}
+
+/// One long function: thousands of `if`s in a row, each repeating one address. The passes that
+/// run on it used to take time quadratic or worse in its length (minutes here), so the budget is
+/// far above what they need now.
+#[test]
+fn a_long_function_is_simplified_in_reasonable_time() {
+    const N: usize = 20_000;
+    let mut f = Func::new("main", &[], IrTy::I64);
+    let e = f.entry();
+    let int = |f: &mut Func, b, n| {
+        f.emit(b, Op::Const(IrTy::I64, Const::Int(n)), Some(IrTy::I64))
+            .unwrap()
+    };
+    let to = |block| Target {
+        block,
+        args: vec![],
+    };
+    let slot = f.emit(e, Op::Slot(16, 8), Some(IrTy::Ptr)).unwrap();
+    let mut at = e;
+    for i in 0..N {
+        let (then, join, empty) = (f.new_block(&[]), f.new_block(&[]), f.new_block(&[]));
+        let v = int(&mut f, at, i as i128);
+        let one = int(&mut f, at, 1);
+        let next = f
+            .emit(at, Op::Bin(BinOp::Add, v, one), Some(IrTy::I64))
+            .unwrap();
+        let odd = f
+            .emit(at, Op::Cmp(CmpOp::Lt, next, v), Some(IrTy::Bool))
+            .unwrap();
+        f.terminate(at, Term::Branch(odd, to(then), to(empty)));
+        let eight = int(&mut f, then, 8);
+        let second = f
+            .emit(then, Op::PtrAdd(slot, eight), Some(IrTy::Ptr))
+            .unwrap();
+        f.emit(then, Op::Store(second, v), None);
+        f.terminate(then, Term::Jump(to(join)));
+        f.terminate(empty, Term::Jump(to(join)));
+        // A block that only the one before it reaches, to be merged into it.
+        let after = f.new_block(&[]);
+        f.terminate(join, Term::Jump(to(after)));
+        at = after;
+    }
+    let r = int(&mut f, at, 0);
+    f.terminate(at, Term::Return(Some(r)));
+    let start = std::time::Instant::now();
+    cfg::run(&mut f);
+    cse::run(&mut f);
+    undo::run(&mut f);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    let m = module_of(f);
+    assert_eq!(run_full(&m, "main", &[]).result.ok(), Some(Val::int(0)));
 }
