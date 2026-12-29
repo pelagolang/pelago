@@ -591,6 +591,19 @@ impl Linked {
             .collect()
     }
 
+    /// Whether a field holds an absolute address that a moved program could not put right: a 4-byte one (C built
+    /// without `-fPIC`), or one in code or in constants, which are not writable.
+    pub fn needs_fixed_address(&self) -> bool {
+        self.fixes.iter().any(|f| {
+            matches!(f.to, Target::At(..))
+                && match f.how {
+                    How::Abs32 | How::Abs32S => true,
+                    How::Abs64 => f.area != Area::Data,
+                    _ => false,
+                }
+        })
+    }
+
     /// Writes every relocated field, now that the addresses are known. `base[a]` is where area `a`'s blob starts,
     /// `slot(k)` the address of the loader's word for foreign function `k`, `blobs` the bytes to patch.
     pub fn apply(
