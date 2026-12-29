@@ -251,13 +251,13 @@ impl<'a> Walker<'a> {
                             out.add(q.clone());
                         }
                         // A `string` part seen as a `str`, or a range of a list, points into the part itself.
-                        let borrows_part = ety.is_some_and(|t| {
+                        let views_part = ety.is_some_and(|t| {
                             self.typed.may_own(t)
                                 || matches!(self.typed.types.kind_of(t), TyKind::Slice(_))
                         });
                         let text_slice =
                             ety.is_some_and(|t| matches!(self.typed.types.kind_of(t), TyKind::Str));
-                        if (borrows_part || (text_slice && held.is_none()))
+                        if (views_part || (text_slice && held.is_none()))
                             && (self.local_owns(p.root) || self.points_inside(want))
                         {
                             out.add(p);
@@ -372,7 +372,7 @@ impl<'a> Walker<'a> {
     pub(super) fn add_captured(&self, e: &Expr, out: &mut Sources) {
         let e = Self::strip(e);
         let roots = match &e.kind {
-            ExprKind::Closure(_) => self.closure_borrows.get(&e.span.start),
+            ExprKind::Closure(_) => self.closure_looks_at.get(&e.span.start),
             ExprKind::Name(id) => self
                 .def_at_use(id.span.start)
                 .filter(|d| {
@@ -381,7 +381,7 @@ impl<'a> Walker<'a> {
                         .get(d)
                         .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Fn(..)))
                 })
-                .and_then(|d| self.borrows.get(&d)),
+                .and_then(|d| self.looks_at.get(&d)),
             _ => None,
         };
         for &root in roots.into_iter().flatten() {
