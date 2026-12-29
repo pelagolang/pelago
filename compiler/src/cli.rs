@@ -117,7 +117,14 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_path(path: &str) {
+/// Whether `--deny-deprecated` turns what is left into a failure.
+fn denied(diags: &[Diagnostic]) -> bool {
+    diags
+        .iter()
+        .any(|d| d.code == Some(crate::codes::Code::Deprecated))
+}
+
+pub fn check_path(path: &str, deny_deprecated: bool) {
     let mut program = crate::serve::program_with_core();
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
@@ -134,6 +141,7 @@ pub fn check_path(path: &str) {
     diags.dedup();
     crate::diag::emit(&program, &diags);
     let warnings = diags.iter().filter(|d| !d.is_error()).count();
+    let refused = deny_deprecated && denied(&diags);
     let diags: Vec<_> = diags.into_iter().filter(|d| d.is_error()).collect();
     let modules = program.modules.len();
     println!(
@@ -147,7 +155,7 @@ pub fn check_path(path: &str) {
     if warnings > 0 {
         println!("{warnings} warning{}", if warnings == 1 { "" } else { "s" });
     }
-    if !diags.is_empty() {
+    if !diags.is_empty() || refused {
         std::process::exit(1);
     }
 }
@@ -155,7 +163,7 @@ pub fn check_path(path: &str) {
 /// `check` of several projects in one program: what they share is parsed and checked once. After the
 /// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
 /// fails on an error in its own code or in anything it imports.
-pub fn check_paths(paths: &[String]) {
+pub fn check_paths(paths: &[String], deny_deprecated: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     let mut program = crate::serve::program_with_core();
     let mut shared = BTreeMap::new();
@@ -199,7 +207,7 @@ pub fn check_paths(paths: &[String]) {
     for d in diags.iter().filter(|d| d.is_error()) {
         broken.insert(program.module(d.module()).package.0);
     }
-    let mut failed = false;
+    let mut failed = deny_deprecated && denied(&diags);
     for (path, root) in paths.iter().zip(&roots) {
         let ok = root.is_some_and(|id| {
             let (mut seen, mut todo) = (BTreeSet::new(), vec![id]);
@@ -292,6 +300,7 @@ pub fn ir_or_run(
     if let Some(entry) = cached.as_ref().filter(|e| e.exists()) {
         timer.lap("cache hit");
         timer.report();
+        eprint!("{}", entry.warnings());
         run_built(entry.path(), flags, &prog_args, false);
     }
     let resolved = crate::resolve::resolve(&program);
@@ -301,7 +310,9 @@ pub fn ir_or_run(
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
     timer.lap("value checks");
-    crate::diag::emit(&program, diags.iter().filter(|d| d.is_error()));
+    // Deprecated names are reported by every command that compiles, not by `check` alone.
+    let shown = |d: &&Diagnostic| d.is_error() || crate::runcache::replayed(d);
+    crate::diag::emit(&program, diags.iter().filter(shown));
     let mut failed = diags.iter().any(|d| d.is_error());
     if failed {
         std::process::exit(1);
@@ -407,8 +418,10 @@ pub fn ir_or_run(
         if failed {
             std::process::exit(1);
         }
-        // A hit prints no diagnostics, so a program with warnings or notes is not cached.
-        let quiet = diags.is_empty() && lowered.diagnostics.is_empty();
+        // A hit prints only what was stored: the warnings about deprecated names. A program with other
+        // warnings or notes is not cached.
+        let quiet = diags.iter().all(crate::runcache::replayed) && lowered.diagnostics.is_empty();
+        let cached = cached.map(|e| e.with_warnings(crate::diag::stored(&program, diags.iter().filter(|d| crate::runcache::replayed(d)))));
         native_build(
             &module,
             path,

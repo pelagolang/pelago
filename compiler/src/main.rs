@@ -130,7 +130,9 @@ fn real_main() {
             }
         }
         Some("check") => {
-            let paths: Vec<String> = args.collect();
+            let mut paths: Vec<String> = args.collect();
+            let deny = paths.iter().any(|p| p == "--deny-deprecated");
+            paths.retain(|p| p != "--deny-deprecated");
             if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
                 eprintln!("pelago: unknown option `{bad}`");
                 std::process::exit(2);
@@ -141,12 +143,16 @@ fn real_main() {
                     std::process::exit(2);
                 }
                 [one] => {
-                    if let Some(code) = pelago::driver::hand_off(&["--check", one]) {
+                    let mut args = vec!["--check", one];
+                    if deny {
+                        args.push("--deny-deprecated");
+                    }
+                    if let Some(code) = pelago::driver::hand_off(&args) {
                         std::process::exit(code);
                     }
-                    pelago::cli::check_path(one)
+                    pelago::cli::check_path(one, deny)
                 }
-                many => pelago::cli::check_paths(many),
+                many => pelago::cli::check_paths(many, deny),
             }
         }
         Some(cmd @ ("ir" | "run" | "build")) => {
