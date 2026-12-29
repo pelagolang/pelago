@@ -46,7 +46,7 @@ fn route(inout x: http.exchange) -> void ! error {
 
 fn run(sink srv: http.server) -> bool {
     var s = srv
-    s.serve!((x!) ~> route(inout x), 9).isOk()
+    s.serve!((x!) ~> route(inout x), 11).isOk()
 }
 
 fn calls(at: string) -> void ! error {
@@ -72,6 +72,25 @@ fn calls(at: string) -> void ! error {
 }
 
 
+fn joinBytes(head: str, tail: str) -> [byte] {
+    var out: [byte] = head.bytes().toList()
+    out.push!(129 to byte)
+    for b of tail.bytes() { out.push!(b) }
+    out
+}
+
+fn bytes(at: ip.endpoint, request: [byte]) -> void ! error {
+    var c = tcp.connect(at)?
+    io.writeAll(inout c, request[..])?
+    var all = io.readToEnd(inout c)?
+    var line = ""
+    for b of all {
+        if (b to int) == 13 { break }
+        line.pushByte!(b)
+    }
+    print(line)
+}
+
 /// Raw requests, to see what the server answers to ones a client never sends.
 fn raw(at: ip.endpoint, request: str) -> void ! error {
     var c = tcp.connect(at)?
@@ -92,6 +111,15 @@ fn hostile(at: ip.endpoint) -> void ! error {
     raw(at, "GET / HTTP/1.1\r\nhost : a\r\n\r\n")?
     raw(at, "POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 2000000\r\n\r\n")?
     raw(at, "POST /echo HTTP/1.1\r\nhost: a\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")?
+    /// Bytes that are not UTF-8 in a header and in a trailer are refused; the server goes on.
+    bytes(at, joinBytes("GET / HTTP/1.1\r\nhost: a\r\nx: ", "\r\n\r\n"))?
+    bytes(
+        at,
+        joinBytes(
+            "POST /echo HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx: ",
+            "\r\n\r\n",
+        ),
+    )?
 }
 
 
@@ -171,6 +199,8 @@ HTTP/1.1 400 Bad Request
 HTTP/1.1 400 Bad Request
 HTTP/1.1 413 Content Too Large
 HTTP/1.1 201 Created
+HTTP/1.1 400 Bad Request
+HTTP/1.1 500 Internal Server Error
 true
 20
 true

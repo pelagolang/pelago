@@ -1,4 +1,5 @@
-/// The process: how it ends. The arguments arrive as the parameter of `main`:
+/// The process: its arguments, its executable, the system it was built for, and how it ends. The arguments also
+/// arrive as the parameter of `main`:
 ///
 /// ```
 /// import std.os
@@ -8,6 +9,121 @@
 ///     print(args[1])
 /// }
 /// ```
+
+import std.fs
+import std.io
+import std.os.windows
+
+meta if target.os == linux {
+    //~ The system the program was built for: `"linux"`, `"macos"` or `"windows"`.
+    pub const name = "linux"
+    //~ What separates the parts of a path.
+    pub const pathSeparator = "/"
+    //~ What ends a line of text in the system's own files.
+    pub const lineEnding = "\n"
+}
+
+meta if target.os == macos {
+    //~ The system the program was built for: `"linux"`, `"macos"` or `"windows"`.
+    pub const name = "macos"
+    //~ What separates the parts of a path.
+    pub const pathSeparator = "/"
+    //~ What ends a line of text in the system's own files.
+    pub const lineEnding = "\n"
+}
+
+meta if target.os == windows {
+    //~ The system the program was built for: `"linux"`, `"macos"` or `"windows"`.
+    pub const name = "windows"
+    //~ What separates the parts of a path.
+    pub const pathSeparator = "\\"
+    //~ What ends a line of text in the system's own files.
+    pub const lineEnding = "\r\n"
+}
+
+meta if target.arch == x86_64 {
+    //~ The processor the program was built for: `"x86_64"` or `"aarch64"`.
+    pub const arch = "x86_64"
+}
+
+meta if target.arch == aarch64 {
+    //~ The processor the program was built for: `"x86_64"` or `"aarch64"`.
+    pub const arch = "aarch64"
+}
+
+//~ The exit statuses every system reads as success and as failure.
+pub const success = 0
+pub const failure = 1
+
+//~ The program's arguments, the first being the name it was started by: what `main(args)` receives.
+pub fn args() -> [string] {
+    var out: [string] = []
+    /// The first use on Windows splits the command line where it lies, so only one task may be in here.
+    rtLock()
+    rtArgsInto(rtAddrOf(out))
+    rtUnlock()
+    out
+}
+
+meta if target.os == linux {
+    //~ The path of the file this program is running from. Under `pelago run --interp` that is `pelago` itself.
+    pub fn executablePath() -> string ! io_error = fs.readLink("/proc/self/exe")
+}
+
+meta if target.os != linux {
+    //~ The path of the file this program is running from. Under `pelago run --interp` that is `pelago` itself.
+    pub fn executablePath() -> string ! io_error = fromStartBlock()
+}
+
+meta if target.os != linux {
+    /// The path as macOS hands it over, behind the environment; on Windows, asked of the system.
+    fn fromStartBlock() -> string ! io_error {
+        const blk = rtIntAddr(rtOsArgv())
+        const n = rtLoadInt(blk)
+        meta if target.os == windows {
+            /// A negative count is the block of a native program (see `rtArgsBlock`).
+            if n < 0 { return windowsPath() }
+        }
+        if n < 0 { return noPath() }
+        /// Count, arguments, zero, environment, zero, then `executable_path=...`.
+        var at = 8 * (2 + n)
+        while rtLoadInt(rtOffset(blk, at)) != 0 { at += 8 }
+        const text = rtLoadPtr(rtOffset(blk, at + 8))
+        if rtLoadInt(rtOffset(blk, at + 8)) == 0 { return noPath() }
+        const prefix = "executable_path="
+        var len = 0
+        while rtLoadByte(rtOffset(text, len)) != 0 { len += 1 }
+        if len <= prefix.len() || !rtBytesEq(text, rtHdrData(rtAddrOf(prefix)), prefix.len()) { return noPath() }
+        var out = ""
+        rtStrPush(rtAddrOf(out), rtOffset(text, prefix.len()), len - prefix.len())
+        ok(out)
+    }
+
+    fn noPath() -> string ! io_error =
+        err(io_error { kind: io_kind.other, code: 0, message: "the system did not say where the program is" })
+}
+
+meta if target.os == windows {
+    fn windowsPath() -> string ! io_error {
+        /// 32767 UTF-16 units is the longest path Windows gives.
+        const room = 32768
+        const wide = rtAlloc(room * 2)
+        const got = windows.modulePath(0, wide, room.wrapToUint32()) to int
+        if got <= 0 || got >= room {
+            rtFree(wide)
+            return noPath()
+        }
+        /// UTF-8 takes at most three bytes for each UTF-16 unit.
+        const narrow = rtAlloc(got * 3)
+        const n = windows.utf16ToUtf8(65001, 0, wide, got.wrapToInt32(), narrow, (got * 3).wrapToInt32(), 0, 0) to int
+        var out = ""
+        rtStrPush(rtAddrOf(out), narrow, n)
+        rtFree(narrow)
+        rtFree(wide)
+        if n <= 0 { return noPath() }
+        ok(out)
+    }
+}
 
 //~ Ends the program at once with this status: standard output is flushed, `defer` and `deinit` do not run
 //~ (like a panic, but without a message). The status is 0 to 255, which every system keeps whole (a larger one would

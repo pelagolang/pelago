@@ -1,0 +1,64 @@
+/// Written by `gen_tls.py`; do not edit.
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.tls
+import std.x509
+
+const caPem = "-----BEGIN CERTIFICATE-----\nMIHlMIGYoAMCAQICAQcwBQYDK2VwMBIxEDAOBgNVBAMMB3Rlc3QgY2EwHhcNMjUw\nMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjASMRAwDgYDVQQDDAd0ZXN0IGNhMCow\nBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1yjEzARMA8G\nA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAvlusmyRwEzufMUFfHLP1eQNgwKT5xqBr\nOlzcLUiOTwV70iFQ04TH1bhjsl+hPli2EzD09gjhcOf4H/vj3g5iCA==\n-----END CERTIFICATE-----\n"
+const leafPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLcGVsYWdvLnRl\nc3QwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDATAFBgMrZXADQQCJupwZEDtOO0Hc5jipJuf3jyFpS6yte1po\nmif8KofIPLYRf/j7yVgQjHQhk6hISydPy8AO8QmGt7HKhofF6MYP\n-----END CERTIFICATE-----\n"
+const keyPem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n-----END PRIVATE KEY-----\n"
+
+/// Over a real socket: waiting, the idle check the connection pool needs, and the closing message.
+fn answer(sink socket: tcp.stream) -> void ! error {
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.serve(socket!!, tls.server_config { identity: id, alpn: [] })?
+    var word: [byte; 4] = [0; 4]
+    io.readExact(s!, word[..]!)?
+    io.writeText(s!, "pong")?
+    s.finish!()?
+}
+
+fn sockets() -> void ! error {
+    var listener = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = listener.local()?
+    scope sc {
+        sc.spawn([at] () ~> {
+            switch call(at) {
+                case ok(_): {}
+                case err(e): print("WRONG socket client: #e")
+            }
+        })
+        switch listener.accept!() {
+            case ok(socket): {
+                switch answer(socket!!) {
+                    case ok(_): {}
+                    case err(e): print("WRONG socket server: #e")
+                }
+            }
+            case err(e): print("WRONG accept: #e")
+        }
+    }
+}
+
+fn call(at: ip.endpoint) -> void ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var socket = tcp.connect(at)?
+    var c = tls.clientWith(
+        socket!!,
+        "pelago.test",
+        tls.client_config { roots: copy roots, alpn: [] },
+    )?
+    print("idle after the handshake: #(c.isIdle!())")
+    io.writeText(c!, "ping")?
+    c.readable!()?
+    print("idle with an answer waiting: #(c.isIdle!())")
+    const got = io.readToEnd(c!)?
+    print("answer: #(got.len()) bytes")
+    print("idle after the close: #(c.isIdle!())")
+}
+
+fn main() -> void ! error {
+    sockets()?
+}

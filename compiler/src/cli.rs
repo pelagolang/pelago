@@ -170,6 +170,7 @@ pub fn check_paths(paths: &[String]) {
                 Some(id) => Ok(*id),
                 None => {
                     let id = program.add_package_alone(dir)?;
+                    program.packages[id.0 as usize].project = true;
                     shared.insert(abs, id);
                     Ok(id)
                 }
