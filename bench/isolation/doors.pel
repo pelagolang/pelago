@@ -1,0 +1,96 @@
+/// Values a domain hands to something that outlives it must not stay in the domain's heap.
+
+fn word(i: int) -> string = "a word long enough to be on the heap, number #i"
+
+fn scribble(i: int) -> int {
+    var junk: [string] = []
+    for k in 0..200 { junk.push!(word(k + i + 1000)) }
+    junk.len()
+}
+
+fn main() {
+    const (tx, rx) = chan<string>(0)
+    const names = lock<[string]>([])
+    for i in 0..3 {
+        const t = copy tx
+        const n = copy names
+        const sent = isolate([sink i, sink t, sink n] () ~> {
+            switch t.send(word(i)) {
+                case ok(_): {}
+                case err(_): {}
+            }
+            n.with([sink i] (inout v) ~> v.push!(word(i + 10)))
+            i
+        })
+        print(sent ?? -1)
+    }
+    print(isolate(() ~> scribble(1)) ?? 0)
+    for _ in 0..3 { print(rx.recv() ?? "none") }
+    names.with((inout v) ~> {
+        for w in v { print(w) }
+    })
+    handles()
+}
+
+fn sent(r: void ! closed) {
+    switch r {
+        case ok(_): {}
+        case err(_): {}
+    }
+}
+
+fn drain(r: receiver<string>) {
+    var last = ""
+    var more = true
+    while more {
+        switch r.recv() {
+            case some(w): { last = w }
+            case none: { more = false }
+        }
+    }
+    print(last)
+}
+
+fn handles() {
+    const (tx, rx) = chan<shared<string>>(0)
+    const (lt, lr) = chan<lock<[string]>>(0)
+    const (ct, cr) = chan<receiver<string>>(0)
+    const table = rwLock<[string]>([])
+    const first = once<string>()
+    for i in 0..3 {
+        const t = copy tx
+        const l = copy lt
+        const c = copy ct
+        const w = copy table
+        const o = copy first
+        const done = isolate([sink i, sink t, sink l, sink c, sink w, sink o] () ~> {
+            sent(t.send(shared(word(i + 20))))
+            const made = lock<[string]>([word(i + 30)])
+            made.with([sink i] (inout v) ~> v.push!(word(i + 40)))
+            sent(l.send(made))
+            const (inner, out) = chan<string>(0)
+            for k in 0..20 { sent(inner.send(word(i + 50 + k))) }
+            sent(c.send(out))
+            w.write([sink i] (inout v) ~> v.push!(word(i + 70)))
+            o.get(() ~> word(80)).len()
+        })
+        print(done ?? -1)
+    }
+    print(isolate(() ~> scribble(2)) ?? 0)
+    for _ in 0..3 {
+        switch rx.recv() {
+            case some(s): { print(s.get()) }
+            case none: {}
+        }
+        switch lr.recv() {
+            case some(l): { l.with((inout v) ~> { for w in v { print(w) } }) }
+            case none: {}
+        }
+        switch cr.recv() {
+            case some(r): { drain(r) }
+            case none: {}
+        }
+    }
+    table.read((v) ~> { for w in v { print(w) } })
+    print(first.get(() ~> "not this"))
+}

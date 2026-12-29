@@ -1,0 +1,19 @@
+import std.time
+
+fn bad(i: int) -> int {
+    var xs = [1, 2, 3]
+    xs.push!(4)
+    xs[i]
+}
+fn main() -> void ! error {
+    var faults = 0
+    const t = time.now()?
+    for i in 0..1000000 {
+        switch isolate([sink i] () ~> bad(4 + i % 4)) {
+            case some(v): print(v)
+            case none: faults += 1
+        }
+    }
+    const u = time.now()?
+    print("faults=#faults ns_per_fault=#(u.since(t).asNanos() / 1000000)")
+}

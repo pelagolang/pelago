@@ -326,6 +326,15 @@ fn lower_inner(
         }
         lw.run_jobs();
     }
+    // Only `isolate` takes a domain slot.
+    if lw.module.funcs.iter().any(|f| f.name == "rtDomTake") {
+        for name in crate::ir::opt::DOM_FNS {
+            if let Some(def) = lw.core_fn(name) {
+                lw.request_fn(def, &HashMap::new());
+            }
+        }
+        lw.run_jobs();
+    }
     lw.add_entry();
     let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
     files.sort_by_key(|(n, _)| *n);
