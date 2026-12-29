@@ -148,11 +148,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             }
         }
         g.a.rebases = p.rebases();
+        g.a.fixed = p.needs_fixed_address();
     }
+    // Position independent, unless a linked object holds an address that cannot be adjusted.
+    let default_base = if g.a.fixed { elf::BASE } else { 0 };
     let program = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_a64_dyn(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
@@ -165,7 +168,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Linux => elf::write_a64(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
@@ -212,7 +215,6 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         let shared = elf::Shared {
             name: name.clone(),
             exports: exported.clone(),
-            rebases: g.a.rebases.clone(),
         };
         let dynamic = super::library_imports(m, &opts.lib_path);
         elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared)
@@ -280,6 +282,8 @@ pub(super) struct Gen<'m> {
     pub(super) slots: Option<u32>,
     pub(super) slot_map: Vec<u32>,
     pub(super) limit: Option<usize>,
+    /// Ignores the variables that print what is compiled.
+    pub(super) quiet: bool,
     pub(super) counter: Option<u32>,
 }
 
@@ -305,6 +309,7 @@ impl<'m> Gen<'m> {
             slots: None,
             slot_map: Vec::new(),
             limit: None,
+            quiet: false,
             counter: None,
         }
     }
@@ -344,7 +349,7 @@ impl<'m> Gen<'m> {
         if cfg!(debug_assertions) {
             super::mir::verify(&mf, &target)?;
         }
-        let dump = std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
+        let dump = !self.quiet && std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
         if dump {
             eprintln!("{}", mf.print(&target));
         }

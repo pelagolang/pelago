@@ -474,12 +474,58 @@ fn slots_read_as_zero_unless_overwritten() {
         f.terminate(b, Term::Return(Some(sum)));
         funcs.push(m.add(f));
     }
-    // main: dirty the stack, then print the two sums as digits.
+    // padded(): a float32 and a bool in 8 bytes, as a C struct lays them out. The three bytes of
+    // padding must read as zero: a float32 store writes only four.
+    let mut padded = Func::new("padded", &[], IrTy::I64);
+    let b = padded.entry();
+    let s = padded.emit(b, Op::Slot(8, 4), Some(IrTy::Ptr)).unwrap();
+    let x = padded
+        .emit(b, Op::Const(IrTy::F32, Const::Float(1.5)), Some(IrTy::F32))
+        .unwrap();
+    padded.emit(b, Op::Store(s, x), None);
+    let four = padded
+        .emit(b, Op::Const(IrTy::I64, Const::Int(4)), Some(IrTy::I64))
+        .unwrap();
+    let p = padded
+        .emit(b, Op::PtrAdd(s, four), Some(IrTy::Ptr))
+        .unwrap();
+    let yes = padded
+        .emit(
+            b,
+            Op::Const(IrTy::Bool, Const::Bool(true)),
+            Some(IrTy::Bool),
+        )
+        .unwrap();
+    padded.emit(b, Op::Store(p, yes), None);
+    let all = padded
+        .emit(b, Op::Load(IrTy::I64, s), Some(IrTy::I64))
+        .unwrap();
+    let want = padded
+        .emit(
+            b,
+            Op::Const(IrTy::I64, Const::Int(0x1_3fc0_0000)),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    let same = padded
+        .emit(b, Op::Cmp(CmpOp::Eq, all, want), Some(IrTy::Bool))
+        .unwrap();
+    let r = padded
+        .emit(
+            b,
+            Op::Cast(CastKind::ZExt, same, IrTy::I64),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    padded.terminate(b, Term::Return(Some(r)));
+    funcs.push(m.add(padded));
+    // main: dirty the stack, then print the results as digits.
     let mut main = Func::new("main", &[], IrTy::Void);
     let b = main.entry();
-    main.emit(b, Op::Call(dirty, vec![]), None);
-    let out = main.emit(b, Op::Slot(2, 1), Some(IrTy::Ptr)).unwrap();
+    let out = main.emit(b, Op::Slot(3, 1), Some(IrTy::Ptr)).unwrap();
     for (i, fid) in funcs.iter().enumerate() {
+        // Before each: the one before left its own small numbers where the next slot goes.
+        main.emit(b, Op::Call(dirty, vec![]), None);
         let r = main
             .emit(b, Op::Call(*fid, vec![]), Some(IrTy::I64))
             .unwrap();
@@ -502,13 +548,13 @@ fn slots_read_as_zero_unless_overwritten() {
         let p = main.emit(b, Op::PtrAdd(out, off), Some(IrTy::Ptr)).unwrap();
         main.emit(b, Op::Store(p, c8), None);
     }
-    let two = main
-        .emit(b, Op::Const(IrTy::I64, Const::Int(2)), Some(IrTy::I64))
+    let three = main
+        .emit(b, Op::Const(IrTy::I64, Const::Int(3)), Some(IrTy::I64))
         .unwrap();
-    main.emit(b, Op::Print(out, two), None);
+    main.emit(b, Op::Print(out, three), None);
     main.terminate(b, Term::Return(None));
     m.add(main);
-    // part() = 1 + 2 = 3 (the middle words are zero); full() = 1 + 2 + 3 + 4 = 10, as the digit '0' + 10 = ':'.
+    // part() = 1 + 2 = 3 (the middle words are zero); full() = 1 + 2 + 3 + 4 = 10, as the digit '0' + 10 = ':'; padded() = 1.
     {
         let opts = gen::Options {
             leak_check: false,
@@ -522,12 +568,12 @@ fn slots_read_as_zero_unless_overwritten() {
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
-        assert_eq!((r.out.as_str(), r.err.as_str(), r.code), ("3:", "", 0));
+        assert_eq!((r.out.as_str(), r.err.as_str(), r.code), ("3:1", "", 0));
     }
     if let Some(r) = super::exec::build_and_run_a64(&m, false) {
         assert_eq!(
             (r.out.as_str(), r.err.as_str(), r.code),
-            ("3:", "", 0),
+            ("3:1", "", 0),
             "AArch64"
         );
     }

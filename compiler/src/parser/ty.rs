@@ -2,6 +2,7 @@
 
 use super::Parser;
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::Keyword;
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
@@ -107,7 +108,11 @@ impl Parser<'_> {
                 let is_c = self.text(abi_token).trim_matches('"') == "C";
                 let abi = self.bump().span;
                 if !is_c {
-                    self.error(abi, "the only foreign calling convention is `\"C\"`");
+                    self.error(
+                        Code::ForeignConvention,
+                        abi,
+                        "the only foreign calling convention is `\"C\"`",
+                    );
                 }
                 if !self.at_kw(Keyword::Fn) {
                     self.error_expected("`fn`, as in `ext \"C\" fn(int32) -> int32`");
@@ -363,6 +368,7 @@ impl Parser<'_> {
         if before.is_some() && after.is_some() {
             let span = Span::new(self.prev_end.saturating_sub(1), self.prev_end);
             self.error(
+                Code::RepeatedMode,
                 span,
                 "write the mode once: `inout x` or `x!`, `sink x` or `x!!`",
             );

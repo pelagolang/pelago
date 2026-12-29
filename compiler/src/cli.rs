@@ -1,5 +1,6 @@
 //! The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
 
+use crate::codes::Code;
 use crate::span::{LineIndex, Span};
 
 /// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
@@ -32,6 +33,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--concurrent",
             "--cache",
             "--profile-use=",
+            "--jit",
         ],
     ),
     (
@@ -126,17 +128,17 @@ pub fn check_path(path: &str) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     for d in &diags {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
     }
-    let warnings = diags.iter().filter(|d| d.warning).count();
-    let diags: Vec<_> = diags.into_iter().filter(|d| !d.warning).collect();
+    let warnings = diags.iter().filter(|d| !d.is_error()).count();
+    let diags: Vec<_> = diags.into_iter().filter(|d| d.is_error()).collect();
     let modules = program.modules.len();
     println!(
         "{} module{}, {} definitions, {} error{}",
@@ -191,20 +193,20 @@ pub fn check_paths(paths: &[String]) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     let mut broken = BTreeSet::new();
     for d in &diags {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         let package = &program.package(module.package).name;
         eprintln!(
             "{package}: {}:{line}:{col}: {kind}: {}",
             module.path, d.message
         );
-        if !d.warning {
+        if d.is_error() {
             broken.insert(module.package.0);
         }
     }
@@ -311,11 +313,11 @@ pub fn ir_or_run(
     diags.extend(crate::values::check(&program, &resolved, &typed));
     timer.lap("value checks");
     let mut failed = false;
-    for d in diags.iter().filter(|d| !d.warning) {
-        let module = program.module(d.module);
+    for d in diags.iter().filter(|d| d.is_error()) {
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        eprintln!("{}:{line}:{col}: error: {}", module.path, d.message);
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        eprintln!("{}:{line}:{col}: {}: {}", module.path, d.head(), d.message);
         failed = true;
     }
     if failed {
@@ -342,12 +344,12 @@ pub fn ir_or_run(
     let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap, concurrent);
     timer.lap("lower to IR");
     for d in &lowered.diagnostics {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "note" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
-        if !d.warning {
+        if d.is_error() {
             failed = true;
         }
     }
@@ -403,14 +405,17 @@ pub fn ir_or_run(
         }
         // `@inline_always` and `@leaf` are promises checked on the optimised code.
         for (fi, f) in module.funcs.iter().enumerate() {
-            let mut report = |at: Option<(u32, Span)>, what: &str| {
+            let mut report = |at: Option<(u32, Span)>, code: Code, what: &str| {
                 let Some((file, span)) = at else {
                     return;
                 };
                 let module = program.module(crate::package::ModuleId(file));
                 let index = LineIndex::new(&module.src);
                 let (line, col) = index.line_col(&module.src, span.start);
-                eprintln!("{}:{line}:{col}: error: `{}` {what}", module.path, f.name);
+                eprintln!(
+                    "{}:{line}:{col}: error[{code}]: `{}` {what}",
+                    module.path, f.name
+                );
                 failed = true;
             };
             if f.inline_always.is_some() {
@@ -420,12 +425,17 @@ pub fn ir_or_run(
                 if called || crate::ir::opt::calls(f, crate::ir::FuncId(fi as u32)) {
                     report(
                         f.inline_always,
+                        Code::InlineAlwaysBroken,
                         "is `@inline_always` but a call to it is left (it is recursive)",
                     );
                 }
             }
             if f.leaf.is_some() && !crate::ir::opt::is_leaf(f) {
-                report(f.leaf, "is `@leaf` but makes a call or keeps a stack slot");
+                report(
+                    f.leaf,
+                    Code::LeafBroken,
+                    "is `@leaf` but makes a call or keeps a stack slot",
+                );
             }
         }
         let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
@@ -446,8 +456,8 @@ pub fn ir_or_run(
                 let index = LineIndex::new(&module.src);
                 let (line, col) = index.line_col(&module.src, span.start);
                 eprintln!(
-                    "{}:{line}:{col}: error: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
-                    module.path, f.name
+                    "{}:{line}:{col}: error[{}]: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
+                    module.path, Code::CheckfreeBroken, f.name
                 );
                 failed = true;
             }
@@ -669,7 +679,7 @@ fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     native
         && target_os != "linux"
         && !flags.contains(&"--leak-check")
-        && !flags.iter().any(|f| f.starts_with("--tier="))
+        && !flags.iter().any(|f| f.starts_with("--tier"))
 }
 
 /// What `target` means in a `meta if`: the system the program is built for (`--target=`, `--arch=`), the host's
@@ -692,6 +702,54 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
 /// Tells the user that a run that asked for a tier is built ahead of time instead, and why.
 fn jit_handed_back(why: &str) {
     eprintln!("note: the JIT cannot run this program ({why}); building it ahead of time instead");
+}
+
+/// `build --jit`: the runner with the program's IR behind it ([`crate::embed`]).
+fn build_jit(
+    module: &crate::ir::Module,
+    path: &str,
+    flags: &[&str],
+    target: (crate::native::Os, crate::native::Arch),
+    out_name: Option<String>,
+) {
+    let fail = |why: String| -> ! {
+        eprintln!("cannot build with `--jit`: {why}");
+        std::process::exit(1);
+    };
+    if !crate::embed::SUPPORTED {
+        fail("there is no JIT runner for this system yet".to_string());
+    }
+    if (Some(target.0), Some(target.1)) != (crate::native::Os::host(), crate::native::Arch::host())
+    {
+        fail("it builds for this machine only for now".to_string());
+    }
+    if let Some(flag) = ["--lib", "--leak-check", "--cache", "--profile-use"]
+        .iter()
+        .find(|no| {
+            flags
+                .iter()
+                .any(|f| f == *no || f.starts_with(&format!("{no}=")))
+        })
+    {
+        fail(format!("it does not go with `{flag}`"));
+    }
+    let program = crate::ir::image::write(module).unwrap_or_else(|e| fail(e));
+    if let Err(e) = crate::embed::check(module) {
+        fail(e);
+    }
+    let out = out_name.unwrap_or_else(|| {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map_or_else(|| "a.out".into(), |s| s.to_string_lossy().into_owned());
+        if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem
+        }
+    });
+    let size = crate::embed::write_executable(&program, std::path::Path::new(&out))
+        .unwrap_or_else(|e| fail(e));
+    println!("wrote {out} ({size} bytes)");
 }
 
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
@@ -732,6 +790,12 @@ fn native_build(
     {
         eprintln!("this program was built for another system; use `pelago build` and run it there");
         std::process::exit(2);
+    }
+    if build && flags.contains(&"--jit") {
+        build_jit(module, path, flags, (os, arch), out_name);
+        timer.lap("write executable");
+        timer.report();
+        return;
     }
     // `@link` names that are object files or static libraries are found now and linked in.
     let base = std::path::Path::new(path);
@@ -816,6 +880,7 @@ fn native_build(
         let jopts = crate::native::jit::JitOptions {
             limit: usize::MAX,
             tiered: flags.contains(&"--tier=auto"),
+            process: false,
         };
         // What the engine cannot compile, or a bug in it, must not stop a program that builds: it is
         // built and run the ordinary way instead.

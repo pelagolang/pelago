@@ -482,7 +482,7 @@ mod tests {
         let res = crate::resolve::resolve(&program);
         let typed = crate::typecheck::check(&program, &res);
         assert!(
-            typed.diagnostics.iter().all(|x| x.warning),
+            typed.diagnostics.iter().all(|x| !x.is_error()),
             "{:?}",
             typed.diagnostics
         );
@@ -517,7 +517,7 @@ mod tests {
         let res = crate::resolve::resolve(&program);
         let typed = crate::typecheck::check(&program, &res);
         assert!(
-            typed.diagnostics.iter().all(|x| x.warning),
+            typed.diagnostics.iter().all(|x| !x.is_error()),
             "{:?}",
             typed.diagnostics
         );

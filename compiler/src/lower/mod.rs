@@ -45,6 +45,7 @@ mod ty;
 mod wide;
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::ir::{
     BinOp, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target, Term,
     Value,
@@ -1058,12 +1059,13 @@ impl<'a> Lowerer<'a> {
                 self.write_ok_value(sig.ret, tmp, st);
             }
         }
-        // A body that ends in a `void ! E` value writes it straight into the place of the result, as
-        // an expression body does. A generator's list is already in place.
+        // A body that is itself a `void ! E` value writes it straight into the place of the result. One of
+        // plain `void` (an `if` or `switch` whose calls pass their errors on) leaves success to be written
+        // here. A generator's list is already in place.
         self.body_placed = generated.is_some()
             || (sig.ret_pass == RetPass::Sret
                 && match &decl.body {
-                    FnBody::Expr(_) => true,
+                    FnBody::Expr(e) => self.is_result(e),
                     FnBody::Block(b) => b.tail.as_ref().is_some_and(|t| self.is_result(t)),
                     FnBody::None => false,
                 });
@@ -1209,21 +1211,24 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-/// The diagnostic for a function that could not be lowered. A message that starts with `error: ` is a
-/// mistake in the program (it stops the build); any other is a feature not built yet (a note).
+/// A message that says the program is wrong, not that the compiler is incomplete (see `fail_diag`).
+pub(crate) fn mistake(code: Code, message: impl std::fmt::Display) -> String {
+    format!("error[{code}]: {message}")
+}
+
+/// The diagnostic for a function that could not be lowered. A message made by `mistake` stops the
+/// build; any other is a feature not built yet (a note).
 pub(crate) fn fail_diag(module: ModuleId, span: Span, msg: &str, name: &str) -> Diagnostic {
-    match msg.strip_prefix("error: ") {
-        Some(rest) => Diagnostic {
+    let mistake = msg.strip_prefix("error[").and_then(|rest| {
+        let (code, rest) = rest.split_once("]: ")?;
+        Some((Code::parse(code)?, rest))
+    });
+    match mistake {
+        Some((code, rest)) => Diagnostic::error(code, module, span, rest),
+        None => Diagnostic::unbuilt(
             module,
             span,
-            message: rest.to_string(),
-            warning: false,
-        },
-        None => Diagnostic {
-            module,
-            span,
-            message: format!("not lowered yet: {msg} (in `{name}`)"),
-            warning: true,
-        },
+            format!("not lowered yet: {msg} (in `{name}`)"),
+        ),
     }
 }

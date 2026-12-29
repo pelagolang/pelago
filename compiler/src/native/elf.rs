@@ -1,9 +1,15 @@
-//! Writes a static ELF64 executable for Linux x86-64 or AArch64.
+//! Writes an ELF64 executable or shared library for Linux x86-64 or AArch64.
+//!
+//! A program is position independent (`ET_DYN`, linked at address 0): the kernel places it at a random
+//! address. The code only uses addresses relative to itself. The one exception is linked C data that holds
+//! absolute addresses; in a dynamic program the loader adjusts those (`R_*_RELATIVE`), and a static program
+//! does it itself before anything else ([`relocate_stub`]). A program is built for a fixed address
+//! (`ET_EXEC`) only when `pelago run` loads it into its own process, or when a linked object needs one.
 //!
 //! Layout (one file, two loadable segments; the data follows the code in the file, a page later in memory):
 //!
 //! ```text
-//! 0x400000  ELF header, program headers      |
+//! base      ELF header, program headers      |
 //!           .text                            | segment 1: read + execute
 //!           .rodata                          |
 //! .data (a page later in memory), .bss (zeroed) | segment 2: read + write
@@ -132,16 +138,13 @@ pub struct Shared {
     pub name: String,
     /// The exported functions: name and offset in the code. The code at offset 0 is the initialiser.
     pub exports: Vec<(String, u64)>,
-    /// Offsets in the data of the words that hold absolute addresses (linked C data): the loader adds where it
-    /// put the library.
-    pub rebases: Vec<u32>,
 }
 
 /// The program headers of a dynamic program: interpreter, three loads, dynamic, stack (and, with thread-local
-/// storage, one for it).
+/// storage, one for it; a position-independent one also names its own headers, `PT_PHDR`).
 const DYN_PHNUM: u64 = 6;
 /// Where its code starts in the file (after the headers and the interpreter's path).
-const DYN_TEXT_OFF: u64 = 0x200;
+const DYN_TEXT_OFF: u64 = 0x240;
 
 fn interp_path(arch: Arch) -> &'static str {
     match arch {
@@ -167,10 +170,11 @@ fn dyn_blobs(
     arch: Arch,
     d: &Dynamic,
     shared: Option<(&Shared, u64)>,
-    // The words the loader moves with the library: address and the value it was linked with.
-    moved: &[(u64, u64)],
     ro_at: u64,
     rw_at: u64,
+    // Words that hold an address inside the image, as (where, the link-time value).
+    relative: &[(u64, u64)],
+    pie: bool,
 ) -> (DynBlobs, Vec<u8>) {
     let mut strtab: Vec<u8> = vec![0];
     let add = |s: &str, t: &mut Vec<u8>| {
@@ -244,19 +248,19 @@ fn dyn_blobs(
         Arch::Aarch64 => 1025,
     };
     let mut rela = W(Vec::new());
+    let relative_type: u64 = match arch {
+        Arch::X86_64 => 8,
+        Arch::Aarch64 => 1027,
+    };
+    for &(at, value) in relative {
+        rela.u64(at);
+        rela.u64(relative_type);
+        rela.u64(value);
+    }
     for i in 0..n {
         rela.u64(rw_at + got_off as u64 + 8 * i as u64);
         rela.u64(((i as u64 + 1) << 32) | glob_dat);
         rela.u64(0);
-    }
-    let relative: u64 = match arch {
-        Arch::X86_64 => 8,
-        Arch::Aarch64 => 1027,
-    };
-    for &(at, value) in moved {
-        rela.u64(at);
-        rela.u64(relative);
-        rela.u64(value);
     }
     ro.extend_from_slice(&rela.0);
     let mut dynamic = W(Vec::new());
@@ -283,7 +287,7 @@ fn dyn_blobs(
     tag(8, rela.0.len() as u64);
     tag(9, 24);
     tag(30, 8); // DF_BIND_NOW
-    tag(0x6fff_fffb, 1); // DF_1_NOW
+    tag(0x6fff_fffb, 1 | if pie { 0x0800_0000 } else { 0 }); // DF_1_NOW, DF_1_PIE
     tag(0, 0);
     tag(0, 0);
     let mut rw = dynamic.0;
@@ -300,6 +304,52 @@ fn dyn_blobs(
         },
         rw,
     )
+}
+
+/// Code that adds the address the program was loaded at to the `count` words listed at `table` (each entry the
+/// word's link-time address, 4 bytes), then jumps to `entry`. It is placed at `at`; all are link-time addresses
+/// of an image linked at 0. It runs before the program's start code, which only reads the stack pointer.
+fn relocate_stub(arch: Arch, at: u64, table: u64, count: u32, entry: u64) -> Vec<u8> {
+    let mut w = W(Vec::new());
+    match arch {
+        Arch::X86_64 => {
+            let rel = |to: u64, end: u64| (to.wrapping_sub(end) as u32).to_le_bytes();
+            w.0.extend_from_slice(&[0x48, 0x8D, 0x05]); // lea rax, [address 0]
+            w.0.extend_from_slice(&rel(0, at + 7));
+            w.0.extend_from_slice(&[0x48, 0x8D, 0x0D]); // lea rcx, [table]
+            w.0.extend_from_slice(&rel(table, at + 14));
+            w.0.push(0xBA); // mov edx, count
+            w.u32(count);
+            w.0.extend_from_slice(&[0x8B, 0x31]); // mov esi, [rcx]
+            w.0.extend_from_slice(&[0x48, 0x01, 0x04, 0x30]); // add [rax+rsi], rax
+            w.0.extend_from_slice(&[0x48, 0x83, 0xC1, 0x04]); // add rcx, 4
+            w.0.extend_from_slice(&[0xFF, 0xCA]); // dec edx
+            w.0.extend_from_slice(&[0x75, 0xF2]); // jnz back
+            w.0.push(0xE9); // jmp entry
+            let end = at + w.0.len() as u64 + 4;
+            w.0.extend_from_slice(&rel(entry, end));
+        }
+        Arch::Aarch64 => {
+            let adrp = |rd: u32, to: u64, pc: u64| {
+                let pages = ((to >> 12).wrapping_sub(pc >> 12) as u32) & 0x1F_FFFF;
+                0x9000_0000 | (pages & 3) << 29 | (pages >> 2) << 5 | rd
+            };
+            w.u32(adrp(9, 0, at)); // x9 = address 0
+            w.u32(adrp(10, table, at + 4));
+            w.u32(0x9100_0000 | ((table & 0xFFF) as u32) << 10 | 10 << 5 | 10); // add x10
+            w.u32(0x5280_0000 | (count & 0xFFFF) << 5 | 11); // mov w11, count
+            w.u32(0x72A0_0000 | (count >> 16) << 5 | 11);
+            w.u32(0xB840_4400 | 10 << 5 | 12); // ldr w12, [x10], #4
+            w.u32(0xF860_6800 | 12 << 16 | 9 << 5 | 13); // ldr x13, [x9, x12]
+            w.u32(0x8B00_0000 | 9 << 16 | 13 << 5 | 13); // add x13, x13, x9
+            w.u32(0xF820_6800 | 12 << 16 | 9 << 5 | 13); // str x13, [x9, x12]
+            w.u32(0x7100_0400 | 11 << 5 | 11); // subs w11, w11, #1
+            w.u32(0x5400_0001 | (-5i32 as u32 & 0x7_FFFF) << 5); // b.ne back
+            let here = at + w.0.len() as u64;
+            w.u32(0x1400_0000 | ((entry.wrapping_sub(here) >> 2) as u32 & 0x03FF_FFFF));
+        }
+    }
+    w.0
 }
 
 struct W(Vec<u8>);
@@ -416,6 +466,7 @@ pub fn write_a64_shared(
         (Arch::Aarch64, 0),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -438,6 +489,7 @@ pub fn write_shared(
         (Arch::X86_64, 0),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -462,6 +514,7 @@ pub fn write(
         (Arch::X86_64, base),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -486,6 +539,7 @@ pub fn write_dyn(
         (Arch::X86_64, base),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -510,6 +564,7 @@ pub fn write_a64_dyn(
         (Arch::Aarch64, base),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -532,6 +587,7 @@ pub fn write_a64(
         (Arch::Aarch64, base),
         asm.code.len(),
         |a| asm.finish(a),
+        &asm.rebases,
         rodata,
         data,
         bss,
@@ -547,6 +603,8 @@ fn write_with(
     (arch, base): (Arch, u64),
     code_len: usize,
     finish: impl FnOnce(SectAddrs) -> Result<Vec<u8>, String>,
+    // Offsets in `data` of words holding absolute addresses, from linked C data.
+    rebases: &[u32],
     rodata: &Blob,
     data: &Blob,
     bss: usize,
@@ -555,6 +613,12 @@ fn write_with(
     shared: Option<&Shared>,
 ) -> Result<Vec<u8>, String> {
     let align = page(arch);
+    let pie = shared.is_none() && base == 0;
+    let relative = if pie || shared.is_some() {
+        rebases
+    } else {
+        &[]
+    };
     let text_off = if dynamic.is_some() {
         DYN_TEXT_OFF
     } else {
@@ -569,28 +633,32 @@ fn write_with(
         "the state starts as zeros"
     );
     let rest = &data.bytes[front..];
-    let moved_at: &[u32] = shared.map_or(&[], |s| &s.rebases);
-    let whole = &data.bytes;
-    let word_at = |o: u32| {
-        let o = o as usize;
-        u64::from_le_bytes(
-            whole[o..o + 8]
-                .try_into()
-                .expect("an address is eight bytes"),
-        )
-    };
     let kept = rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let mut bss = bss + (rest.len() - kept);
     let data = &Blob {
         bytes: rest[..kept].to_vec(),
         front: 0,
     };
-    let ro_len = rodata.bytes.len();
+    // A static program adjusts its own addresses: a stub after the code, and the list of words after the constants.
+    let stub_at = code_len.next_multiple_of(4);
+    let own_reloc = dynamic.is_none() && !relative.is_empty();
+    let code_len = if own_reloc {
+        stub_at + relocate_stub(arch, 0, 0, 0, 0).len()
+    } else {
+        code_len
+    };
+    let ro_table = rodata.bytes.len().next_multiple_of(4);
+    let ro_len = if own_reloc {
+        ro_table + 4 * relative.len()
+    } else {
+        rodata.bytes.len()
+    };
     let shared_at = shared.map(|s| (s, base + text_off));
     let dyn_ro_at = align_up(ro_len as u64, 8);
     let tables = dynamic.map(|d| {
         // Sizes first: the addresses the tables hold depend on where they end up.
-        let probe = dyn_blobs(arch, d, shared_at, &vec![(0, 0); moved_at.len()], 0, 0);
+        let unplaced = vec![(0, 0); relative.len()];
+        let probe = dyn_blobs(arch, d, shared_at, 0, 0, &unplaced, pie);
         probe.0.ro.len() as u64
     });
     let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
@@ -601,20 +669,48 @@ fn write_with(
     }
     // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
     let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
-    let moved: Vec<(u64, u64)> = moved_at
+    // The linked words with the link-time values they hold (zero bytes at the end of the data are not stored).
+    let words: Vec<(u64, u64)> = relative
         .iter()
-        .map(|&o| (lay.data + u64::from(o) - front as u64, word_at(o)))
+        .map(|&o| {
+            let at = o as usize - front;
+            let mut value = [0; 8];
+            let held = data.bytes.get(at..).unwrap_or(&[]);
+            let n = held.len().min(8);
+            value[..n].copy_from_slice(&held[..n]);
+            (lay.data + at as u64, u64::from_le_bytes(value))
+        })
         .collect();
-    let built =
-        dynamic.map(|d| dyn_blobs(arch, d, shared_at, &moved, lay.rodata + dyn_ro_at, rw_at));
+    let built = dynamic.map(|d| {
+        dyn_blobs(
+            arch,
+            d,
+            shared_at,
+            lay.rodata + dyn_ro_at,
+            rw_at,
+            &words,
+            pie,
+        )
+    });
     let got = built.as_ref().map_or(0, |(b, _)| rw_at + b.got_off as u64);
-    let text = finish(SectAddrs {
+    let mut text = finish(SectAddrs {
         text: lay.text,
         rodata: lay.rodata,
         data: lay.data,
         idata: got,
         front: (front as u32, state),
     })?;
+    let mut entry = lay.text;
+    let mut table = Vec::new();
+    if own_reloc {
+        entry = lay.text + stub_at as u64;
+        let at = lay.rodata + ro_table as u64;
+        text.resize(stub_at, 0);
+        text.extend(relocate_stub(arch, entry, at, words.len() as u32, lay.text));
+        for &(word, _) in &words {
+            table.extend_from_slice(&(word as u32).to_le_bytes());
+        }
+    }
     let ro_off = lay.rodata - base;
     let seg1_size = ro_off + ro_total as u64;
     let data_off = align_up(seg1_size, 16);
@@ -623,14 +719,14 @@ fn write_with(
     // ELF header
     w.0.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     w.0.extend_from_slice(&[0; 8]);
-    // A shared library is `ET_DYN`, linked at 0 and placed by the loader; all its code is relative.
-    w.u16(if shared.is_some() { 3 } else { 2 });
+    // A shared library or a position-independent program is `ET_DYN`, linked at 0 and placed by the system.
+    w.u16(if shared.is_some() || pie { 3 } else { 2 });
     w.u16(match arch {
         Arch::X86_64 => 62,
         Arch::Aarch64 => 183,
     });
     w.u32(1);
-    w.u64(if shared.is_some() { 0 } else { lay.text }); // entry
+    w.u64(if shared.is_some() { 0 } else { entry });
     w.u64(EHDR); // program headers
     let shoff_at = w.0.len();
     w.u64(0); // section headers: patched below
@@ -639,8 +735,10 @@ fn write_with(
     w.u16(PHDR as u16);
     // A program with thread-local storage has one more program header.
     let tls = dynamic.map_or(0, |d| d.tls as u64);
+    // The loader finds where a program was put from `PT_PHDR`.
+    let own_phdr = pie && dynamic.is_some();
     let phnum = dynamic.map_or(3, |_| {
-        DYN_PHNUM + u64::from(tls > 0) - u64::from(shared.is_some())
+        DYN_PHNUM + u64::from(tls > 0) + u64::from(own_phdr) - u64::from(shared.is_some())
     });
     w.u16(phnum as u16);
     w.u16(64); // section header size
@@ -664,6 +762,16 @@ fn write_with(
     // Where the writable segment sits in the file: after the data, a page boundary.
     let rw_off = align_up(data_off + data.bytes.len() as u64, align);
     if let (Some((b, _)), None) = (&built, shared) {
+        if own_phdr {
+            w.u32(6);
+            w.u32(4);
+            w.u64(EHDR);
+            w.u64(base + EHDR);
+            w.u64(base + EHDR);
+            w.u64(phnum * PHDR);
+            w.u64(phnum * PHDR);
+            w.u64(8);
+        }
         // PT_INTERP, read-only
         w.u32(3);
         w.u32(4);
@@ -726,6 +834,10 @@ fn write_with(
     w.0.extend_from_slice(&text);
     w.pad_to(ro_off as usize);
     w.0.extend_from_slice(&rodata.bytes);
+    if own_reloc {
+        w.pad_to(ro_off as usize + ro_table);
+        w.0.extend_from_slice(&table);
+    }
     if let Some((b, _)) = &built {
         w.pad_to((ro_off + dyn_ro_at) as usize);
         w.0.extend_from_slice(&b.ro);

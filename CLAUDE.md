@@ -16,6 +16,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- keywords            # list keywords (hard and soft)
 cargo run -- tokens              # list operators
+cargo run -- explain [E0501]     # the page of an error code (docs/errors/), or the list of codes
 cargo run -- std [--json]        # list the std modules by group (the tree the website shows)
 cargo run -- lex <file>          # print tokens, report lexer errors (`-` reads stdin)
 cargo run -- lex-bench <file>    # time the lexer alone
@@ -32,6 +33,7 @@ cargo run -- run <path>          # build machine code and run `main` (`--interp`
 # `run --sandbox` runs untrusted code in a child: no files, `--fuel=`, `--memory-mb=`, `--timeout-ms=`, a JSON outcome
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
+# `build --jit` makes an executable that compiles its program when it starts (`embed.rs`, the `pelago-runner` binary)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
 # `build --lib[=static]` makes a library of the `@export` functions; `--concurrent` lets its callers run at once (no module `var`, tasks, channels or locks)
 python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [name ...]   # full benchmark harness (gcc, clang, tcc, g++, rustc; time, compile time, size, memory)

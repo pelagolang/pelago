@@ -56,6 +56,27 @@ fn once(f: &mut Func) -> bool {
             })
         })
         .collect();
+    // Where each value is read, found once: the reachable blocks, in order.
+    let mut reads: Vec<Vec<Use>> = (0..f.values.len()).map(|_| Vec::new()).collect();
+    let mut at = vec![0usize; f.insts.len()];
+    for (ub, blk) in f.blocks.iter().enumerate() {
+        if !dom.reachable(BlockId(ub as u32)) {
+            continue;
+        }
+        let mut read = |v: Value, inst: Option<usize>| {
+            let list: &mut Vec<Use> = &mut reads[v.0 as usize];
+            if list.last().is_none_or(|u| u.block != ub || u.inst != inst) {
+                list.push(Use { block: ub, inst });
+            }
+        };
+        for (pos, &i) in blk.insts.iter().enumerate() {
+            at[i] = pos;
+            f.insts[i].op.for_each_value(|v| read(v, Some(i)));
+        }
+        if let Some(t) = &blk.term {
+            t.for_each_value(|v| read(v, None));
+        }
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         if !dom.reachable(BlockId(bi as u32)) {
             continue;
@@ -72,46 +93,22 @@ fn once(f: &mut Func) -> bool {
             if !(1..1 << 30).contains(&k) || f.ty(x) != IrTy::I64 || int_of(x).is_some() {
                 continue;
             }
-            // Every other use of `x`.
-            let mut uses: Vec<Use> = Vec::new();
-            for (ub, blk) in f.blocks.iter().enumerate() {
-                if !dom.reachable(BlockId(ub as u32)) {
-                    continue;
+            // Every other use of `x`, after the add.
+            let after = |u: &Use| {
+                if u.block == bi {
+                    u.inst.is_none_or(|i| at[i] > pos)
+                } else {
+                    dom.dominates(BlockId(bi as u32), BlockId(u.block as u32))
                 }
-                let after = |at: Option<usize>| {
-                    if ub == bi {
-                        match at {
-                            Some(i) => blk.insts.iter().position(|y| *y == i).unwrap() > pos,
-                            None => true,
-                        }
-                    } else {
-                        dom.dominates(BlockId(bi as u32), BlockId(ub as u32))
-                    }
-                };
-                for &i in &blk.insts {
-                    if i == ai {
-                        continue;
-                    }
-                    let mut hit = false;
-                    f.insts[i].op.for_each_value(|v| hit |= v == x);
-                    if hit && after(Some(i)) {
-                        uses.push(Use {
-                            block: ub,
-                            inst: Some(i),
-                        });
-                    }
-                }
-                if let Some(t) = &blk.term {
-                    let mut hit = false;
-                    t.for_each_value(|v| hit |= v == x);
-                    if hit && after(None) {
-                        uses.push(Use {
-                            block: ub,
-                            inst: None,
-                        });
-                    }
-                }
-            }
+            };
+            let uses: Vec<Use> = reads[x.0 as usize]
+                .iter()
+                .filter(|u| u.inst != Some(ai) && after(u))
+                .map(|u| Use {
+                    block: u.block,
+                    inst: u.inst,
+                })
+                .collect();
             if uses.is_empty() {
                 continue;
             }

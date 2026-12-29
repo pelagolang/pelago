@@ -1,0 +1,8 @@
+intermediate-with-san-rejected-by-root-nc: refused
+intermediate-with-san-rejected-by-intermediate-nc: refused
+intermediate-with-own-nc-rejected-by-issuer-nc: refused
+intermediate-san-within-own-excluded-subtrees: accepted
+permitted-empty-sequence-excluded-nonempty: refused
+not-allowed-in-ee-critical: refused
+leaf-ku-keycertsign: refused
+forbidden-weak-rsa-in-leaf: refused

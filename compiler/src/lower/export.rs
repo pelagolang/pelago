@@ -8,6 +8,7 @@
 use super::abi::{self, ArgKind, Part, RetPlace};
 use super::{FnState, Lowerer, Pass, RetPass};
 use crate::ast::Mode;
+use crate::codes::Code;
 use crate::ir::{
     AbiLoc, BinOp, CAbi, CastKind, CmpOp, Export, Func, FuncId, IrTy, Op, OsKind, Term, Value,
 };
@@ -36,7 +37,7 @@ pub(super) struct Param {
     pub(super) ty: Ty,
 }
 
-const ODD_EXPORT: &str = "error: a `@packed`, `@align` or `@union` struct, or one with bit fields, is not exported by value: C's way of passing it is not built";
+const ODD_EXPORT: &str = "a `@packed`, `@align` or `@union` struct, or one with bit fields, is not exported by value: C's way of passing it is not built";
 
 impl Lowerer<'_> {
     pub(crate) fn exports(&mut self) {
@@ -167,10 +168,12 @@ impl Lowerer<'_> {
         let file = self.fns[&def].file;
         let name = self.res.def(def).name.clone();
         // Always an error: a library without the symbol its source promises must not be written.
-        let what = match what.strip_prefix("error: ") {
-            Some(_) => what.to_string(),
-            None => format!("error: {what} is not supported"),
+        let what = if what == ODD_EXPORT {
+            what.to_string()
+        } else {
+            format!("{what} is not supported")
         };
+        let what = super::mistake(Code::CannotExport, what);
         self.diags.push(super::fail_diag(file, at, &what, &name));
     }
 

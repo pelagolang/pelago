@@ -68,11 +68,12 @@ def archive_name(version, target):
     return f"pelago-{version}-{target}.{ext}"
 
 
-def companion(binary):
-    """The compiler binary built beside the driver, or None when only the driver was built."""
-    name = "pelagoc.exe" if binary.endswith(".exe") else "pelagoc"
-    path = os.path.join(os.path.dirname(os.path.abspath(binary)), name)
-    return path if os.path.isfile(path) else None
+def companions(binary):
+    """The programs built beside the driver that travel with it (the compiler, the `build --jit` runner)."""
+    end = ".exe" if binary.endswith(".exe") else ""
+    folder = os.path.dirname(os.path.abspath(binary))
+    paths = [os.path.join(folder, name + end) for name in ("pelagoc", "pelago-runner")]
+    return [p for p in paths if os.path.isfile(p)]
 
 
 def package(binary, target, version, out):
@@ -81,9 +82,8 @@ def package(binary, target, version, out):
     path = os.path.join(out, archive_name(version, target))
     top = f"pelago-{version}-{target}"
     files = [(binary, f"{top}/{exe}")]
-    cc = companion(binary)
-    if cc:
-        files.append((cc, f"{top}/{os.path.basename(cc)}"))
+    for other in companions(binary):
+        files.append((other, f"{top}/{os.path.basename(other)}"))
     for extra in ("LICENSE-MIT", "LICENSE-APACHE", "README.md"):
         files.append((os.path.join(ROOT, extra), f"{top}/{extra}"))
     if path.endswith(".zip"):
@@ -96,7 +96,7 @@ def package(binary, target, version, out):
                 info = t.gettarinfo(src, arc)
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
-                if arc.endswith(("/pelago", "/pelagoc")):
+                if arc.endswith(("/pelago", "/pelagoc", "/pelago-runner")):
                     info.mode = 0o755
                 with open(src, "rb") as f:
                     t.addfile(info, f)
@@ -161,22 +161,24 @@ def deb(binary, target, version, out):
     with open(binary, "rb") as f:
         exe = f.read()
     licence = open(os.path.join(ROOT, "LICENSE-MIT"), "rb").read()
-    cc = companion(binary)
-    ccdata = open(cc, "rb").read() if cc else b""
+    others = []
+    for other in companions(binary):
+        with open(other, "rb") as f:
+            others.append((os.path.basename(other), f.read()))
     control = (
         "Package: pelago\n"
         f"Version: {package_versions(version)['deb']}\n"
         f"Architecture: {arch}\n"
         "Maintainer: Pelago <https://github.com/pelagolang/pelago>\n"
-        f"Installed-Size: {(len(exe) + len(ccdata) + 1023) // 1024}\n"
+        f"Installed-Size: {(len(exe) + sum(len(d) for _, d in others) + 1023) // 1024}\n"
         "Section: devel\nPriority: optional\n"
         "Homepage: https://pelagolang.github.io/\n"
         f"Description: {SUMMARY}\n"
-        " Static binaries: the pelago driver (run, format, language server, self update) and the pelagoc compiler.\n"
+        " Static binaries: the pelago driver (run, format, language server, self update) the pelagoc compiler and the build --jit runner.\n"
     ).encode()
     entries = [("./usr/bin/pelago", exe, 0o755)]
-    if cc:
-        entries.append(("./usr/bin/pelagoc", ccdata, 0o755))
+    for name, data_of in others:
+        entries.append((f"./usr/bin/{name}", data_of, 0o755))
     entries.append(("./usr/share/doc/pelago/copyright", licence, 0o644))
     data = _tar_gz(entries)
     path = os.path.join(out, f"pelago-{version}-{target}.deb")
@@ -195,7 +197,7 @@ def rpm(binary, target, version, out):
     work = os.path.abspath(os.path.join(out, "rpmwork"))
     os.makedirs(work, exist_ok=True)
     spec = os.path.join(work, "pelago.spec")
-    cc = companion(binary)
+    others = companions(binary)
     with open(spec, "w", encoding="utf-8") as f:
         f.write(
             f"Name: pelago\nVersion: {v['rpm_version']}\nRelease: {v['rpm_release']}\n"
@@ -204,9 +206,9 @@ def rpm(binary, target, version, out):
             f"%description\n{SUMMARY}. One static binary.\n"
             "%install\nmkdir -p %{buildroot}/usr/bin\n"
             f"install -m 0755 {os.path.abspath(binary)} %{{buildroot}}/usr/bin/pelago\n"
-            + (f"install -m 0755 {os.path.abspath(cc)} %{{buildroot}}/usr/bin/pelagoc\n" if cc else "")
+            + "".join(f"install -m 0755 {o} %{{buildroot}}/usr/bin/{os.path.basename(o)}\n" for o in others)
             + "%files\n/usr/bin/pelago\n"
-            + ("/usr/bin/pelagoc\n" if cc else "")
+            + "".join(f"/usr/bin/{os.path.basename(o)}\n" for o in others)
         )
     subprocess.run(
         ["rpmbuild", "-bb", "--target", arch, "--define", f"_topdir {work}", spec],
