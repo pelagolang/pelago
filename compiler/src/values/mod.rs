@@ -353,9 +353,10 @@ impl<'a> Walker<'a> {
     fn explain_move(&mut self, from: usize, name: &str, at: Span) {
         let file = self.file;
         let src = self.src();
-        // Only a plain name can take `copy`: not `name!!`, which hands the value over by design.
+        // Only a plain name can take `copy`: `sink name` and `name!!` hand the value over by design.
         let plain = src.get(at.start as usize..at.end as usize) == Some(name)
-            && !src[at.end as usize..].starts_with('!');
+            && !src[at.end as usize..].starts_with('!')
+            && !src[..at.start as usize].trim_end().ends_with("sink");
         let edit = Edit {
             module: file,
             span: Span::new(at.start, at.start),

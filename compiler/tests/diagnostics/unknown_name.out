@@ -4,3 +4,4 @@ error[E0201]: cannot find value `cont` here; did you mean `count`?
 3 |     print(cont)
   |           ^^^^
   |
+help: Change to `count`
