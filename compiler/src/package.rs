@@ -864,6 +864,21 @@ impl Program {
         self.read_package(root, |files| files, false)
     }
 
+    /// Records where each module of `pid`, read from `root`, is on disk.
+    pub(crate) fn set_disk(&mut self, pid: PackageId, root: &Path) {
+        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
+            let on_disk = if root.is_dir() {
+                let mut path = root.to_path_buf();
+                path.extend(m.path.split('.'));
+                path.set_extension("pel");
+                path
+            } else {
+                root.to_path_buf()
+            };
+            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
+        }
+    }
+
     fn read_package(
         &mut self,
         root: &Path,
@@ -900,17 +915,7 @@ impl Program {
             .collect();
         let pid = self.add_package(&name, &refs);
         self.packages[pid.0 as usize].folder = Some(crate::embedfile::package_folder(root));
-        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
-            let on_disk = if root.is_dir() {
-                let mut path = root.to_path_buf();
-                path.extend(m.path.split('.'));
-                path.set_extension("pel");
-                path
-            } else {
-                root.to_path_buf()
-            };
-            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
-        }
+        self.set_disk(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }

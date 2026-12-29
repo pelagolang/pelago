@@ -161,3 +161,37 @@ fn only_static_windows_are_returned() {
         assert!(!ok, "{body}: {got}");
     }
 }
+
+#[test]
+fn a_dependency_embeds_from_its_own_folder_only() {
+    let dir = folder("deps");
+    let root = dir.join("app");
+    for d in ["apps/a", "libs/library/data", "deps"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    write(&root, "libs/library/data/one.txt", b"1");
+    write(
+        &root,
+        "libs/library/x.pel",
+        b"pub const data: assets = meta embedDir(\"data\")\n",
+    );
+    write(
+        &root,
+        "apps/a/main.pel",
+        b"import library.x\nfn main() { print(x.data.len()) }\n",
+    );
+    write(
+        &root,
+        "deps/map.yaml",
+        b"format: 1\n\nmembers:\n  apps/a:\n    imports:\n      library: member:libs/library\n  libs/library:\n    imports: {}\n",
+    );
+    let (ok, got) = pelago(&dir, &["run", "apps/a"]);
+    assert!(ok && got == "1\n", "{got}");
+    write(
+        &root,
+        "libs/library/x.pel",
+        b"pub const data: str = meta embedText(\"../../apps/a/main.pel\")\n",
+    );
+    let (ok, got) = pelago(&dir, &["check", "apps/a"]);
+    assert!(!ok && got.contains("leaves the package"), "{got}");
+}
