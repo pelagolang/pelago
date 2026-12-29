@@ -110,3 +110,9 @@ fn each_caller_is_judged_by_what_it_passes() {
         ["bad", "badLoop", "chosen", "listed"]
     );
 }
+
+#[test]
+fn the_in_place_sorts_allocate_nothing() {
+    let src = "@noalloc\nfn a(inout xs: [int], inout ys: [string]) {\n    xs.sortUnstable!()\n    ys.sortUnstable!()\n    xs.sortUnstableBy!((a, b) ~> b - a)\n}\nfn main() { var xs = [2, 1]\n var ys = [\"b\", \"a\"]\n a(xs!, ys!) }\n";
+    assert!(refused("sorts", src).is_empty());
+}
