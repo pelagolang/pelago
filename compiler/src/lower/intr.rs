@@ -120,7 +120,7 @@ impl<'a> Lowerer<'a> {
             | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep"
             | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait"
             | "rtFutexWake" | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord"
-            | "rtSyscall" => self.intr_os(&name, args, sp),
+            | "rtCpuBits" | "rtSyscall" => self.intr_os(&name, args, sp),
             "rtPow5Table" => {
                 let d = self.module.add_data(&crate::lower::pow5::table());
                 let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
@@ -591,7 +591,12 @@ impl<'a> Lowerer<'a> {
                     _ => GlueKind::Show,
                 };
                 match self.glue_fn(kind, t) {
-                    Some(f) => self.wrap(Op::FuncAddr(f), ptr, sp),
+                    Some(f) => {
+                        if matches!(kind, GlueKind::Drop) {
+                            self.glue_in_table(crate::ir::glue_slot::RAW_DROP, f);
+                        }
+                        self.wrap(Op::FuncAddr(f), ptr, sp)
+                    }
                     None => {
                         let z = self.i64c(0);
                         self.wrap(Op::Cast(CastKind::IntToPtr, z, ptr), ptr, sp)
@@ -618,7 +623,13 @@ impl<'a> Lowerer<'a> {
                 } else {
                     (IrTy::I64, Some(IrTy::I64))
                 };
-                match self.emit(Op::CallPtr(ps, ret, f, vals), res, sp) {
+                let result = self.emit(Op::CallPtr(ps, ret, f, vals), res, sp);
+                // The library only calls its own drop functions this way. A program may pass anything.
+                let package = self.program.module(self.f.file).package;
+                if name == "rtCallVoid1" && self.program.package(package).name == "core" {
+                    self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::RAW_DROP));
+                }
+                match result {
                     Some(v) => Res::Val(v),
                     None => Res::Unit,
                 }
@@ -769,6 +780,7 @@ impl<'a> Lowerer<'a> {
             "rtOsState" => crate::ir::OsKind::State,
             "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
+            "rtCpuBits" => crate::ir::OsKind::CpuBits,
             "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };

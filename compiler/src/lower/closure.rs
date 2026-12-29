@@ -164,8 +164,7 @@ impl<'a> Lowerer<'a> {
                 }
                 None => continue,
             };
-            if matches!(kind, CapKind::Ref) && self.f.no_borrow == Some((e.span.start, e.span.end))
-            {
+            if matches!(kind, CapKind::Ref) && self.f.no_ref == Some((e.span.start, e.span.end)) {
                 let name = self.res.def(*d).name.clone();
                 return self.unsupported(
                     e.span,
@@ -208,6 +207,7 @@ format!(
         self.store_at(env, 8, zero);
         if owning {
             let id = self.env_drop_fn(&caps);
+            self.glue_in_table(crate::ir::glue_slot::ENV_DROP, id);
             match self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span) {
                 Some(a) => self.store_at(env, 0, a),
                 None => return Res::Never,
@@ -260,6 +260,7 @@ format!(
             fn_ty: t,
             caps,
         }));
+        self.module.values.insert(id);
         let code = self
             .emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span)
             .unwrap_or(env);
@@ -506,6 +507,7 @@ format!(
             target,
             sig: real_sig,
         });
+        self.module.values.insert(id);
         let code = self
             .emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span)
             .unwrap_or(dst);
@@ -627,6 +629,7 @@ format!(
             _ => (IrTy::Void, None),
         };
         let result = self.emit(Op::CallPtr(param_tys, ret_ir, code, ir_args), res_ty, span);
+        self.mark_dyn(crate::ir::DynCall::Value);
         if matches!(self.kind(sig.ret), TyKind::Never) {
             self.terminate(Term::Unreachable);
             return Res::Never;

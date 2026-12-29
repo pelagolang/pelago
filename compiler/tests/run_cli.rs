@@ -401,6 +401,142 @@ fn tls_streams_work_over_a_socket() {
     assert_eq!(code, 0);
 }
 
+/// Runs a command that could wait for an answer nobody will give, and fails instead of waiting.
+#[cfg(target_os = "macos")]
+fn within_a_minute(command: &mut std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no answer after a minute: {command:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A root the macOS keychain was told to trust is honoured, and one it was told to deny is not. This changes the
+/// machine's trust settings, so it runs only on CI, where the runner is thrown away, and never on a person's Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn x509_macos_keychain_judges_added_roots() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-keychain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let run = |program: &str, args: &[&str]| {
+        eprintln!("keychain test: {program} {args:?}");
+        let out = within_a_minute(std::process::Command::new(program).args(args));
+        assert!(
+            out.status.success(),
+            "{program} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let (ca, ca_key) = (file("ca.pem"), file("ca.key"));
+    let (leaf, key, request) = (file("leaf.pem"), file("leaf.key"), file("leaf.csr"));
+    let extensions = file("leaf.ext");
+    std::fs::write(
+        &extensions,
+        "subjectAltName=DNS:pelago.test\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    #[rustfmt::skip]
+    run("openssl", &["req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "30", "-subj", "/CN=pelago keychain test", "-keyout", &ca_key, "-out", &ca]);
+    #[rustfmt::skip]
+    run("openssl", &["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=pelago.test", "-keyout", &key, "-out", &request]);
+    #[rustfmt::skip]
+    run("openssl", &["x509", "-req", "-sha256", "-days", "20", "-in", &request, "-CA", &ca, "-CAkey", &ca_key, "-set_serial", "7", "-extfile", &extensions, "-out", &leaf]);
+    let chain = file("chain.pem");
+    let both = std::fs::read_to_string(&leaf).unwrap() + &std::fs::read_to_string(&ca).unwrap();
+    std::fs::write(&chain, both).unwrap();
+
+    let src = format!(
+        r#"import std.fs
+import std.time
+import std.x509
+
+fn main() -> void ! error {{
+    const roots = x509.roots.system()?
+    const chain = x509.parsePem(fs.readText("{chain}")?)?
+    switch x509.verify(chain, roots, "pelago.test", time.wallNow()?, x509.usage.server) {{
+        case ok(_): print("accepted")
+        case err(e): print("refused: #e")
+    }}
+}}
+"#
+    );
+    let program = file("judge.pel");
+    std::fs::write(&program, &src).unwrap();
+    let judge = |want: &str| {
+        eprintln!("keychain test: asking, expecting {want}");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"));
+        let done = within_a_minute(command.args(["run", "--native", &program]));
+        let out = String::from_utf8_lossy(&done.stdout);
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{out}{err}");
+        assert!(out.starts_with(want), "expected {want}: {out}{err}");
+    };
+    /// Takes the test root out again however the test ends.
+    struct Added<'a>(&'a str);
+    impl Drop for Added<'_> {
+        fn drop(&mut self) {
+            for args in [
+                &["security", "remove-trusted-cert", "-d", self.0][..],
+                &[
+                    "security",
+                    "delete-certificate",
+                    "-c",
+                    "pelago keychain test",
+                    "/Library/Keychains/System.keychain",
+                ],
+            ] {
+                let mut command = std::process::Command::new("sudo");
+                let command = command.arg("-n").args(args);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    within_a_minute(command)
+                }));
+            }
+        }
+    }
+    let trust = |result: &str| {
+        #[rustfmt::skip]
+        run("sudo", &["-n", "security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
+    };
+    judge("refused");
+    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
+    // Some runners (Blacksmith's) refuse it, and there only the refusal above can be checked.
+    #[rustfmt::skip]
+    let allowed = within_a_minute(std::process::Command::new("sudo")
+        .args(["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]));
+    if !allowed.status.success() {
+        eprintln!(
+            "keychain test: SKIPPED the trusted and denied roots, this machine does not let trust settings change: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let added = Added(&ca);
+    trust("trustRoot");
+    judge("accepted");
+    trust("deny");
+    judge("refused");
+    drop(added);
+    judge("refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The chain goes to Windows' own checker. The test root is put in the machine's store only on CI, where the
 /// runner is thrown away afterwards; elsewhere only the refusal is checked.
 #[cfg(windows)]
@@ -1641,7 +1777,7 @@ fn main() {
 /// Leaving with `?` half-way through building a value drops the parts already made.
 #[test]
 fn a_value_left_unfinished_drops_its_parts() {
-    let src = "struct p {\n    a: string\n    b: string\n}\nfn make(ok_: bool) -> string ! string {\n    if ok_ { return ok(\"aaaaaaaaaaaaaaaaaaaaaaaa\" + \"!\") }\n    err(\"no\")\n}\nfn two(sink a: string, sink b: string) {}\nfn tup() -> int ! string { const t = (make(true)?, make(false)?)\n    ok(1) }\nfn args() -> int ! string { two(sink make(true)?, sink make(false)?)\n    ok(1) }\nfn list() -> int ! string { const t = [make(true)?, make(false)?]\n    ok(1) }\nfn strukt() -> int ! string { const t = p { a: make(true)?, b: make(false)? }\n    ok(1) }\nfn interp() -> int ! string { const t = \"#(make(true)?) #(make(false)?)\"\n    ok(1) }\nfn cat() -> int ! string { const t = (make(true)? + \"x\") + make(false)?\n    ok(1) }\nfn borrow(a: string, b: string) {}\nfn lent() -> int ! string { borrow(make(true)?, make(false)?)\n    ok(1) }\nfn variant() -> int ! string { const t: (string, string)? = (make(true)?, make(false)?)\n    ok(1) }\nobj o {\n    n: string\n    m: string\n}\nfn objlit() -> int ! string {\n    const t = o { n: make(true)?, m: make(false)? }\n    ok(1)\n}\nfn mapl() -> int ! string {\n    const t = map { make(true)?: make(true)?, make(true)? + \"2\": make(false)?}\n    ok(1)\n}\nfn spread() -> int ! string {\n    const a = [make(true)?]\n    const t = [make(true)?, ...a, make(false)?]\n    ok(1)\n}\nfn nested() -> int ! string {\n    const t = [(make(true)?, [make(true)?, make(true)?]), (make(true)?, [make(false)?])]\n    ok(1)\n}\nfn loops() -> int ! string {\n    for i in 0..50 {\n        const t = [make(true)?, i == 40 ? make(false)? : make(true)?]\n    }\n    ok(1)\n}\nfn main() {\n    switch tup() { case ok(_): {} case err(e): print(e) }\n    switch args() { case ok(_): {} case err(e): print(e) }\n    switch list() { case ok(_): {} case err(e): print(e) }\n    switch strukt() { case ok(_): {} case err(e): print(e) }\n    switch interp() { case ok(_): {} case err(e): print(e) }\n    switch variant() { case ok(_): {} case err(e): print(e) }\n    switch objlit() { case ok(_): {} case err(e): print(e) }\n    switch mapl() { case ok(_): {} case err(e): print(e) }\n    switch spread() { case ok(_): {} case err(e): print(e) }\n    switch nested() { case ok(_): {} case err(e): print(e) }\n    switch loops() { case ok(_): {} case err(e): print(e) }\n    print(\"done\")\n}\n";
+    let src = "struct p {\n    a: string\n    b: string\n}\nfn make(ok_: bool) -> string ! string {\n    if ok_ { return ok(\"aaaaaaaaaaaaaaaaaaaaaaaa\" + \"!\") }\n    err(\"no\")\n}\nfn two(sink a: string, sink b: string) {}\nfn tup() -> int ! string { const t = (make(true)?, make(false)?)\n    ok(1) }\nfn args() -> int ! string { two(sink make(true)?, sink make(false)?)\n    ok(1) }\nfn list() -> int ! string { const t = [make(true)?, make(false)?]\n    ok(1) }\nfn strukt() -> int ! string { const t = p { a: make(true)?, b: make(false)? }\n    ok(1) }\nfn interp() -> int ! string { const t = \"#(make(true)?) #(make(false)?)\"\n    ok(1) }\nfn cat() -> int ! string { const t = (make(true)? + \"x\") + make(false)?\n    ok(1) }\nfn both(a: string, b: string) {}\nfn lent() -> int ! string { both(make(true)?, make(false)?)\n    ok(1) }\nfn variant() -> int ! string { const t: (string, string)? = (make(true)?, make(false)?)\n    ok(1) }\nobj o {\n    n: string\n    m: string\n}\nfn objlit() -> int ! string {\n    const t = o { n: make(true)?, m: make(false)? }\n    ok(1)\n}\nfn mapl() -> int ! string {\n    const t = map { make(true)?: make(true)?, make(true)? + \"2\": make(false)?}\n    ok(1)\n}\nfn spread() -> int ! string {\n    const a = [make(true)?]\n    const t = [make(true)?, ...a, make(false)?]\n    ok(1)\n}\nfn nested() -> int ! string {\n    const t = [(make(true)?, [make(true)?, make(true)?]), (make(true)?, [make(false)?])]\n    ok(1)\n}\nfn loops() -> int ! string {\n    for i in 0..50 {\n        const t = [make(true)?, i == 40 ? make(false)? : make(true)?]\n    }\n    ok(1)\n}\nfn main() {\n    switch tup() { case ok(_): {} case err(e): print(e) }\n    switch args() { case ok(_): {} case err(e): print(e) }\n    switch list() { case ok(_): {} case err(e): print(e) }\n    switch strukt() { case ok(_): {} case err(e): print(e) }\n    switch interp() { case ok(_): {} case err(e): print(e) }\n    switch variant() { case ok(_): {} case err(e): print(e) }\n    switch objlit() { case ok(_): {} case err(e): print(e) }\n    switch mapl() { case ok(_): {} case err(e): print(e) }\n    switch spread() { case ok(_): {} case err(e): print(e) }\n    switch nested() { case ok(_): {} case err(e): print(e) }\n    switch loops() { case ok(_): {} case err(e): print(e) }\n    print(\"done\")\n}\n";
     for flags in args_modes() {
         let mut flags = flags.to_vec();
         flags.push("--leak-check");

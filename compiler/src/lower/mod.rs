@@ -26,6 +26,7 @@ mod consume;
 mod ctl;
 mod export;
 mod expr;
+mod fit;
 mod foreign;
 mod func;
 mod generator;
@@ -339,7 +340,7 @@ fn lower_inner(
 impl Lowerer<'_> {
     /// `fn main(args: [string])` takes the argument list; the process starts `main` with nothing. So the
     /// function gets another name and a new `main` builds the list from the start-up block
-    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are borrowed).
+    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are not owned).
     fn add_entry(&mut self) {
         if !self.main_takes_args && self.main_result.is_none() {
             return;
@@ -891,6 +892,78 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The promises (bits) a function makes: written on it, or on a method it stands for (one of an
+    /// interface its type provides, or one it overrides).
+    pub(crate) fn promised_bits(&mut self, def: DefId) -> u8 {
+        // Nothing to look for in a program that makes no promise.
+        if !self.columns {
+            return 0;
+        }
+        let mut bits = self.written_bits(def);
+        let from_iface: Vec<DefId> = self
+            .typed
+            .implements
+            .iter()
+            .filter(|(own, _)| *own == def)
+            .map(|(_, m)| *m)
+            .collect();
+        for m in from_iface {
+            bits |= self.written_bits(m);
+        }
+        let Some(owner) = self.res.def(def).parent else {
+            return bits;
+        };
+        if self.res.def(owner).kind != DefKind::Obj {
+            return bits;
+        }
+        let ty = self.types.mk(TyKind::Adt(owner, vec![]));
+        let name = self.res.def(def).name.clone();
+        for base in self.obj_chain(ty) {
+            if let Some(m) = self.obj_def(base).and_then(|d| self.res.member(d, &name)) {
+                bits |= self.written_bits(m);
+            }
+        }
+        bits
+    }
+
+    fn written_bits(&self, def: DefId) -> u8 {
+        let Some(e) = self.fns.get(&def) else {
+            return 0;
+        };
+        let src = &self.program.module(e.file).src;
+        crate::ir::Promise::ALL
+            .iter()
+            .filter(|p| e.attrs.iter().any(|a| a.name.text(src) == p.word()))
+            .fold(0, |bits, p| bits | p.bit())
+    }
+
+    /// The promises (bits) a C function is taken to keep: `@assume(noalloc, nowait)`.
+    pub(crate) fn assumed_bits(&self, def: DefId) -> u8 {
+        let Some(e) = self.fns.get(&def) else {
+            return 0;
+        };
+        let src = &self.program.module(e.file).src;
+        let said = |word: &str| {
+            e.attrs.iter().any(|a| {
+                a.name.text(src) == "assume"
+                    && a.args
+                        .iter()
+                        .any(|w| src[w.span.start as usize..w.span.end as usize].trim() == word)
+            })
+        };
+        crate::ir::Promise::ALL
+            .iter()
+            .filter(|p| said(p.word()))
+            .fold(0, |bits, p| bits | p.bit())
+    }
+
+    /// Marks the call just emitted as one through a method table.
+    pub(crate) fn mark_dyn(&mut self, call: crate::ir::DynCall) {
+        if let Some(last) = self.f.func.insts.len().checked_sub(1) {
+            self.f.func.dyn_calls.insert(last, call);
+        }
+    }
+
     fn lower_fn_job(&mut self, id: FuncId, def: DefId, subst: HashMap<DefId, Ty>) {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return;
@@ -932,6 +1005,19 @@ impl<'a> Lowerer<'a> {
                 if attrs.iter().any(|a| a.name.text(src) == "leaf") {
                     func.leaf = Some((file.0, decl.name.span));
                 }
+                let bits = self.promised_bits(def);
+                for (i, p) in crate::ir::Promise::ALL.iter().enumerate() {
+                    if bits & p.bit() != 0 {
+                        func.promises[i] = Some((file.0, decl.name.span));
+                    }
+                }
+                let package = &self.program.package(self.program.module(file).package).name;
+                let name = &self.res.def(def).name;
+                func.boundary = package == "core"
+                    && matches!(
+                        name.as_str(),
+                        "rtGlobalClaim" | "rtGlobalReady" | "rtNextEpoch"
+                    );
                 self.module.funcs[id.0 as usize] = func;
             }
             (_, fail) => {

@@ -263,6 +263,7 @@ fn variant(f: &Func, h: BlockId, name: String) -> Option<(Func, Vec<Value>)> {
     v.checkfree = None;
     v.inline_always = None;
     v.leaf = None;
+    v.promises = [None; 3];
     v.let_ptrs.clear();
     v.frozen.clear();
     if !crate::ir::verify_func(&v).is_empty() {

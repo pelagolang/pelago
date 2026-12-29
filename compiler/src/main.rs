@@ -129,8 +129,22 @@ fn real_main() {
                 }
             }
         }
+        Some("fix") => {
+            let mut paths: Vec<String> = args.collect();
+            let diff = paths.iter().any(|p| p == "--diff");
+            paths.retain(|p| p != "--diff");
+            match paths.as_slice() {
+                [one] if !one.starts_with('-') => pelago::cli::fix_path(one, diff),
+                _ => {
+                    eprintln!("usage: pelago fix [--diff] <file or directory>");
+                    std::process::exit(2);
+                }
+            }
+        }
         Some("check") => {
-            let paths: Vec<String> = args.collect();
+            let mut paths: Vec<String> = args.collect();
+            let deny = paths.iter().any(|p| p == "--deny-deprecated");
+            paths.retain(|p| p != "--deny-deprecated");
             if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
                 eprintln!("pelago: unknown option `{bad}`");
                 std::process::exit(2);
@@ -141,12 +155,16 @@ fn real_main() {
                     std::process::exit(2);
                 }
                 [one] => {
-                    if let Some(code) = pelago::driver::hand_off(&["--check", one]) {
+                    let mut args = vec!["--check", one];
+                    if deny {
+                        args.push("--deny-deprecated");
+                    }
+                    if let Some(code) = pelago::driver::hand_off(&args) {
                         std::process::exit(code);
                     }
-                    pelago::cli::check_path(one)
+                    pelago::cli::check_path(one, deny)
                 }
-                many => pelago::cli::check_paths(many),
+                many => pelago::cli::check_paths(many, deny),
             }
         }
         Some(cmd @ ("ir" | "run" | "build")) => {
@@ -292,9 +310,10 @@ fn usage() {
     eprintln!("  run <path>  build machine code and run `main` (`--interp` uses the IR interpreter instead, `--stats` counts steps)");
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
-    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
+    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] [--interp|--native|--compare] [--no-opt] <path>  run the tests of a package");
     eprintln!("  serve      run requests from standard input without the start-up cost of each");
     eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
+    eprintln!("  fix [--diff] <path>  rewrite uses of deprecated names where that is safe");
     eprintln!("             (with `ir`, `run`, `build`, `test`: --error-format=full|short|json, --color=auto|always|never)");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");

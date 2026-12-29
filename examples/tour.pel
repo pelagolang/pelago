@@ -69,7 +69,7 @@ fn finish2(xs!!: [int]) -> int = xs.len()
 clear2(scores!)
 finish2(scores!!)
 
-/// A window `[T..]` (long spelling `slice<T>`) borrows part of a list or array.
+/// A window `[T..]` (long spelling `slice<T>`) is a view of part of a list or array.
 fn shift(xs!: [int..], by: int) {
     for inout x of xs { x += by }
 }
@@ -91,12 +91,20 @@ const index = find(names, "Dennis") ?? -1
 
 @inline_always fn square(x: int) -> int = x * x
 
+/// A name on its way out: uses of it warn, and the body says what to write instead.
+@deprecated("use `square`", since: "0.3.0")
+fn squared(x: int) -> int = square(x)
+
 @checkfree
 fn dot(a: [int], b: [int]) -> int {
     var s = 0
     for i in 0..b.len() { s += a[i] * b[i] }
     return s
 }
+
+/// A promise the compiler checks: nothing `twice` calls can allocate or free.
+@noalloc @nowait @pure fn twice(x: int) -> int = square(x) * 2
+@assume(noalloc) unsafe ext "C" fn labs(x: int) -> int
 
 meta fn build_table() -> [int; 256] { table }
 const table = meta build_table()

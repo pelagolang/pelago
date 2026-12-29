@@ -477,11 +477,20 @@ impl<'a> Lowerer<'a> {
                 };
                 let f = self.load_at(table, (slot * 8) as u32, IrTy::Ptr);
                 let tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
-                self.emit(
+                let result = self.emit(
                     Op::CallPtr(tys, ret_ir.unwrap_or(IrTy::Void), f, ir_args),
                     ret_ir,
                     e.span,
-                )
+                );
+                if let Some(key) = self.method_key(def, slot) {
+                    let promised = self.promised_bits(def);
+                    self.mark_dyn(if promised != 0 {
+                        crate::ir::DynCall::Promised(key, promised)
+                    } else {
+                        crate::ir::DynCall::Any(key)
+                    });
+                }
+                result
             }
             _ => None,
         };
@@ -528,7 +537,7 @@ impl<'a> Lowerer<'a> {
                     if mode != Some(Mode::Sink) {
                         self.f.stack_env = Some((sp.start, sp.end));
                     } else if self.f.free_call {
-                        self.f.no_borrow = Some((sp.start, sp.end));
+                        self.f.no_ref = Some((sp.start, sp.end));
                     }
                 }
                 arg
