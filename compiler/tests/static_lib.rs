@@ -149,3 +149,35 @@ fn a_library_of_another_kind_is_refused() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+/// A Windows static library is its own `.lib`: the import library of a DLL must not be written over it.
+#[test]
+fn a_windows_static_library_is_not_an_import_library() {
+    let dir = scratch("winstatic");
+    std::fs::write(dir.join("calc.pel"), CALC).unwrap();
+    succeed(
+        Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["build", "--lib=static", "--target=windows", "calc.pel"])
+            .current_dir(&dir),
+    );
+    let bytes = std::fs::read(dir.join("calc.lib")).unwrap();
+    let marker = b"__IMPORT_DESCRIPTOR";
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+}
+
+/// The header and the import library are named after the DLL, also one called `lib.dll`.
+#[test]
+fn a_windows_library_keeps_its_own_name() {
+    let dir = scratch("winname");
+    std::fs::write(dir.join("calc.pel"), CALC).unwrap();
+    for name in ["lib", "library"] {
+        succeed(
+            Command::new(env!("CARGO_BIN_EXE_pelago"))
+                .args(["build", "--lib", "--target=windows", "-o"])
+                .args([&format!("{name}.dll"), "calc.pel"])
+                .current_dir(&dir),
+        );
+        assert!(dir.join(format!("{name}.h")).exists());
+        assert!(dir.join(format!("{name}.lib")).exists());
+    }
+}

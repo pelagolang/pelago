@@ -580,6 +580,7 @@ impl<'p> Checker<'p> {
                             format!("`{name}` is a `var`; compile-time code cannot read it"),
                         );
                     }
+                    self.check_unsafe_var(span, def);
                     let declared = self.global_ty(def);
                     // A module-level `const` with no type and a float literal as its value is a
                     // literal constant: each use takes the type its context asks for, like the
