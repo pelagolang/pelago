@@ -5,16 +5,17 @@
 //! byte offsets. [`LineMap`] converts between them.
 
 use super::docs;
+use crate::deps::Tree;
 use crate::highlight::{classify, Class};
 use crate::keyword::Keyword;
 use crate::lexer::tokenize;
-use crate::package::{Diagnostic, ModuleId, Program};
+use crate::package::{Diagnostic, ModuleId, PackageId, Program};
 use crate::resolve::{resolve, DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
 use crate::typecheck::{check, Typed};
 use crate::types::TyKind;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// One entry of a completion list: the name, its protocol kind, its signature and its description.
 pub struct Completion {
@@ -39,10 +40,20 @@ pub struct Analysis {
     pub diags: Vec<Diagnostic>,
     /// The module of each source file, with its uri.
     pub modules: Vec<(String, ModuleId)>,
+    /// The modules of the packages Islet installed or the project imports: they can be opened,
+    /// but their diagnostics and edits are not this package's.
+    pub external: Vec<(String, ModuleId)>,
+}
+
+/// What the package imports, with the sources of each package (in the order of `tree.packages`).
+#[derive(Default)]
+pub struct Dependencies {
+    pub(crate) tree: Option<Tree>,
+    pub(crate) files: Vec<Vec<SourceFile>>,
 }
 
 /// Checks a package made of `files` (and the core library).
-pub fn analyze(name: &str, files: &[SourceFile]) -> Analysis {
+pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysis {
     // The core library is checked once; each change after it checks only the rest.
     let mut program = crate::warm::prepare();
     let refs: Vec<(&str, &str)> = files
@@ -50,21 +61,36 @@ pub fn analyze(name: &str, files: &[SourceFile]) -> Analysis {
         .map(|f| (f.module.as_str(), f.text.as_str()))
         .collect();
     let pid = program.add_package(name, &refs);
+    let ids = match &deps.tree {
+        Some(tree) => program
+            .add_tree(pid, tree, &mut BTreeMap::new(), |i, _| {
+                Ok(deps.files[i]
+                    .iter()
+                    .map(|f| (f.module.clone(), f.text.clone()))
+                    .collect())
+            })
+            // The sources are already read, so nothing here can fail.
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let resolved = resolve(&program);
     let typed = check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
     diags.sort_by_key(|d| (d.module, d.span.start, d.span.end));
     diags.dedup();
-    let modules = files
+    let module_of = |package: PackageId, f: &SourceFile| {
+        program
+            .modules
+            .iter()
+            .find(|m| m.package == package && !m.synthetic && m.path == f.module)
+            .map(|m| (f.uri.clone(), m.id))
+    };
+    let modules = files.iter().filter_map(|f| module_of(pid, f)).collect();
+    let external = ids
         .iter()
-        .filter_map(|f| {
-            program
-                .modules
-                .iter()
-                .find(|m| m.package == pid && !m.synthetic && m.path == f.module)
-                .map(|m| (f.uri.clone(), m.id))
-        })
+        .zip(&deps.files)
+        .flat_map(|(id, files)| files.iter().filter_map(|f| module_of(*id, f)))
         .collect();
     Analysis {
         program,
@@ -72,6 +98,7 @@ pub fn analyze(name: &str, files: &[SourceFile]) -> Analysis {
         typed,
         diags,
         modules,
+        external,
     }
 }
 
@@ -311,6 +338,13 @@ impl Analysis {
             .copied()
     }
 
+    /// Is the name at `off` a local variable, which no other package can see?
+    pub fn is_local(&self, m: ModuleId, off: usize) -> bool {
+        self.ident_at(m, off)
+            .and_then(|id| self.def_of_name(m, id.start))
+            .is_some_and(|d| self.resolved.def(d).kind == DefKind::Local)
+    }
+
     pub fn definition(&self, m: ModuleId, off: usize) -> Option<(ModuleId, Span)> {
         let id = self.ident_at(m, off)?;
         let def = self.resolved.def(self.def_of_name(m, id.start)?);
@@ -351,12 +385,18 @@ impl Analysis {
     }
 
     /// The name under the cursor if it can be renamed: it must be declared in a file of the package
-    /// (not the library, not a built-in).
+    /// or of another member it imports (not the library, an installed package or a built-in).
     pub fn prepare_rename(&self, m: ModuleId, off: usize) -> Option<(String, Span)> {
         let id = self.ident_at(m, off)?;
         let def = self.resolved.def(self.def_of_name(m, id.start)?);
         let file = def.file?;
-        if !self.modules.iter().any(|(_, x)| *x == file) || def.kind == DefKind::Module {
+        let ours = self.modules.iter().any(|(_, x)| *x == file)
+            || self.external.iter().any(|(_, x)| *x == file)
+                && !self
+                    .program
+                    .package(self.program.module(file).package)
+                    .dependency;
+        if !ours || def.kind == DefKind::Module {
             return None;
         }
         Some((def.name.clone(), id))
@@ -750,8 +790,18 @@ impl Analysis {
                     .and_then(|p| self.typed.adts.get(&p))
                     .and_then(|a| a.fields.iter().find(|(f, _)| *f == def))
                     .map(|(_, t)| t);
+                // A bit field says how many bits it has.
+                let width = d
+                    .parent
+                    .and_then(|p| {
+                        let fields = &self.typed.adts.get(&p)?.fields;
+                        let at = fields.iter().position(|(f, _)| *f == def)?;
+                        let members = self.typed.c_bits.get(&p)?;
+                        members.iter().find(|m| m.field == Some(at))?.width
+                    })
+                    .map_or(String::new(), |w| format!(" : {w}"));
                 match self.typed.local_tys.get(&def).or(field_ty) {
-                    Some(t) => format!("{tag}{}: {}", d.name, ty(*t)),
+                    Some(t) => format!("{tag}{}: {}{width}", d.name, ty(*t)),
                     None => format!("{tag}{}", d.name),
                 }
             }
