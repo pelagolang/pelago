@@ -30,7 +30,7 @@ impl<'p> Checker<'p> {
                 Node::Global { file, decl, .. } => decl
                     .init
                     .as_ref()
-                    .is_some_and(|i| self.static_init(*file, i)),
+                    .is_some_and(|i| self.static_init(*file, i, 0)),
                 _ => false,
             })
             .map(|(def, _)| *def)
@@ -81,6 +81,14 @@ impl<'p> Checker<'p> {
 
     /// Is this name a module constant whose window is onto static data?
     fn static_const(&self, file: ModuleId, id: &Ident) -> bool {
+        self.static_name(file, id, 0)
+    }
+
+    /// `seen` bounds the walk: constants may name each other in a circle.
+    fn static_name(&self, file: ModuleId, id: &Ident, seen: u32) -> bool {
+        if seen > 32 {
+            return false;
+        }
         let Some(def) = self.res.use_at(file, id.span.start) else {
             return false;
         };
@@ -88,14 +96,14 @@ impl<'p> Checker<'p> {
             Some(Node::Global { file, decl, .. }) => decl
                 .init
                 .as_ref()
-                .is_some_and(|i| self.static_init(*file, i)),
+                .is_some_and(|i| self.static_init(*file, i, seen + 1)),
             _ => false,
         }
     }
 
-    fn static_init(&self, file: ModuleId, e: &Expr) -> bool {
+    fn static_init(&self, file: ModuleId, e: &Expr, seen: u32) -> bool {
         match &e.kind {
-            ExprKind::Paren(x) | ExprKind::Meta(x) => self.static_init(file, x),
+            ExprKind::Paren(x) | ExprKind::Meta(x) => self.static_init(file, x, seen),
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Name(id) => matches!(
                     Kind::of(id.text(&self.program.module(file).src)),
@@ -104,9 +112,9 @@ impl<'p> Checker<'p> {
                 _ => false,
             },
             ExprKind::Index { base, index } if matches!(index.kind, ExprKind::Range { .. }) => {
-                self.static_init(file, base)
+                self.static_init(file, base, seen)
             }
-            ExprKind::Name(id) => self.static_const(file, id),
+            ExprKind::Name(id) => self.static_name(file, id, seen),
             _ => false,
         }
     }
