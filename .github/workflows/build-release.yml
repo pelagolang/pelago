@@ -1,7 +1,8 @@
 # Builds the six release archives. Called by release.yml (tags) and nightly.yml.
 #
 # GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends without having run. Only then
-# the same build runs on a Blacksmith Mac, which is paid by the minute. A failing build does not start it.
+# a tagged release runs the same build on a Blacksmith Mac, which is paid by the minute. A failing build does not start
+# it, and a nightly never does: it fails, and the next night tries again.
 #
 # The job GitHub never ran stays cancelled, so a caller cannot go by this workflow's result. It checks instead that
 # all six archives arrived.
@@ -18,6 +19,10 @@ on:
         description: "The commit to build"
         required: true
         type: string
+      mac_fallback:
+        description: "Use a paid Blacksmith Mac when GitHub has none (tagged releases only)"
+        type: boolean
+        default: false
 
   # A manual run, to test the packaging from a branch without cutting a nightly.
   workflow_dispatch:
@@ -30,6 +35,10 @@ on:
         description: "The commit to build"
         required: true
         type: string
+      mac_fallback:
+        description: "Use a paid Blacksmith Mac when GitHub has none"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -62,7 +71,7 @@ jobs:
 
   macos-x86-fallback:
     needs: macos-x86
-    if: ${{ !cancelled() && needs.macos-x86.outputs.started != 'true' }}
+    if: ${{ !cancelled() && inputs.mac_fallback && needs.macos-x86.outputs.started != 'true' }}
     uses: ./.github/workflows/build-target.yml
     with:
       version: ${{ inputs.version }}
@@ -82,7 +91,7 @@ jobs:
 
   macos-arm-fallback:
     needs: macos-arm
-    if: ${{ !cancelled() && needs.macos-arm.outputs.started != 'true' }}
+    if: ${{ !cancelled() && inputs.mac_fallback && needs.macos-arm.outputs.started != 'true' }}
     uses: ./.github/workflows/build-target.yml
     with:
       version: ${{ inputs.version }}

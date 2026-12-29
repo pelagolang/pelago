@@ -117,11 +117,7 @@ fn dial(at: ip.endpoint, deadline: int) -> stream ! io_error {
     const fd = sys.open(at, false)
     if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
     const made = stream(fd)
-    var rc = sys.connect(fd, at)
-    if rc == 0 - sys.eInProgress || rc == 0 - sys.eAgain || rc == 0 - sys.eInterrupted {
-        rc = sys.wait(fd, true, deadline)
-        if rc == 0 { rc = sys.pending(fd) }
-    }
+    const rc = sys.dial(fd, at, deadline)
     if rc < 0 { return err(failed(rc, "connecting to", "#at")) }
     ok(sink made)
 }
@@ -140,12 +136,12 @@ impl listener {
     pub fn accept(inout self) -> stream ! io_error {
         if sys.passed(self.until) { return err(late("accepting on", "a socket")) }
         while true {
-            const fd = sys.accept(self.fd)
+            const fd = sys.takeNext(self.fd, self.until)
             if fd >= 0 { return ok(stream(fd)) }
             if fd == 0 - sys.eAgain {
                 const rc = sys.wait(self.fd, false, self.until)
                 if rc < 0 { return err(failed(rc, "accepting on", "a socket")) }
-            } else if fd != 0 - sys.eInterrupted && fd != -103 {
+            } else if (fd != 0 - sys.eInterrupted || cancelled()) && fd != -103 {
                 /// A connection that died while it waited in the queue (-103) is passed over.
                 return err(failed(fd, "accepting on", "a socket"))
             }
@@ -268,11 +264,11 @@ fn receiveSome(fd: int, buf!: [byte..], deadline: int) -> int ! io_error {
     const dst = rtHdrData(rtAddrOf(buf))
     if sys.passed(deadline) { return err(late("reading", "a connection")) }
     while true {
-        const n = sys.receive(fd, dst, want)
+        const n = sys.readSome(fd, dst, want, deadline)
         if n >= 0 { return ok(n) }
         if n == 0 - sys.eAgain {
             waitFor(fd, false, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "reading", "a connection"))
         }
     }
@@ -285,11 +281,11 @@ fn sendSome(fd: int, data: [byte..], deadline: int) -> int ! io_error {
     const src = rtHdrData(rtAddrOf(data))
     if sys.passed(deadline) { return err(late("writing", "a connection")) }
     while true {
-        const n = sys.send(fd, src, want)
+        const n = sys.writeSome(fd, src, want, deadline)
         if n >= 0 { return ok(n) }
         if n == 0 - sys.eAgain {
             waitFor(fd, true, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "writing", "a connection"))
         }
     }
@@ -302,12 +298,12 @@ fn sendAllParts(fd: int, parts: [[byte]], deadline: int) -> void ! io_error {
     var done = 0
     while done < total {
         if sys.passed(deadline) { return err(late("writing", "a connection")) }
-        const n = sys.sendParts(fd, parts, done)
+        const n = sys.writeVectors(fd, parts, done, deadline)
         if n >= 0 {
             done += n
         } else if n == 0 - sys.eAgain {
             waitFor(fd, true, deadline)?
-        } else if n != 0 - sys.eInterrupted {
+        } else if n != 0 - sys.eInterrupted || cancelled() {
             return err(failed(n, "writing", "a connection"))
         }
     }
