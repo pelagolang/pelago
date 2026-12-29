@@ -613,6 +613,39 @@ fn many_waiting_sockets() {
     }
 }
 
+/// The workers are still waiting for work when the program ends, and ending must be clean every time.
+#[test]
+fn ending_with_workers_is_clean() {
+    // Each run costs a process start; Windows is where the exit is in question.
+    if !cfg!(windows) {
+        return;
+    }
+    let program = MANY_WAITERS.replace(
+        "fn main() -> void ! io_error {\n",
+        "fn main() -> void ! io_error {\n    print(workers(4))\n",
+    );
+    let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), program).unwrap();
+    let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg("prog.pel")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for run in 0..300 {
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "run {run}: {}", out.status);
+    }
+}
+
 #[test]
 fn cancel_wakes_a_socket_wait() {
     for workers in ["", "    print(workers(4))\n"] {
