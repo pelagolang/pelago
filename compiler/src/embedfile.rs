@@ -83,7 +83,7 @@ pub fn load(
             Component::CurDir => {}
             Component::ParentDir => at.push(".."),
             Component::Normal(name) => {
-                check_case(&at, name).map_err(&no)?;
+                check_case(&at, name).map_err(no)?;
                 at.push(name);
             }
             _ => return Err(no("write a relative path".to_string())),
@@ -124,7 +124,7 @@ pub fn load(
                 files.push((name.to_string(), bytes));
                 Ok(())
             })
-            .map_err(&no)?;
+            .map_err(no)?;
             files.sort_by(|a, b| a.0.cmp(&b.0));
             table(&files)
         }
@@ -132,7 +132,7 @@ pub fn load(
             if !full.is_file() {
                 return Err(no("this is not a regular file".to_string()));
             }
-            let bytes = read(&full).map_err(&no)?;
+            let bytes = read(&full).map_err(no)?;
             if kind == Kind::Text {
                 if let Err(e) = std::str::from_utf8(&bytes) {
                     return Err(format!(
