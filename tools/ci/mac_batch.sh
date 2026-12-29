@@ -12,7 +12,7 @@ trap 'git worktree remove --force "$tmp" 2>/dev/null || true' EXIT
 git fetch -q origin main
 git worktree add -q --detach "$tmp" origin/main
 for pr in "$@"; do
-  git fetch -q origin "pull/$pr/head"
+  git -C "$tmp" fetch -q origin "pull/$pr/head"
   git -C "$tmp" merge -q --no-ff -m "chore(ci): batch #$pr for the mac run" FETCH_HEAD ||
     { echo "#$pr conflicts with the batch: leave it out or rebase it" >&2; exit 1; }
 done
