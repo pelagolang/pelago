@@ -173,6 +173,10 @@ fn number(os: Os, call: Sys) -> i64 {
 /// The entry points of the runtime.
 #[derive(Clone)]
 pub struct Runtime {
+    /// What the system routines allocate and free with: on Windows with threads the locked entries, since two
+    /// threads can be in those routines at once; elsewhere the routines themselves.
+    pub os_alloc: Label,
+    pub os_free: Label,
     /// `rtWrite(fd = x0, ptr = x1, len = x2)`: writes everything or gives up on an error.
     pub write_fd: Label,
     /// `rtPrint(ptr = x0, len = x1)`: appends to the output buffer.
@@ -621,7 +625,9 @@ pub fn emit_for(
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
         os_calls[os_index(OsKind::LibraryLeave)] = leave;
     }
-    let rt = Runtime {
+    let mut rt = Runtime {
+        os_alloc: a.new_label(),
+        os_free: a.new_label(),
         write_fd: a.new_label(),
         print: l_print,
         stop: a.new_label(),
@@ -641,6 +647,11 @@ pub fn emit_for(
         ctx_switch: a.new_label(),
         library,
         os: os_calls,
+    };
+    (rt.os_alloc, rt.os_free) = if os == Os::Windows && uses.threads {
+        (rt.alloc_x, rt.free_x)
+    } else {
+        (rt.alloc, rt.free)
     };
     let flush = a.new_label();
     let (lock_l, flush_all, flush_some) = (a.new_label(), a.new_label(), a.new_label());
@@ -2170,7 +2181,7 @@ fn win_open(a: &mut Asm, rt: &Runtime) {
     a.bind(sd);
     a.lsl_ri(X0, X21, 1);
     a.add_ri(X0, X0, 2);
-    a.bl(rt.alloc);
+    a.bl(rt.os_alloc);
     a.mov_rr(X22, X0);
     a.mov_ri(X0, 65001); // CP_UTF8
     a.mov_ri(X1, 0);
@@ -2225,7 +2236,7 @@ fn win_open(a: &mut Asm, rt: &Runtime) {
     win_call(a, IMP_GET_LAST_ERROR);
     a.mov_rr(X20, X0);
     a.mov_rr(X0, X22);
-    a.bl(rt.free);
+    a.bl(rt.os_free);
     a.adds_ri(XZR, X19, 1); // the handle is -1 on failure
     a.b_cond(Cond::Eq, failed);
     a.mov_rr(X0, X19);
@@ -3610,7 +3621,7 @@ fn emit_os(
         a.bind(wd);
         a.lsl_ri(X0, X21, 1);
         a.add_ri(X0, X0, 2);
-        a.bl(rt.alloc);
+        a.bl(rt.os_alloc);
         a.mov_rr(X22, X0);
         a.mov_ri(X0, 65001); // CP_UTF8
         a.mov_ri(X1, 0);
@@ -3700,7 +3711,7 @@ fn emit_os(
         a.bind(cwd);
         a.lsl_ri(X0, X21, 1);
         a.add_ri(X0, X0, 2);
-        a.bl(rt.alloc);
+        a.bl(rt.os_alloc);
         a.mov_rr(X20, X0);
         a.mov_rr(X0, X21);
         a.mov_rr(X1, X20);
@@ -3730,7 +3741,7 @@ fn emit_os(
         // its size in characters at 192), then UTF-8 at offset 65 of the record, 64 bytes at most.
         a.bind(host);
         a.mov_ri(X0, 256);
-        a.bl(rt.alloc);
+        a.bl(rt.os_alloc);
         a.mov_rr(X20, X0);
         a.mov_ri(X9, 64);
         a.str(X9, X20, 192, 4);
@@ -3807,7 +3818,7 @@ fn emit_os(
         a.cmp_rr(X24, X9);
         a.b_cond(Cond::Eq, fail);
         a.mov_ri(X0, 16400);
-        a.bl(rt.alloc);
+        a.bl(rt.os_alloc);
         a.mov_rr(X20, X0);
         a.mov_rr(X0, X24);
         a.mov_ri(X1, 0x9_00A8); // FSCTL_GET_REPARSE_POINT
@@ -3944,11 +3955,11 @@ fn emit_os(
         a.bind(done);
         a.bind(freeing);
         a.mov_rr(X0, X19);
-        a.bl(rt.free);
+        a.bl(rt.os_free);
         let no_free2 = a.new_label();
         a.cbz(X20, no_free2);
         a.mov_rr(X0, X20);
-        a.bl(rt.free);
+        a.bl(rt.os_free);
         a.bind(no_free2);
         a.mov_rr(X0, X23);
         a.ldr(X23, SP, 0, 8);
