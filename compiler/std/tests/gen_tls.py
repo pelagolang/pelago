@@ -53,13 +53,15 @@ def certificates():
     ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([1] * 32))
     key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([2] * 32))
 
-    def build(subject, public, ca, use=ExtendedKeyUsageOID.SERVER_AUTH, host="pelago.test"):
+    def build(subject, public, ca, use=ExtendedKeyUsageOID.SERVER_AUTH, host="pelago.test", may_sign=True):
         b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("test ca"))
              .public_key(public).serial_number(7 if ca else 8).not_valid_before(start).not_valid_after(end)
              .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
         if not ca:
             b = (b.add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), False)
                  .add_extension(x509.ExtendedKeyUsage([use]), False))
+        if not may_sign:
+            b = b.add_extension(x509.KeyUsage(False, False, True, False, False, False, False, False, False), True)
         return b.sign(ca_key, None)
 
     pem = serialization.Encoding.PEM
@@ -67,8 +69,9 @@ def certificates():
     leaf = build("pelago.test", key.public_key(), False).public_bytes(pem).decode()
     client = build("test client", key.public_key(), False, ExtendedKeyUsageOID.CLIENT_AUTH).public_bytes(pem).decode()
     second = build("other.test", key.public_key(), False, host="other.test").public_bytes(pem).decode()
+    sealed = build("pelago.test", key.public_key(), False, may_sign=False).public_bytes(pem).decode()
     private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
-    return ca, leaf, private, client, second
+    return ca, leaf, private, client, second, sealed
 
 
 def responses():
@@ -133,7 +136,7 @@ def main():
     master = get("server", 'extract secret "master"', "secret")
     keys = t[("server", "derive write traffic keys for handshake data")]
     flight = t[("server", "send handshake record+")]
-    ca, leaf, private, client, second = certificates()
+    ca, leaf, private, client, second, sealed = certificates()
 
     staples = "".join(f'    stapled({lit(n)}, "{r}", {v})?\n' for n, r in responses() for v in (772, 771)).rstrip()
     out = f'''/// Written by `gen_tls.py`; do not edit.
@@ -184,6 +187,7 @@ const leafPem = {lit(leaf)}
 const keyPem = {lit(private)}
 const clientPem = {lit(client)}
 const secondPem = {lit(second)}
+const sealedPem = {lit(sealed)}
 
 fn entropy(n: int) -> [byte] {{
     var out: [byte] = []
@@ -488,6 +492,31 @@ fn stapled(label: str, response: str, highest: int) -> int ! error {{
     ok(0)
 }}
 
+/// A certificate whose key usage does not let it sign, as every handshake needs it to.
+fn noSigning(highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(highest, "pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }}, entropy(3), at)?
+    const id = tls.identity.fromPem(sealedPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [] }}, entropy(4), at)?
+    var said = ""
+    for i of 0..3 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(_): {{}}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                if said == "" {{ said = describe(e) }}
+            }}
+        }}
+    }}
+    print("key may not sign #highest: #(c.established()) #said")
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -519,6 +548,8 @@ fn main() -> void ! error {{
         byName("third.test", version)?
     }}
 {staples}
+    noSigning(772)?
+    noSigning(771)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?

@@ -1,7 +1,10 @@
 /// The client's side of BoringSSL's test runner (BoGo, `ssl/test/runner` with `util/testresult`). Build it, then in
 /// the runner's folder:
 ///
-///     go test -shim-path=<this program> -allow-unimplemented -loose-errors
+///     go test -shim-path=<this program> -shim-config=<bogo_expected.json> -allow-unimplemented -loose-errors
+///
+/// `bogo_expected.json`, beside this file, lists every test that does not pass, each with why. With it the run
+/// has no failures; without it, compare the failures with that list.
 ///
 /// A flag it does not know ends it with code 89, which the runner counts as not implemented.
 import std.fs
@@ -95,12 +98,23 @@ fn parse(args: [string]) -> options {
     o
 }
 
+fn drain(inout socket: tcp.stream) {
+    var chunk = [0; 4096].toList()
+    var open = true
+    while open {
+        switch socket.read!(chunk[..]!) {
+            case ok(n): open = n > 0
+            case err(_): open = false
+        }
+    }
+}
+
 fn connection(o: options, kept: tls.session?, last: bool) -> tls.session? ! error {
     var roots = x509.roots.empty()
-    roots.addPem!(fs.readText(o.trust)?)?
+    if o.trust.len() > 0 { roots.addPem!(fs.readText(o.trust)?)? }
     const address = o.six ? ip.parse("::1") ?? ip.localhost() : ip.localhost()
     var socket = tcp.connect(ip.endpoint { address: address, port: o.port.wrapToUint16() })?
-    socket.deadline!(time.deadline(time.seconds(10))?)
+    socket.deadline!(time.deadline(time.seconds(5))?)
     var id: [byte] = []
     for i of 0..8 { id.push!(((o.id >> (8 * i)) & 255).wrapToByte()) }
     io.writeAll(socket!, id)?
@@ -143,6 +157,9 @@ fn connection(o: options, kept: tls.session?, last: bool) -> tls.session? ! erro
                 const alert = c.takeOutgoing!()
                 if alert.len() > 0 { io.writeAll(socket!, alert)? }
                 note("#e")
+                /// Read what is still coming, so that closing does not reset the connection before the runner has
+                /// seen the alert.
+                drain(socket!)
                 os.exit(1)
             }
         }

@@ -732,6 +732,8 @@ pub struct engine {
     failed: bool
     failure: tls_error
     quiet: int
+    /// The other side asked for new keys; they are sent before the next data.
+    updateOwed: bool
 
     //~ A client that will check the server's certificate for `name` (a DNS name or an IP address) at time `now`.
     //~ `entropy` is 32 fresh random bytes. The first bytes to send are ready at once.
@@ -833,7 +835,10 @@ pub struct engine {
             const to = from + 16384 < plain.len() ? from + 16384 : plain.len()
             var chunk: [byte] = []
             for i of from..to { chunk.push!(plain[i]) }
-            if self.writeKeys.seq >= 16000000 && !self.old { updateWriteKeys(self!, false) }
+            if self.updateOwed || (self.writeKeys.seq >= 16000000 && !self.old) {
+                self.updateOwed = false
+                updateWriteKeys(self!, false)
+            }
             const record = self.writeKeys.seal!(23, chunk)
             append(self.output!, record)
             from = to
@@ -955,6 +960,7 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         failed: false,
         failure: decodeError(),
         quiet: 0,
+        updateOwed: false,
     }
 
 /// ---- Sending ----------------------------------------------------------------------------------
@@ -969,7 +975,13 @@ fn sendRecords(inout e: engine, kind: int, data: [byte]) {
             append(e.output!, record)
         } else {
             e.output.push!(kind.wrapToByte())
-            put(e.output!, 0x0303, 2)
+            /// The very first hello says TLS 1.0 here, which the oldest servers and middleboxes expect (RFC 8446
+            /// 5.1); every record after it says 1.2.
+            put(
+                e.output!,
+                !e.isServer && e.at == stage.hello && !e.retried && kind == 22 ? 0x0301 : 0x0303,
+                2,
+            )
             vector(e.output!, 2, chunk)
         }
         from = to
@@ -1423,7 +1435,13 @@ fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_err
             const message = cut(e.pending, from, from + 4 + length)
             from += 4 + length
             const epochBefore = copy e.readKeys.secret
+            const retriedBefore = e.retried
             handleMessage(e!, message)?
+            /// Nothing may follow a retry request: the other side is waiting for the new hello.
+            if !e.isServer &&
+                e.retried &&
+                !retriedBefore &&
+                from != e.pending.len() { return err(unexpected()) }
             /// Keys may only change at the end of a record.
             if e.readKeys.secret != epochBefore &&
                 from != e.pending.len() { return err(unexpected()) }
@@ -1482,6 +1500,14 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
         if offered < 0 { return err(fault(tls_kind.protocol, 109, "the certificate request lacks signature algorithms")) }
         var sr = readerOf(ext.bodies[offered])
         e.requestSchemes = numbers(sr.vec!(2)?)?
+        sr.done()?
+        const authorities = ext.find(47)
+        if authorities >= 0 {
+            var ar = readerOf(ext.bodies[authorities])
+            const listed = ar.vec!(2)?
+            ar.done()?
+            if listed.len() == 0 { return err(decodeError()) }
+        }
         e.certificateAsked = true
     } else if e.at == stage.certificate && kind == 11 {
         onCertificate(e!, r!)?
@@ -1749,10 +1775,20 @@ fn onEncryptedExtensions(inout e: engine, inout r: reader) -> void ! tls_error {
         const kind = ext.kinds[i]
         if kind == 16 {
             chosenProtocol(e!, ext.bodies[i])?
-        } else if kind != 0 && kind != 10 {
+        } else if kind == 0 {
+            nameAck(e, ext.bodies[i])?
+        } else if kind != 10 {
             return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
         }
     }
+}
+
+/// The server's answer to the name sent is empty, and only answers a name that was sent.
+fn nameAck(e: engine, body: [byte]) -> void ! tls_error {
+    if isAddress(e.name) {
+        return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
+    }
+    if body.len() != 0 { return err(decodeError()) }
 }
 
 /// The protocol list of an ALPN extension with one name in it.
@@ -1795,6 +1831,12 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
         const raw = list.vec!(3)?
         if !e.old {
             const ext = readExtensions(list.vec!(2)?)?
+            /// The leaf carries only what was asked for; further certificates' extensions are passed over.
+            for kind of ext.kinds {
+                if count == 0 && (e.isServer || kind != 5) {
+                    return err(fault(tls_kind.protocol, 110, "a certificate has an extension that was not asked for"))
+                }
+            }
             const st = ext.find(5)
             if count == 0 && st >= 0 { stapled = copy ext.bodies[st] }
         }
@@ -1820,6 +1862,10 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
             case ok(_): {}
             case err(problem): return err(refused(problem))
         }
+    }
+    /// Every handshake here has the certificate's key sign (RFC 8446 4.4.2.2, RFC 8422 5.3).
+    if chain[0].keyUsage >= 0 && chain[0].keyUsage & 1 == 0 {
+        return err(fault(tls_kind.certificate, 47, "the certificate's key may not sign"))
     }
     e.leaf = [copy chain[0]]
     if !e.isServer {
@@ -2257,7 +2303,15 @@ fn acceptOldHello(
         } else if kind == 5 && ext.bodies[i].len() == 0 {
             /// A certificate status message follows the certificate.
             e.stapleWanted = true
-        } else if kind != 0 && kind != 11 {
+        } else if kind == 0 {
+            nameAck(e, ext.bodies[i])?
+        } else if kind == 11 {
+            var formats = readerOf(ext.bodies[i])
+            const listed = formats.vec!(1)?
+            formats.done()?
+            if !has0(listed) { return err(illegal("the server leaves out the uncompressed point format")) }
+        } else if kind != 10 {
+            /// (Some servers send their supported groups here, which says nothing and is passed over.)
             return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
         }
     }
@@ -2524,7 +2578,8 @@ fn keyUpdate(inout e: engine, kind: int, inout r: reader) -> void ! tls_error {
     const size = hashSize(e.suite)
     const next = expandLabel(size, e.readKeys.secret, "traffic upd", [], size)
     e.readKeys = keysFrom(e.suite, next)
-    if request == 1 && !e.sentClose { updateWriteKeys(e!, false) }
+    /// However many requests arrive while nothing is written, one update answers them (RFC 8446 4.6.3).
+    if request == 1 && !e.sentClose { e.updateOwed = true }
 }
 
 /// ---- Streams ----------------------------------------------------------------------------------
