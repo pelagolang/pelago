@@ -382,6 +382,100 @@ fn tls_streams_work_over_a_socket() {
     assert_eq!(code, 0);
 }
 
+/// A root the macOS keychain was told to trust is honoured, and one it was told to deny is not. This changes the
+/// machine's trust settings, so it runs only on CI, where the runner is thrown away, and never on a person's Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn x509_macos_keychain_judges_added_roots() {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-keychain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{program} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let (ca, ca_key) = (file("ca.pem"), file("ca.key"));
+    let (leaf, key, request) = (file("leaf.pem"), file("leaf.key"), file("leaf.csr"));
+    let extensions = file("leaf.ext");
+    std::fs::write(
+        &extensions,
+        "subjectAltName=DNS:pelago.test\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    #[rustfmt::skip]
+    run("openssl", &["req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "30", "-subj", "/CN=pelago keychain test", "-keyout", &ca_key, "-out", &ca]);
+    #[rustfmt::skip]
+    run("openssl", &["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=pelago.test", "-keyout", &key, "-out", &request]);
+    #[rustfmt::skip]
+    run("openssl", &["x509", "-req", "-sha256", "-days", "20", "-in", &request, "-CA", &ca, "-CAkey", &ca_key, "-set_serial", "7", "-extfile", &extensions, "-out", &leaf]);
+    let chain = file("chain.pem");
+    let both = std::fs::read_to_string(&leaf).unwrap() + &std::fs::read_to_string(&ca).unwrap();
+    std::fs::write(&chain, both).unwrap();
+
+    let src = format!(
+        r#"import std.fs
+import std.time
+import std.x509
+
+fn main() -> void ! error {{
+    const roots = x509.roots.system()?
+    const chain = x509.parsePem(fs.readText("{chain}")?)?
+    switch x509.verify(chain, roots, "pelago.test", time.wallNow()?, x509.usage.server) {{
+        case ok(_): print("accepted")
+        case err(e): print("refused: #e")
+    }}
+}}
+"#
+    );
+    let judge = |want: &str| {
+        let (out, err, code) = run_with(&["--native"], &src, &[], "");
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.starts_with(want), "expected {want}: {out}{err}");
+    };
+    /// Takes the test root out again however the test ends.
+    struct Added<'a>(&'a str);
+    impl Drop for Added<'_> {
+        fn drop(&mut self) {
+            for args in [
+                &["security", "remove-trusted-cert", "-d", self.0][..],
+                &[
+                    "security",
+                    "delete-certificate",
+                    "-c",
+                    "pelago keychain test",
+                    "/Library/Keychains/System.keychain",
+                ],
+            ] {
+                let _ = std::process::Command::new("sudo").args(args).status();
+            }
+        }
+    }
+    let trust = |result: &str| {
+        #[rustfmt::skip]
+        run("sudo", &["security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
+    };
+
+    judge("refused");
+    let added = Added(&ca);
+    trust("trustRoot");
+    judge("accepted");
+    trust("deny");
+    judge("refused");
+    drop(added);
+    judge("refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The chain goes to Windows' own checker. The test root is put in the machine's store only on CI, where the
 /// runner is thrown away afterwards; elsewhere only the refusal is checked.
 #[cfg(windows)]
