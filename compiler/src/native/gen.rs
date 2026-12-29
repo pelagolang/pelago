@@ -237,11 +237,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             }
         }
         g.a.rebases = p.rebases();
+        g.a.fixed = p.needs_fixed_address();
     }
+    // Position independent, unless a linked object holds an address that cannot be adjusted.
+    let default_base = if g.a.fixed { elf::BASE } else { 0 };
     let write = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
@@ -254,7 +257,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Linux => elf::write(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
