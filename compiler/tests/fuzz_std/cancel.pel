@@ -1,0 +1,92 @@
+//~ Deadlines and cancellation with several workers: no wait may be missed and nothing may leak.
+
+import std.time
+
+fn blocked(rx: receiver<string>, m: lock<string>, c: condvar, sem: semaphore) -> int {
+    var got = 0
+    while !cancelled() {
+        switch rx.recvOrCancel(0) {
+            case some(s): got += s.len()
+            case none:
+                if !cancelled() { break }
+        }
+    }
+    got
+}
+
+fn chatty(tx: sender<string>, sem: semaphore, m: lock<string>) -> int {
+    var sent = 0
+    for i in 0..50 {
+        if cancelled() { break }
+        sem.acquire()
+        m.with(s ~> { if s.len() < 100 { yield_now() } })
+        sem.release()
+        const name = "message number #i"
+        switch tx.send(name!!) { case ok(_): sent += 1 case err(_): return sent }
+    }
+    sent
+}
+
+/// Waits that run out race with the sends that would end them.
+fn impatient(rx: receiver<string>) -> int {
+    var got = 0
+    while got < 40 {
+        select {
+            case s = rx.recv() {
+                if s.isNone() { break }
+                got += 1
+            }
+            case timeout(time.micros(got % 3 * 20)) {}
+        }
+    }
+    got
+}
+
+fn deadlines() {
+    var total = 0
+    for round in 0..200 {
+        const (tx, rx) = chan<string>(round % 2)
+        scope s {
+            const r = s.spawn([sink rx] () ~> impatient(rx))
+            s.spawn([sink tx] () ~> {
+                for i in 0..40 {
+                    if i % (1 + round % 5) == 0 { yield_now() }
+                    switch tx.send("number #i") { case ok(_): {} case err(_): break }
+                }
+            })
+            total += r.join!!()
+        }
+    }
+    print(total)
+}
+
+fn main() {
+    workers(4)
+    var total = 0
+    for round in 0..1000 {
+        const (tx, rx) = chan<string>(round % 3)
+        const m = lock("shared")
+        const c = condvar()
+        const sem = semaphore(1 + round % 2)
+        const m2 = copy m
+        const s2 = copy sem
+        const a = spawn([sink rx, sink c, sink m2, sink s2] () ~> blocked(rx, m2, c, s2))
+        scope s {
+            for k in 0..(1 + round % 4) {
+                const t2 = copy tx
+                const sm = copy sem
+                const lk = copy m
+                s.spawn([sink t2, sink sm, sink lk] () ~> { const n = chatty(t2, sm, lk) })
+            }
+            if round % 2 == 0 {
+                for y in 0..round % 7 { yield_now() }
+                s.cancel()
+            }
+            if round % 5 == 0 { a.cancel() }
+        }
+        a.cancel()
+        total += a.join!!()
+    }
+    print(total > 0)
+    deadlines()
+}

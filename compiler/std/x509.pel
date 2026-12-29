@@ -64,6 +64,8 @@ const maxDepth = 8
 const maxSignatures = 64
 /// Name comparisons against constraints in one verification.
 const maxComparisons = 250000
+/// The shortest RSA modulus a path may hold, in bytes (2048 bits).
+const minRsaBytes = 256
 
 pub enum x509_kind {
     malformed
@@ -392,7 +394,8 @@ fn readExtension(
         var at = all.body
         while at < all.end {
             const list = next(data, at, all.end)?
-            if list.tag != 0xa0 && list.tag != 0xa1 { return err(broken()) }
+            /// An empty list of subtrees is not allowed (RFC 5280 4.2.1.10).
+            if (list.tag != 0xa0 && list.tag != 0xa1) || list.body == list.end { return err(broken()) }
             readSubtrees(c!, data, list, list.tag == 0xa0)?
             at = list.end
         }
@@ -993,6 +996,9 @@ fn mayIssue(
     if !allowed(leaf, signer, budget!) {
         return err(fail(x509_kind.nameMismatch, "#(signer.commonName): its name constraints do not allow this certificate"))
     }
+    if signer.keyKind == key_kind.rsa && signer.publicKey.len() < minRsaBytes {
+        return err(fail(x509_kind.unsupported, "#(signer.commonName): its RSA key is too short"))
+    }
     checkSignature(c, signer)?
 }
 
@@ -1010,10 +1016,26 @@ struct search {
     reason: x509_error
 }
 
+/// Whether `signer`'s name constraints also allow the authorities already on the path below it. Ones an
+/// authority issued to itself are exempt (RFC 5280 6.1.3).
+fn constrains(inout s: search, signer: certificate) -> bool {
+    for k of 0..s.used.len() {
+        const i = s.used[k]
+        if s.others[i].subject == s.others[i].issuer { continue }
+        if !allowed(s.others[i], signer, s.comparisons!) {
+            s.reason = fail(x509_kind.nameMismatch, "#(signer.commonName): its name constraints do not allow a certificate on the path")
+            return false
+        }
+    }
+    true
+}
+
 /// Extends the path upwards from `c`; true once it reaches a trusted certificate.
 fn climb(inout s: search, c: certificate, below: int) -> bool {
-    for root of s.trusted {
-        if root.subject != c.issuer || s.signatures <= 0 { continue }
+    for k of 0..s.trusted.len() {
+        if s.trusted[k].subject != c.issuer || s.signatures <= 0 { continue }
+        const root = copy s.trusted[k]
+        if !constrains(s!, root) { continue }
         s.signatures -= 1
         switch mayIssue(s.leaf, c, root, below, s.at, s.what, s.comparisons!) {
             case ok(_): { return true }
@@ -1028,8 +1050,9 @@ fn climb(inout s: search, c: certificate, below: int) -> bool {
             if u == i { taken = true }
         }
         if taken { continue }
-        s.signatures -= 1
         const signer = copy s.others[i]
+        if !constrains(s!, signer) { continue }
+        s.signatures -= 1
         switch mayIssue(s.leaf, c, signer, below, s.at, s.what, s.comparisons!) {
             case ok(_): {
                 s.used.push!(i)
@@ -1208,6 +1231,16 @@ pub fn verify(
         leaf,
         what,
     ) { return err(fail(x509_kind.badUsage, "#(leaf.commonName): not allowed for this use")) }
+    if !leaf.isCa && (leaf.keyUsage >= 0 && leaf.keyUsage & 32 != 0) {
+        return err(fail(x509_kind.badUsage, "#(leaf.commonName): may sign certificates but is not an authority"))
+    }
+    if !leaf.isCa && (leaf.otherConstraints || leaf.permittedNames.len() + leaf.excludedNames.len() +
+        leaf.permittedRanges.len() + leaf.excludedRanges.len() > 0) {
+        return err(fail(x509_kind.badCertificate, "#(leaf.commonName): name constraints belong to an authority"))
+    }
+    if leaf.keyKind == key_kind.other || (leaf.keyKind == key_kind.rsa && leaf.publicKey.len() < minRsaBytes) {
+        return err(fail(x509_kind.unsupported, "#(leaf.commonName): its key is of an unsupported kind or too short"))
+    }
     if !name.isEmpty() && !names(leaf, name) {
         return err(fail(x509_kind.nameMismatch, "#name: the certificate is for another name (CN=#(leaf.commonName))"))
     }

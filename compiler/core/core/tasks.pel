@@ -77,6 +77,8 @@ pub var rtIdle: int = 0
 /// itself is made by `rtUnlock`, after the lock is free, so that the woken worker does not run into it.
 pub var rtWaking: int = 0
 pub var rtToWake: int = 0
+/// The earliest time a sleeping worker said it would wake by itself (0: none did).
+pub var rtAlarm: int = 0
 pub var rtRunning: int = 0
 pub var rtStop: int = 0
 pub var rtMainT: int = 0
@@ -601,10 +603,19 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
         if ns < 0 || ns > nap { ns = nap }
         for n of rtTaken { taken += n }
     }
+    var mine = 0
+    if ns >= 0 {
+        const at = rtNow() + ns
+        if rtAlarm == 0 || at < rtAlarm {
+            rtAlarm = at
+            mine = at
+        }
+    }
     if main { rtMainIdle = 1 } else { rtIdle += 1 }
     rtUnlock()
     rtFutexWait(wake, seen % 4294967296, ns)
     rtLock()
+    if mine != 0 && rtAlarm == mine { rtAlarm = 0 }
     if main {
         rtMainIdle = 0
     } else {
@@ -620,6 +631,14 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
 
 //~ The loop of a worker thread; `until` is `main`'s block when `main` waits (the loop ends when `main` can go on),
 //~ 0 for a worker thread (ends when `main` has ended). Holds the big lock.
+//~ This worker goes off to run a task, perhaps for long. A sleeper that went to sleep before the first deadline
+//~ was set does not know of it: unless one is due to wake in time, one is woken to sleep until then.
+fn rtKeepTime() {
+    const left = rtUntilDeadline()
+    if left < 0 || (rtAlarm != 0 && rtAlarm <= rtNow() + left + 1000000) { return }
+    if rtIdle > 0 { rtWakeIdle(1) } else { rtWakeMain() }
+}
+
 fn rtLoop(until: int) {
     /// `lone`: a queued task has waited long enough to be taken from a queue that holds only it.
     var lone = false
@@ -641,6 +660,7 @@ fn rtLoop(until: int) {
             nap = 20000
             /// More than a worker can take next is queued: another worker takes it. Lone tasks are the watcher's.
             if rtQueued > 0 && (rtWatcher == 0 || rtStealable()) { rtWakeIdle(1) }
+            if rtTimed.len() > 0 && rtWatcher == 0 { rtKeepTime() }
             rtRunTask(t)
         } else {
             if rtStop == 0 && rtRunning == 0 && rtTimed.len() == 0 && rtMainReady == 0 {
@@ -655,6 +675,40 @@ fn rtLoop(until: int) {
     }
 }
 
+meta if target.os == windows {
+    /// Windows raises the exception on the stack that ran out: there is no other stack to name.
+    fn rtSignalStack() {}
+} else {
+    meta if target.os == macos {
+        const RT_SIGALTSTACK = 53
+        /// `stack_t` is the address, the size, then the flags.
+        const RT_SS_SIZE = 8
+    } else {
+        meta if target.arch == x86_64 {
+            const RT_SIGALTSTACK = 131
+        } else {
+            const RT_SIGALTSTACK = 132
+        }
+        /// `stack_t` is the address, the flags, then the size.
+        const RT_SS_SIZE = 16
+    }
+
+    //~ A stack of its own for this thread's signal handler, which reports a stack overflow and so cannot run on the
+    //~ stack that overflowed (`main`'s thread is given one when the program starts). It lives as long as the thread.
+    fn rtSignalStack() {
+        const size = 32768
+        const base = rtStackNew(2 * size)
+        /// Above it: the system call's seven words, then the `stack_t`.
+        const call = rtOffset(base, size)
+        const stack = rtOffset(call, 64)
+        rtStoreInt(stack, rtAddrInt(base))
+        rtStoreInt(rtOffset(stack, RT_SS_SIZE), size)
+        rtStoreInt(call, RT_SIGALTSTACK)
+        rtStoreInt(rtOffset(call, 8), rtAddrInt(stack))
+        const _ = rtSyscall(call)
+    }
+}
+
 //~ A worker thread's first code: finds its block, then runs tasks for ever.
 fn rtWorkerMain() {
     const sched = rtCast<int, ptr>(rtSched)
@@ -662,6 +716,7 @@ fn rtWorkerMain() {
     const w = rtOffset(rtCast<int, ptr>(rtRegion), 64 * (id + 1))
     rtStoreInt(rtOffset(w, 32), id)
     rtStoreInt(rtCast<int, ptr>(rtThreadWord()), rtAddrInt(w))
+    rtSignalStack()
     rtLock()
     rtLoop(0)
 }
@@ -1361,7 +1416,8 @@ fn rtChanGrow(ch: ptr) {
 pub fn rtSendSharedSlow<T>(ch: ptr, sink value: T) -> void ! closed {
     /// A receiver is parked and nothing is queued: the value goes to it under the scheduler's lock alone, not through
     /// the ring. The queue must be empty, or this value could pass one that this sender queued before.
-    if rtLoadInt(rtOffset(ch, 72)) != 1 || rtLoadInt(rtOffset(ch, 24)) != 0 { return rtQueueShared<T>(ch, sink value) }
+    if rtLoadInt(rtOffset(ch, 72)) != 1 ||
+        rtLoadInt(rtOffset(ch, 24)) != 0 { return rtQueueShared<T>(ch, sink value) }
     rtLock()
     if rtLoadInt(rtOffset(ch, 72)) != 1 || rtLoadInt(rtOffset(ch, 24)) != 0 {
         rtUnlock()
