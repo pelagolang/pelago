@@ -349,6 +349,17 @@ fn x509_chains_are_judged_as_expected() {
 }
 
 #[test]
+fn x509_refuses_what_x509_limbo_says_to() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509_limbo.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("x509_limbo.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
     // Public-key work is beyond the interpreter's step limit, so this runs as machine code.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
