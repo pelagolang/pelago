@@ -28,6 +28,8 @@ pub struct TestCase {
     pub func: String,
     /// True for a file in a `tests/` folder: the whole file is the test (its `main`).
     pub file: bool,
+    /// True for a block with parameters, run many times with generated values.
+    pub property: bool,
 }
 
 impl TestCase {
@@ -46,6 +48,8 @@ impl TestCase {
 
 /// The module that holds the generated `main`.
 const ENTRY: &str = "test__entry";
+
+mod property;
 
 /// Rewrites `files` (module path, source) for a test run: the tests found, and the new file list.
 /// The entry module is added last. Nothing is changed in a file without tests besides the
@@ -84,6 +88,13 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
         };
         // (start, end, replacement) in source order.
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut properties = if in_tests_folder {
+            property::find(&src)
+        } else {
+            Vec::new()
+        };
+        // What the properties add after the file's own text.
+        let mut appended = property::Appended::default();
         let mut depth = 0i32;
         for (i, t) in toks.iter().enumerate() {
             match t.kind {
@@ -103,6 +114,24 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     continue;
                 }
                 let func = format!("t__{}", cases.len());
+                if let Some(at) = properties
+                    .iter()
+                    .position(|p| p.start == t.span.start as usize)
+                {
+                    let p = properties.remove(at);
+                    let (line, _) = index.line_col(&src, t.span.start);
+                    cases.push(TestCase {
+                        module: module.clone(),
+                        name: p.name.clone(),
+                        line: line as u32,
+                        func: func.clone(),
+                        file: false,
+                        property: true,
+                    });
+                    appended.add(&src, &func, &p);
+                    edits.extend(property::edits(&src, &func, &p));
+                    continue;
+                }
                 let (end, name) = if named {
                     let n = toks[i + 1];
                     let raw = &src[n.span.start as usize..n.span.end as usize];
@@ -117,6 +146,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     line: line as u32,
                     func: func.clone(),
                     file: false,
+                    property: false,
                 });
                 // Same width when it fits, so columns on that line stay where they were.
                 let mut rep = format!("pub fn {func}()");
@@ -142,6 +172,7 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     line: line as u32,
                     func: func.clone(),
                     file: true,
+                    property: false,
                 });
                 let public = i > 1
                     && src[toks[i - 2].span.start as usize..toks[i - 2].span.end as usize]
@@ -171,10 +202,12 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                 ));
             }
         }
+        edits.sort_by_key(|e| e.0);
         let mut text = src.clone();
         for (s, e, rep) in edits.into_iter().rev() {
             text.replace_range(s..e, &rep);
         }
+        text.push_str(&appended.text());
         out.push((module, text));
     }
     // The entry: `main(args)` runs the test whose number is the first argument.
@@ -191,7 +224,11 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
     entry.push_str("fn main(args: [string]) {\n");
     for c in &cases {
         let k = &c.func[3..];
-        entry.push_str(&format!("    if args[1] == \"{k}\" {{ {}() }}\n", c.func));
+        let pass = if c.property { "args" } else { "" };
+        entry.push_str(&format!(
+            "    if args[1] == \"{k}\" {{ {}({pass}) }}\n",
+            c.func
+        ));
     }
     entry.push_str("}\n");
     out.push((ENTRY.to_string(), entry));
@@ -314,9 +351,13 @@ struct Run {
     output: String,
 }
 
-fn interpret(module: &crate::ir::Module, number: &str) -> Run {
+fn interpret(module: &crate::ir::Module, number: &str, rest: &[String]) -> Run {
     let env = crate::ir::OsEnv {
-        argv: vec!["test".to_string(), number.to_string()],
+        argv: ["test", number]
+            .into_iter()
+            .map(str::to_string)
+            .chain(rest.iter().cloned())
+            .collect(),
         env: std::env::vars().map(|(k, v)| format!("{k}={v}")).collect(),
         ..Default::default()
     };
@@ -363,9 +404,10 @@ impl Built {
         Ok(built)
     }
 
-    fn run(&self, number: &str) -> Run {
+    fn run(&self, number: &str, rest: &[String]) -> Run {
         let out = std::process::Command::new(&self.exe)
             .arg(number)
+            .args(rest)
             .stdin(std::process::Stdio::null())
             .output();
         let out = match out {
@@ -446,6 +488,9 @@ pub fn command(args: &[String]) -> i32 {
     let mut path: Option<&str> = None;
     let mut asked: Option<Engine> = None;
     let mut optimise = true;
+    let mut count: u32 = 100;
+    let mut seed: Option<property::Seed> = None;
+    let mut replay: Option<property::Replay> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -467,6 +512,27 @@ pub fn command(args: &[String]) -> i32 {
                 asked = Some(engine);
             }
             "--no-opt" => optimise = false,
+            "--cases" => match it.next().and_then(|v| v.parse().ok()).filter(|n| *n > 0) {
+                Some(n) => count = n,
+                None => {
+                    eprintln!("pelago test: --cases takes a number above 0");
+                    return 2;
+                }
+            },
+            "--seed" => match it.next().and_then(|v| property::Seed::parse(v)) {
+                Some(v) => seed = Some(v),
+                None => {
+                    eprintln!("pelago test: --seed takes a number or `random`");
+                    return 2;
+                }
+            },
+            "--replay" => match it.next().and_then(|v| property::Replay::parse(v)) {
+                Some(v) => replay = Some(v),
+                None => {
+                    eprintln!("pelago test: --replay takes the token a failure printed");
+                    return 2;
+                }
+            },
             s if s.starts_with("--") => {
                 eprintln!("unknown option `{s}`");
                 return 2;
@@ -475,7 +541,7 @@ pub fn command(args: &[String]) -> i32 {
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: pelago test [--filter text] [--list] [--json] [--cache dir] [--interp | --native | --compare] [--no-opt] <file or directory>");
+        eprintln!("usage: pelago test [--filter text] [--list] [--json] [--cache dir] [--interp | --native | --compare] [--no-opt] [--cases n] [--seed n|random] [--replay token] <file or directory>");
         return 2;
     };
     let root = std::path::Path::new(path);
@@ -505,8 +571,13 @@ pub fn command(args: &[String]) -> i32 {
             filter
                 .as_ref()
                 .is_none_or(|f| label(&cases[i]).contains(f.as_str()))
+                && replay.as_ref().is_none_or(|r| r.names(&label(&cases[i])))
         })
         .collect();
+    if replay.is_some() && !chosen.iter().any(|&i| cases[i].property) {
+        eprintln!("pelago test: the replay token matches no test of this package");
+        return 1;
+    }
     if list {
         if json {
             let items: Vec<String> = chosen
@@ -591,6 +662,11 @@ pub fn command(args: &[String]) -> i32 {
             cache = None;
         }
     }
+    if matches!(seed, Some(property::Seed::Random)) || replay.is_some() {
+        cache = None;
+    }
+    let seed = seed.map(|s| s.number());
+    salt.push_str(&format!("/{count}/{seed:?}"));
     let mut records: Vec<String> = Vec::new();
     let (mut passed, mut failures) = (0usize, 0usize);
     for &i in &chosen {
@@ -614,10 +690,11 @@ pub fn command(args: &[String]) -> i32 {
             continue;
         }
         let number = &c.func[3..];
-        let run = match (&built, engine) {
-            (None, _) => interpret(&module, number),
+        // One run of this test's process with the arguments that follow its number.
+        let execute = |rest: &[String]| match (&built, engine) {
+            (None, _) => interpret(&module, number, rest),
             (Some(b), Engine::Compare) => {
-                let (native, interp) = (b.run(number), interpret(&module, number));
+                let (native, interp) = (b.run(number, rest), interpret(&module, number, rest));
                 if native == interp {
                     native
                 } else {
@@ -632,7 +709,7 @@ pub fn command(args: &[String]) -> i32 {
                     Run {
                         passed: false,
                         message,
-                        at: None,
+                        at: native.at.or(interp.at),
                         output: format!(
                             "--- native\n{}--- interpreter\n{}",
                             native.output, interp.output
@@ -640,10 +717,15 @@ pub fn command(args: &[String]) -> i32 {
                     }
                 }
             }
-            (Some(b), _) => b.run(number),
+            (Some(b), _) => b.run(number, rest),
+        };
+        let (mut run, report) = if c.property {
+            property::run(&label(c), seed, count, replay.as_ref(), execute)
+        } else {
+            (execute(&[]), property::Report::default())
         };
         let ok = run.passed;
-        let mut message = run.message;
+        let mut message = std::mem::take(&mut run.message);
         let mut snippet = String::new();
         if let Some((m, line)) = &run.at {
             let file = file_of(m);
@@ -676,13 +758,25 @@ pub fn command(args: &[String]) -> i32 {
                 json_str(&message),
                 json_str(&run.output)
             ));
+            if c.property && !ok {
+                let record = records.last_mut().expect("just pushed");
+                record.pop();
+                record.push_str(&report.json());
+                record.push('}');
+            }
         } else if ok {
             println!("ok    {}", label(c));
         } else {
-            println!("FAIL  {}", label(c));
+            println!("FAIL  {}{}", label(c), report.after());
             println!("      {message}");
             if !snippet.is_empty() {
                 println!("      {snippet}");
+            }
+            for (name, value) in &report.values {
+                println!("      {name} = {value}");
+            }
+            if let Some(token) = &report.token {
+                println!("      replay: pelago test {path} --replay {token}");
             }
             for l in run.output.lines() {
                 println!("      | {l}");

@@ -146,3 +146,44 @@ fn both_engines_report_a_stop_the_same_way() {
     assert_eq!(code, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_block_with_parameters_runs_with_generated_values_and_replays() {
+    let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-values", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(
+        dir.join("tests/props.pel"),
+        "test \"all types\" (a: int, b: uint8, f: float, c: char, s: string, xs: [[int8]], o: int?, t: (bool, int), w: string from [\"x\", \"y\"], n: int from 3..6) {\n    assume(n != 4)\n    assert(n == 3 || n == 5)\n    assert(w == \"x\" || w == \"y\")\n}\ntest \"short lists\" (xs: [int]) {\n    assert(xs.len() < 5)\n}\ntest \"nothing left\" (n: int) {\n    assume(n == 12345)\n}\n",
+    )
+    .unwrap();
+    // The same seed gives the same values in both engines.
+    let (out, code) = pelago(&["--compare"], &dir);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("ok    tests.props: all types"), "{out}");
+    assert!(
+        out.contains("FAIL  tests.props: short lists  (after "),
+        "{out}"
+    );
+    assert!(out.contains("      xs = ["), "{out}");
+    assert!(out.contains("`assume` threw away"), "{out}");
+    let token = out
+        .split("--replay ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    let values = out.lines().find(|l| l.contains("xs = [")).unwrap();
+    let (again, code) = pelago(&["--replay", token], &dir);
+    assert_eq!(code, 1, "{again}");
+    assert!(
+        again.contains(values) && again.contains("1 test: 0 passed"),
+        "{again}"
+    );
+    let (json, _) = pelago(&["--json", "--filter", "short", "--seed", "7"], &dir);
+    assert!(json.contains("\"inputs\":[{\"name\":\"xs\""), "{json}");
+    let (none, code) = pelago(&["--replay", "00000000-1-1"], &dir);
+    assert_eq!(code, 1, "{none}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

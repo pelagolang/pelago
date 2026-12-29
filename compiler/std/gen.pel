@@ -1,0 +1,149 @@
+/// Generated values for property tests: a `test` block with parameters draws each of them from a `tape`.
+///
+/// Every choice a `tape` makes comes from a seeded generator, so the same seed and case number give the same
+/// values in the interpreter and in native code, on every target.
+///
+/// ```
+/// test "reversing twice gives the list back" (xs: [int]) {
+///     assert(reversed(reversed(xs)) == xs)
+/// }
+/// ```
+
+import std.random
+
+/// The source of one case's values.
+pub struct tape {
+    rng: random.rng,
+    /// How large lengths may be in this case: cases grow as a run goes on.
+    size: int,
+    rejected: bool,
+}
+
+/// One process's share of a property test: which cases to run.
+pub struct run {
+    seed: int,
+    next: int,
+    last: int,
+    verbose: bool,
+    rejected: int,
+}
+
+fn number(text: string) -> int {
+    var n = 0
+    for b of text.bytes() { n = n * 10 + ((b to int) - 48) }
+    n
+}
+
+//~ Reads the runner's arguments: the seed, the first case, how many cases, and whether to report the values.
+pub fn open(args: [string]) -> run {
+    const first = number(args[3])
+    run { seed: number(args[2]), next: first, last: first + number(args[4]), verbose: args[5] == "1", rejected: 0 }
+}
+
+impl run {
+    //~ Whether there is another case to run.
+    fn more(self) -> bool = self.next < self.last
+
+    //~ The tape of the next case, announced first so that the runner knows which case stopped.
+    fn take(inout self) -> tape {
+        const k = self.next
+        print("~gen~ case #k")
+        self.next = k + 1
+        var rng = random.seeded(self.seed +% k *% 6364136223846793005)
+        rng.next!()
+        tape { rng, size: k % 40 + 2, rejected: false }
+    }
+
+    //~ Counts a case that `assume` threw away.
+    fn done(inout self, t: tape) {
+        if t.rejected { self.rejected += 1 }
+    }
+
+    //~ Reports how many cases were thrown away.
+    fn finish(self) {
+        const n = self.rejected
+        print("~gen~ rejected #n")
+    }
+
+    //~ Whether the values of each case are to be reported.
+    fn reporting(self) -> bool = self.verbose
+}
+
+//~ Reports the value one parameter got.
+pub fn note(name: string, value: string) {
+    print("~gen~ value #name = #value")
+}
+
+impl tape {
+    //~ Marks the case as thrown away (`assume`).
+    fn reject(inout self) { self.rejected = true }
+
+    //~ A number from 0 up to, not including, `n`. 0 is the simplest choice.
+    fn below(inout self, n: int) -> int {
+        assert(n > 0)
+        self.rng.between!(0, n - 1)
+    }
+
+    //~ A number from `lo` to `hi`, both included, with the ends and the values near zero drawn often.
+    fn between(inout self, lo: int, hi: int) -> int {
+        assert(lo <= hi)
+        const pick = self.below!(8)
+        if pick == 0 { return lo }
+        if pick == 1 { return hi }
+        if pick == 2 && lo <= -1 && hi >= 1 { return self.rng.between!(-1, 1) }
+        const width = hi -% lo
+        if width >= 0 && width < 9223372036854775807 { return self.rng.between!(lo, hi) }
+        var x = self.rng.next!()
+        while x < lo || x > hi { x = self.rng.next!() }
+        x
+    }
+
+    //~ Any `int`, with the ends and the values near zero drawn often.
+    fn whole(inout self) -> int {
+        const pick = self.below!(10)
+        if pick == 0 { return 0 }
+        if pick == 1 { return self.rng.between!(-2, 2) }
+        if pick == 2 { return 9223372036854775807 }
+        if pick == 3 { return -9223372036854775807 - 1 }
+        if pick < 7 { return self.rng.between!(-100, 100) }
+        self.rng.next!()
+    }
+
+    //~ How long the next list or string is.
+    fn length(inout self) -> int = self.below!(self.size)
+
+    fn boolean(inout self) -> bool = self.below!(2) == 1
+
+    //~ A `float`, including the zeros, the infinities and NaN.
+    fn real(inout self) -> float {
+        const pick = self.below!(12)
+        if pick == 0 { return 0.0 }
+        if pick == 1 { return -0.0 }
+        if pick == 2 { return 1.0 }
+        if pick == 3 { return -1.0 }
+        var zero = 0.0
+        if pick == 4 { return 1.0 / zero }
+        if pick == 5 { return -1.0 / zero }
+        if pick == 6 { return zero / zero }
+        const n = self.rng.between!(-1000000, 1000000)
+        (n to float) / ((self.rng.between!(1, 1000)) to float)
+    }
+
+    //~ A character: mostly printable ASCII, some from further on.
+    fn letter(inout self) -> char {
+        const pick = self.below!(10)
+        if pick < 7 { return self.rng.between!(32, 126).toCharChecked() ?? ' ' }
+        if pick == 7 { return '\n' }
+        if pick == 8 { return 'é' }
+        '€'
+    }
+
+    fn text(inout self) -> string {
+        var s = ""
+        for k of 0..self.length!() {
+            const c = self.letter!()
+            s += "#c"
+        }
+        s
+    }
+}

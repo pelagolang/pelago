@@ -743,9 +743,12 @@ pub enum ItemKind {
         generics: Generics,
         ty: Type,
     },
-    /// `test "name" { ... }`
+    /// `test "name" { ... }` or, run with generated values, `test "name" (n: int from 0..10) { ... }`
     Test {
         name: Option<Expr>,
+        params: Vec<Param>,
+        /// For each parameter, what `from` narrows its values to.
+        from: Vec<Option<Expr>>,
         body: Block,
     },
 }

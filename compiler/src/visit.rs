@@ -166,9 +166,20 @@ pub fn walk_item<V: Visitor>(v: &mut V, i: &Item) {
             walk_generics(v, generics);
             v.visit_type(ty);
         }
-        ItemKind::Test { name, body } => {
+        ItemKind::Test {
+            name,
+            params,
+            from,
+            body,
+        } => {
             if let Some(n) = name {
                 v.visit_expr(n);
+            }
+            for t in params.iter().filter_map(|p| p.ty.as_ref()) {
+                v.visit_type(t);
+            }
+            for e in from.iter().flatten() {
+                v.visit_expr(e);
             }
             v.visit_block(body);
         }
