@@ -26,6 +26,7 @@ mod consume;
 mod ctl;
 mod export;
 mod expr;
+mod fit;
 mod foreign;
 mod func;
 mod generator;

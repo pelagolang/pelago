@@ -1092,14 +1092,13 @@ impl<'a> Lowerer<'a> {
         let Some(a) = self.scalar(lhs) else {
             return Res::Never;
         };
-        let Some(b) = self.scalar(rhs) else {
-            return Res::Never;
-        };
         let b = if matches!(op, Punct::Shl | Punct::Shr) {
-            let rs = self.signed_of(rhs);
-            self.resize(b, ty, rs, e.span)
+            self.shift_count(rhs, ty)
         } else {
-            b
+            self.scalar(rhs)
+        };
+        let Some(b) = b else {
+            return Res::Never;
         };
         self.arith(e.span, op, ty, signed, a, b)
     }
@@ -1244,10 +1243,12 @@ impl<'a> Lowerer<'a> {
                 self.wrap(Op::Bin(o, a, b), ty, span)
             }
             Punct::Shl | Punct::Shr => {
-                let limit = self.konst(ty, Const::Int(bits), span);
+                // The count may still be wider than the value (`shift_count`): test it before cutting it down.
+                let limit = self.konst(self.vty(b), Const::Int(bits), span);
                 if let Some(t) = self.emit(Op::Cmp(CmpOp::UGe, b, limit), Some(IrTy::Bool), span) {
                     self.stop_if(t, "shifted by the width or more");
                 }
+                let b = self.resize(b, ty, false, span);
                 let o = match (op, signed) {
                     (Punct::Shl, _) => BinOp::Shl,
                     (_, true) => BinOp::Shr,
@@ -1530,17 +1531,16 @@ impl<'a> Lowerer<'a> {
             _ => return self.unsupported(e.span, "this assignment operator"),
         };
         let signed = self.is_signed(lt);
-        let Some(rv) = self.scalar(rhs) else {
+        let rv = if matches!(base, Punct::Shl | Punct::Shr) {
+            self.shift_count(rhs, ty)
+        } else {
+            self.scalar(rhs)
+        };
+        let Some(rv) = rv else {
             return Res::Never;
         };
         let Some(cur) = self.emit(Op::Load(ty, p), Some(ty), e.span) else {
             return Res::Never;
-        };
-        let rv = if matches!(base, Punct::Shl | Punct::Shr) {
-            let rs = self.signed_of(rhs);
-            self.resize(rv, ty, rs, e.span)
-        } else {
-            rv
         };
         match self.arith(e.span, base, ty, signed, cur, rv) {
             Res::Val(v) => {
@@ -1701,6 +1701,9 @@ impl<'a> Lowerer<'a> {
             let Some(ti) = self.scalar_of(to) else {
                 return self.unsupported(e.span, "this conversion");
             };
+            if ti.is_int() {
+                return self.wide_to_int(e, value, from, to, ti);
+            }
             if ti.is_float() {
                 return self.wide_to_float(e, value, from, ti);
             }
@@ -1713,6 +1716,11 @@ impl<'a> Lowerer<'a> {
         let Some(v) = self.scalar(value) else {
             return Res::Never;
         };
+        if matches!(self.kind(from), TyKind::Int(_)) && ti.is_int() {
+            // Only a generic instance can get here with a value that may not fit.
+            let to_signed = self.is_signed(to);
+            self.check_fits(v, signed, to_signed, ti, e.span);
+        }
         if fi == ti {
             return Res::Val(v);
         }

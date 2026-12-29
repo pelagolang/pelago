@@ -165,16 +165,15 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The low 64-bit value of a shift count of any integer type, stopping when it is out of range.
-    fn wide_shift_count(&mut self, e: &'a Expr, bits: u32) -> Option<Value> {
+    pub(crate) fn any_shift_count(&mut self, e: &'a Expr, bits: u32) -> Option<Value> {
         let rt = self.ty_of(e)?;
-        let amt = if let Some((rn, rs)) = self.wide_of(rt) {
+        let amt = if let Some((rn, _)) = self.wide_of(rt) {
             let p = self.wide_operand(e, rt)?;
             let ws = self.wload(p, rn);
             let mut hi = self.i64c(0);
             for w in &ws[1..] {
                 hi = self.wbin(BinOp::Or, hi, *w);
             }
-            let _ = rs;
             let bad = self.wflag(hi);
             self.stop_if(bad, "shifted by the width or more");
             ws[0]
@@ -299,7 +298,7 @@ impl<'a> Lowerer<'a> {
             return Res::Never;
         };
         if matches!(op, Punct::Shl | Punct::Shr) {
-            let Some(amt) = self.wide_shift_count(rhs, n * 64) else {
+            let Some(amt) = self.any_shift_count(rhs, n * 64) else {
                 return Res::Never;
             };
             return self.wide_shift(op, signed, n, dst, pa, amt);
@@ -430,7 +429,7 @@ impl<'a> Lowerer<'a> {
         let pa = self.slot_bytes(size, 8);
         let tmp = self.slot_bytes(size, 8);
         let amt = if matches!(base, Punct::Shl | Punct::Shr) {
-            match self.wide_shift_count(rhs, n * 64) {
+            match self.any_shift_count(rhs, n * 64) {
                 Some(a) => Some(a),
                 None => return Res::Never,
             }
@@ -659,11 +658,13 @@ impl<'a> Lowerer<'a> {
         let Some((tn, _)) = self.wide_of(to) else {
             return self.unsupported(e.span, "this conversion");
         };
+        let to_signed = matches!(self.wide_of(to), Some((_, true)));
         let words: Vec<Value> = if let Some((fnn, fsigned)) = self.wide_of(from) {
             let Some(p) = self.wide_operand(value, from) else {
                 return Res::Never;
             };
             let mut ws = self.wload(p, fnn);
+            self.check_words(&ws, fsigned, tn, to_signed);
             let fill = if fsigned {
                 let k = self.i64c(63);
                 let top = ws[ws.len() - 1];
@@ -698,6 +699,10 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.i64c(0)
             };
+            // A negative number in an unsigned type (only a generic instance asks for it).
+            if signed && !to_signed {
+                self.check_words(&[w], true, tn, false);
+            }
             let mut ws = vec![w];
             while (ws.len() as u32) < tn {
                 ws.push(fill);
@@ -706,6 +711,60 @@ impl<'a> Lowerer<'a> {
         };
         self.wstore(dst, &words);
         Res::Unit
+    }
+
+    /// Stops unless the number in `ws` (two's complement when `signed`) is also a number of `tn` words
+    /// signed `to_signed`. Every conversion the checker accepts on known types fits, and the test
+    /// folds away; a generic instance may not.
+    fn check_words(&mut self, ws: &[Value], signed: bool, tn: u32, to_signed: bool) {
+        let n = ws.len() as u32;
+        if tn > n && (to_signed || !signed) || tn == n && signed == to_signed {
+            return;
+        }
+        let zero = self.i64c(0);
+        let k = self.i64c(63);
+        let fill = if signed {
+            self.wbin(BinOp::Shr, ws[ws.len() - 1], k)
+        } else {
+            zero
+        };
+        // What every word above the target's must be: its sign, as the target reads it.
+        let ext = if !to_signed {
+            zero
+        } else if tn <= n {
+            self.wbin(BinOp::Shr, ws[tn as usize - 1], k)
+        } else {
+            fill
+        };
+        let mut diff = self.wbin(BinOp::Xor, fill, ext);
+        for w in ws.iter().skip(tn as usize) {
+            let d = self.wbin(BinOp::Xor, *w, ext);
+            diff = self.wbin(BinOp::Or, diff, d);
+        }
+        let bad = self.wflag(diff);
+        self.stop_if(bad, "arithmetic overflow");
+    }
+
+    /// `x to T` from a wide integer to one of 64 bits or less.
+    pub(crate) fn wide_to_int(
+        &mut self,
+        e: &'a Expr,
+        value: &'a Expr,
+        from: Ty,
+        to: Ty,
+        ti: IrTy,
+    ) -> Res {
+        let Some((fnn, fsigned)) = self.wide_of(from) else {
+            return self.unsupported(e.span, "this conversion");
+        };
+        let Some(p) = self.wide_operand(value, from) else {
+            return Res::Never;
+        };
+        let ws = self.wload(p, fnn);
+        let to_signed = self.is_signed(to);
+        self.check_words(&ws, fsigned, 1, to_signed);
+        self.check_fits(ws[0], to_signed, to_signed, ti, e.span);
+        Res::Val(self.resize(ws[0], ti, to_signed, e.span))
     }
 
     /// `x to float` for a wide integer `x`.
