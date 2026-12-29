@@ -84,6 +84,8 @@ pub struct Server {
     /// per edit, not once per request; dropped whenever the documents change.
     disk: std::cell::RefCell<HashMap<PathBuf, DiskFiles>>,
     /// The uris that currently have diagnostics shown, each with the key of its package.
+    /// The broken promises of each package, with the analysis they were judged on.
+    promises: HashMap<String, (Rc<Analysis>, Vec<crate::package::Diagnostic>)>,
     published: HashMap<String, String>,
     /// Can the client watch files for us?
     watches_files: bool,
@@ -235,6 +237,7 @@ impl Server {
             history: Vec::new(),
             disk: Default::default(),
             published: HashMap::new(),
+            promises: HashMap::new(),
             watches_files: false,
             shutting_down: false,
             exited: false,
@@ -290,6 +293,17 @@ impl Server {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
                     self.invalidate();
+                    self.judge_promises(uri);
+                    out.extend(self.diagnostics_for_open(Some(uri)));
+                }
+            }
+            ("textDocument/didSave", _) => {
+                if let Some(uri) = params
+                    .get("textDocument")
+                    .and_then(|d| d.get("uri"))
+                    .and_then(Json::str)
+                {
+                    self.judge_promises(uri);
                     out.extend(self.diagnostics_for_open(Some(uri)));
                 }
             }
@@ -487,7 +501,11 @@ impl Server {
                 obj(vec![
                     (
                         "textDocumentSync",
-                        obj(vec![("openClose", Json::Bool(true)), ("change", num(1))]),
+                        obj(vec![
+                            ("openClose", Json::Bool(true)),
+                            ("change", num(1)),
+                            ("save", Json::Bool(true)),
+                        ]),
                     ),
                     ("hoverProvider", Json::Bool(true)),
                     ("definitionProvider", Json::Bool(true)),
@@ -600,6 +618,19 @@ impl Server {
         }
         self.cache.insert(n, checked.clone());
         Some(checked)
+    }
+
+    /// Lowers and optimises the package of `uri` to judge its `@leaf`, `@checkfree` and `@inline_always`
+    /// promises. That costs more than a check, so it happens when a file is opened or saved, not while typing;
+    /// the answer holds for as long as the analysis it was made from.
+    fn judge_promises(&mut self, uri: &str) {
+        let Some(c) = self.checked(uri) else { return };
+        let a = c.analysis;
+        if a.diags.iter().any(|d| d.is_error()) {
+            return;
+        }
+        let found = crate::promises::check(&a.program, &a.resolved, &a.typed);
+        self.promises.insert(c.key, (a, found));
     }
 
     /// The `.pel` files of the package in `dir`, without those below `skip`: the open documents
@@ -850,6 +881,10 @@ impl Server {
             analysis: a,
         }) = self.checked(uri)
         {
+            let broken: &[_] = match self.promises.get(&k) {
+                Some((from, found)) if Rc::ptr_eq(from, &a) => found,
+                _ => &[],
+            };
             key = Some(k);
             shown_analysis = Some(a.clone());
             for (u, m) in &a.modules {
@@ -858,6 +893,7 @@ impl Server {
                 let list: Vec<Json> = a
                     .diags
                     .iter()
+                    .chain(broken)
                     .filter(|d| d.module() == *m)
                     .map(|d| diagnostic_json(&a, &map, d))
                     .collect();

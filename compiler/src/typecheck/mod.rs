@@ -305,7 +305,9 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     };
     c.group(false);
     c.check_arena_types();
-    c.finish()
+    let mut typed = c.finish();
+    crate::followon::tidy(program, &mut typed.diagnostics);
+    typed
 }
 
 /// The first half of `check`: `core` alone.
