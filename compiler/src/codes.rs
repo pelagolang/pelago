@@ -176,6 +176,7 @@ codes! {
     LeafBroken = "E0601", "a `@leaf` function that makes a call or keeps a stack slot";
     CheckfreeBroken = "E0602", "a `@checkfree` function that keeps an index test";
     InlineAlwaysBroken = "E0603", "an `@inline_always` function with a call left to it";
+    NoallocBroken = "E0604", "a `@noalloc` function that can allocate or free";
 
     MetaCondition = "E0701", "a `meta if` condition that cannot be decided";
     MetaError = "E0702", "an error raised by compile-time code";

@@ -186,6 +186,17 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// A type parameter bounded by `integer`: it takes the bit operators, shifts, `+%` `-%` `*%` and `to`
+    /// like any integer, because every instance is one.
+    fn is_int_param(&self, t: Ty) -> bool {
+        matches!(self.tt.kind_of(t), TyKind::Param(d) if self.tt.int_params.contains(d))
+    }
+
+    /// An integer, or a type parameter that only integers fit.
+    fn is_int_like(&self, t: Ty) -> bool {
+        self.is_integer(t) || self.is_int_param(t)
+    }
+
     fn int_range_ty(&mut self) -> Ty {
         let i = self.tt.int;
         self.tt.mk(TyKind::Range(i))
@@ -1439,7 +1450,7 @@ impl<'p> Checker<'p> {
             }
             _ => {
                 let t = self.check_expr(operand, self.operand_exp(exp));
-                if !self.is_integer(t) {
+                if !self.is_int_like(t) {
                     let s = self.show(t);
                     self.err(
                         Code::OperatorNotSupported,
@@ -1495,7 +1506,7 @@ impl<'p> Checker<'p> {
             Punct::Shl | Punct::Shr => {
                 let lt = self.check_expr(lhs, self.operand_exp(exp));
                 let rt = self.check_expr(rhs, Exp::Any);
-                if !self.is_integer(lt) || !self.is_integer(rt) {
+                if !self.is_int_like(lt) || !self.is_int_like(rt) {
                     self.err(
                         Code::OperatorNotSupported,
                         e.span,
@@ -1539,13 +1550,32 @@ impl<'p> Checker<'p> {
         self.tt.mk(TyKind::Ptr)
     }
 
+    /// `& | ^ << >> +% -% *%`: only integers have them.
+    fn is_int_only(op: Punct) -> bool {
+        matches!(
+            op,
+            Punct::Amp
+                | Punct::Pipe
+                | Punct::Caret
+                | Punct::Shl
+                | Punct::Shr
+                | Punct::PlusPercent
+                | Punct::MinusPercent
+                | Punct::StarPercent
+        )
+    }
+
     fn arith(&mut self, e: &'p Expr, op: Punct, lhs: &'p Expr, rhs: &'p Expr, exp: Exp) -> Ty {
         let operand = self.operand_exp(exp);
         let lt = self.check_expr(lhs, operand);
-        if matches!(
-            self.kind_of(lt),
-            TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
-        ) {
+        // On a `T: integer`, the operators that no interface names are the integers' own.
+        let builtin = Self::is_int_only(op) && self.is_int_param(lt);
+        if !builtin
+            && matches!(
+                self.kind_of(lt),
+                TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
+            )
+        {
             return self.user_binary(e, op, lt, rhs);
         }
         if matches!(op, Punct::Plus | Punct::Minus) && matches!(self.kind_of(lt), TyKind::Ptr) {
@@ -1586,7 +1616,7 @@ impl<'p> Checker<'p> {
             Punct::PlusPercent | Punct::MinusPercent | Punct::StarPercent
         );
         let ok = if bitwise || wrapping {
-            self.is_integer(lt)
+            self.is_int_like(lt)
         } else {
             self.is_numeric(lt)
         };
@@ -1813,10 +1843,13 @@ impl<'p> Checker<'p> {
                     Punct::MinusPercentEq => Punct::MinusPercent,
                     _ => Punct::StarPercent,
                 };
-                if matches!(
-                    self.kind_of(lt),
-                    TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
-                ) {
+                let builtin = Self::is_int_only(base) && self.is_int_param(lt);
+                if !builtin
+                    && matches!(
+                        self.kind_of(lt),
+                        TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
+                    )
+                {
                     self.user_binary(e, base, lt, rhs);
                 } else if matches!(base, Punct::Plus | Punct::Minus)
                     && matches!(self.kind_of(lt), TyKind::Ptr)
@@ -1833,7 +1866,7 @@ impl<'p> Checker<'p> {
                     self.check_coerce(rhs, self.tt.str_);
                 } else if matches!(base, Punct::Shl | Punct::Shr) {
                     let rt = self.check_expr(rhs, Exp::Any);
-                    if !self.is_integer(rt) || !self.is_integer(lt) {
+                    if !self.is_int_like(rt) || !self.is_int_like(lt) {
                         self.err(
                             Code::OperatorNotSupported,
                             e.span,
@@ -1862,7 +1895,7 @@ impl<'p> Checker<'p> {
                                 | Punct::StarPercent
                         );
                         let ok = if bitwise {
-                            self.is_integer(lt)
+                            self.is_int_like(lt)
                         } else {
                             self.is_numeric(lt)
                         };
@@ -2027,7 +2060,17 @@ impl<'p> Checker<'p> {
             (TyKind::Var(_), TyKind::Int(_)) => self.is_integer(vt),
             (TyKind::Var(_), TyKind::Float(_)) => self.is_numeric(vt),
             (TyKind::Int(_), TyKind::Float(_)) => true,
-            (TyKind::Int(_), TyKind::Param(d)) => self.tt.float_params.contains(&d),
+            (TyKind::Int(_), TyKind::Param(d)) => {
+                self.tt.float_params.contains(&d) || self.tt.int_params.contains(&d)
+            }
+            // Between a generic integer and another integer, the widths are known only in each
+            // instance, which stops when the value does not fit (`lower/fit.rs`).
+            (TyKind::Param(_), TyKind::Int(_) | TyKind::Float(_)) => self.is_int_param(vt),
+            (TyKind::Param(_), TyKind::Param(d)) => {
+                self.is_int_param(vt)
+                    && (self.tt.int_params.contains(&d) || self.tt.float_params.contains(&d))
+            }
+            (TyKind::Var(_), TyKind::Param(_)) => self.is_integer(vt) && self.is_int_param(target),
             (TyKind::Float(a), TyKind::Float(b)) => a.bits() <= b.bits(),
             (TyKind::Char, TyKind::Int(b)) => b.bits() >= 32,
             (TyKind::Bool, TyKind::Int(_)) => true,

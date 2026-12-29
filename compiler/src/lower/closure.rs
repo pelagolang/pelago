@@ -260,6 +260,7 @@ format!(
             fn_ty: t,
             caps,
         }));
+        self.module.values.insert(id);
         let code = self
             .emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span)
             .unwrap_or(env);
@@ -506,6 +507,7 @@ format!(
             target,
             sig: real_sig,
         });
+        self.module.values.insert(id);
         let code = self
             .emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span)
             .unwrap_or(dst);
@@ -627,6 +629,7 @@ format!(
             _ => (IrTy::Void, None),
         };
         let result = self.emit(Op::CallPtr(param_tys, ret_ir, code, ir_args), res_ty, span);
+        self.mark_dyn(crate::ir::DynCall::Value);
         if matches!(self.kind(sig.ret), TyKind::Never) {
             self.terminate(Term::Unreachable);
             return Res::Never;

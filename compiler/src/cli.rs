@@ -344,10 +344,7 @@ pub fn ir_or_run(
         || profile_out.is_some()
         || flags.contains(&"--interp")
         || flags.contains(&"--stats");
-    let can_native = matches!(
-        crate::native::Os::host(),
-        Some(crate::native::Os::Linux | crate::native::Os::Windows)
-    ) && crate::native::Arch::host().is_some();
+    let can_native = native_host().is_some();
     // An outcome is that of a built program, so `--outcome` asks for native code on every host.
     let outcome = flags.contains(&"--outcome");
     // On macOS a plain `run` is interpreted; asking for a tier asks for the tiered runtime.
@@ -433,6 +430,11 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
+    // `@noalloc` is judged on the module as lowered, so that every build says the same.
+    let allocating = crate::promises::allocations(&program, &lowered.files, &module);
+    failed |= !allocating.is_empty();
+    crate::diag::emit(&program, &allocating);
+    timer.lap("noalloc check");
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
@@ -690,7 +692,7 @@ fn add_to_windows_path(dirs: &[String]) {
 /// Which heap a program gets: the one written in Pelago (`core/heap.pel`) or the one written in assembly.
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
 /// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
-fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
+pub(crate) fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
     // The assembly heap keeps a cache for each thread the program starts, and a library's callers are not those.
     if flags.contains(&"--concurrent") {
         return true;
@@ -773,6 +775,61 @@ fn build_jit(
     let size = crate::embed::write_executable(&program, std::path::Path::new(&out))
         .unwrap_or_else(|e| fail(e));
     println!("wrote {out} ({size} bytes)");
+}
+
+/// The host's system and processor, when `pelago run` builds native code for them by default.
+pub(crate) fn native_host() -> Option<(crate::native::Os, crate::native::Arch)> {
+    let os = match crate::native::Os::host() {
+        Some(os @ (crate::native::Os::Linux | crate::native::Os::Windows)) => os,
+        _ => return None,
+    };
+    Some((os, crate::native::Arch::host()?))
+}
+
+/// The executable of a test run, for this machine: optimised unless `optimise` is off, with the
+/// `@link` files found beside `path`. `language_heap` is what `module` was lowered with.
+pub(crate) fn test_image(
+    module: &mut crate::ir::Module,
+    path: &str,
+    optimise: bool,
+    language_heap: bool,
+) -> Result<Vec<u8>, String> {
+    let os = crate::native::Os::host().ok_or("no native code for this system")?;
+    let arch = crate::native::Arch::host().ok_or("no native code for this processor")?;
+    if optimise {
+        crate::ir::opt::optimize(module, crate::ir::opt::Options::default());
+    }
+    if language_heap {
+        crate::ir::opt::expand_heap(module);
+    }
+    if optimise {
+        let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
+        let mut roots: Vec<&str> = exported.iter().map(String::as_str).collect();
+        roots.push("main");
+        crate::ir::opt::prune(module, &roots);
+    }
+    let base = std::path::Path::new(path);
+    let base = if base.is_dir() {
+        base
+    } else {
+        base.parent().unwrap_or(base)
+    };
+    crate::link::locate(module, os, &[], base).map_err(|e| e.to_string())?;
+    let opts = crate::native::gen::Options {
+        leak_check: false,
+        target: os,
+        symbols: false,
+        base: None,
+        lib_path: Vec::new(),
+        beside: false,
+        lib: None,
+        static_lib: false,
+    };
+    let compile = match arch {
+        crate::native::Arch::X86_64 => crate::native::gen::compile,
+        crate::native::Arch::Aarch64 => crate::native::gen_a64::compile,
+    };
+    compile(module, "main", &opts).map_err(|e| e.to_string())
 }
 
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
