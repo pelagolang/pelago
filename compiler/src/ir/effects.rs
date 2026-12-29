@@ -409,6 +409,17 @@ fn step(
             out.fail("frees heap memory", at, Vec::new());
             Set::new()
         }
+        Op::CallForeign(_, args) if func.dyn_calls.get(&inst) == Some(&DynCall::Assumed) => {
+            // The C function is taken at its word, but not what it may call back.
+            for &a in args {
+                for atom in fr.get(a) {
+                    if let Atom::Fn(g) = atom {
+                        call(m, fr, g, &[], at, all, out);
+                    }
+                }
+            }
+            one(Atom::Unknown)
+        }
         Op::CallForeign(..) => {
             out.fail("calls C code", at, Vec::new());
             one(Atom::Unknown)
@@ -444,7 +455,7 @@ fn step(
                     }
                 }
                 Some(DynCall::Frees) => out.fail("frees heap memory", at, Vec::new()),
-                None => {
+                Some(DynCall::Assumed) | None => {
                     let code = fr.get(*code);
                     call_value(m, fr, &code, &args, at, all, out, 0);
                 }

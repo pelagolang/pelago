@@ -754,6 +754,8 @@ pub enum DynCall {
     Promised((u32, u32)),
     /// The drop of a boxed value, which frees its heap copy.
     Frees,
+    /// A C function declared `@assume(noalloc)`.
+    Assumed,
 }
 
 /// How a debugger shows a variable.

@@ -151,6 +151,68 @@ impl arena {
     fn isNone<T>(self, r: aref<T>) -> bool = r.bits == 0
 }
 
+//~ An arena whose size is set when it is made. It never grows, so putting a value in it allocates nothing and
+//~ `@noalloc` code can use one made outside it. A value that does not fit stops the program. It takes plain values only
+//~ (no `string`, list, object or `deinit`), so `reset!` has nothing to drop.
+pub struct fixedarena {
+    base: ptr
+    top: int
+    end: int
+    epoch: int
+
+    /// `capacity` is in bytes; each value takes its size rounded up to a multiple of 8.
+    init(capacity: int) {
+        if capacity < 0 || capacity > rtArenaMax - rtArenaStart { panic("a fixed arena holds 0 to 4294967280 bytes") }
+        self.end = rtArenaStart + ((capacity + 7) / 8) * 8
+        self.base = rtAlloc(self.end)
+        self.top = rtArenaStart
+        self.epoch = rtNextEpoch() & 2147483647
+    }
+
+    deinit { rtFree(self.base) }
+}
+
+impl fixedarena {
+    //~ Puts `value` in the arena and gives its handle.
+    fn new<T>(inout self, sink value: T) -> aref<T> {
+        const at = self.top
+        const end = at + ((rtSizeOf<T>() + 7) / 8) * 8
+        if end > self.end { panic("fixed arena full") }
+        self.top = end
+        rtWrite<T>(rtOffset(self.base, at), sink value)
+        aref<T> { bits: (self.epoch << 32) | at }
+    }
+
+    //~ The same as `new`.
+    fn alloc<T>(inout self, sink value: T) -> aref<T> = self.new!(sink value)
+
+    //~ The byte offset of `r`; a handle from before a reset, or from another arena, stops the program.
+    fn offsetOf<T>(self, r: aref<T>) -> int {
+        if (r.bits >> 32) != self.epoch { panic("used a handle after the arena was reset") }
+        r.bits & 4294967295
+    }
+
+    //~ A copy of the value `r` names.
+    fn get<T>(self, r: aref<T>) -> T = rtClone<T>(rtOffset(self.base, self.offsetOf(r)))
+
+    //~ Overwrites the value `r` names.
+    fn set<T>(inout self, r: aref<T>, sink value: T) {
+        rtWrite<T>(rtOffset(self.base, self.offsetOf(r)), sink value)
+    }
+
+    //~ Forgets every value at once; all handles made so far are stale.
+    fn reset(inout self) {
+        self.epoch = rtNextEpoch() & 2147483647
+        self.top = rtArenaStart
+    }
+
+    //~ Bytes handed out since the last reset.
+    fn used(self) -> int = self.top - rtArenaStart
+
+    //~ Bytes it can hand out between resets.
+    fn capacity(self) -> int = self.end - rtArenaStart
+}
+
 /// The `arenamarks` of an arena whose block exists, or a null address. Its block starts with the epoch and the
 /// limit of the oldest span (-1 and 0 for none): the values kept from before every release, read without a search.
 fn rtArenaMarksAt(a: arena) -> ptr = rtRead<ptr>(rtOffset(a.base, 8))

@@ -914,6 +914,19 @@ impl<'a> Lowerer<'a> {
         false
     }
 
+    /// Whether a C function is declared `@assume(noalloc)`.
+    pub(crate) fn assumes_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| {
+                a.name.text(src) == "assume"
+                    && a.args.iter().any(|w| {
+                        src[w.span.start as usize..w.span.end as usize].trim() == "noalloc"
+                    })
+            })
+        })
+    }
+
     fn written_noalloc(&self, def: DefId) -> bool {
         self.fns.get(&def).is_some_and(|e| {
             let src = &self.program.module(e.file).src;

@@ -1,0 +1,24 @@
+error[E0212]: `@assume` belongs on an `unsafe ext fn` declaration
+ --> fixedarena.pel:8:2
+  |
+8 | @assume(noalloc)
+  |  ^^^^^^
+  |
+error[E0212]: `@assume` takes `noalloc`, `nowait` or both
+  --> fixedarena.pel:11:2
+   |
+11 | @assume(fast)
+   |  ^^^^^^
+   |
+error[E0505]: a `fixedarena` takes plain values only, and `string` owns memory or has a `deinit`: use an `arena`
+ --> fixedarena.pel:4:15
+  |
+4 |     const r = a.new!("hi")
+  |               ^^^^^^^^^^^^
+  |
+error[E0505]: a `fixedarena` takes plain values only, and `[int]` owns memory or has a `deinit`: use an `arena`
+ --> fixedarena.pel:5:5
+  |
+5 |     put(a!, [1])
+  |     ^^^^^^^^^^^^
+  |

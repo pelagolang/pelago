@@ -119,3 +119,35 @@ fn the_in_place_sorts_allocate_nothing() {
     let src = "@noalloc\nfn a(inout xs: [int], inout ys: [string]) {\n    xs.sortUnstable!()\n    ys.sortUnstable!()\n    xs.sortUnstableBy!((a, b) ~> b - a)\n}\nfn main() { var xs = [2, 1]\n var ys = [\"b\", \"a\"]\n a(xs!, ys!) }\n";
     assert!(refused("sorts", src).is_empty());
 }
+
+const TABLES_AND_ARENAS: &str = r#"
+interface source {
+    @noalloc
+    fn read(self) -> int
+}
+struct good { v: int }
+impl source for good { fn read(self) -> int = self.v }
+
+@assume(noalloc)
+unsafe ext "C" fn abs(x: int32) -> int32
+
+struct p { x: int }
+
+@noalloc
+fn frame(inout a: fixedarena, s: any source) -> int {
+    a.reset!()
+    const r = a.new!(p { x: s.read() })
+    unsafe { a.get(r).x + (abs(-1) to int) }
+}
+
+fn main() {
+    var a = fixedarena(64)
+    const s: any source = good { v: 2 }
+    print(frame(a!, s))
+}
+"#;
+
+#[test]
+fn promised_methods_fixed_arenas_and_assumed_c_allocate_nothing() {
+    assert_eq!(refused("tables", TABLES_AND_ARENAS), Vec::<String>::new());
+}
