@@ -1,0 +1,14 @@
+error[E0201]: cannot find type `json` here
+ --> derive_without_import.pel:1:1
+  |
+1 | @derive(fromJson)
+  | ^^^^^^^^^^^^^^^^^
+  |
+note: in the code that `@derive(fromJson)` writes here
+error[E0201]: cannot find value `json` here
+ --> derive_without_import.pel:1:1
+  |
+1 | @derive(fromJson)
+  | ^^^^^^^^^^^^^^^^^
+  |
+note: in the code that `@derive(fromJson)` writes here

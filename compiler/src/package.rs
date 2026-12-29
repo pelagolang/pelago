@@ -480,6 +480,8 @@ pub struct Module {
     pub children: Vec<ModuleId>,
     pub src: String,
     pub file: File,
+    /// The parts of `src` that attributes wrote, after the text of the file.
+    pub generated: Vec<crate::derive::Block>,
     /// Where it was read from; `None` for `core`, `std` and sources given as text.
     pub disk: Option<std::path::PathBuf>,
     /// Made up because only a directory exists, not a front file.
@@ -527,6 +529,7 @@ pub struct Program {
 struct Parsed {
     /// The text, with whatever derives and patterns appended to it.
     src: String,
+    generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
     problems: Vec<(Code, Span, String, bool)>,
 }
@@ -595,6 +598,11 @@ fn parse_one(src: String) -> Parsed {
     for (code, span, message) in patterns.warnings {
         problems.push((code, span, message, true));
     }
+    let mut generated = derived.blocks;
+    generated.extend(patterns.blocks.into_iter().map(|mut b| {
+        b.start += derived.text.len();
+        b
+    }));
     derived.text.push_str(&patterns.text);
     for (code, span, message) in derived.errors {
         problems.push((code, span, message, false));
@@ -602,6 +610,9 @@ fn parse_one(src: String) -> Parsed {
     if !derived.text.is_empty() {
         let original = src.len() as u32;
         src.push('\n');
+        for b in &mut generated {
+            b.start += src.len();
+        }
         src.push_str(&derived.text);
         let (again, _) = parse_and_check_with(&src, ParseOptions::compile());
         for e in again
@@ -615,6 +626,7 @@ fn parse_one(src: String) -> Parsed {
     }
     Parsed {
         src,
+        generated,
         file,
         problems,
     }
@@ -742,6 +754,7 @@ impl Program {
             src: src.unwrap_or("").to_string(),
             file: empty,
             disk: None,
+            generated: Vec::new(),
             synthetic: src.is_none(),
         });
         by_path.insert(path.to_string(), id);
@@ -766,6 +779,7 @@ impl Program {
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
+            m.generated = parsed.generated;
             m.file = parsed.file;
             self.diagnostics.extend(parsed.problems.into_iter().map(
                 |(code, span, message, warning)| {

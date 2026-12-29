@@ -17,6 +17,16 @@ use std::fmt::Write;
 pub struct Expansion {
     pub text: String,
     pub errors: Vec<(Code, Span, String)>,
+    /// Which attribute wrote which part of `text`.
+    pub blocks: Vec<Block>,
+}
+
+/// A part of the appended text: where it starts, the attribute's place and what to call it.
+#[derive(Clone)]
+pub struct Block {
+    pub start: usize,
+    pub attr: Span,
+    pub by: String,
 }
 
 const ERR: &str = "json.json_error";
@@ -39,6 +49,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         errors: Vec::new(),
         tparams: Vec::new(),
     };
+    let mut blocks = Vec::new();
     for stmt in &file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
             continue;
@@ -46,6 +57,13 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         for (word, to) in [("fromJson", false), ("toJson", true)] {
             if !derives(src, &item.attrs, word) {
                 continue;
+            }
+            if let Some(attr) = item.attrs.iter().find(|a| a.name.text(src) == "derive") {
+                blocks.push(Block {
+                    start: g.out.len(),
+                    attr: attr.span,
+                    by: format!("@derive({word})"),
+                });
             }
             match &item.kind {
                 ItemKind::Struct(d) if to && g.enter(&d.generics, item.span, "toJson") => {
@@ -73,6 +91,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
     Expansion {
         text: g.out,
         errors: g.errors,
+        blocks,
     }
 }
 

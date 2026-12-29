@@ -56,3 +56,10 @@ fn the_other_formats_and_bad_options() {
     let bad = pelago(&["check", "--error-format=xml"], "unknown_name.pel");
     assert!(bad.contains("unknown value `xml`"), "{bad}");
 }
+
+#[test]
+fn check_reports_broken_promises_as_build_does() {
+    let got = pelago(&["check"], "leaf.pel");
+    assert!(got.contains("error[E0601]"), "{got}");
+    assert!(got.contains("note: a call to `f` is left here"), "{got}");
+}
