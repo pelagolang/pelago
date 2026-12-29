@@ -668,7 +668,8 @@ fn ending_with_workers_is_clean() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    for run in 0..300 {
+    // For one CI run only.
+    for run in 0..3000 {
         let mut child = Command::new(&exe)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
