@@ -167,8 +167,18 @@ pub fn expandLabel(size: int, key: [byte], label: str, context: [byte], length: 
     const full = "tls13 #label".bytes().toList()
     vector(info!, 1, full)
     vector(info!, 1, context)
-    info.push!(1)
-    cut(hmac(size, key, info), 0, length)
+    /// HKDF-Expand (RFC 5869): as many blocks as the length takes, each fed the one before.
+    var out: [byte] = []
+    var block: [byte] = []
+    var n = 1
+    while out.len() < length {
+        append(block!, info)
+        block.push!(n.wrapToByte())
+        block = hmac(size, key, block)
+        append(out!, block)
+        n += 1
+    }
+    cut(out, 0, length)
 }
 
 //~ `Derive-Secret`, given the transcript hash.
