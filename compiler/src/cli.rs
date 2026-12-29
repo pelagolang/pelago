@@ -343,6 +343,11 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
+    // `@noalloc` is judged on the module as lowered, so that every build says the same.
+    let allocating = crate::promises::allocations(&program, &lowered.files, &module);
+    failed |= !allocating.is_empty();
+    crate::diag::emit(&program, &allocating);
+    timer.lap("noalloc check");
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }

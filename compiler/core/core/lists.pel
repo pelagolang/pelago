@@ -32,13 +32,274 @@ pub fn rtGrowSlow(h: ptr, size: int, needed: int) {
     rtStoreInt(rtOffset(h, 16), ncap)
 }
 
-//~ Exchanges two blocks of `size` bytes.
+//~ Exchanges two blocks of `size` bytes, a word at a time: nothing is allocated.
 pub fn rtSwapBytes(a: ptr, b: ptr, size: int) {
-    const tmp = rtAlloc(size)
-    rtCopy(tmp, a, size)
-    rtCopy(a, b, size)
-    rtCopy(b, tmp, size)
-    rtFree(tmp)
+    var k = 0
+    while k + 8 <= size {
+        const x = rtLoadInt(rtOffset(a, k))
+        rtStoreInt(rtOffset(a, k), rtLoadInt(rtOffset(b, k)))
+        rtStoreInt(rtOffset(b, k), x)
+        k += 8
+    }
+    while k < size {
+        const x = rtLoadByte(rtOffset(a, k))
+        rtStoreByte(rtOffset(a, k), rtLoadByte(rtOffset(b, k)))
+        rtStoreByte(rtOffset(b, k), x)
+        k += 1
+    }
+}
+
+///* Sorting in place (`sortUnstable`): a pattern-defeating quicksort. Short ranges are sorted by insertion, the
+    pivot is a median of three (of nine for long ranges), a range that was already in order costs one pass, and
+    a run of bad pivots turns to heapsort, so no input is quadratic. Nothing is allocated. *///
+
+const rtSortShort = 24
+
+//~ Exchanges the elements `i` and `j`; one word wide elements, the common case, take two loads and two stores.
+@inline_always
+pub fn rtSwapAt(base: ptr, size: int, i: int, j: int) {
+    if size == 8 {
+        const a = rtOffset(base, i *% 8)
+        const b = rtOffset(base, j *% 8)
+        const x = rtLoadInt(a)
+        rtStoreInt(a, rtLoadInt(b))
+        rtStoreInt(b, x)
+    } else {
+        rtSwapBytes(rtOffset(base, i * size), rtOffset(base, j * size), size)
+    }
+}
+
+//~ Sorts the elements `lo..hi` of a block; `less(i, j)` says whether the one at `i` goes before the one at `j`.
+pub fn rtSortRange(base: ptr, size: int, lo: int, hi: int, bad: int, less: fn(int, int) -> bool) {
+    var from = lo
+    var to = hi
+    var chances = bad
+    while to - from > rtSortShort {
+        if chances == 0 {
+            rtSortHeap(base, size, from, to, less)
+            return
+        }
+        const n = to - from
+        const mid = from + n / 2
+        if n > 128 {
+            const step = n / 8
+            rtSortThree(base, size, from + step, from, from + 2 * step, less)
+            rtSortThree(base, size, mid - step, mid, mid + step, less)
+            rtSortThree(base, size, to - 1 - 2 * step, to - 1, to - 1 - step, less)
+            rtSortThree(base, size, from, mid, to - 1, less)
+            rtSwapAt(base, size, from, mid)
+        } else {
+            /// The median ends up at `from`.
+            rtSortThree(base, size, mid, from, to - 1, less)
+        }
+        /// An element equal to the one before this range (an earlier pivot) means many equal ones: put
+        /// all that equal the pivot on the left, where they are done.
+        if from > lo && !less(from - 1, from) {
+            var i = from + 1
+            var j = to - 1
+            while true {
+                while i <= j && !less(from, i) { i += 1 }
+                while i <= j && less(from, j) { j -= 1 }
+                if i >= j { break }
+                rtSwapAt(base, size, i, j)
+                i += 1
+                j -= 1
+            }
+            from = i
+            continue
+        }
+        var i = from + 1
+        var j = to - 1
+        while i <= j && less(i, from) { i += 1 }
+        while i <= j && !less(j, from) { j -= 1 }
+        const ordered = i > j
+        if !ordered && size == 8 {
+            /// No branch on what `less` says: the element is exchanged either way and only the boundary moves.
+            var store = i
+            var k = i
+            while k <= j {
+                const before = less(k, from)
+                rtSwapAt(base, size, store, k)
+                store += if before { 1 } else { 0 }
+                k += 1
+            }
+            i = store
+        }
+        while size != 8 && i < j {
+            rtSwapAt(base, size, i, j)
+            i += 1
+            j -= 1
+            while i <= j && less(i, from) { i += 1 }
+            while i <= j && !less(j, from) { j -= 1 }
+        }
+        const pivot = i - 1
+        rtSwapAt(base, size, from, pivot)
+        const left = pivot - from
+        const right = to - pivot - 1
+        if left < n / 8 || right < n / 8 {
+            chances -= 1
+            /// Break the pattern that gave the bad pivot.
+            if left >= rtSortShort {
+                rtSwapAt(base, size, from, (from + left / 4))
+                rtSwapAt(base, size, (pivot - 1), (pivot - left / 4))
+            }
+            if right >= rtSortShort {
+                rtSwapAt(base, size, (pivot + 1), (pivot + 1 + right / 4))
+                rtSwapAt(base, size, (to - 1), (to - right / 4))
+            }
+        } else if ordered &&
+            rtSortNearly(base, size, from, pivot, less) &&
+            rtSortNearly(base, size, pivot + 1, to, less) {
+            return
+        }
+        /// The shorter side is the recursive call, so the depth stays logarithmic.
+        if left < right {
+            rtSortRange(base, size, from, pivot, chances, less)
+            from = pivot + 1
+        } else {
+            rtSortRange(base, size, pivot + 1, to, chances, less)
+            to = pivot
+        }
+    }
+    var i = from + 1
+    while i < to {
+        var j = i
+        while j > from && less(j, j - 1) {
+            rtSwapAt(base, size, j, (j - 1))
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+//~ Sorts the integers `from..to` at `base` in place by the byte at `shift`, then each byte value's run by the
+//~ byte below it (an American flag sort). The counts are on the stack, so nothing is allocated.
+pub fn rtSortIntRange(base: ptr, from: int, to: int, shift: int) {
+    if to - from <= 64 {
+        var i = from + 1
+        while i < to {
+            const x = rtLoadInt(rtOffset(base, i * 8))
+            var j = i
+            while j > from && rtLoadInt(rtOffset(base, (j - 1) * 8)) > x {
+                rtStoreInt(rtOffset(base, j * 8), rtLoadInt(rtOffset(base, (j - 1) * 8)))
+                j -= 1
+            }
+            rtStoreInt(rtOffset(base, j * 8), x)
+            i += 1
+        }
+        return
+    }
+    /// The top byte holds the sign: flipped, negative numbers come first.
+    const flip = if shift == 56 { 128 } else { 0 }
+    var ends: [int; 256] = [0; 256]
+    var k = from
+    while k < to {
+        const d = ((rtLoadInt(rtOffset(base, k * 8)) >> shift) & 255) ^ flip
+        ends[d] = ends[d] +% 1
+        k += 1
+    }
+    var next: [int; 256] = [0; 256]
+    var sum = from
+    var busy = 0
+    for d in 0..256 {
+        const n = ends[d]
+        if n > 0 { busy += 1 }
+        next[d] = sum
+        sum += n
+        ends[d] = sum
+    }
+    if busy > 1 {
+        /// Each value is carried to its byte's run, taking up the one that was there, until one belongs here.
+        for d in 0..256 {
+            while next[d] < ends[d] {
+                var x = rtLoadInt(rtOffset(base, next[d] * 8))
+                var e = ((x >> shift) & 255) ^ flip
+                while e != d {
+                    const at = rtOffset(base, next[e] * 8)
+                    next[e] = next[e] +% 1
+                    const out = rtLoadInt(at)
+                    rtStoreInt(at, x)
+                    x = out
+                    e = ((x >> shift) & 255) ^ flip
+                }
+                rtStoreInt(rtOffset(base, next[d] * 8), x)
+                next[d] = next[d] +% 1
+            }
+        }
+    }
+    if shift == 0 { return }
+    var start = from
+    for d in 0..256 {
+        const end = ends[d]
+        if end - start > 1 { rtSortIntRange(base, start, end, shift - 8) }
+        start = end
+    }
+}
+
+//~ Sorts `n` integers in place. Input already in order costs one pass.
+pub fn rtSortIntUnstable(base: ptr, n: int) {
+    var i = 1
+    while i < n && rtLoadInt(rtOffset(base, (i - 1) * 8)) <= rtLoadInt(rtOffset(base, i * 8)) { i += 1 }
+    if i < n { rtSortIntRange(base, 0, n, 56) }
+}
+
+//~ Orders three elements, so that the middle one of them is at `b`.
+pub fn rtSortThree(base: ptr, size: int, a: int, b: int, c: int, less: fn(int, int) -> bool) {
+    if less(b, a) { rtSwapBytes(rtOffset(base, a * size), rtOffset(base, b * size), size) }
+    if less(c, b) {
+        rtSwapBytes(rtOffset(base, b * size), rtOffset(base, c * size), size)
+        if less(b, a) { rtSwapBytes(rtOffset(base, a * size), rtOffset(base, b * size), size) }
+    }
+}
+
+//~ Insertion sort that gives up after a few moves: true when the range is now in order.
+pub fn rtSortNearly(base: ptr, size: int, from: int, to: int, less: fn(int, int) -> bool) -> bool {
+    var moves = 0
+    var i = from + 1
+    while i < to {
+        var j = i
+        while j > from && less(j, j - 1) {
+            rtSwapBytes(rtOffset(base, j * size), rtOffset(base, (j - 1) * size), size)
+            j -= 1
+            moves += 1
+            if moves > 8 { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn rtSortHeap(base: ptr, size: int, from: int, to: int, less: fn(int, int) -> bool) {
+    const n = to - from
+    var start = n / 2
+    var end = n
+    while end > 1 {
+        if start > 0 {
+            start -= 1
+        } else {
+            end -= 1
+            rtSwapBytes(rtOffset(base, from * size), rtOffset(base, (from + end) * size), size)
+        }
+        var root = start
+        while 2 * root + 1 < end {
+            var child = 2 * root + 1
+            if child + 1 < end && less(from + child, from + child + 1) { child += 1 }
+            if !less(from + root, from + child) { break }
+            rtSwapBytes(rtOffset(base, (from + root) * size), rtOffset(base, (from + child) * size), size)
+            root = child
+        }
+    }
+}
+
+//~ The bad pivots a range of `n` may take before it is heapsorted.
+pub fn rtSortChances(n: int) -> int {
+    var k = n
+    var bits = 1
+    while k > 1 {
+        k = k >> 1
+        bits += 1
+    }
+    bits
 }
 
 //~ Sorts `n` elements of `size` bytes with a merge sort; `cmp` is a comparison glue function.
@@ -257,6 +518,22 @@ impl<T: order> list<T> {
         } else {
             rtSort(rtHdrData(h), rtHdrLen(h), rtSizeOf<T>(), rtCmpFn<T>())
         }
+    }
+
+    //~ Sorts the list in place, smallest first, allocating nothing. Equal elements may change places; `sort`
+    //~ keeps their order and takes a buffer of the list's size.
+    fn sortUnstable(inout self) {
+        const h = rtAddrOf(self)
+        const n = rtHdrLen(h)
+        const base = rtHdrData(h)
+        if rtIsInt<T>() {
+            rtSortIntUnstable(base, n)
+            return
+        }
+        const size = rtSizeOf<T>()
+        const cmp = rtCmpFn<T>()
+        rtSortRange(base, size, 0, n, rtSortChances(n), (i, j) ~>
+            rtCallInt2(cmp, rtOffset(base, i * size), rtOffset(base, j * size)) < 0)
     }
 
     //~ A sorted copy; the list itself does not change.
@@ -509,6 +786,13 @@ impl<T> list<T> {
         }
         rtCopy(base, tmp, n * size)
         rtFree(tmp)
+    }
+
+    //~ Like `sortUnstable`, with a comparison that returns a negative number, zero or a positive number.
+    fn sortUnstableBy(inout self, cmp: fn(T, T) -> int) {
+        const n = self.len()
+        const base = rtHdrData(rtAddrOf(self))
+        rtSortRange(base, rtSizeOf<T>(), 0, n, rtSortChances(n), (i, j) ~> cmp(self[i], self[j]) < 0)
     }
 
     //~ The list cut into pieces of `size` (the last may be shorter).

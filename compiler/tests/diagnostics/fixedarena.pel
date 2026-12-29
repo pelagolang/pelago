@@ -1,0 +1,12 @@
+fn put<T>(inout a: fixedarena, sink x: T) { const r = a.new!(sink x) }
+fn main() {
+    var a = fixedarena(64)
+    const r = a.new!("hi")
+    put(a!, [1])
+}
+
+@assume(noalloc)
+ext "C" fn abs(x: int32) -> int32
+
+@assume(fast)
+unsafe ext "C" fn labs(x: int) -> int
