@@ -1,0 +1,8 @@
+@checkfree
+fn get(a: [int], i: int) -> int {
+    a[i]
+}
+
+fn main() {
+    print(get([1, 2, 3], 1))
+}

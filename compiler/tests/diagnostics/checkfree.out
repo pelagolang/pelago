@@ -1,0 +1,12 @@
+error[E0602]: `get` is `@checkfree` but keeps 1 index test(s) the optimiser could not prove
+ --> checkfree.pel:2:4
+  |
+2 | fn get(a: [int], i: int) -> int {
+  |    ^^^
+  |
+note: the index here is still tested
+ --> checkfree.pel:3:5
+  |
+3 |     a[i]
+  |     ^^^^
+  |

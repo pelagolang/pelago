@@ -70,6 +70,8 @@ pub struct Lowered {
     pub module: Module,
     /// Functions that could not be lowered yet, and why.
     pub diagnostics: Vec<Diagnostic>,
+    /// The module of each file number of `module.files`, in the same order.
+    pub files: Vec<ModuleId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -307,7 +309,10 @@ fn lower_inner(
         lw.run_jobs();
     }
     lw.add_entry();
+    let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
+    files.sort_by_key(|(n, _)| *n);
     Lowered {
+        files: files.into_iter().map(|(_, m)| m).collect(),
         module: lw.module,
         diagnostics: lw.diags,
     }
