@@ -1964,3 +1964,21 @@ fn c_unions() {
         "`@union` goes on a `@c struct`",
     );
 }
+
+#[test]
+fn pointer_arithmetic_needs_unsafe() {
+    let moved = "fn f(p: ptr) -> ptr = unsafe { p + 8 - 1 }\n";
+    clean(&format!(
+        "{moved}fn g(p: ptr) -> int = unsafe {{ f(p) - p }}"
+    ));
+    clean("unsafe fn f(p: ptr) { var q = p\n q += 1\n q -= 1 }");
+    flagged(
+        "fn f(p: ptr) { const q = p + 1 }",
+        "nothing checks pointer arithmetic",
+    );
+    flagged(
+        "unsafe fn f(p: ptr) { var q = p\n q -= p }",
+        "by a number of bytes",
+    );
+    flagged("unsafe fn f(p: ptr) { const q = p * 2 }", "cannot use `*`");
+}

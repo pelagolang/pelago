@@ -645,6 +645,14 @@ impl<'p> Checker<'p> {
         let ptys: Vec<Ty> = params.iter().map(|p| self.tt.subst(p.ty, map)).collect();
         let mut filled = vec![false; params.len()];
         let mut next = 0usize;
+        // The type parameters still open, and the argument that settles each one.
+        let mut open: Vec<(DefId, Ty)> = map.iter().map(|(g, t)| (*g, *t)).collect();
+        open.sort_by_key(|(g, _)| *g);
+        open.retain(|(_, t)| matches!(self.kind_of(*t), TyKind::Var(_)));
+        // How an open one reads; an integer literal settles it as `{integer}`, still a variable.
+        let unsettled: Vec<String> = open.iter().map(|(_, t)| self.show(*t)).collect();
+        let mut open: Vec<((DefId, Ty), String)> = open.into_iter().zip(unsettled).collect();
+        let mut chosen: Vec<(DefId, Ty, Span)> = Vec::new();
         for a in args {
             let idx = match &a.label {
                 Some(l) => {
@@ -730,10 +738,19 @@ impl<'p> Checker<'p> {
                     );
                 }
                 filled[i] = true;
+                let before = self.diags.len();
                 let found = self.check_expr(&a.value, Exp::Is(ptys[i]));
                 self.coerce_at(found, ptys[i], a.value.span, "this");
                 self.window_to_changing_list(p.mode, &a.value, found, ptys[i]);
+                self.chosen_elsewhere(before, a.value.span, p.ty, &chosen);
             }
+            open.retain(|((g, t), before)| {
+                let still = self.show(*t) == *before;
+                if !still {
+                    chosen.push((*g, *t, a.value.span));
+                }
+                still
+            });
         }
         let missing: Vec<String> = params
             .iter()
@@ -748,6 +765,9 @@ impl<'p> Checker<'p> {
                 format!("`{name}` is missing {}", missing.join(", ")),
             );
         }
+        if !chosen.is_empty() {
+            self.chosen_at.insert((self.file, call.start), chosen);
+        }
         if let Some(d) = decl {
             let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
             self.declared_at(from, d, name, |found| match found.code {
@@ -756,6 +776,40 @@ impl<'p> Checker<'p> {
                 _ => false,
             });
         }
+    }
+
+    /// Under a mismatch at `at`, names the argument that chose a type parameter which the parameter
+    /// type `wanted` uses.
+    fn chosen_elsewhere(
+        &mut self,
+        from: usize,
+        at: Span,
+        wanted: Ty,
+        chosen: &[(DefId, Ty, Span)],
+    ) {
+        if self.diags.len() == from {
+            return;
+        }
+        let file = self.file;
+        for &(g, ty, by) in chosen {
+            let unknown = self.tt.unknown;
+            if self.tt.subst(wanted, &HashMap::from([(g, unknown)])) == wanted {
+                continue;
+            }
+            let text = self.chosen_text(g, ty);
+            Diagnostic::amend(&mut self.diags, from, |d| {
+                if d.code == Some(Code::TypeMismatch) && d.span() == at {
+                    d.note_at(file, by, text.clone())
+                } else {
+                    d
+                }
+            });
+        }
+    }
+
+    pub(crate) fn chosen_text(&mut self, param: DefId, ty: Ty) -> String {
+        let (name, ty) = (self.def(param).name.clone(), self.show(ty));
+        format!("`{name}` is `{ty}` in this call, chosen by this argument")
     }
 
     /// Calls a function value (`f(1, 2)` where `f` has a `fn` type).
