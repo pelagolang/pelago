@@ -38,7 +38,7 @@ use std::collections::HashMap;
 
 const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
 
-const ODD_BY_VALUE: &str = "a `@packed`, `@align` or `@union` struct does not cross by value: take it with `inout`, which gives C its address";
+const ODD_BY_VALUE: &str = "a `@packed`, `@align` or `@union` struct, or one with bit fields, does not cross by value: take it with `inout`, which gives C its address";
 
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
@@ -106,6 +106,20 @@ pub struct CLayout {
     pub align: u32,
     /// Every field starts at the first byte, as in a C `union`.
     pub union: bool,
+    /// Has bit fields.
+    pub bits: bool,
+}
+
+/// One member of a `@c struct` with bit fields, in the order written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitMember {
+    /// The position among the struct's fields; none for unnamed padding.
+    pub field: Option<usize>,
+    /// The width of a bit field; none for an ordinary field.
+    pub width: Option<u8>,
+    /// Of a bit field: the size of its type in bytes, and whether that type is signed.
+    pub unit: u8,
+    pub signed: bool,
 }
 
 /// The result of checking a program.
@@ -123,6 +137,8 @@ pub struct Typed {
     pub c_long_doubles: std::collections::HashSet<DefId>,
     /// Those of them also written `@packed` or `@align(n)`.
     pub c_layouts: HashMap<DefId, CLayout>,
+    /// The members of the `@c struct`s that have bit fields.
+    pub c_bits: HashMap<DefId, Vec<BitMember>>,
     pub diagnostics: Vec<Diagnostic>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
@@ -508,10 +524,13 @@ pub(crate) struct Checker<'p> {
     unsafe_fns: std::collections::HashSet<DefId>,
     /// The foreign `ext "C" fn` functions (their signatures may use only types C understands).
     foreign_fns: std::collections::HashSet<DefId>,
+    /// The `ext "C" var`s: C's variables, which only `unsafe` code may touch.
+    foreign_vars: std::collections::HashSet<DefId>,
     /// The `@c struct`s: laid out as C does, so they may cross a foreign call.
     c_long_doubles: std::collections::HashSet<DefId>,
     c_vectors: std::collections::HashSet<DefId>,
     c_structs: std::collections::HashSet<DefId>,
+    pub(crate) c_bits: HashMap<DefId, Vec<BitMember>>,
     c_layouts: HashMap<DefId, CLayout>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
@@ -533,8 +552,11 @@ pub(crate) struct Checker<'p> {
     formats: Vec<(ModuleId, Ty, FmtSpec)>,
     /// Places passed to a `sink` parameter without `sink`: an error only if they own something.
     pending_sinks: Vec<(ModuleId, Span, String)>,
+    pending_inouts: Vec<(ModuleId, Span)>,
     passed_errors: std::collections::HashSet<(ModuleId, u32, u32)>,
     given: std::collections::HashSet<(ModuleId, u32, u32)>,
+    /// The expressions that name a bit field.
+    bit_exprs: std::collections::HashSet<(ModuleId, u32, u32)>,
     implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
     calls: Vec<RawCall>,
@@ -624,10 +646,12 @@ impl<'p> Checker<'p> {
             meta_fns: std::collections::HashSet::new(),
             unsafe_fns: std::collections::HashSet::new(),
             foreign_fns: std::collections::HashSet::new(),
+            foreign_vars: std::collections::HashSet::new(),
             c_structs: std::collections::HashSet::new(),
             c_vectors: std::collections::HashSet::new(),
             c_long_doubles: std::collections::HashSet::new(),
             c_layouts: HashMap::new(),
+            c_bits: HashMap::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
             async_inner: HashMap::new(),
@@ -641,7 +665,9 @@ impl<'p> Checker<'p> {
             pat_ctors: HashMap::new(),
             pending_matches: Vec::new(),
             pending_sinks: Vec::new(),
+            pending_inouts: Vec::new(),
             implicit_moves: Default::default(),
+            bit_exprs: Default::default(),
             given: Default::default(),
             passed_errors: Default::default(),
             calls: Vec::new(),
@@ -833,6 +859,7 @@ impl<'p> Checker<'p> {
             c_vectors: self.c_vectors,
             c_long_doubles: self.c_long_doubles,
             c_layouts: self.c_layouts,
+            c_bits: self.c_bits,
             diagnostics,
         }
     }
@@ -1198,6 +1225,7 @@ impl<'p> Checker<'p> {
                     self.c_long_doubles.insert(def);
                 }
                 self.register_c_layout(file, def, &item.attrs);
+                self.register_bit_fields(file, def, &d.members);
                 if item.mods.is_linear {
                     self.linear.insert(def);
                 }
@@ -1278,7 +1306,18 @@ impl<'p> Checker<'p> {
                     );
                 }
             }
-            ItemKind::Decl(d) => self.index_decl(file, scope, d),
+            ItemKind::Decl(d) => {
+                self.index_decl(file, scope, d);
+                if item.mods.is_ext && item.mods.ext_abi.is_some() {
+                    let mut names = Vec::new();
+                    crate::resolve::collect_pattern_names(&d.pattern, &mut names);
+                    for (id, _) in names {
+                        if let Some(&def) = self.res.decls.get(&(file, id.span.start)) {
+                            self.foreign_vars.insert(def);
+                        }
+                    }
+                }
+            }
             ItemKind::Mod {
                 body: Some(body), ..
             } => {
@@ -1497,6 +1536,120 @@ impl<'p> Checker<'p> {
         if layout != CLayout::default() {
             self.c_layouts.insert(def, layout);
         }
+    }
+
+    /// `name: uint32 : 4`: the bit fields of a `@c struct`.
+    fn register_bit_fields(&mut self, file: ModuleId, def: DefId, members: &[Member]) {
+        self.file = file;
+        let written = members
+            .iter()
+            .any(|m| matches!(m, Member::Field(f) if f.bits.is_some()));
+        let mut out = Vec::new();
+        let mut index = 0;
+        for m in members {
+            let Member::Field(f) = m else { continue };
+            let unnamed = self.text_in(file, &f.name) == "_";
+            let mut entry = BitMember {
+                field: (!unnamed).then_some(index),
+                width: None,
+                unit: 0,
+                signed: false,
+            };
+            if !unnamed {
+                index += 1;
+            }
+            let Some(bits) = &f.bits else {
+                if unnamed {
+                    self.err(f.name.span, "only a bit field can go without a name");
+                }
+                out.push(entry);
+                continue;
+            };
+            if !self.c_structs.contains(&def) {
+                self.err(bits.span, "bit fields go in a `@c struct`");
+                continue;
+            }
+            let src = &self.program.module(file).src;
+            let ty = &src[f.ty.span.start as usize..f.ty.span.end as usize];
+            let (unit, signed, most) = match ty {
+                "int8" => (1, true, 8),
+                "int16" => (2, true, 16),
+                "int32" => (4, true, 32),
+                "int64" | "int" => (8, true, 64),
+                "uint8" => (1, false, 8),
+                "uint16" => (2, false, 16),
+                "uint32" => (4, false, 32),
+                "uint64" => (8, false, 64),
+                "bool" => (1, false, 1),
+                _ => {
+                    self.err(f.ty.span, "a bit field is a sized integer or a `bool`");
+                    continue;
+                }
+            };
+            let width = match bits.kind {
+                ExprKind::Int => src[bits.span.start as usize..bits.span.end as usize]
+                    .parse::<u32>()
+                    .ok(),
+                _ => None,
+            };
+            match width {
+                Some(w) if w <= most && (w > 0 || unnamed) => {
+                    entry.width = Some(w as u8);
+                }
+                Some(0) => self.err(
+                    bits.span,
+                    "only an unnamed bit field, `_`, can have width 0",
+                ),
+                _ => self.err(
+                    bits.span,
+                    format!("the width of a `{ty}` bit field is a number from 1 to {most}"),
+                ),
+            }
+            if unnamed && f.default.is_some() {
+                self.err(f.name.span, "an unnamed bit field has no value");
+            }
+            entry.unit = unit;
+            entry.signed = signed;
+            out.push(entry);
+        }
+        if !written || !self.c_structs.contains(&def) {
+            return;
+        }
+        let layout = self.c_layouts.entry(def).or_default();
+        if layout.union {
+            self.err(self.def(def).span, "a `@union` has no bit fields");
+        }
+        self.c_layouts.entry(def).or_default().bits = true;
+        self.c_bits.insert(def, out);
+    }
+
+    /// Whether `e` names a bit field. It has no address, so nothing may change it through one.
+    pub(crate) fn is_bit_field(&self, e: &Expr) -> bool {
+        let e = match &e.kind {
+            ExprKind::Paren(i) => i,
+            _ => e,
+        };
+        self.bit_exprs
+            .contains(&(self.file, e.span.start, e.span.end))
+    }
+
+    pub(crate) fn is_bit_member(&self, d: DefId, name: &str) -> bool {
+        let Some(members) = self.c_bits.get(&d) else {
+            return false;
+        };
+        let Some(field) = self.res.member(d, name) else {
+            return false;
+        };
+        let position = self
+            .res
+            .def(d)
+            .members
+            .iter()
+            .filter(|m| self.res.def(**m).kind == DefKind::Field)
+            .position(|m| *m == field);
+        members
+            .iter()
+            .any(|m| m.width.is_some() && m.field.is_some() && m.field == position)
     }
 
     /// Whether a struct has, or holds, a `@packed` or `@align` layout. C's conventions for passing those by
@@ -1768,6 +1921,24 @@ impl<'p> Checker<'p> {
             span,
             format!(
                 "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
+            ),
+        );
+    }
+
+    /// C may change its variable at any time, and nothing checks the type it is declared with.
+    pub(crate) fn check_unsafe_var(&mut self, span: Span, def: DefId) {
+        if self.unsafe_depth > 0 || !self.foreign_vars.contains(&def) {
+            return;
+        }
+        let pkg = self.program.package(self.program.module(self.file).package);
+        if pkg.name == "core" || pkg.name == "std" {
+            return;
+        }
+        let name = self.def(def).name.clone();
+        self.err(
+            span,
+            format!(
+                "`{name}` is a C variable: use it inside `unsafe {{ ... }}`, or in an `unsafe fn`"
             ),
         );
     }
@@ -2661,6 +2832,14 @@ impl<'p> Checker<'p> {
             (None, Some(t)) => t,
             (None, None) => self.tt.unknown,
         };
+        if let (true, Some(t)) = (self.foreign_vars.contains(&def), decl.ty.as_ref()) {
+            if ty != self.tt.unknown && !self.c_field_ok(ty) {
+                self.err(
+                    t.span,
+                    "a C variable is a number, `bool`, `char`, `ptr`, a C function pointer, a `@c struct` or a fixed array of these",
+                );
+            }
+        }
         // Bind every name of the pattern (usually one).
         self.bind_decl_pattern(&decl.pattern, ty);
         self.fn_ctx.pop();

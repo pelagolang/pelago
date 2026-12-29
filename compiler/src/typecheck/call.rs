@@ -272,6 +272,8 @@ impl<'p> Checker<'p> {
         let place = Self::is_place_expr(&a.value) && !path;
         match (want, a.mode) {
             (Some(Mode::Inout), Some(Mode::Inout)) => {
+                // Whether it names a bit field is known once the argument has been checked.
+                self.pending_inouts.push((self.file, a.value.span));
                 if !place {
                     self.err(a.value.span, format!("{what} is changed in place, so it must be a variable, not a temporary value"));
                 }
@@ -365,7 +367,12 @@ impl<'p> Checker<'p> {
         let n = self.text(name);
         let t = match self.kind_of(recv) {
             TyKind::Adt(def, args) => match self.find_field(def, &args, n, name.span) {
-                Some(t) => t,
+                Some(t) => {
+                    if self.is_bit_member(def, n) {
+                        self.bit_exprs.insert((self.file, e.span.start, e.span.end));
+                    }
+                    t
+                }
                 None => {
                     if self.lookup_method(recv, n, name.span).is_some() {
                         self.err(
@@ -1277,6 +1284,12 @@ impl<'p> Checker<'p> {
         };
         self.check_unsafe_call(e.span, m.def);
         self.note_member(name.span, m.def);
+        if m.sig.self_mode == Some(Mode::Inout) && self.is_bit_field(base) {
+            self.err(
+                base.span,
+                "a bit field has no address, so no method can change it in place",
+            );
+        }
         if !m.sig.has_self {
             let s = self.show(recv);
             self.err(

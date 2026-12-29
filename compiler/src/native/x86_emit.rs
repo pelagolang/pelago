@@ -10,7 +10,7 @@
 use super::elf::Blob;
 use super::mir::*;
 use super::rt::Runtime;
-use super::x86::{self, Alu, Asm, Cc, Fp, Label, Sect, Shift, Sse, VAlu};
+use super::x86::{self, mem, Alu, Asm, Cc, Fp, Label, Sect, Shift, Sse, VAlu};
 use super::x86_mir::{cc_of, op, SYM_DIV0, SYM_FUNC, SYM_OVERFLOW, SYM_SHIFT};
 
 /// The stubs that say where a check stopped: one per stop routine and location (a line), shared by every check
@@ -722,6 +722,19 @@ impl Em<'_, '_> {
                     off += imm(more) as u32;
                 }
                 self.env.a.lea_sect(gpr(phys(&ops[0])), Sect::Data, off);
+            }
+            op::FOREIGNADDR => {
+                let (d, k) = (gpr(phys(&ops[0])), imm(&ops[1]) as usize);
+                match self.env.foreign_direct.get(k).copied().flatten() {
+                    Some(l) => {
+                        self.env.a.lea_label(d, l);
+                        self.env.a.alu_rm(Alu::Add, d, mem(d, 0), 8);
+                    }
+                    None => {
+                        let slot = self.env.foreign_slots[k];
+                        self.env.a.load_sect(d, Sect::Idata, slot);
+                    }
+                }
             }
             op::FUNCADDR => {
                 let Operand::Sym(n) = ops[1] else {
