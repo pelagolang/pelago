@@ -513,11 +513,20 @@ fn main() -> void ! error {{
         #[rustfmt::skip]
         run("sudo", &["-n", "security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
     };
-    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
-    #[rustfmt::skip]
-    run("sudo", &["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]);
-
     judge("refused");
+    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
+    // Some runners (Blacksmith's) refuse it, and there only the refusal above can be checked.
+    #[rustfmt::skip]
+    let allowed = within_a_minute(std::process::Command::new("sudo")
+        .args(["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]));
+    if !allowed.status.success() {
+        eprintln!(
+            "keychain test: SKIPPED the trusted and denied roots, this machine does not let trust settings change: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let added = Added(&ca);
     trust("trustRoot");
     judge("accepted");
