@@ -95,6 +95,9 @@ fn walk_member<V: Visitor>(v: &mut V, m: &Member) {
                 }
             }
             v.visit_type(&f.ty);
+            if let Some(b) = &f.bits {
+                v.visit_expr(b);
+            }
             if let Some(d) = &f.default {
                 v.visit_expr(d);
             }

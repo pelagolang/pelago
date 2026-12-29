@@ -183,8 +183,8 @@ impl<'a> Lowerer<'a> {
 
     fn eq_fields(&mut self, a: Value, b: Value, ty: Ty, fail: BlockId) -> bool {
         for f in self.struct_fields(ty) {
-            let x = self.addr(a, f.off);
-            let y = self.addr(b, f.off);
+            let x = self.field_at(a, &f);
+            let y = self.field_at(b, &f);
             if !self.eq_part(x, y, f.ty, fail) {
                 return false;
             }
@@ -216,8 +216,8 @@ impl<'a> Lowerer<'a> {
             self.branch(c, yes, no);
             self.start(yes);
             for f in fields {
-                let x = self.addr(a, f.off);
-                let y = self.addr(b, f.off);
+                let x = self.field_at(a, f);
+                let y = self.field_at(b, f);
                 if !self.eq_part(x, y, f.ty, fail) {
                     return false;
                 }
@@ -352,8 +352,8 @@ impl<'a> Lowerer<'a> {
 
     fn cmp_fields(&mut self, a: Value, b: Value, ty: Ty) -> bool {
         for f in self.struct_fields(ty) {
-            let x = self.addr(a, f.off);
-            let y = self.addr(b, f.off);
+            let x = self.field_at(a, &f);
+            let y = self.field_at(b, &f);
             if !self.cmp_part(x, y, f.ty) {
                 return false;
             }
@@ -386,8 +386,8 @@ impl<'a> Lowerer<'a> {
             self.branch(c, yes, no);
             self.start(yes);
             for f in fields {
-                let x = self.addr(a, f.off);
-                let y = self.addr(b, f.off);
+                let x = self.field_at(a, f);
+                let y = self.field_at(b, f);
                 if !self.cmp_part(x, y, f.ty) {
                     return false;
                 }
@@ -502,7 +502,7 @@ impl<'a> Lowerer<'a> {
             }
             TyKind::Tuple(_) | TyKind::AltTuple(..) => {
                 for f in self.struct_fields(ty) {
-                    let p = self.addr(a, f.off);
+                    let p = self.field_at(a, &f);
                     if !self.hash_part(p, f.ty, acc) {
                         return false;
                     }
@@ -516,7 +516,7 @@ impl<'a> Lowerer<'a> {
                     let o = self.load_at(a, 0, IrTy::Ptr);
                     let body = self.addr(o, super::obj::OBJ_HEADER);
                     for f in self.struct_fields(ty) {
-                        let p = self.addr(body, f.off);
+                        let p = self.field_at(body, &f);
                         if !self.hash_part(p, f.ty, acc) {
                             return false;
                         }
@@ -525,7 +525,7 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => {
                     for f in self.struct_fields(ty) {
-                        let p = self.addr(a, f.off);
+                        let p = self.field_at(a, &f);
                         if !self.hash_part(p, f.ty, acc) {
                             return false;
                         }
@@ -571,7 +571,7 @@ impl<'a> Lowerer<'a> {
             self.branch(c, yes, no);
             self.start(yes);
             for f in fields {
-                let p = self.addr(a, f.off);
+                let p = self.field_at(a, f);
                 if !self.hash_part(p, f.ty, acc) {
                     return false;
                 }
@@ -591,7 +591,7 @@ impl<'a> Lowerer<'a> {
         let (yes, join) = (self.new_block(&[]), self.new_block(&[]));
         self.branch(present, yes, join);
         self.start(yes);
-        let p = self.addr(v, f.off);
+        let p = self.field_at(v, f);
         self.show_at(p, f.ty, out, true);
         self.jump(join, vec![]);
         self.start(join);
@@ -713,7 +713,7 @@ impl<'a> Lowerer<'a> {
                     self.start(ok_b);
                     self.push_static(out, b"ok(");
                     if let Some(f) = info.variants[0].first() {
-                        let p = self.addr(v, f.off);
+                        let p = self.field_at(v, f);
                         self.show_at(p, f.ty, out, true);
                     }
                     self.push_static(out, b")");
@@ -721,7 +721,7 @@ impl<'a> Lowerer<'a> {
                     self.start(err_b);
                     self.push_static(out, b"err(");
                     if let Some(f) = info.variants[1].first() {
-                        let p = self.addr(v, f.off);
+                        let p = self.field_at(v, f);
                         self.show_at(p, f.ty, out, true);
                     }
                     self.push_static(out, b")");
@@ -735,7 +735,7 @@ impl<'a> Lowerer<'a> {
                     if i > 0 {
                         self.push_static(out, b", ");
                     }
-                    let p = self.addr(v, f.off);
+                    let p = self.field_at(v, &f);
                     self.show_at(p, f.ty, out, true);
                 }
                 // `(2,)`: without the comma a one-element tuple would read as a parenthesised value.
@@ -801,7 +801,7 @@ impl<'a> Lowerer<'a> {
                             let fname = self.res.def(*fd).name.clone();
                             self.push_static(out, fname.as_bytes());
                             self.push_static(out, b": ");
-                            let p = self.addr(v, f.off);
+                            let p = self.field_at(v, f);
                             self.show_at(p, f.ty, out, true);
                         }
                         self.push_static(out, b" }");
@@ -849,7 +849,7 @@ impl<'a> Lowerer<'a> {
                     if k > 0 {
                         self.push_static(out, b", ");
                     }
-                    let p = self.addr(v, f.off);
+                    let p = self.field_at(v, f);
                     self.show_at(p, f.ty, out, true);
                 }
                 self.push_static(out, b")");

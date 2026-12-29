@@ -126,6 +126,8 @@ pub mod op {
     /// `d = address of static data number Imm`.
     pub const DATAADDR: u16 = B + 36;
     /// `d = address of the function Sym`.
+    /// The address of a foreign variable: `def, number`.
+    pub const FOREIGNADDR: u16 = B + 59;
     pub const FUNCADDR: u16 = B + 37;
     /// `cmp a, b; b.cc stop`: `[Imm cc, a Use, b Use|Imm, Sym]`.
     pub const CMPSTOP: u16 = B + 38;
@@ -168,7 +170,7 @@ pub mod op {
     /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `v29` to `v31`.
     pub const SCAN: u16 = B + 57;
     pub const SCANSET: u16 = B + 58;
-    pub const COUNT: u16 = B + 59;
+    pub const COUNT: u16 = B + 60;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

@@ -16,6 +16,7 @@
 mod abi;
 mod agg;
 mod any;
+mod bits;
 mod builder;
 mod call;
 mod closure;
@@ -164,6 +165,8 @@ pub(crate) struct Lowerer<'a> {
     pub body_placed: bool,
     pub fns: HashMap<DefId, FnEntry<'a>>,
     pub globals: HashMap<DefId, GlobalEntry<'a>>,
+    /// The `ext "C" var`s: the file and attributes of each.
+    pub foreign_vars: HashMap<DefId, (ModuleId, &'a [Attr])>,
     pub core_fns: HashMap<String, DefId>,
     pub field_defaults: HashMap<DefId, (ModuleId, &'a Expr)>,
     pub instances: HashMap<(DefId, Vec<(DefId, Ty)>), FuncId>,
@@ -238,6 +241,7 @@ fn lower_inner(
         body_placed: false,
         fns: HashMap::new(),
         globals: HashMap::new(),
+        foreign_vars: HashMap::new(),
         core_fns: HashMap::new(),
         field_defaults: HashMap::new(),
         instances: HashMap::new(),
@@ -582,6 +586,13 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            ItemKind::Decl(d) if item.mods.is_ext && item.mods.ext_abi.is_some() => {
+                if let PatternKind::Binding { name, .. } = &d.pattern.kind {
+                    if let Some(&def) = self.res.decls.get(&(file, name.span.start)) {
+                        self.foreign_vars.insert(def, (file, &item.attrs));
                     }
                 }
             }
@@ -1032,12 +1043,13 @@ impl<'a> Lowerer<'a> {
                 self.write_ok_value(sig.ret, tmp, st);
             }
         }
-        // A body that ends in a `void ! E` value writes it straight into the place of the result, as
-        // an expression body does. A generator's list is already in place.
+        // A body that is itself a `void ! E` value writes it straight into the place of the result. One of
+        // plain `void` (an `if` or `switch` whose calls pass their errors on) leaves success to be written
+        // here. A generator's list is already in place.
         self.body_placed = generated.is_some()
             || (sig.ret_pass == RetPass::Sret
                 && match &decl.body {
-                    FnBody::Expr(_) => true,
+                    FnBody::Expr(e) => self.is_result(e),
                     FnBody::Block(b) => b.tail.as_ref().is_some_and(|t| self.is_result(t)),
                     FnBody::None => false,
                 });
