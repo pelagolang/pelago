@@ -40,6 +40,8 @@ pub(crate) struct Item {
     pub align: u32,
     pub width: Option<u8>,
     pub named: bool,
+    /// What `@align` on the member asks, or 0.
+    pub at_least: u32,
 }
 
 /// Where each member starts, in bits, and the struct's size and alignment in bytes.
@@ -55,12 +57,23 @@ pub(crate) fn place(rules: Rules, items: &[Item], at_least: u32) -> (Vec<u32>, u
             if let Some((_, end)) = unit.take() {
                 pos = end;
             }
+            // An `@align` on the member holds even in a packed struct.
+            let own = own.max(it.at_least);
             pos = align_up(pos, own * 8);
             out.push(pos);
             pos += it.size * 8;
             align = align.max(own);
             continue;
         };
+        // Microsoft's compiler gives a bit field no alignment of its own.
+        if it.at_least > 0 && !rules.microsoft {
+            // The field starts a unit of its own on that boundary.
+            if let Some((_, end)) = unit.take() {
+                pos = end;
+            }
+            pos = align_up(pos, it.at_least * 8);
+            align = align.max(it.at_least);
+        }
         if rules.microsoft {
             if width == 0 {
                 // It only counts after a bit field.
@@ -121,6 +134,12 @@ impl Lowerer<'_> {
         let (members, at_least, packed): (Vec<BitMember>, u32, bool) =
             (members.clone(), odd.align, odd.packed);
         let tys: Vec<Ty> = info.fields.iter().map(|&(_, t)| t).collect();
+        let least = self
+            .typed
+            .c_field_aligns
+            .get(&d)
+            .cloned()
+            .unwrap_or_default();
         let target = &self.program.target;
         let rules = Rules {
             microsoft: target.os == "windows",
@@ -143,6 +162,7 @@ impl Lowerer<'_> {
                     align,
                     width: m.width,
                     named: m.field.is_some(),
+                    at_least: m.field.and_then(|i| least.get(i).copied()).unwrap_or(0),
                 }
             })
             .collect();
@@ -284,6 +304,7 @@ mod tests {
             align: size,
             width: Some(width),
             named: true,
+            at_least: 0,
         }
     }
 
