@@ -213,7 +213,12 @@ impl Lowerer<'_> {
             let name = self.res.def(d).name.clone();
             let fields = self.typed.adts.get(&d)?.fields.clone();
             let mut body = String::new();
-            for (f, ft) in fields {
+            let least = self.typed.field_aligns.get(&d).cloned();
+            for (i, (f, ft)) in fields.into_iter().enumerate() {
+                let aligned = match least.as_ref().and_then(|l| l.get(i)) {
+                    Some(&n) if n > 0 => format!(" __attribute__((aligned({n})))"),
+                    _ => String::new(),
+                };
                 let field = self.res.def(f).name.clone();
                 let (mut ft, mut dims) = (self.conc(ft), String::new());
                 while let TyKind::Array(elem, len) = self.kind(ft) {
@@ -222,7 +227,7 @@ impl Lowerer<'_> {
                 }
                 let c = self.c_name(ft)?;
                 let space = if c.ends_with('*') { "" } else { " " };
-                body.push_str(&format!("    {c}{space}{field}{dims};\n"));
+                body.push_str(&format!("    {c}{space}{field}{dims}{aligned};\n"));
             }
             let typedef = if self.typed.c_vectors.contains(&d) {
                 // In C this is a vector type: the lanes, not the field names.

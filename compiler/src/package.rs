@@ -7,8 +7,10 @@
 
 use crate::ast::{File, ItemKind, StmtKind};
 use crate::codes::Code;
+use crate::lexer::tokenize;
 use crate::parser::{parse_and_check_with, ParseOptions};
 use crate::span::Span;
+use crate::token::{Punct, TokenKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -440,6 +442,22 @@ impl Diagnostic {
         self
     }
 
+    /// Offers to replace what is underlined with the name that was probably meant.
+    pub fn did_you_mean(self, name: &str) -> Self {
+        let edit = Edit {
+            module: self.module(),
+            span: self.span(),
+            text: name.to_string(),
+        };
+        self.fix(format!("Change to `{name}`"), vec![edit])
+    }
+
+    /// Rewrites the diagnostics reported since there were `from` of them, to say more about them.
+    pub fn amend(list: &mut Vec<Diagnostic>, from: usize, f: impl Fn(Diagnostic) -> Diagnostic) {
+        let late = list.split_off(from.min(list.len()));
+        list.extend(late.into_iter().map(f));
+    }
+
     pub fn module(&self) -> ModuleId {
         self.primary.module
     }
@@ -479,6 +497,8 @@ pub struct Module {
     pub children: Vec<ModuleId>,
     pub src: String,
     pub file: File,
+    /// The parts of `src` that attributes wrote, after the text of the file.
+    pub generated: Vec<crate::derive::Block>,
     /// Where it was read from; `None` for `core`, `std` and sources given as text.
     pub disk: Option<std::path::PathBuf>,
     /// Made up because only a directory exists, not a front file.
@@ -522,6 +542,7 @@ pub struct Program {
 struct Parsed {
     /// The text, with whatever derives and patterns appended to it.
     src: String,
+    generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
     problems: Vec<(Code, Span, String, bool)>,
 }
@@ -571,6 +592,33 @@ fn parse_all(sources: Vec<String>) -> Vec<Parsed> {
         .collect()
 }
 
+/// For a syntax error that asks for a closing bracket, the bracket that is still open there.
+fn unclosed_opener(src: &str, at: Span, message: &str) -> Option<(Span, &'static str)> {
+    let wanted = message.split(", found ").next()?;
+    let (open, close, shown) = [
+        (Punct::LParen, Punct::RParen, "("),
+        (Punct::LBracket, Punct::RBracket, "["),
+        (Punct::LBrace, Punct::RBrace, "{"),
+    ]
+    .into_iter()
+    .find(|(_, close, _)| {
+        wanted.starts_with("expected ") && wanted.contains(&format!("`{}`", close.as_str()))
+    })?;
+    let mut depth = 0u32;
+    let tokens = tokenize(src).tokens;
+    for t in tokens.iter().rev().filter(|t| t.span.end <= at.start) {
+        match t.kind {
+            TokenKind::Punct(p) if p == close => depth += 1,
+            TokenKind::Punct(p) if p == open => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Some((t.span, shown)),
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_one(src: String) -> Parsed {
     let mut problems = Vec::new();
     let (out, lex) = parse_and_check_with(&src, ParseOptions::compile());
@@ -590,6 +638,11 @@ fn parse_one(src: String) -> Parsed {
     for (code, span, message) in patterns.warnings {
         problems.push((code, span, message, true));
     }
+    let mut generated = derived.blocks;
+    generated.extend(patterns.blocks.into_iter().map(|mut b| {
+        b.start += derived.text.len();
+        b
+    }));
     derived.text.push_str(&patterns.text);
     for (code, span, message) in derived.errors {
         problems.push((code, span, message, false));
@@ -597,6 +650,9 @@ fn parse_one(src: String) -> Parsed {
     if !derived.text.is_empty() {
         let original = src.len() as u32;
         src.push('\n');
+        for b in &mut generated {
+            b.start += src.len();
+        }
         src.push_str(&derived.text);
         let (again, _) = parse_and_check_with(&src, ParseOptions::compile());
         for e in again
@@ -610,6 +666,7 @@ fn parse_one(src: String) -> Parsed {
     }
     Parsed {
         src,
+        generated,
         file,
         problems,
     }
@@ -736,6 +793,7 @@ impl Program {
             src: src.unwrap_or("").to_string(),
             file: empty,
             disk: None,
+            generated: Vec::new(),
             synthetic: src.is_none(),
         });
         by_path.insert(path.to_string(), id);
@@ -760,13 +818,19 @@ impl Program {
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
+            m.generated = parsed.generated;
             m.file = parsed.file;
+            let src = &m.src;
             self.diagnostics.extend(parsed.problems.into_iter().map(
                 |(code, span, message, warning)| {
                     if warning {
-                        Diagnostic::warning(code, id, span, message)
-                    } else {
-                        Diagnostic::error(code, id, span, message)
+                        return Diagnostic::warning(code, id, span, message);
+                    }
+                    let opened = unclosed_opener(src, span, &message);
+                    let d = Diagnostic::error(code, id, span, message);
+                    match opened {
+                        Some((at, text)) => d.label(id, at, format!("`{text}` is opened here")),
+                        None => d,
                     }
                 },
             ));

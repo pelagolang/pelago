@@ -198,6 +198,8 @@ pub(crate) struct Lowerer<'a> {
     pub meta_limits: Vec<(ModuleId, Span, u64)>,
     /// The number each source file has in `Module::files` (locations name files by it), and each file's lines.
     pub file_nums: HashMap<ModuleId, u32>,
+    /// Locations say where in their line they are, for the notes of a broken promise.
+    pub columns: bool,
     pub line_idx: HashMap<ModuleId, crate::span::LineIndex>,
     /// Keep the source variables of each function (`Func::vars`).
     pub debug: bool,
@@ -269,6 +271,7 @@ fn lower_inner(
         meta_limits: Vec::new(),
         file_nums: HashMap::new(),
         line_idx: HashMap::new(),
+        columns: crate::promises::promised(program),
         debug,
     };
     lw.index();

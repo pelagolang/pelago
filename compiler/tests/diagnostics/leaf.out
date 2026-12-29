@@ -8,5 +8,5 @@ note: a call to `f` is left here
  --> leaf.pel:4:5
   |
 4 |     f(n - 1) + f(n - 1)
-  |     ^^^^^^^^^^^^^^^^^^^
+  |     ^^^^^^^^
   |
