@@ -1,6 +1,6 @@
 //! Runs a built Linux image inside the current process (`pelago run`).
 //!
-//! The image is a static executable with no libc: it sits at a fixed address, its entry builds a
+//! The image is a static executable with no libc, built for the address it is loaded at: its entry builds a
 //! stack of its own and the program ends in `exit_group`. So instead of writing a file and starting a
 //! child, [`run`] maps the segments at their addresses and jumps to the entry; the program then ends
 //! the process with its own exit status. Any failure before the jump comes back as `Err`, and the
@@ -197,6 +197,9 @@ pub fn map(image: &[u8], window: Option<u64>) -> Result<usize, String> {
         .max()
         .unwrap_or(0);
     let len = (hi - lo) as usize;
+    if lo == 0 {
+        return Err("the program is position independent".into());
+    }
     // SAFETY: a fresh anonymous mapping at an address nothing else uses (the kernel refuses to
     // replace an existing mapping with MAP_FIXED_NOREPLACE; older kernels ignore the flag, which the
     // address check below catches). The segments are copied inside it, and only then is it made
