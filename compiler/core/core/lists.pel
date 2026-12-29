@@ -499,7 +499,7 @@ impl<T> list<T> {
             width *= 2
         }
         /// The items move to their places through a second buffer. The list keeps its own, so sorting
-        /// a window or a fixed array changes what it borrows.
+        /// a window or a fixed array changes what it is a view of.
         const base = rtHdrData(rtAddrOf(self))
         const tmp = rtAlloc(n * size)
         var k = 0
