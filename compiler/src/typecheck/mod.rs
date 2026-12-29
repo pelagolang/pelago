@@ -30,7 +30,7 @@ mod tests;
 
 use crate::ast::*;
 use crate::codes::Code;
-use crate::package::{Diagnostic, Module, ModuleId, PackageId, Program};
+use crate::package::{Diagnostic, Edit, Module, ModuleId, PackageId, Program};
 use crate::resolve::{Def, DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::token::Punct;
@@ -432,6 +432,8 @@ pub(crate) struct FnCtx {
     ret: Ty,
     /// In a generator, the type each `yield` gives.
     gen: Option<Ty>,
+    /// Where the return type is written.
+    ret_at: Option<Span>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -963,6 +965,42 @@ impl<'p> Checker<'p> {
     pub(crate) fn err(&mut self, code: Code, span: Span, message: impl Into<String>) {
         self.diags
             .push(Diagnostic::error(code, self.file, span, message));
+    }
+
+    /// Shows where `def` is declared under the errors reported since `from` that `about` picks.
+    pub(crate) fn declared_at(
+        &mut self,
+        from: usize,
+        def: DefId,
+        name: &str,
+        about: impl Fn(&Diagnostic) -> bool,
+    ) {
+        let d = self.def(def);
+        let (Some(file), span) = (d.file, d.span) else {
+            return;
+        };
+        let text = format!("`{name}` is declared here");
+        Diagnostic::amend(&mut self.diags, from, |found| {
+            if about(&found) {
+                found.label(file, span, text.clone())
+            } else {
+                found
+            }
+        });
+    }
+
+    /// Shows the written type that a mismatch reported since `from`, at `at`, comes from.
+    pub(crate) fn expected_from(&mut self, from: usize, at: Span, written: Option<Span>) {
+        let (Some(written), file) = (written, self.file) else {
+            return;
+        };
+        Diagnostic::amend(&mut self.diags, from, |d| {
+            if d.code == Some(Code::TypeMismatch) && d.span() == at {
+                d.label(file, written, "expected because of this type")
+            } else {
+                d
+            }
+        });
     }
 
     /// Remembers that the expression at `span` runs `def` with these type arguments.
@@ -2740,7 +2778,8 @@ impl<'p> Checker<'p> {
         // A generator's body gives nothing: its values leave through `yield`.
         let ret = if gen.is_some() { self.tt.void } else { sig.ret };
         sig.ret = ret;
-        self.fn_ctx.push(FnCtx { ret, gen });
+        let ret_at = f.ret.as_ref().map(|t| t.span);
+        self.fn_ctx.push(FnCtx { ret, gen, ret_at });
         // An `init` ends by falling off the end (success) or by `return err(...)`; a function
         // returning `void ! E` may do the same.
         let void_ok = matches!(
@@ -2774,6 +2813,7 @@ impl<'p> Checker<'p> {
                 return;
             }
         };
+        let from = self.diags.len();
         if let Exp::Is(t) = exp {
             self.coerce_at(found, t, span, "this function's value");
         } else if void_ok {
@@ -2787,6 +2827,7 @@ impl<'p> Checker<'p> {
                 self.coerce_at(found, sig.ret, span, "this function's value");
             }
         }
+        self.expected_from(from, span, ret_at);
         self.meta_depth = saved_meta;
         self.unsafe_depth = saved_unsafe;
         self.fn_ctx.pop();
@@ -2850,6 +2891,7 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         self.check_block(body, Exp::Discard);
         self.fn_ctx.pop();
@@ -2866,6 +2908,7 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         for s in stmts {
             if let StmtKind::Expr(e) = &s.kind {
@@ -2901,11 +2944,14 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         let declared = decl.ty.as_ref().map(|t| self.lower_type(t));
         let ty = match (&decl.init, declared) {
             (Some(init), Some(t)) => {
+                let from = self.diags.len();
                 self.check_coerce(init, t);
+                self.expected_from(from, init.span, decl.ty.as_ref().map(|t| t.span));
                 t
             }
             (Some(init), None) => self.check_expr(init, Exp::Any),

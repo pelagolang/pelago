@@ -30,7 +30,7 @@
 
 use crate::ast::*;
 use crate::codes::Code;
-use crate::package::{Diagnostic, ModuleId, Program};
+use crate::package::{Diagnostic, Edit, ModuleId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::typecheck::Typed;
@@ -238,6 +238,8 @@ struct Walker<'a> {
     /// Closures, and the names holding them, that point at a variable or a parameter they did not take.
     /// For each stale name, the variable whose change left it behind.
     stale_roots: HashMap<DefId, DefId>,
+    /// Where each view was taken.
+    viewed_at: HashMap<DefId, Span>,
     lending: HashSet<DefId>,
     /// Names whose `strand_mut` went stale because the braid it changes was used, not changed.
     braid_reused: HashSet<DefId>,
@@ -307,6 +309,7 @@ impl<'a> Walker<'a> {
             binds: HashMap::new(),
             views: HashMap::new(),
             stale_roots: HashMap::new(),
+            viewed_at: HashMap::new(),
             lending: HashSet::new(),
             braid_reused: HashSet::new(),
             taking_strand: None,
@@ -344,6 +347,30 @@ impl<'a> Walker<'a> {
         }
         self.diags
             .push(Diagnostic::error(code, self.file, span, message));
+    }
+
+    /// Shows where `name` was moved, and offers to copy it there instead.
+    fn explain_move(&mut self, from: usize, name: &str, at: Span) {
+        let file = self.file;
+        let src = self.src();
+        // Only a plain name can take `copy`: `sink name` and `name!!` hand the value over by design.
+        let plain = src.get(at.start as usize..at.end as usize) == Some(name)
+            && !src[at.end as usize..].starts_with('!')
+            && !src[..at.start as usize].trim_end().ends_with("sink");
+        let edit = Edit {
+            module: file,
+            span: Span::new(at.start, at.start),
+            text: "copy ".to_string(),
+        };
+        let title = format!("Copy `{name}` where it was moved");
+        Diagnostic::amend(&mut self.diags, from, |found| {
+            let found = found.label(file, at, format!("`{name}` is moved here"));
+            if plain {
+                found.fix(title.clone(), vec![edit.clone()])
+            } else {
+                found
+            }
+        });
     }
 
     fn src(&self) -> &'a str {
@@ -1189,11 +1216,13 @@ impl<'a> Walker<'a> {
         }
         if let Some(&at) = self.state.moved.get(&d) {
             let (n, line) = (self.name_of(d), self.line_of(at));
+            let from = self.diags.len();
             self.report(Code::UseAfterMove,
                 span,
                 "moved",
                 format!("`{n}` was moved on line {line} and cannot be used again; write `copy {n}` there to keep it"),
             );
+            self.explain_move(from, n, at);
             return;
         }
         if let Some(&at) = self.state.stale.get(&d) {
@@ -1203,12 +1232,28 @@ impl<'a> Walker<'a> {
                 .get(&d)
                 .map(|r| self.name_of(*r))
                 .unwrap_or("its source");
+            let (file, viewed) = (self.file, self.viewed_at.get(&d).copied());
             let message = if self.braid_reused.contains(&d) {
                 format!("`{n}` changes the slots of `{src}`, so `{src}` cannot be used while `{n}` is still needed, and it was used on line {line}; finish with `{n}` first, or take the strand again")
             } else {
                 format!("`{n}` points into `{src}`, which was changed or moved on line {line}; use `{n}` before that, or keep a copy of your own (`to string` for text, `.toList()` for a strand)")
             };
+            let from = self.diags.len();
             self.report(Code::StaleView, span, "stale", message);
+            // A strand that changes its braid goes stale when the braid is merely used.
+            let changed = if self.braid_reused.contains(&d) {
+                format!("`{src}` is used here")
+            } else {
+                format!("`{src}` is changed or moved here")
+            };
+            let taken = format!("`{n}` starts viewing it here");
+            Diagnostic::amend(&mut self.diags, from, |found| {
+                let found = found.label(file, at, changed.clone());
+                match viewed {
+                    Some(v) => found.label(file, v, taken.clone()),
+                    None => found,
+                }
+            });
             return;
         }
         if ctx == Ctx::Consume && owning {
@@ -1252,6 +1297,7 @@ impl<'a> Walker<'a> {
     /// makes it unusable. Returns whether it points into a temporary.
     fn track_view(&mut self, name: DefId, init: &Expr) {
         self.views.remove(&name);
+        self.viewed_at.insert(name, init.span);
         self.lending.remove(&name);
         self.state.stale.remove(&name);
         self.strand_views.remove(&name);
@@ -1364,6 +1410,7 @@ impl<'a> Walker<'a> {
         self.pattern_defs(p, &mut names);
         for d in names {
             self.state.stale.remove(&d);
+            self.viewed_at.insert(d, source.span);
             let views = self
                 .typed
                 .local_tys
