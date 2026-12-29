@@ -9,6 +9,7 @@
 //! An arm with a guard may fail, so it does not count.
 
 use super::*;
+use crate::codes::Code;
 
 /// What a variant-like pattern resolved to, recorded while the pattern was typed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +91,10 @@ impl<'p> Checker<'p> {
     /// A pattern that must always match (`const (a, b) = pair`, `for (k, v) of m`).
     pub(crate) fn check_irrefutable(&mut self, p: &'p Pattern, ty: Ty) {
         self.check_pattern(p, ty);
+        // A pattern that visibly can fail was reported with the syntax.
+        if crate::check::refutable(p) {
+            return;
+        }
         self.pending_matches.push(PendingMatch {
             file: self.file,
             span: p.span,
@@ -131,7 +136,7 @@ impl<'p> Checker<'p> {
                         "this pattern does not always match (it misses `{w}`); use `switch`, `if ... is` or `guard`"
                     ),
                 };
-                self.err(m.span, msg);
+                self.err(Code::MissingCases, m.span, msg);
             }
             if matches!(m.kind, MatchKind::Switch) {
                 self.unreachable_arms(&m, ty);
@@ -155,6 +160,7 @@ impl<'p> Checker<'p> {
             for (row, span) in &rows {
                 if !self.useful(&prev, row, &[ty], 0) {
                     self.warn(
+                        Code::UnreachableCase,
                         *span,
                         "this case can never match: the cases above already cover it",
                     );

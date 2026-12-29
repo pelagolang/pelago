@@ -1,6 +1,7 @@
 //! Typing patterns: what a pattern binds, and that it fits the value it is matched against.
 
 use super::*;
+use crate::codes::Code;
 
 impl<'p> Checker<'p> {
     fn bind_name(&mut self, id: &Ident, ty: Ty) {
@@ -12,6 +13,7 @@ impl<'p> Checker<'p> {
                 if !self.tt.unify(prev, ty) {
                     let (a, b) = (self.show(prev), self.show(ty));
                     self.err(
+                        Code::AlternativeBindings,
                         id.span,
                         format!(
                             "this alternative binds `{}` as `{b}`, but another binds it as `{a}`",
@@ -45,6 +47,7 @@ impl<'p> Checker<'p> {
                     if !(text(self, lt) && text(self, ty)) {
                         let (a, b) = (self.show(lt), self.show(ty));
                         self.err(
+                            Code::ImpossiblePattern,
                             p.span,
                             format!("this pattern is `{a}`, but the value is `{b}`"),
                         );
@@ -57,6 +60,7 @@ impl<'p> Checker<'p> {
                     if !self.tt.unify(t, ty) && !self.tt.is_unknown(ty) {
                         let (a, b) = (self.show(t), self.show(ty));
                         self.err(
+                            Code::ImpossiblePattern,
                             x.span,
                             format!("this range end is `{a}`, but the value is `{b}`"),
                         );
@@ -78,6 +82,7 @@ impl<'p> Checker<'p> {
                 if !self.tt.unify(opt, ty) && !self.tt.is_unknown(ty) {
                     let s = self.show(ty);
                     self.err(
+                        Code::ImpossiblePattern,
                         p.span,
                         format!("`none` is a pattern for options, but the value is `{s}`"),
                     );
@@ -127,6 +132,7 @@ impl<'p> Checker<'p> {
             _ => {
                 let s = self.show(ty);
                 self.err(
+                    Code::ImpossiblePattern,
                     p.span,
                     format!(
                         "this pattern has {} parts, but the value is `{s}`",
@@ -153,6 +159,7 @@ impl<'p> Checker<'p> {
             _ => {
                 let s = self.show(ty);
                 self.err(
+                    Code::ImpossiblePattern,
                     p.span,
                     format!("a list pattern needs a list, but the value is `{s}`"),
                 );
@@ -202,7 +209,11 @@ impl<'p> Checker<'p> {
             };
         if !ok {
             let (a, b) = (self.show(tested), self.show(ty));
-            self.err(span, format!("`{a}` is not a kind of `{b}`"));
+            self.err(
+                Code::ImpossiblePattern,
+                span,
+                format!("`{a}` is not a kind of `{b}`"),
+            );
         }
         tested
     }
@@ -238,6 +249,7 @@ impl<'p> Checker<'p> {
         if !self.tt.unify(st, ty) && !self.tt.is_unknown(ty) {
             let (a, b) = (self.show(st), self.show(ty));
             self.err(
+                Code::ImpossiblePattern,
                 p.span,
                 format!("this pattern is for `{a}`, but the value is `{b}`"),
             );
@@ -258,7 +270,11 @@ impl<'p> Checker<'p> {
                 .filter(|m| self.def(*m).kind == DefKind::Field)
             else {
                 let tn = self.def(def).name.clone();
-                self.err(f.name.span, format!("`{tn}` has no field `{name}`"));
+                self.err(
+                    Code::UnknownField,
+                    f.name.span,
+                    format!("`{tn}` has no field `{name}`"),
+                );
                 match &f.pattern {
                     Some(sub) => self.check_pattern(sub, self.tt.unknown),
                     None => self.bind_name(&f.name, self.tt.unknown),
@@ -276,6 +292,7 @@ impl<'p> Checker<'p> {
                 );
             if changes && self.is_bit_member(def, name) {
                 self.err(
+                    Code::BadBitField,
                     f.name.span,
                     "a bit field has no address, so it cannot be bound `inout`",
                 );
@@ -298,6 +315,7 @@ impl<'p> Checker<'p> {
                 .collect();
             if !missing.is_empty() {
                 self.err(
+                    Code::IncompletePattern,
                     p.span,
                     format!(
                         "this pattern leaves out {}; add them or write `..`",
@@ -349,6 +367,7 @@ impl<'p> Checker<'p> {
                 _ => {
                     let s = self.show(ty);
                     self.err(
+                        Code::ImpossiblePattern,
                         p.span,
                         format!("`.{name}` needs an enum, but the value is `{s}`"),
                     );
@@ -364,7 +383,11 @@ impl<'p> Checker<'p> {
                     TyKind::Adt(d, _) => self.def(d).name.clone(),
                     _ => String::new(),
                 };
-                self.err(last.span, format!("`{tn}` has no case `{name}`"));
+                self.err(
+                    Code::UnknownCase,
+                    last.span,
+                    format!("`{tn}` has no case `{name}`"),
+                );
             }
             unknown_args(self);
             return;
@@ -380,6 +403,7 @@ impl<'p> Checker<'p> {
         if !self.tt.unify(et, ty) && !self.tt.is_unknown(ty) {
             let (a, b) = (self.show(et), self.show(ty));
             self.err(
+                Code::ImpossiblePattern,
                 p.span,
                 format!("this case is of `{a}`, but the value is `{b}`"),
             );
@@ -389,12 +413,13 @@ impl<'p> Checker<'p> {
             None if fields.is_empty() => {}
             None => {
                 let n = self.def(v).name.clone();
-                self.err(p.span, format!("`{n}` carries {} value{}; write `{n}(...)`, using `_` for what you do not need", fields.len(), if fields.len() == 1 { "" } else { "s" }));
+                self.err(Code::BadCasePayload, p.span, format!("`{n}` carries {} value{}; write `{n}(...)`, using `_` for what you do not need", fields.len(), if fields.len() == 1 { "" } else { "s" }));
             }
             Some(args) => {
                 if args.len() != fields.len() {
                     let n = self.def(v).name.clone();
                     self.err(
+                        Code::BadCasePayload,
                         p.span,
                         format!(
                             "`{n}` carries {} value{}, but this pattern has {}",
@@ -414,7 +439,11 @@ impl<'p> Checker<'p> {
                             match fields.iter().position(|(fl, _)| fl.as_deref() == Some(ln)) {
                                 Some(k) => k,
                                 None => {
-                                    self.err(l.span, format!("this case has no field `{ln}`"));
+                                    self.err(
+                                        Code::UnknownField,
+                                        l.span,
+                                        format!("this case has no field `{ln}`"),
+                                    );
                                     i
                                 }
                             }
@@ -463,13 +492,18 @@ impl<'p> Checker<'p> {
                 "a result"
             };
             self.err(
+                Code::ImpossiblePattern,
                 p.span,
                 format!("`{name}` is a pattern for {want}, but the value is `{s}`"),
             );
         }
         match args {
             Some([one]) => self.check_pattern(&one.pattern, payload),
-            _ => self.err(p.span, format!("`{name}` carries one value: `{name}(x)`")),
+            _ => self.err(
+                Code::BadCasePayload,
+                p.span,
+                format!("`{name}` carries one value: `{name}(x)`"),
+            ),
         }
     }
 }

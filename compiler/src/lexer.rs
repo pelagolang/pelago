@@ -28,6 +28,7 @@
 //!   Outside a string, `#` is an error.
 //! * Identifiers may contain Unicode letters and digits.
 
+use crate::codes::Code;
 use crate::keyword::Keyword;
 use crate::span::Span;
 use crate::token::{Punct, Token, TokenKind};
@@ -53,6 +54,23 @@ pub enum LexErrorKind {
 }
 
 impl LexErrorKind {
+    pub const fn code(self) -> Code {
+        match self {
+            LexErrorKind::UnexpectedChar | LexErrorKind::HashOutsideString => {
+                Code::UnexpectedCharacter
+            }
+            LexErrorKind::UnterminatedString | LexErrorKind::UnterminatedInterpolation => {
+                Code::UnterminatedText
+            }
+            LexErrorKind::UnterminatedBlockComment | LexErrorKind::NotAComment => Code::BadComment,
+            LexErrorKind::BadCharLiteral | LexErrorKind::BadEscape | LexErrorKind::BadNumber => {
+                Code::BadLiteral
+            }
+            LexErrorKind::StrayHash => Code::StrayHash,
+            LexErrorKind::NestingTooDeep | LexErrorKind::FileTooLarge => Code::SourceTooLarge,
+        }
+    }
+
     pub const fn message(self) -> &'static str {
         match self {
             LexErrorKind::UnexpectedChar => "unexpected character",

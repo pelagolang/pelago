@@ -1,6 +1,7 @@
 //! Typing expressions.
 
 use super::*;
+use crate::codes::Code;
 use crate::token::Punct;
 
 impl<'p> Checker<'p> {
@@ -72,6 +73,7 @@ impl<'p> Checker<'p> {
             let (f, e) = (self.show(found), self.show(expected));
             let hint = self.mismatch_hint(found, expected);
             self.err(
+                Code::TypeMismatch,
                 span,
                 format!("{what} has type `{f}`, but `{e}` is expected{hint}"),
             );
@@ -145,6 +147,7 @@ impl<'p> Checker<'p> {
                     {
                         let (a, b) = (self.show(*t), self.show(first_ty));
                         self.err(
+                            Code::TypeMismatch,
                             *span,
                             format!("{what} have different types: `{b}` and `{a}`"),
                         );
@@ -221,7 +224,11 @@ impl<'p> Checker<'p> {
 
     fn check_format(&mut self, t: Ty, spec: FmtSpec) {
         if spec.debug && (spec.plus || spec.zero || spec.precision.is_some()) {
-            self.err(spec.span, "`?` takes only a fill, an alignment and a width");
+            self.err(
+                Code::BadFormatSpec,
+                spec.span,
+                "`?` takes only a fill, an alignment and a width",
+            );
             return;
         }
         if spec.debug {
@@ -229,6 +236,7 @@ impl<'p> Checker<'p> {
                 if !self.provides(t, i) {
                     let s = self.show(t);
                     self.err(
+                        Code::NotInterpolable,
                         spec.span,
                         format!(
                             "`?` needs `debug`, which `{s}` does not provide; add `@derive(debug)`"
@@ -254,13 +262,25 @@ impl<'p> Checker<'p> {
             return;
         }
         if spec.radix.is_some() && !int {
-            self.err(spec.span, "`x`, `X`, `o` and `b` are for whole numbers");
+            self.err(
+                Code::BadFormatSpec,
+                spec.span,
+                "`x`, `X`, `o` and `b` are for whole numbers",
+            );
         }
         if spec.precision.is_some() && !(float || text) {
-            self.err(spec.span, "`.precision` is for floats and text");
+            self.err(
+                Code::BadFormatSpec,
+                spec.span,
+                "`.precision` is for floats and text",
+            );
         }
         if (spec.plus || spec.zero) && !(int || float) {
-            self.err(spec.span, "`+` and `0` are for numbers");
+            self.err(
+                Code::BadFormatSpec,
+                spec.span,
+                "`+` and `0` are for numbers",
+            );
         }
     }
 
@@ -306,6 +326,7 @@ impl<'p> Checker<'p> {
                             Some(b) => b,
                             None => {
                                 self.err(
+                                    Code::SelfOutsideType,
                                     e.span,
                                     "`super` needs an `obj` that extends another `obj`",
                                 );
@@ -313,7 +334,11 @@ impl<'p> Checker<'p> {
                             }
                         },
                         _ => {
-                            self.err(e.span, "`super` is only available in a method of an `obj`");
+                            self.err(
+                                Code::SelfOutsideType,
+                                e.span,
+                                "`super` is only available in a method of an `obj`",
+                            );
                             self.tt.unknown
                         }
                     }
@@ -354,7 +379,7 @@ impl<'p> Checker<'p> {
                 if let Some(i) = self.core_iface("clone") {
                     if !generic && !self.provides(t, i) {
                         let s = self.show(t);
-                        self.err(
+                        self.err(Code::NotCopyable,
                             e.span,
                             format!("`copy` needs a type that can be copied, but `{s}` cannot; an `obj` must provide `clone` (`impl clone for ...`)"),
                         );
@@ -370,6 +395,7 @@ impl<'p> Checker<'p> {
                 if !self.is_numeric(t) {
                     let s = self.show(t);
                     self.err(
+                        Code::OperatorNotSupported,
                         operand.span,
                         format!("`++` and `--` need a number, not `{s}`"),
                     );
@@ -456,7 +482,7 @@ impl<'p> Checker<'p> {
                 self.check_coerce(cond, self.tt.bool_);
                 let t = self.check_block(else_, Exp::Discard);
                 if !matches!(self.kind_of(t), TyKind::Never) {
-                    self.err(
+                    self.err(Code::GuardFallsThrough,
                         else_.span,
                         "the `else` block of a `guard` must leave: end it with `return`, `break`, `continue` or a call that does not return",
                     );
@@ -473,7 +499,7 @@ impl<'p> Checker<'p> {
             ExprKind::Defer(inner) => {
                 let t = self.check_expr(inner, Exp::Discard);
                 if matches!(self.kind_of(t), TyKind::Result(..)) {
-                    self.err(
+                    self.err(Code::BadDefer,
                         inner.span,
                         "this returns a result, and `defer` has nowhere to send the error; handle it inside the deferred code",
                     );
@@ -524,7 +550,7 @@ impl<'p> Checker<'p> {
                     file: self.file,
                     span: e.span,
                 }),
-                None => self.err(e.span, "this number is too large"),
+                None => self.err(Code::NumberTooLarge, e.span, "this number is too large"),
             },
         }
         self.record(e, ty);
@@ -576,6 +602,7 @@ impl<'p> Checker<'p> {
                     if self.meta_depth > 0 && d.kind == DefKind::Var {
                         let name = d.name.clone();
                         self.err(
+                            Code::NotAtCompileTime,
                             span,
                             format!("`{name}` is a `var`; compile-time code cannot read it"),
                         );
@@ -605,12 +632,17 @@ impl<'p> Checker<'p> {
             DefKind::GenericParam if self.meta_params.contains(&def) => self.tt.int,
             DefKind::GenericParam => {
                 let name = d.name.clone();
-                self.err(span, format!("`{name}` is a type, not a value"));
+                self.err(
+                    Code::NotAValue,
+                    span,
+                    format!("`{name}` is a type, not a value"),
+                );
                 self.tt.unknown
             }
             DefKind::BuiltinFn => {
                 let name = d.name.clone();
                 self.err(
+                    Code::MethodNotCalled,
                     span,
                     format!("`{name}` is not a value; call it: `{name}(...)`"),
                 );
@@ -623,7 +655,11 @@ impl<'p> Checker<'p> {
             | DefKind::TypeAlias
             | DefKind::BuiltinType => {
                 let name = d.name.clone();
-                self.err(span, format!("`{name}` is a type, not a value"));
+                self.err(
+                    Code::NotAValue,
+                    span,
+                    format!("`{name}` is a type, not a value"),
+                );
                 self.tt.unknown
             }
             _ => self.tt.unknown,
@@ -659,7 +695,7 @@ impl<'p> Checker<'p> {
             && self.tt.unify(sig.ret, r);
         if !matches {
             let (name, t) = (self.def(def).name.clone(), self.show(want));
-            self.err(
+            self.err(Code::TypeMismatch,
                 span,
                 format!("`{name}` cannot be a `{t}`: only a top-level Pelago function with the same parameters and result can (no method, generic or `async fn`, no `inout` or `sink`)"),
             );
@@ -672,6 +708,7 @@ impl<'p> Checker<'p> {
         if sig.has_self {
             let name = self.def(def).name.clone();
             self.err(
+                Code::MethodNotCalled,
                 span,
                 format!("`{name}` is a method; call it on a value: `value.{name}(...)`"),
             );
@@ -729,6 +766,7 @@ impl<'p> Checker<'p> {
         let want = exp.ty().map(|t| self.peel_option(t));
         let Some(want) = want else {
             self.err(
+                Code::CannotInferEnum,
                 e.span,
                 "cannot tell which enum this case belongs to; write `type.case` or give a type",
             );
@@ -738,6 +776,7 @@ impl<'p> Checker<'p> {
             if !self.tt.is_unknown(want) {
                 let s = self.show(want);
                 self.err(
+                    Code::TypeMismatch,
                     e.span,
                     format!(
                         "`.{}` needs an enum, but `{s}` is expected here",
@@ -755,7 +794,11 @@ impl<'p> Checker<'p> {
             }
             _ => {
                 let tn = self.def(def).name.clone();
-                self.err(name.span, format!("`{tn}` has no case `{n}`"));
+                self.err(
+                    Code::UnknownCase,
+                    name.span,
+                    format!("`{tn}` has no case `{n}`"),
+                );
                 self.tt.unknown
             }
         }
@@ -777,6 +820,7 @@ impl<'p> Checker<'p> {
     fn braid_literal(&mut self, e: &'p Expr, items: &'p [Expr], ts: Vec<Ty>, n: u64) -> Ty {
         if items.len() as u64 != n {
             self.err(
+                Code::BadBraid,
                 e.span,
                 format!(
                     "this braid has {n} slots but the list has {} items; slot {} has no value",
@@ -791,6 +835,7 @@ impl<'p> Checker<'p> {
             if !self.try_coerce(t, want) {
                 let (a, b) = (self.show(want), self.show(t));
                 self.err(
+                    Code::TypeMismatch,
                     x.span,
                     format!("slot {i} of this braid is `{a}`, but this is `{b}`"),
                 );
@@ -811,6 +856,7 @@ impl<'p> Checker<'p> {
         self.check_expr(count, Exp::Is(self.tt.int));
         let ArrayLen::Known(n) = len else {
             self.err(
+                Code::BadBraid,
                 count.span,
                 "the length of a braid must be a constant number",
             );
@@ -837,6 +883,7 @@ impl<'p> Checker<'p> {
             .collect();
         if items.len() < 2 {
             self.err(
+                Code::BadBraid,
                 e.span,
                 "a braid cycle needs at least two types: `(a, b; 6)`",
             );
@@ -908,6 +955,7 @@ impl<'p> Checker<'p> {
                     _ => {
                         let s = self.show(t);
                         self.err(
+                            Code::NotAList,
                             it.value.span,
                             format!("`...` needs a list, but this is `{s}`"),
                         );
@@ -935,6 +983,7 @@ impl<'p> Checker<'p> {
                     };
                     if !ok {
                         self.err(
+                            Code::TypeMismatch,
                             e.span,
                             format!(
                                 "this array has {n} items, but {} are expected",
@@ -1073,6 +1122,7 @@ impl<'p> Checker<'p> {
             }
             TyKind::Str | TyKind::String => {
                 self.err(
+                    Code::NotIterable,
                     span,
                     "text is not a list; use `.chars()` to loop over characters",
                 );
@@ -1081,7 +1131,7 @@ impl<'p> Checker<'p> {
             _ if self.open_var(source) || self.tt.is_unknown(source) => unknown,
             _ => {
                 let s = self.show(source);
-                self.err(span, format!("cannot loop over `{s}`"));
+                self.err(Code::NotIterable, span, format!("cannot loop over `{s}`"));
                 unknown
             }
         }
@@ -1139,6 +1189,7 @@ impl<'p> Checker<'p> {
                 Some(t) => *t,
                 None => {
                     self.err(
+                        Code::OutOfRange,
                         e.span,
                         format!(
                             "this tuple has {} items; there is no position {i}",
@@ -1152,6 +1203,7 @@ impl<'p> Checker<'p> {
                 if let ArrayLen::Known(n) = n {
                     if i as u64 >= n {
                         self.err(
+                            Code::OutOfRange,
                             e.span,
                             format!("this braid has {n} slots; there is no slot {i}"),
                         );
@@ -1165,7 +1217,7 @@ impl<'p> Checker<'p> {
             TyKind::Unknown | TyKind::Var(_) => self.tt.unknown,
             _ => {
                 let s = self.show(bt);
-                self.err(e.span, format!("`{s}` is not a tuple"));
+                self.err(Code::NotIndexable, e.span, format!("`{s}` is not a tuple"));
                 self.tt.unknown
             }
         }
@@ -1208,6 +1260,7 @@ impl<'p> Checker<'p> {
                 }
                 self.check_expr(index, Exp::Any);
                 self.err(
+                    Code::NotIndexable,
                     e.span,
                     "text cannot be indexed by position; use a range like `s[0..3]` or `.chars()`",
                 );
@@ -1220,7 +1273,11 @@ impl<'p> Checker<'p> {
             _ => {
                 self.check_expr(index, Exp::Any);
                 let s = self.show(bt);
-                self.err(e.span, format!("`{s}` cannot be indexed"));
+                self.err(
+                    Code::NotIndexable,
+                    e.span,
+                    format!("`{s}` cannot be indexed"),
+                );
                 self.tt.unknown
             }
         }
@@ -1243,6 +1300,7 @@ impl<'p> Checker<'p> {
         if value >= u128::from(len) || (negative && value > 0) {
             let sign = if negative { "-" } else { "" };
             self.err(
+                Code::OutOfRange,
                 e.span,
                 format!("this array has {len} elements; there is no element {sign}{value}"),
             );
@@ -1262,6 +1320,7 @@ impl<'p> Checker<'p> {
             if let ArrayLen::Known(len) = n {
                 if i >= len {
                     self.err(
+                        Code::OutOfRange,
                         e.span,
                         format!("this braid has {len} slots; there is no slot {i}"),
                     );
@@ -1277,7 +1336,7 @@ impl<'p> Checker<'p> {
         if same {
             return first;
         }
-        self.err(
+        self.err(Code::BadBraid,
             e.span,
             "the type of this slot depends on the position; use `.first(p)` and `.second(p)` for pair `p`, or a constant position like `x[3]`",
         );
@@ -1309,6 +1368,7 @@ impl<'p> Checker<'p> {
                     if !self.try_coerce(t, prev) {
                         let (a, b) = (self.show(prev), self.show(t));
                         self.err(
+                            Code::TypeMismatch,
                             part.span,
                             format!(
                                 "the two ends of a range must have the same type: `{a}` and `{b}`"
@@ -1355,7 +1415,7 @@ impl<'p> Checker<'p> {
                         }
                         None => {
                             let s = self.show(t);
-                            self.err(
+                            self.err(Code::OperatorNotSupported,
                                 e.span,
                                 format!("cannot negate `{s}`: it does not provide `neg`; write `impl neg for {s}`"),
                             );
@@ -1365,7 +1425,11 @@ impl<'p> Checker<'p> {
                 }
                 if !ok {
                     let s = self.show(t);
-                    self.err(e.span, format!("cannot negate `{s}`"));
+                    self.err(
+                        Code::OperatorNotSupported,
+                        e.span,
+                        format!("cannot negate `{s}`"),
+                    );
                 }
                 t
             }
@@ -1377,7 +1441,11 @@ impl<'p> Checker<'p> {
                 let t = self.check_expr(operand, self.operand_exp(exp));
                 if !self.is_integer(t) {
                     let s = self.show(t);
-                    self.err(e.span, format!("`~` needs an integer, not `{s}`"));
+                    self.err(
+                        Code::OperatorNotSupported,
+                        e.span,
+                        format!("`~` needs an integer, not `{s}`"),
+                    );
                 }
                 t
             }
@@ -1406,6 +1474,7 @@ impl<'p> Checker<'p> {
                     _ => {
                         let s = self.show(lt);
                         self.err(
+                            Code::NotAnOption,
                             lhs.span,
                             format!("`??` needs an option on the left, but this is `{s}`"),
                         );
@@ -1427,7 +1496,11 @@ impl<'p> Checker<'p> {
                 let lt = self.check_expr(lhs, self.operand_exp(exp));
                 let rt = self.check_expr(rhs, Exp::Any);
                 if !self.is_integer(lt) || !self.is_integer(rt) {
-                    self.err(e.span, "shifts work on integers");
+                    self.err(
+                        Code::OperatorNotSupported,
+                        e.span,
+                        "shifts work on integers",
+                    );
                 }
                 lt
             }
@@ -1462,6 +1535,7 @@ impl<'p> Checker<'p> {
             if !self.try_coerce(rt, self.tt.str_) {
                 let s = self.show(rt);
                 self.err(
+                    Code::OperatorNotSupported,
                     rhs.span,
                     format!("`+` joins text with text, but this is `{s}`"),
                 );
@@ -1474,6 +1548,7 @@ impl<'p> Checker<'p> {
             if !self.tt.is_unknown(lt) && !self.tt.is_unknown(rt) {
                 let hint = self.mismatch_hint(rt, lt);
                 self.err(
+                    Code::OperatorNotSupported,
                     e.span,
                     format!(
                         "cannot use `{}` on `{a}` and `{b}`{hint}",
@@ -1504,6 +1579,7 @@ impl<'p> Checker<'p> {
                 "needs numbers"
             };
             self.err(
+                Code::OperatorNotSupported,
                 e.span,
                 format!("`{}` {what}, but this is `{s}`", Self::describe_op(op)),
             );
@@ -1522,7 +1598,11 @@ impl<'p> Checker<'p> {
             if !self.tt.is_unknown(lt) && !self.tt.is_unknown(rt) {
                 let (a, b) = (self.show(lt), self.show(rt));
                 let hint = self.mismatch_hint(rt, lt);
-                self.err(e.span, format!("cannot compare `{a}` with `{b}`{hint}"));
+                self.err(
+                    Code::NotComparable,
+                    e.span,
+                    format!("cannot compare `{a}` with `{b}`{hint}"),
+                );
             }
             return self.tt.bool_;
         }
@@ -1549,7 +1629,7 @@ impl<'p> Checker<'p> {
         {
             if ordering && matches!(k, TyKind::Any(_)) {
                 let s = self.show(lt);
-                self.err(
+                self.err(Code::NotComparable,
                     e.span,
                     format!("`{s}` cannot be ordered: values of different types behind `any` have no order"),
                 );
@@ -1562,6 +1642,7 @@ impl<'p> Checker<'p> {
                     let hint = self.provide_hint(lt, i);
                     let what = if ordering { "ordered" } else { "compared" };
                     self.err(
+                        Code::NotComparable,
                         e.span,
                         format!(
                             "`{s}` cannot be {what} with `{}`: it does not provide `{need}`{hint}",
@@ -1573,7 +1654,7 @@ impl<'p> Checker<'p> {
             }
         }
         if matches!(k, TyKind::Fn(..)) {
-            self.err(e.span, "functions cannot be compared");
+            self.err(Code::NotComparable, e.span, "functions cannot be compared");
         } else if ordering
             && !matches!(
                 k,
@@ -1594,6 +1675,7 @@ impl<'p> Checker<'p> {
         {
             let s = self.show(lt);
             self.err(
+                Code::NotComparable,
                 e.span,
                 format!("`{s}` cannot be ordered with `{}`", op.as_str()),
             );
@@ -1620,6 +1702,7 @@ impl<'p> Checker<'p> {
             _ => {
                 let s = self.show(rt);
                 self.err(
+                    Code::OperatorNotSupported,
                     rhs.span,
                     format!("`in` needs a range, list, set or map, not `{s}`"),
                 );
@@ -1642,6 +1725,7 @@ impl<'p> Checker<'p> {
             }
             TyKind::Fn(params, ..) => {
                 self.err(
+                    Code::NotCallable,
                     e.span,
                     format!(
                         "`|>` needs a function with one parameter, but this takes {}",
@@ -1654,6 +1738,7 @@ impl<'p> Checker<'p> {
             _ => {
                 let s = self.show(ft);
                 self.err(
+                    Code::NotCallable,
                     rhs.span,
                     format!("`|>` needs a function on the right, not `{s}`"),
                 );
@@ -1680,6 +1765,7 @@ impl<'p> Checker<'p> {
                     _ => {
                         let s = self.show(lt);
                         self.err(
+                            Code::NotAnOption,
                             lhs.span,
                             format!("`??=` needs an option on the left, but this is `{s}`"),
                         );
@@ -1715,7 +1801,11 @@ impl<'p> Checker<'p> {
                 } else if matches!(base, Punct::Shl | Punct::Shr) {
                     let rt = self.check_expr(rhs, Exp::Any);
                     if !self.is_integer(rt) || !self.is_integer(lt) {
-                        self.err(e.span, "shifts work on integers");
+                        self.err(
+                            Code::OperatorNotSupported,
+                            e.span,
+                            "shifts work on integers",
+                        );
                     }
                 } else {
                     let rt = self.check_expr(rhs, Exp::Is(lt));
@@ -1724,6 +1814,7 @@ impl<'p> Checker<'p> {
                         let (a, b) = (self.show(lt), self.show(rt));
                         let hint = self.mismatch_hint(rt, lt);
                         self.err(
+                            Code::OperatorNotSupported,
                             e.span,
                             format!("cannot use `{}` on `{a}` and `{b}`{hint}", op.as_str()),
                         );
@@ -1754,7 +1845,11 @@ impl<'p> Checker<'p> {
                             )
                         {
                             let s = self.show(lt);
-                            self.err(e.span, format!("`{}` does not work on `{s}`", op.as_str()));
+                            self.err(
+                                Code::OperatorNotSupported,
+                                e.span,
+                                format!("`{}` does not work on `{s}`", op.as_str()),
+                            );
                         }
                     }
                 }
@@ -1785,7 +1880,7 @@ impl<'p> Checker<'p> {
                         }
                         if !direct && via.is_none() {
                             let (a, b) = (self.show(err), self.show(ret_err));
-                            self.err(
+                            self.err(Code::BadTryTarget,
                                 e.span,
                                 format!("`?` would return an error of type `{a}`, but this function returns `{b}`; write `impl converts<{b}> for {a}` or return `error`"),
                             );
@@ -1794,7 +1889,7 @@ impl<'p> Checker<'p> {
                     TyKind::Unknown | TyKind::Var(_) => {}
                     _ => {
                         let s = self.show(ret);
-                        self.err(e.span, format!("`?` passes an error upward, but this function returns `{s}`, not a result"));
+                        self.err(Code::BadTryTarget, e.span, format!("`?` passes an error upward, but this function returns `{s}`, not a result"));
                     }
                 }
                 ok
@@ -1804,7 +1899,7 @@ impl<'p> Checker<'p> {
                     TyKind::Option(_) | TyKind::Unknown | TyKind::Var(_) => {}
                     _ => {
                         let s = self.show(ret);
-                        self.err(e.span, format!("`?` returns `none` upward, but this function returns `{s}`, not an option"));
+                        self.err(Code::BadTryTarget, e.span, format!("`?` returns `none` upward, but this function returns `{s}`, not an option"));
                     }
                 }
                 inner_ty
@@ -1813,6 +1908,7 @@ impl<'p> Checker<'p> {
             _ => {
                 let s = self.show(it);
                 self.err(
+                    Code::NotAnOption,
                     e.span,
                     format!("`?` needs a result or an option, but this is `{s}`"),
                 );
@@ -1853,6 +1949,7 @@ impl<'p> Checker<'p> {
             if !has_kind {
                 let a = self.show(vt);
                 self.err(
+                    Code::BadConversion,
                     e.span,
                     format!(
                         "`to?` asks which kind of object a value is, and `{a}` is not an object"
@@ -1866,6 +1963,7 @@ impl<'p> Checker<'p> {
                 if !self.is_subtype(to, &ta, from, &fa) && from != to {
                     let (a, b) = (self.show(vt), self.show(target));
                     self.err(
+                        Code::BadConversion,
                         e.span,
                         format!("`{b}` is not a kind of `{a}`, so this can never succeed"),
                     );
@@ -1877,7 +1975,7 @@ impl<'p> Checker<'p> {
                     && !self.provides(target, iface)
                 {
                     let (a, b) = (self.show(vt), self.show(target));
-                    self.err(
+                    self.err(Code::BadConversion,
                         e.span,
                         format!("`{b}` does not provide the interface of `{a}`, so this can never succeed"),
                     );
@@ -1903,7 +2001,7 @@ impl<'p> Checker<'p> {
             (TyKind::CFn(..), TyKind::Ptr) => true,
             (TyKind::Ptr, TyKind::CFn(..)) => {
                 if self.unsafe_depth == 0 {
-                    self.err(
+                    self.err(Code::UnsafeNeeded,
                         e.span,
                         "nothing checks that an address is a function of this type: convert it inside `unsafe { ... }`",
                     );
@@ -1936,6 +2034,7 @@ impl<'p> Checker<'p> {
                 ""
             };
             self.err(
+                Code::BadConversion,
                 e.span,
                 format!("cannot convert `{a}` to `{b}` with `to`{hint}"),
             );
