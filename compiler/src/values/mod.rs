@@ -2687,6 +2687,17 @@ impl<'a> Walker<'a> {
                     .is_some_and(|t| self.typed.holds_sync(self.res, self.program, t))
         });
         self.filled(filled, callee, args);
+        let lent = args
+            .iter()
+            .filter(|a| !matches!(a.mode, Some(Mode::Inout | Mode::Sink)))
+            .map(|a| &a.value);
+        for e in receiver
+            .filter(|_| mark == CallMark::None)
+            .into_iter()
+            .chain(lent)
+        {
+            self.access_views(e, &mut accesses);
+        }
         self.exclusive(&accesses);
         self.closure_aliases(receiver, args);
         self.kept_closures(e, callee, args);
@@ -2803,6 +2814,16 @@ impl<'a> Walker<'a> {
             .map(|e| (e, None))
             .chain(args.iter().map(|a| (&a.value, a.mode)));
         for (e, mode) in others {
+            let mut views = Vec::new();
+            self.access_views(e, &mut views);
+            if let Some(a) = views.iter().find(|a| changed.contains(&a.place.root)) {
+                let n = self.name_of(a.place.root);
+                self.report(
+                    e.span,
+                    "exclusive",
+                    format!("`{n}` is used by this call and changed by the closure it is given; pass `copy {n}`"),
+                );
+            }
             let Some(p) = self.place_of(e) else {
                 continue;
             };
@@ -3074,6 +3095,22 @@ impl<'a> Walker<'a> {
             changes,
             span: Self::strip(e).span,
         });
+    }
+
+    /// What a view handed to a call points into is read by that call, as much as a place named in it.
+    fn access_views(&self, e: &Expr, out: &mut Vec<Access>) {
+        if !self.expr_ty(e).is_some_and(|t| self.holds_view(t)) {
+            return;
+        }
+        let mut found = borrow::Sources::default();
+        if let Some(t) = self.expr_ty(e) {
+            self.add_lent(e, t, false, &mut found);
+        }
+        out.extend(found.places.into_iter().map(|place| Access {
+            place,
+            changes: false,
+            span: Self::strip(e).span,
+        }));
     }
 
     fn exclusive(&mut self, accesses: &[Access]) {

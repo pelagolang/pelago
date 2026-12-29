@@ -926,3 +926,27 @@ fn views_are_followed_through_calls_copies_and_closures() {
         "points into `s`",
     );
 }
+
+#[test]
+fn a_view_and_a_change_of_its_owner_do_not_share_a_call() {
+    const PRE: &str = "fn f(w: str, inout xs: [string]) { print(w) }\nfn g(w: str, sink xs: [string]) { print(w) }\nfn h(w: str, c: fn()) { c()\n print(w) }\nstruct p { a: [string] }\n";
+    for call in [
+        "f(xs[0][0..1], xs!)",
+        "const w = xs[0][0..1]\n f(w, xs!)",
+        "g(xs[0][0..1], sink xs)",
+        "h(xs[0][0..1], [inout xs] () ~> { xs.clear!() })",
+        "var q = p { a: [\"x\"] }\n f(q.a[0][0..1], q.a!)",
+    ] {
+        let e = errors(&format!(
+            "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n {call} }}"
+        ));
+        assert!(
+            e.iter()
+                .any(|m| m.contains("by this call") || m.contains("moved")),
+            "{call}: {e:?}"
+        );
+    }
+    clean(&format!(
+        "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n var ys = [\"c\"]\n f(xs[0][0..1], ys!)\n print(xs) }}"
+    ));
+}
