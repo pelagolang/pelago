@@ -458,10 +458,14 @@ pub enum OsKind {
     LibraryLeave,
     /// The end of a function C called: a thread that C made gives its cached blocks back.
     CallbackLeave,
+    /// `()`: what the processor can do: `cpuid` leaf 1's `ecx` on x86-64, with the FMA bit cleared where the system
+    /// does not save the AVX registers, and bit 62 set so the answer is never 0. All ones elsewhere. Only `core`
+    /// reads it (`rtCpuHas`).
+    CpuBits,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 31] = [
+    pub const ALL: [OsKind; 32] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -493,6 +497,7 @@ impl OsKind {
         OsKind::LibraryEnter,
         OsKind::LibraryLeave,
         OsKind::CallbackLeave,
+        OsKind::CpuBits,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -548,6 +553,7 @@ impl OsKind {
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
             OsKind::CallbackLeave => "callback_leave",
+            OsKind::CpuBits => "os_cpu_bits",
         }
     }
 
@@ -559,7 +565,8 @@ impl OsKind {
             | OsKind::ThreadWord
             | OsKind::LibraryEnter
             | OsKind::LibraryLeave
-            | OsKind::CallbackLeave => 0,
+            | OsKind::CallbackLeave
+            | OsKind::CpuBits => 0,
             OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
             OsKind::Commit
             | OsKind::Release

@@ -156,11 +156,11 @@ codes! {
 
     UseAfterMove = "E0501", "a value used after it was moved";
     StaleView = "E0502", "a view used after its source changed or moved";
-    EscapingBorrow = "E0503", "a borrow that would outlive what it points to";
+    EscapingView = "E0503", "a view that would outlive what it points to";
     LinearNotConsumed = "E0504", "a `linear` value that is not consumed";
     LinearRestriction = "E0505", "a `linear` value where it cannot be";
     ChangedWhileLooping = "E0506", "a list changed while a loop goes over it";
-    MoveOfBorrowed = "E0507", "moving out a value that is only borrowed";
+    MoveOfUnowned = "E0507", "moving out a value that is not owned here";
     ReadOnly = "E0508", "changing something that is read-only";
     ClosureCapture = "E0509", "a closure that needs a different capture";
     CalledTwice = "E0510", "a once-only closure used where it could run twice";
@@ -184,6 +184,9 @@ codes! {
     BadRegex = "E0704", "a `@regex` pattern that cannot work";
     BadRegexStruct = "E0705", "a `@regex` struct that does not fit its pattern";
     CannotExport = "E0706", "something that cannot be exported to C";
+    Deprecated = "W0201", "a use of a deprecated name";
+    DeprecatedComment = "W0202", "`@deprecated` written in a comment, where it does nothing";
+    UnusedAllow = "W0203", "a `pelago.yaml` setting that does nothing";
     UnreachableCase = "W0401", "a case that can never match";
     MetaNote = "W0701", "a note printed by compile-time code";
     RegexBudget = "W0702", "a `@regex` pattern that needs the budgeted search";

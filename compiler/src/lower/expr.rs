@@ -294,7 +294,7 @@ impl<'a> Lowerer<'a> {
     /// The address of `e`'s value for a use that only reads it (a lookup key). A value that stays where
     /// it is (a variable, a field, an element) is not moved out of it: nothing here may drop it, or it
     /// would be dropped twice. Anything else is a temporary, which the current scope owns.
-    pub(crate) fn borrowed(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
+    pub(crate) fn unowned(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
         let want = self.conc(want);
         if is_place(e) && self.ty_of(e).map(|t| self.conc(t)) == Some(want) {
             if matches!(self.repr(want), Repr::Scalar(_)) {
@@ -1007,7 +1007,7 @@ impl<'a> Lowerer<'a> {
                         _ => return None,
                     },
                 };
-                let ks = self.borrowed(index, k)?;
+                let ks = self.unowned(index, k)?;
                 self.call_core_g("rtMapAt", &[k, v], vec![hdr, ks])
             }
             _ => {
@@ -1144,10 +1144,10 @@ impl<'a> Lowerer<'a> {
     /// Operators on memory types: joining text.
     fn binary_mem(&mut self, e: &'a Expr, dst: Value, t: Ty) -> Res {
         if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
-            if self.wide_of(t).is_some() && self.operator_target(e.span).is_none() {
+            if self.wide_of(t).is_some() && self.operator_target(e).is_none() {
                 return self.wide_binary(e, *op, lhs, rhs, dst, t);
             }
-            if let (Some(k), true) = (self.soft_of(t), self.operator_target(e.span).is_none()) {
+            if let (Some(k), true) = (self.soft_of(t), self.operator_target(e).is_none()) {
                 return self.soft_binary(e, *op, lhs, rhs, dst, k);
             }
         }
@@ -1302,10 +1302,10 @@ impl<'a> Lowerer<'a> {
         let Some(lt) = self.ty_of(lhs) else {
             return self.unsupported(e.span, "comparing values of unknown type");
         };
-        if self.wide_of(lt).is_some() && self.operator_target(e.span).is_none() {
+        if self.wide_of(lt).is_some() && self.operator_target(e).is_none() {
             return self.wide_compare(e, op, lhs, rhs, lt);
         }
-        if let (Some(k), true) = (self.soft_of(lt), self.operator_target(e.span).is_none()) {
+        if let (Some(k), true) = (self.soft_of(lt), self.operator_target(e).is_none()) {
             return self.soft_compare(e, op, lhs, rhs, k);
         }
         let is_obj =

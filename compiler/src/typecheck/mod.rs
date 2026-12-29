@@ -311,6 +311,13 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     c.check_arena_types();
     let mut typed = c.finish();
     crate::followon::tidy(program, &mut typed.diagnostics);
+    crate::deprecation::explain_removed(
+        program,
+        &mut typed.diagnostics,
+        crate::deprecation::REMOVED,
+    );
+    let warnings = crate::deprecation::check(program, resolved, &typed);
+    typed.diagnostics.extend(warnings);
     typed
 }
 
@@ -556,6 +563,9 @@ pub(crate) struct Checker<'p> {
     meta_depth: u32,
     /// The interfaces each generic parameter must provide, as written.
     param_bounds: HashMap<DefId, Vec<&'p Type>>,
+    /// Operator bounds with type arguments, as written and once lowered.
+    written_op_bounds: HashMap<DefId, Vec<(DefId, &'p [GenericArg])>>,
+    lowered_op_bounds: HashMap<DefId, Vec<(DefId, Ty, Ty)>>,
     /// `@derive(...)` names of types.
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
@@ -676,6 +686,8 @@ impl<'p> Checker<'p> {
             generators: HashMap::new(),
             meta_depth: 0,
             param_bounds: HashMap::new(),
+            written_op_bounds: HashMap::new(),
+            lowered_op_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
             chosen_at: HashMap::new(),
@@ -1282,6 +1294,7 @@ impl<'p> Checker<'p> {
                     self.c_long_doubles.insert(def);
                 }
                 self.register_c_layout(file, def, &item.attrs);
+                self.check_field_layout_attrs(file, &d.members);
                 if matches!(item.kind, ItemKind::Struct(_)) {
                     self.register_field_aligns(file, def, &d.members);
                 }
@@ -1616,6 +1629,26 @@ impl<'p> Checker<'p> {
             .parse()
             .ok()?;
         matches!(n, 1 | 2 | 4 | 8 | 16).then_some(n)
+    }
+
+    /// The layout attributes that would do nothing on a field are refused.
+    fn check_field_layout_attrs(&mut self, file: ModuleId, members: &[Member]) {
+        self.file = file;
+        for m in members {
+            let Member::Field(f) = m else { continue };
+            for a in &f.attrs {
+                let what = match self.text_in(file, &a.name) {
+                    "align" if self.align_of_attr(file, a).is_none() => {
+                        "`@align` takes 1, 2, 4, 8 or 16"
+                    }
+                    "packed" => {
+                        "`@packed` goes on a `@c struct`, where it packs every field, not on one field"
+                    }
+                    _ => continue,
+                };
+                self.err(Code::BadAttributeUse, a.name.span, what);
+            }
+        }
     }
 
     /// `@align(n)` on a field of a struct: C's `aligned` on a member, which raises its alignment and never
@@ -2773,12 +2806,12 @@ impl<'p> Checker<'p> {
         // The body of an `async fn` gives the value itself; the call starts it as a task and gives a `future`.
         if let Some(inner) = self.async_inner.get(&def) {
             sig.ret = *inner;
-            // The body runs on a stack of its own, so what it takes must move in: a borrow cannot cross.
+            // The body runs on a stack of its own, so what it takes must move in: a view cannot cross.
             for p in &f.params {
                 if p.mode == Some(Mode::Inout) {
                     self.err(Code::BadParameterList,
                         p.name.span,
-                        "an `async fn` runs as a task, so it cannot borrow `inout`: take it with `sink` and return what changed",
+                        "an `async fn` runs as a task, so it cannot take `inout`: take it with `sink` and return what changed",
                     );
                 }
             }

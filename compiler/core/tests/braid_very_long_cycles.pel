@@ -1,0 +1,16 @@
+/// A cycle of more than six types has the same methods as the shorter ones.
+fn main() {
+    var b: (int, string, bool, float, int8, uint16, str; 15) = (
+        1, "a", true, 1.5, 2, 3, "x",
+        4, "b", false, 2.5, 5, 6, "y",
+        7
+    )
+    print(b.len(), b.rounds())
+    print(b.first(1), b.second(1), b.sixth(0), b.seventh(1), b.seventh(-2))
+    print(b.firstStrand().toList(), b.seventhStrand().toList())
+    b.secondStrandMut!().set(0, "z")
+    for inout x of b.firstStrandMut!() { x *= 10 }
+    print(b.first(0), b.second(0), b.first(-1))
+    const c: (int, int, int, int, int, int, int, int; 16) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+    print(c.eighth(1), c.asRounds()[0], c.eighthStrand().toList())
+}
