@@ -67,6 +67,22 @@ fn modes_agree_on_a_stop() {
     }
 }
 
+#[test]
+fn abort_ends_the_program_as_a_crash() {
+    let src = "import std.os\n\nfn main() {\n    defer print(\"deferred\")\n    print(\"hi\")\n    os.abort()\n}\n";
+    for flags in [&[][..], &["--interp"], &["--spawn"], &["--native"]] {
+        let (out, _, code) = run(flags, src);
+        assert_eq!(out.trim_end(), "hi", "{flags:?}");
+        if cfg!(windows) {
+            assert_eq!(code, 3, "{flags:?}");
+        } else {
+            // Killed by the signal: `run` then reports a failure, and the interpreter the status a shell shows.
+            let expected = if flags.contains(&"--interp") { 134 } else { 1 };
+            assert_eq!(code, expected, "{flags:?}");
+        }
+    }
+}
+
 /// Like `run`, with program arguments (after `--`) and text on standard input.
 fn run_with(
     flags: &[&str],
