@@ -673,10 +673,7 @@ impl<'a> Walker<'a> {
 
     /// A window, or an `option` of one.
     fn only_windows(&self, t: Ty) -> bool {
-        match self.typed.types.kind_of(t) {
-            TyKind::Slice(_) => true,
-            _ => false,
-        }
+        matches!(self.typed.types.kind_of(t), TyKind::Slice(_))
     }
 
     /// A view that leaves the function may not point into anything the function owns.
