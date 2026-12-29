@@ -722,10 +722,9 @@ impl<'a> Walker<'a> {
                         .any(|(x, m)| *x == d && *m == Some(Mode::Sink))
             })
         };
-        let local = found
-            .places
-            .iter()
-            .find(|p| self.is_local(p.root) && own(p.root));
+        let local = found.places.iter().find(|p| {
+            self.is_local(p.root) && own(p.root) && !self.typed.static_consts.contains(&p.root)
+        });
         let strand = |t: Ty| matches!(self.typed.types.kind_of(t), TyKind::Adt(d, _) if matches!(self.res.def(*d).name.as_str(), "strand" | "strand_mut"));
         let is_strand = strand(want);
         let what = if is_strand { "strand" } else { "str" };

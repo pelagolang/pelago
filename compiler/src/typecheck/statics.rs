@@ -22,6 +22,21 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Every module constant holding a window onto static data.
+    pub(crate) fn static_consts(&self) -> std::collections::HashSet<DefId> {
+        self.nodes
+            .iter()
+            .filter(|(_, n)| match n {
+                Node::Global { file, decl, .. } => decl
+                    .init
+                    .as_ref()
+                    .is_some_and(|i| self.static_init(*file, i)),
+                _ => false,
+            })
+            .map(|(def, _)| *def)
+            .collect()
+    }
+
     /// The place in `e` that is not static, if there is one.
     fn not_static(&self, file: ModuleId, e: &Expr) -> Option<Span> {
         let block = |b: &Block| b.tail.as_ref().and_then(|t| self.not_static(file, t));

@@ -176,6 +176,8 @@ pub struct Typed {
     /// pattern, refers to, keyed by the file and the start of the name (the resolver cannot know:
     /// it needs the type of the value).
     pub member_uses: HashMap<(ModuleId, u32), DefId>,
+    /// The module constants whose windows are onto static data: returning one is no escape.
+    pub static_consts: std::collections::HashSet<DefId>,
     /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
     pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
@@ -811,6 +813,7 @@ impl<'p> Checker<'p> {
                 }
             })
             .collect();
+        let static_consts = self.static_consts();
         let raw_calls = std::mem::take(&mut self.calls);
         let mut calls = HashMap::new();
         for (file, span, def, subst) in raw_calls {
@@ -870,6 +873,7 @@ impl<'p> Checker<'p> {
             impls,
             calls,
             member_uses: self.member_uses,
+            static_consts,
             embeds: self.embeds,
             iface_eq_hash,
             tys,

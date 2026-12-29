@@ -40,6 +40,7 @@ const table = meta widths()
 fn whole() -> [byte..] = logo
 fn rest() -> [byte..] = logo[1..]
 fn find(p: str) -> [byte..]? = web.bytes(p)
+fn maybe() -> [byte..]? = logo
 fn n(w: [byte..]) -> int = w.len()
 
 fn main() {
@@ -49,7 +50,7 @@ fn main() {
     print(own, logo.len(), n(whole()), n(rest()))
     for i of 0..web.len() { print(web.path(i), web.bytesAt(i).len()) }
     print(web.text("sub/b.bin") ?? "not text", web.text("nope") ?? "none")
-    print(find("sub/b.bin") != none, find("zz") != none)
+    print(find("sub/b.bin") != none, find("zz") != none, maybe() != none)
 }
 "#;
 
@@ -63,7 +64,7 @@ fn files_and_folders_are_in_the_program() {
             .replace("logo, table", "logo.len(), table")
             .as_bytes(),
     );
-    let want = "12 3 [5, 5]\n[0, 1, 255, 7] 3 3 2\nindex.html 12\nsub/b.bin 3\nnot text none\ntrue false\n";
+    let want = "12 3 [5, 5]\n[0, 1, 255, 7] 3 3 2\nindex.html 12\nsub/b.bin 3\nnot text none\ntrue false true\n";
     for args in [&["run", "m.pel"][..], &["run", "--interp", "m.pel"]] {
         let (ok, got) = pelago(&dir, args);
         assert!(ok, "{got}");
