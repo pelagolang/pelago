@@ -162,21 +162,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     let mut syms = Vec::new();
     for (i, f) in m.funcs.iter().enumerate() {
-        // A function starts 16 bytes before a cache line: where the hot code of a function falls
-        // in its lines (and so what a call and return cost) must not depend on how big the runtime
-        // in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
-        // of the four (the worst of them is 25 percent slower on `fib`).
-        // A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
-        // A tiny one with no loop and no call has no hot spot to place: it only has to stay in one line.
         let mf = mfuncs[i].take().expect("every function is prepared");
-        if !(f.name.ends_with("Slow") || f.name.ends_with("_slow")) {
-            if is_tiny_leaf(&mf) {
-                g.a.align(32, 31);
-            } else {
-                g.a.align(64, 63);
-                g.a.nops(48);
-            }
-        }
+        align_function(&mut g.a, &f.name, &mf);
         let start = g.a.here();
         // On Windows C's convention is not the one our functions use: a callback gets an entry that
         // moves the arguments over, and the body follows it.
@@ -293,6 +280,25 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     write(&g)
 }
 
+/// Where a function starts, before its code is emitted.
+///
+/// A function starts 16 bytes before a cache line: where the hot code of a function falls
+/// in its lines (and so what a call and return cost) must not depend on how big the runtime
+/// in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
+/// of the four (the worst of them is 25 percent slower on `fib`).
+/// A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
+/// A tiny one with no loop and no call has no hot spot to place: it only has to stay in one line.
+pub(super) fn align_function(a: &mut Asm, name: &str, mf: &super::mir::MFunc) {
+    if !(name.ends_with("Slow") || name.ends_with("_slow")) {
+        if is_tiny_leaf(mf) {
+            a.align(32, 31);
+        } else {
+            a.align(64, 63);
+            a.nops(48);
+        }
+    }
+}
+
 /// Whether `f` is a few instructions with no call and no jump backwards.
 fn is_tiny_leaf(f: &super::mir::MFunc) -> bool {
     let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
@@ -317,6 +323,8 @@ pub(super) struct Gen<'m> {
     pub(super) slots: Option<u32>,
     /// Registers the allocator may use (`None`: all, unless `PELAGO_REG_LIMIT` says otherwise).
     pub(super) limit: Option<usize>,
+    /// Ignores the variables that print what is compiled.
+    pub(super) quiet: bool,
     /// The table entry of each function of `m` (empty: its own number), and the counter the code adds to.
     pub(super) slot_map: Vec<u32>,
     pub(super) counter: Option<u32>,
@@ -357,6 +365,7 @@ impl<'m> Gen<'m> {
             rt: None,
             slots: None,
             limit: None,
+            quiet: false,
             slot_map: Vec::new(),
             counter: None,
             stop_div0: d,
@@ -516,7 +525,7 @@ impl<'m> Gen<'m> {
         if cfg!(debug_assertions) {
             super::mir::verify(&mf, &target)?;
         }
-        let dump = std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
+        let dump = !self.quiet && std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
         if dump {
             eprintln!("{}", mf.print(&target));
         }
