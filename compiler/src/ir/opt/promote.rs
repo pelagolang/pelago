@@ -202,38 +202,38 @@ impl<'f> Promoter<'f> {
         }
         let sp = crate::span::Span::new(0, 0);
         let mut made: Vec<usize> = Vec::new();
-        let v = if ty == IrTy::Ptr {
-            // A null pointer is an integer zero turned into a pointer.
-            let c = self.f.new_value(IrTy::I64);
-            self.f.insts.push(Inst {
-                result: Some(c),
-                op: Op::Const(IrTy::I64, Const::Int(0)),
-                span: sp,
-            });
-            made.push(self.f.insts.len() - 1);
-            let p = self.f.new_value(IrTy::Ptr);
-            self.f.insts.push(Inst {
-                result: Some(p),
-                op: Op::Cast(CastKind::IntToPtr, c, IrTy::Ptr),
-                span: sp,
-            });
-            made.push(self.f.insts.len() - 1);
-            p
-        } else {
-            let c = match ty {
-                IrTy::Bool => Const::Bool(false),
-                IrTy::F32 | IrTy::F64 => Const::Float(0.0),
-                _ => Const::Int(0),
+        // A constant that is not of the type itself is made as an integer zero and turned into it:
+        // a null pointer by a cast, a vector by filling both lanes.
+        let (first, then) = match ty {
+            IrTy::Ptr | IrTy::V2I64 => (IrTy::I64, true),
+            _ => (ty, false),
+        };
+        let c = match first {
+            IrTy::Bool => Const::Bool(false),
+            IrTy::F32 | IrTy::F64 => Const::Float(0.0),
+            _ => Const::Int(0),
+        };
+        let mut v = self.f.new_value(first);
+        self.f.insts.push(Inst {
+            result: Some(v),
+            op: Op::Const(first, c),
+            span: sp,
+        });
+        made.push(self.f.insts.len() - 1);
+        if then {
+            let op = if ty == IrTy::Ptr {
+                Op::Cast(CastKind::IntToPtr, v, IrTy::Ptr)
+            } else {
+                Op::VUn(VUn::Splat, v)
             };
-            let v = self.f.new_value(ty);
+            v = self.f.new_value(ty);
             self.f.insts.push(Inst {
                 result: Some(v),
-                op: Op::Const(ty, c),
+                op,
                 span: sp,
             });
             made.push(self.f.insts.len() - 1);
-            v
-        };
+        }
         for (k, id) in made.into_iter().enumerate() {
             self.f.blocks[0].insts.insert(k, id);
         }

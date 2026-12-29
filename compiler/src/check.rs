@@ -18,6 +18,7 @@
 //!   `@leaf`, `@meta_limit`) and `@derive` names derivable interfaces, so a misspelling is an error, not a silent no-op.
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::parser::ParseError;
 use crate::span::Span;
 use crate::visit::{self, Visitor};
@@ -153,7 +154,7 @@ fn collect(p: &Pattern, out: &mut Vec<Bound>) {
 }
 
 /// Can this pattern fail to match, judging by its shape alone?
-fn refutable(p: &Pattern) -> bool {
+pub(crate) fn refutable(p: &Pattern) -> bool {
     match &p.kind {
         PatternKind::Literal(_)
         | PatternKind::Range { .. }
@@ -224,8 +225,9 @@ fn is_place(e: &Expr, allow_underscore: bool) -> bool {
 }
 
 impl<'a> Checker<'a> {
-    fn error(&mut self, span: Span, message: impl Into<String>) {
+    fn error(&mut self, code: Code, span: Span, message: impl Into<String>) {
         self.errors.push(ParseError {
+            code,
             span,
             message: message.into(),
         });
@@ -249,7 +251,7 @@ impl<'a> Checker<'a> {
             }
             if seen.contains(&n) {
                 let msg = format!("`{n}` is bound twice in this pattern");
-                self.error(b.name.span, msg);
+                self.error(Code::DuplicateDefinition, b.name.span, msg);
             } else {
                 seen.push(n);
             }
@@ -280,7 +282,7 @@ impl<'a> Checker<'a> {
                     .find(|f| !k.contains(f))
                     .or_else(|| k.iter().find(|f| !first.contains(f)));
                 let what = missing.map_or_else(String::new, |m| format!(" (`{}`)", m.0));
-                self.error(
+                self.error(Code::AlternativeBindings,
                     p.span,
                     format!("every alternative of a `case` must bind the same names in the same modes{what}"),
                 );
@@ -291,13 +293,14 @@ impl<'a> Checker<'a> {
 
     fn check_decl_pattern(&mut self, d: &Decl) {
         if let Some(span) = has_mode(&d.pattern) {
-            self.error(
+            self.error(Code::BadModifier,
                 span,
                 "access modes belong to parameters, loops and `switch` patterns, not to `const` or `var`",
             );
         }
         if refutable(&d.pattern) {
             self.error(
+                Code::RefutableBinding,
                 d.pattern.span,
                 "this pattern can fail to match; use `if x is ...` or `guard x is ... else { }`",
             );
@@ -319,7 +322,11 @@ impl<'a> Checker<'a> {
         let span = i.span;
         let bad = |on: bool, word: &str, ok: bool, what: &str, this: &mut Self| {
             if on && !ok {
-                this.error(span, format!("`{word}` applies to {what}"));
+                this.error(
+                    Code::BadModifier,
+                    span,
+                    format!("`{word}` applies to {what}"),
+                );
             }
         };
         bad(
@@ -377,7 +384,11 @@ impl<'a> Checker<'a> {
         bad(m.is_meta, "meta", is_fn, "a function", self);
         bad(m.is_unsafe, "unsafe", is_fn, "a function", self);
         if m.vis != Vis::Default && matches!(kind, ItemKind::Impl(_) | ItemKind::Test { .. }) {
-            self.error(span, "`pub` and `priv` do not apply to `impl` or `test`");
+            self.error(
+                Code::BadModifier,
+                span,
+                "`pub` and `priv` do not apply to `impl` or `test`",
+            );
         }
     }
 
@@ -386,12 +397,14 @@ impl<'a> Checker<'a> {
         self.check_abi(i);
         if owner.is_some() {
             self.error(
+                Code::BadForeignDecl,
                 i.span,
                 "a C variable is declared at module level, not in a type",
             );
         }
         if d.kind != DeclKind::Var {
             self.error(
+                Code::BadForeignDecl,
                 i.span,
                 "declare a C variable with `var`, even one that C calls `const`",
             );
@@ -399,6 +412,7 @@ impl<'a> Checker<'a> {
         let named = matches!(d.pattern.kind, PatternKind::Binding { mode: None, .. });
         if !named || d.ty.is_none() || d.init.is_some() {
             self.error(
+                Code::BadForeignDecl,
                 i.span,
                 "a C variable is one name with its type and no value: `ext \"C\" var name: T`",
             );
@@ -408,15 +422,27 @@ impl<'a> Checker<'a> {
             match self.name(&a.name) {
                 "link" => link += 1,
                 "symbol" => symbol += 1,
-                "indirect" => self.error(a.span, "`@indirect` belongs on an `ext \"C\" fn`"),
+                "indirect" => self.error(
+                    Code::BadAttributeUse,
+                    a.span,
+                    "`@indirect` belongs on an `ext \"C\" fn`",
+                ),
                 _ => continue,
             }
             if !matches!(a.args.as_slice(), [e] if matches!(e.kind, ExprKind::Str(_))) {
-                self.error(a.span, "`@link` and `@symbol` take one string");
+                self.error(
+                    Code::BadAttributeUse,
+                    a.span,
+                    "`@link` and `@symbol` take one string",
+                );
             }
         }
         if link > 1 || symbol > 1 {
-            self.error(i.span, "give `@link` and `@symbol` once each");
+            self.error(
+                Code::BadAttributeUse,
+                i.span,
+                "give `@link` and `@symbol` once each",
+            );
         }
     }
 
@@ -424,7 +450,11 @@ impl<'a> Checker<'a> {
         if let Some(sp) = i.mods.ext_abi {
             let abi = self.src[sp.start as usize..sp.end as usize].trim_matches('"');
             if abi != "C" {
-                self.error(sp, "the only foreign calling convention is `\"C\"`");
+                self.error(
+                    Code::ForeignConvention,
+                    sp,
+                    "the only foreign calling convention is `\"C\"`",
+                );
             }
         }
     }
@@ -434,18 +464,28 @@ impl<'a> Checker<'a> {
         self.check_abi(i);
         if owner.is_some() {
             self.error(
+                Code::BadForeignDecl,
                 f.name.span,
                 "a foreign function stands on its own: it cannot be inside a type or an `impl`",
             );
         }
         if f.kind != FnKind::Fn {
-            self.error(f.name.span, "`init` and `deinit` cannot be foreign");
+            self.error(
+                Code::BadForeignDecl,
+                f.name.span,
+                "`init` and `deinit` cannot be foreign",
+            );
         }
         if !f.generics.params.is_empty() {
-            self.error(f.name.span, "a foreign function cannot be generic");
+            self.error(
+                Code::BadForeignDecl,
+                f.name.span,
+                "a foreign function cannot be generic",
+            );
         }
         if i.mods.is_async || i.mods.is_meta || i.mods.is_abstract || i.mods.is_open {
             self.error(
+                Code::BadForeignDecl,
                 f.name.span,
                 "a foreign function cannot be `async`, `meta`, `abstract` or `open`",
             );
@@ -453,12 +493,14 @@ impl<'a> Checker<'a> {
         for p in &f.params {
             if p.default.is_some() {
                 self.error(
+                    Code::BadForeignDecl,
                     p.span,
                     "a foreign function has no default values: C has none",
                 );
             }
             if p.variadic && self.name(&p.name) != "..." {
                 self.error(
+                    Code::BadForeignDecl,
                     p.span,
                     "a C variadic is written `...` alone, after the fixed parameters",
                 );
@@ -474,6 +516,7 @@ impl<'a> Checker<'a> {
                     symbol += 1;
                     if a.args.len() != 1 || !strings {
                         self.error(
+                            Code::BadAttributeUse,
                             a.span,
                             "`@symbol(\"name\")` takes one text: the name the library exports",
                         );
@@ -482,7 +525,7 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
             if n == "link" && (a.args.is_empty() || !strings) {
-                self.error(a.span, "`@link(\"name\")` takes the library's name (a file name such as \"libm.so.6\" is used as written; for different files per system, declare the function inside `meta if target.os == ...`)");
+                self.error(Code::BadAttributeUse, a.span, "`@link(\"name\")` takes the library's name (a file name such as \"libm.so.6\" is used as written; for different files per system, declare the function inside `meta if target.os == ...`)");
             }
         }
         if let Some(a) = i.attrs.iter().find(|a| self.name(&a.name) == "indirect") {
@@ -493,14 +536,18 @@ impl<'a> Checker<'a> {
                     })
             });
             if !a.args.is_empty() || !first_is_ptr {
-                self.error(a.span, "`@indirect` takes no argument, and the first parameter is the function's address, a `ptr`");
+                self.error(Code::BadAttributeUse, a.span, "`@indirect` takes no argument, and the first parameter is the function's address, a `ptr`");
             }
             if link + symbol > 0 {
-                self.error(a.span, "an `@indirect` function has no library or symbol: its address is the first argument");
+                self.error(Code::BadAttributeUse, a.span, "an `@indirect` function has no library or symbol: its address is the first argument");
             }
         }
         if link > 1 || symbol > 1 {
-            self.error(i.span, "give `@link` and `@symbol` once each");
+            self.error(
+                Code::BadAttributeUse,
+                i.span,
+                "give `@link` and `@symbol` once each",
+            );
         }
     }
 
@@ -513,7 +560,11 @@ impl<'a> Checker<'a> {
             for a in &i.attrs {
                 let n = self.name(&a.name);
                 if n == "link" || n == "symbol" || n == "indirect" {
-                    self.error(a.name.span, format!("`@{n}` belongs on an `ext \"C\" fn`"));
+                    self.error(
+                        Code::BadAttributeUse,
+                        a.name.span,
+                        format!("`@{n}` belongs on an `ext \"C\" fn`"),
+                    );
                 }
             }
         }
@@ -534,12 +585,14 @@ impl<'a> Checker<'a> {
                 || named.is_some_and(|n| !good(n))
             {
                 self.error(
+                    Code::BadExport,
                     a.span,
                     "`@export` or `@export(\"c_name\")`: the name is one C can call",
                 );
             }
             if foreign || in_type || i.mods.is_async || matches!(f.body, FnBody::None) {
                 self.error(
+                    Code::BadExport,
                     a.span,
                     "`@export` belongs on a top-level `fn` with a body, not `async`",
                 );
@@ -557,28 +610,36 @@ impl<'a> Checker<'a> {
                     } else {
                         "`self` is only the first parameter of a method"
                     };
-                    self.error(p.span, why);
+                    self.error(Code::BadParameterList, p.span, why);
                 }
                 if p.variadic || p.default.is_some() {
-                    self.error(p.span, "`self` cannot be variadic or have a default");
+                    self.error(
+                        Code::BadParameterList,
+                        p.span,
+                        "`self` cannot be variadic or have a default",
+                    );
                 }
             } else if self.name(&p.name) == "..." {
                 // A C variadic: only closing the list of a foreign function.
                 if !foreign || idx != last || idx == 0 {
-                    self.error(
+                    self.error(Code::BadParameterList,
                         p.span,
                         "`...` alone marks a C variadic: it closes the parameters of an `ext \"C\" fn`, after at least one fixed parameter",
                     );
                 }
             } else {
                 if p.ty.is_none() {
-                    self.error(p.span, "a parameter needs a type, like `x: int`");
+                    self.error(
+                        Code::BadParameterList,
+                        p.span,
+                        "a parameter needs a type, like `x: int`",
+                    );
                 }
                 let n = self.name(&p.name);
                 if !n.is_empty() {
                     if names.contains(&n) {
                         let msg = format!("the parameter `{n}` appears twice");
-                        self.error(p.name.span, msg);
+                        self.error(Code::DuplicateDefinition, p.name.span, msg);
                     } else {
                         names.push(n);
                     }
@@ -587,9 +648,17 @@ impl<'a> Checker<'a> {
             if p.variadic {
                 variadics += 1;
                 if idx != last {
-                    self.error(p.span, "a variadic parameter must come last");
+                    self.error(
+                        Code::BadParameterList,
+                        p.span,
+                        "a variadic parameter must come last",
+                    );
                 } else if variadics > 1 {
-                    self.error(p.span, "only one variadic parameter is allowed");
+                    self.error(
+                        Code::BadParameterList,
+                        p.span,
+                        "only one variadic parameter is allowed",
+                    );
                 }
             }
         }
@@ -597,18 +666,24 @@ impl<'a> Checker<'a> {
         match f.kind {
             FnKind::Init => {
                 if !in_type {
-                    self.error(f.name.span, "`init` belongs inside a type");
+                    self.error(
+                        Code::BadSpecialMethod,
+                        f.name.span,
+                        "`init` belongs inside a type",
+                    );
                 }
             }
             FnKind::Deinit => {
                 if !matches!(owner, Some(Owner::Struct | Owner::Obj | Owner::Enum)) {
                     self.error(
+                        Code::BadSpecialMethod,
                         f.name.span,
                         "`deinit` belongs inside a `struct`, `obj` or `enum`",
                     );
                 }
                 if !f.params.is_empty() || f.ret.is_some() {
                     self.error(
+                        Code::BadSpecialMethod,
                         f.name.span,
                         "`deinit` takes nothing and gives nothing back: it cannot fail",
                     );
@@ -621,12 +696,14 @@ impl<'a> Checker<'a> {
         match (&f.body, i.mods.is_ext) {
             (FnBody::None, false) if !may_lack_body => {
                 self.error(
+                    Code::MissingBody,
                     f.name.span,
                     "this function needs a body: `{ ... }` or `= expr`",
                 );
             }
             (FnBody::Block(_) | FnBody::Expr(_), true) => {
                 self.error(
+                    Code::MissingBody,
                     f.name.span,
                     "an `ext` function is defined outside the language and has no body",
                 );
@@ -639,6 +716,7 @@ impl<'a> Checker<'a> {
         if let ImportKind::Names { names, glob } = &imp.kind {
             if names.is_empty() && !*glob {
                 self.error(
+                    Code::BadImport,
                     imp.path.span,
                     "this import brings in no names; write `...` for everything",
                 );
@@ -649,7 +727,7 @@ impl<'a> Checker<'a> {
                 let local = self.name(n.alias.as_ref().unwrap_or(&n.name));
                 if seen.contains(&local) {
                     let msg = format!("`{local}` is imported twice");
-                    self.error(n.name.span, msg);
+                    self.error(Code::DuplicateDefinition, n.name.span, msg);
                 } else {
                     seen.push(local);
                 }
@@ -671,7 +749,7 @@ impl<'a> Checker<'a> {
                         KNOWN_ATTRS.map(|k| format!("`@{k}`")).join(", ")
                     ));
                 }
-                self.error(a.name.span, msg);
+                self.error(Code::UnknownAttribute, a.name.span, msg);
                 continue;
             }
             if name != "derive" {
@@ -691,7 +769,7 @@ impl<'a> Checker<'a> {
                         DERIVABLE.join(", ")
                     ));
                 }
-                self.error(e.span, msg);
+                self.error(Code::CannotDerive, e.span, msg);
             }
         }
     }
@@ -707,7 +785,11 @@ impl<'a> Checker<'a> {
     fn check_members(&mut self, members: &[Member], what: &str) {
         for m in members {
             if let Member::Field(f) = m {
-                self.error(f.span, format!("{what} cannot have fields"));
+                self.error(
+                    Code::FieldsNotAllowed,
+                    f.span,
+                    format!("{what} cannot have fields"),
+                );
             }
         }
     }
@@ -756,12 +838,14 @@ impl Visitor for Checker<'_> {
         self.check_decl_pattern(d);
         if d.init.is_none() && !self.in_ext {
             self.error(
+                Code::MissingValue,
                 d.pattern.span,
                 "a variable must be given a value when it is created",
             );
         }
         if d.init.is_some() && self.in_ext {
             self.error(
+                Code::BadForeignDecl,
                 d.pattern.span,
                 "an `ext` variable is defined outside the language and has no value",
             );
@@ -772,19 +856,32 @@ impl Visitor for Checker<'_> {
     fn visit_expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Break { label: None, .. } if self.loops == 0 => {
-                self.error(e.span, "`break` must be inside a loop");
+                self.error(
+                    Code::JumpOutsideLoop,
+                    e.span,
+                    "`break` must be inside a loop",
+                );
             }
             ExprKind::Continue { .. } if self.loops == 0 => {
-                self.error(e.span, "`continue` must be inside a loop");
+                self.error(
+                    Code::JumpOutsideLoop,
+                    e.span,
+                    "`continue` must be inside a loop",
+                );
             }
             ExprKind::Become(call) if !matches!(call.kind, ExprKind::Call { .. }) => {
-                self.error(call.span, "`become` takes a function call: `become f(x)`");
+                self.error(
+                    Code::JumpOutsideLoop,
+                    call.span,
+                    "`become` takes a function call: `become f(x)`",
+                );
             }
             ExprKind::Defer(inner) => {
                 let mut f = Escapes { found: Vec::new() };
                 f.visit_expr(inner);
                 for (span, what) in f.found {
                     self.error(
+                        Code::BadDefer,
                         span,
                         format!("`defer` runs when the scope ends, so it cannot use {what}"),
                     );
@@ -792,11 +889,12 @@ impl Visitor for Checker<'_> {
             }
             ExprKind::Assign { op, lhs, .. } => {
                 if !is_place(lhs, *op == crate::token::Punct::Eq) {
-                    self.error(lhs.span, "this cannot be assigned to; use a name, a field, an index or a tuple position");
+                    self.error(Code::NotAssignable, lhs.span, "this cannot be assigned to; use a name, a field, an index or a tuple position");
                 }
             }
             ExprKind::IncDec { operand, .. } if !is_place(operand, false) => {
                 self.error(
+                    Code::NotAssignable,
                     operand.span,
                     "`++` and `--` need a variable, a field or an index",
                 );
@@ -808,9 +906,13 @@ impl Visitor for Checker<'_> {
                     if arm.is_default {
                         defaults += 1;
                         if defaults > 1 {
-                            self.error(arm.span, "a `switch` has only one `default`");
+                            self.error(
+                                Code::BadArms,
+                                arm.span,
+                                "a `switch` has only one `default`",
+                            );
                         } else if i + 1 != s.arms.len() {
-                            self.error(arm.span, "`default` must be the last arm");
+                            self.error(Code::BadArms, arm.span, "`default` must be the last arm");
                         }
                     }
                     for p in &arm.patterns {
@@ -822,12 +924,16 @@ impl Visitor for Checker<'_> {
             ExprKind::Select(arms) => {
                 let defaults = arms.iter().filter(|a| a.op.is_none()).count();
                 if defaults > 1 {
-                    self.error(e.span, "a `select` has only one `default`");
+                    self.error(Code::BadArms, e.span, "a `select` has only one `default`");
                 }
             }
             ExprKind::Builder(b) => {
                 if b.kind == BuilderKind::Map && (b.result.is_none() || b.value.is_none()) {
-                    self.error(e.span, "a map builder gives `key : value` after `~>`");
+                    self.error(
+                        Code::BadArms,
+                        e.span,
+                        "a map builder gives `key : value` after `~>`",
+                    );
                 }
                 for c in &b.clauses {
                     if let Clause::Of { pats, .. } = c {
@@ -855,7 +961,7 @@ impl Visitor for Checker<'_> {
                         let n = self.name(&f.name);
                         if seen.contains(&n) {
                             let msg = format!("the field `{n}` is given twice");
-                            self.error(f.name.span, msg);
+                            self.error(Code::DuplicateDefinition, f.name.span, msg);
                         } else {
                             seen.push(n);
                         }
@@ -869,7 +975,7 @@ impl Visitor for Checker<'_> {
                         let n = self.name(l);
                         if seen.contains(&n) {
                             let msg = format!("the argument `{n}` is given twice");
-                            self.error(l.span, msg);
+                            self.error(Code::DuplicateDefinition, l.span, msg);
                         } else {
                             seen.push(n);
                         }

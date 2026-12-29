@@ -127,12 +127,11 @@ impl<'a> Lowerer<'a> {
             func.compact();
             self.module.funcs[id.0 as usize] = func;
         } else if let Some((span, msg)) = st.fail {
-            self.diags.push(Diagnostic {
-                module: ModuleId(0),
+            self.diags.push(Diagnostic::unbuilt(
+                ModuleId(0),
                 span,
-                message: format!("not lowered yet: {msg} (in `{}`)", placeholder.name),
-                warning: true,
-            });
+                format!("not lowered yet: {msg} (in `{}`)", placeholder.name),
+            ));
         }
     }
 
