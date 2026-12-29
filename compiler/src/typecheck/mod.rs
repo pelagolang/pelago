@@ -2497,6 +2497,17 @@ impl<'p> Checker<'p> {
         self.tt.subst(t, &map)
     }
 
+    /// The type an alias stands for, where parameters left unwritten are to be inferred.
+    pub(crate) fn alias_instance(&mut self, def: DefId, mut args: Vec<Ty>, span: Span) -> Ty {
+        let t = self.alias_ty(def, &args);
+        let gens = self.alias_tys.get(&def).map_or(0, |a| a.0.len());
+        if !args.is_empty() || gens == 0 {
+            return t;
+        }
+        args.extend((0..gens).map(|_| self.var(span)));
+        self.alias_ty(def, &args)
+    }
+
     /// `soa<T>` needs a struct: one column per field.
     pub(crate) fn soa_elem_ok(&mut self, elem: Ty, span: Span) {
         let ok = match self.kind_of(elem) {
