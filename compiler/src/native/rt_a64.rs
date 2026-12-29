@@ -3374,6 +3374,9 @@ fn emit_os(
         a.bind(rd);
         a.mov_ri(X2, 0);
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.mov_ri(X9, if mac { 0x100_0000 } else { 0x80000 });
+        a.orr_rr(X2, X2, X9);
         if mac {
             a.mov_rr(X0, X4);
             a.mov_rr(X1, X2);
