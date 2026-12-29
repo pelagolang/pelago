@@ -11,6 +11,7 @@ options:
   -o <file>          name of the executable
   --no-opt           skip the optimiser
   --target=linux|windows, --arch=x86_64|aarch64
+  --error-format=full|short|json, --color=auto|always|never
   --lib[=static]     build a library of the `@export` functions, shared or static
   --lib-path=<dir>   also look for the program's libraries here (Linux, macOS)
   --leak-check, --symbols, --timings
@@ -47,6 +48,10 @@ fn real_main() {
         };
         println!("{}", text.replacen("pelago", "pelagoc", 1));
         return;
+    }
+    if let Err(message) = pelago::diag::take_options(&mut rest) {
+        eprintln!("pelagoc: {message}");
+        std::process::exit(2);
     }
     let mut out_name: Option<String> = None;
     if let Some(i) = rest.iter().position(|a| a == "-o") {

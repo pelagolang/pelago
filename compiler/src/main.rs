@@ -39,6 +39,15 @@ fn real_main() {
             }
         }
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("check" | "ir" | "run" | "build" | "test")
+    ) {
+        if let Err(message) = pelago::diag::take_options(&mut args) {
+            eprintln!("pelago: {message}");
+            std::process::exit(2);
+        }
+    }
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("--version" | "-V" | "version") => {
@@ -244,6 +253,7 @@ fn usage() {
     eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
     eprintln!("  serve      run requests from standard input without the start-up cost of each");
     eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
+    eprintln!("             (with `ir`, `run`, `build`, `test`: --error-format=full|short|json, --color=auto|always|never)");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");
 }

@@ -1,0 +1,4 @@
+fn main() {
+    const count = 1
+    print(cont)
+}

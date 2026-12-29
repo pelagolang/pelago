@@ -7,7 +7,9 @@
 //! count from 1; a column counts characters. Spans outside their source are clamped, never a panic.
 
 use crate::lsp::json::{num, obj, text, Json};
+use crate::package::{self, Diagnostic, ModuleId, Program};
 use crate::span::Span;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A line wider than this is cut.
 pub const MAX_WIDTH: usize = 120;
@@ -629,6 +631,135 @@ pub fn render(reports: &[Report], sources: &Sources, format: Format, colour: boo
         ));
     }
     out
+}
+
+static FORMAT: AtomicU8 = AtomicU8::new(0);
+static COLOUR: AtomicU8 = AtomicU8::new(0);
+
+/// Takes `--error-format=` and `--color=` out of a command line, up to a `--`, and keeps them for
+/// every later [`emit`] of this process.
+pub fn take_options(args: &mut Vec<String>) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        if let Some(value) = args[i].strip_prefix("--error-format=") {
+            let format = Format::parse(value).ok_or_else(|| {
+                format!("unknown value `{value}` for `--error-format=` (use full, short, json)")
+            })?;
+            FORMAT.store(format as u8, Ordering::Relaxed);
+        } else if let Some(value) = args[i].strip_prefix("--color=") {
+            let colour = Colour::parse(value).ok_or_else(|| {
+                format!("unknown value `{value}` for `--color=` (use auto, always, never)")
+            })?;
+            COLOUR.store(colour as u8, Ordering::Relaxed);
+        } else {
+            i += 1;
+            continue;
+        }
+        args.remove(i);
+    }
+    Ok(())
+}
+
+fn format() -> Format {
+    [Format::Full, Format::Short, Format::Json][usize::from(FORMAT.load(Ordering::Relaxed))]
+}
+
+fn colour() -> Colour {
+    [Colour::Auto, Colour::Always, Colour::Never][usize::from(COLOUR.load(Ordering::Relaxed))]
+}
+
+/// The options that were taken, to pass on to another compiler process.
+pub fn option_args() -> Vec<&'static str> {
+    let format = match format() {
+        Format::Full => None,
+        Format::Short => Some("--error-format=short"),
+        Format::Json => Some("--error-format=json"),
+    };
+    let colour = match colour() {
+        Colour::Auto => None,
+        Colour::Always => Some("--color=always"),
+        Colour::Never => Some("--color=never"),
+    };
+    format.into_iter().chain(colour).collect()
+}
+
+/// The compiler's diagnostics as text. `name` is what `--> ` shows for a module.
+pub fn describe(
+    program: &Program,
+    diagnostics: &[&Diagnostic],
+    format: Format,
+    colour: bool,
+) -> String {
+    let mut sources = Sources::new();
+    let mut files = std::collections::HashMap::new();
+    let mut label = |module: ModuleId, span: Span, text: &str| {
+        let file = *files.entry(module).or_insert_with(|| {
+            let m = program.module(module);
+            let package = &program.package(m.package).name;
+            let path = match &m.disk {
+                Some(path) => {
+                    let path = path.display().to_string();
+                    path.strip_prefix("./").unwrap_or(&path).to_string()
+                }
+                None if package == "std" || package == "core" => builtin_path(package, &m.path),
+                None => m.path.clone(),
+            };
+            sources.add(path, &m.src)
+        });
+        Label {
+            file,
+            span,
+            text: text.to_string(),
+        }
+    };
+    let reports: Vec<Report> = diagnostics
+        .iter()
+        .map(|d| {
+            let mut place = |l: &package::Label| label(l.module, l.span, &l.text);
+            let primary = Some(place(&d.primary));
+            let secondary = d.secondary.iter().map(&mut place).collect();
+            let notes = d
+                .notes
+                .iter()
+                .map(|n| Note {
+                    message: n.text.clone(),
+                    labels: n.label.iter().map(&mut place).collect(),
+                })
+                .collect();
+            let fix = d.fix.as_ref().map(|f| Fix {
+                title: f.title.clone(),
+                edits: f
+                    .edits
+                    .iter()
+                    .map(|e| label(e.module, e.span, &e.text))
+                    .collect(),
+            });
+            Report {
+                severity: match d.severity {
+                    package::Severity::Error => Severity::Error,
+                    package::Severity::Warning => Severity::Warning,
+                    package::Severity::Note => Severity::Note,
+                },
+                code: d.code.map(|c| c.to_string()),
+                message: d.message.clone(),
+                primary,
+                secondary,
+                notes,
+                fix,
+            }
+        })
+        .collect();
+    render(&reports, &sources, format, colour)
+}
+
+/// Prints diagnostics to standard error as the command line asked.
+pub fn emit<'d>(program: &Program, diagnostics: impl IntoIterator<Item = &'d Diagnostic>) {
+    let diagnostics: Vec<_> = diagnostics.into_iter().collect();
+    if diagnostics.is_empty() {
+        return;
+    }
+    let colour = format() == Format::Full && colour().on_stderr();
+    eprint!("{}", describe(program, &diagnostics, format(), colour));
 }
 
 #[cfg(test)]
