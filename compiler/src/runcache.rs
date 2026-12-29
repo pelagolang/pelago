@@ -48,6 +48,15 @@ fn run_only(flag: &str) -> bool {
     .any(|p| flag.starts_with(p))
 }
 
+/// Whether a warning can be stored with an entry and printed again.
+pub fn replayed(d: &crate::package::Diagnostic) -> bool {
+    use crate::codes::Code;
+    matches!(
+        d.code,
+        Some(Code::Deprecated | Code::DeprecatedComment | Code::UnusedAllow)
+    )
+}
+
 fn key(program: &Program, flags: &[&str]) -> u128 {
     let mut h = Hash::new();
     compiler(&mut h);
@@ -74,6 +83,12 @@ fn key(program: &Program, flags: &[&str]) -> u128 {
         h.field(m.src.as_bytes());
     }
     crate::embedfile::hash_inputs(program, &mut |data| h.field(data));
+    // `pelago.yaml` changes which warnings are stored.
+    for p in &program.packages {
+        for name in &p.allow_deprecated {
+            h.field(name.as_bytes());
+        }
+    }
     h.0
 }
 
@@ -148,6 +163,7 @@ fn compiler(h: &mut Hash) {
 /// The place of one program in the cache.
 pub struct Entry {
     path: PathBuf,
+    warnings: String,
 }
 
 impl Entry {
@@ -163,11 +179,25 @@ impl Entry {
         }
         let suffix = if cfg!(windows) { ".exe" } else { "" };
         let path = dir.join(format!("{:032x}{suffix}", key(program, flags)));
-        Some(Entry { path })
+        Some(Entry {
+            path,
+            warnings: String::new(),
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// What to print again each time the entry is run.
+    pub fn with_warnings(mut self, warnings: String) -> Entry {
+        self.warnings = warnings;
+        self
+    }
+
+    /// The warnings stored beside the executable.
+    pub fn warnings(&self) -> String {
+        std::fs::read_to_string(self.path.with_extension("warn")).unwrap_or_default()
     }
 
     pub fn exists(&self) -> bool {
@@ -176,6 +206,10 @@ impl Entry {
 
     /// Writes the executable under a temporary name and renames it, so that no run sees half a file.
     pub fn store(&self, image: &[u8]) -> std::io::Result<()> {
+        // Before the executable, so that whoever finds that finds its warnings too.
+        if !self.warnings.is_empty() {
+            std::fs::write(self.path.with_extension("warn"), &self.warnings)?;
+        }
         let temp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
@@ -221,6 +255,7 @@ fn prune(dir: &Path, keep: usize) {
     entries.sort();
     let extra = entries.len() - keep;
     for (_, path) in entries.into_iter().take(extra) {
+        let _ = std::fs::remove_file(path.with_extension("warn"));
         let _ = std::fs::remove_file(path);
     }
 }

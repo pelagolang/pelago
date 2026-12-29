@@ -23,6 +23,7 @@ pub struct Completion {
     pub kind: u32,
     pub detail: String,
     pub doc: String,
+    pub deprecated: bool,
 }
 
 /// One source file of the package being analysed.
@@ -43,6 +44,8 @@ pub struct Analysis {
     /// The modules of the packages Islet installed or the project imports: they can be opened,
     /// but their diagnostics and edits are not this package's.
     pub external: Vec<(String, ModuleId)>,
+    /// The deprecated definitions.
+    pub marked: std::collections::HashMap<DefId, crate::deprecation::Deprecation>,
 }
 
 /// What the package imports, with the sources of each package (in the order of `tree.packages`).
@@ -105,6 +108,10 @@ pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysi
     for (id, files) in ids.iter().zip(&deps.files) {
         place_on_disk(&mut program, *id, files);
     }
+    let on_disk = files.first().and_then(|f| uri_to_path(&f.uri));
+    if let Some(path) = on_disk {
+        program.read_settings(pid, &path);
+    }
     let resolved = resolve(&program);
     let typed = check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
@@ -124,7 +131,9 @@ pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysi
         .zip(&deps.files)
         .flat_map(|(id, files)| files.iter().filter_map(|f| module_of(*id, f)))
         .collect();
+    let marked = crate::deprecation::marked(&program, &resolved);
     Analysis {
+        marked,
         program,
         resolved,
         typed,
@@ -621,6 +630,9 @@ impl Analysis {
             }
         }
         let mut out = format!("```pelago\n{}\n```", self.describe_long(def));
+        if let Some(d) = self.marked.get(&def) {
+            out.push_str(&format!("\n\n{}", d.sentence()));
+        }
         if let Some(owner) = self.owner_of(def) {
             out.push_str(&format!("\n\n*in `{owner}`*"));
         }
@@ -875,6 +887,7 @@ impl Analysis {
             kind: kind_num(self.resolved.def(f).kind),
             detail: self.describe(f),
             doc: self.doc_of(f),
+            deprecated: self.marked.contains_key(&f),
         };
         if after_dot {
             let dot = start - 1;
@@ -890,6 +903,7 @@ impl Analysis {
                     kind: 21,
                     detail: format!("const {word}.{n}"),
                     doc: String::new(),
+                    deprecated: false,
                 });
             }
             // `math.`: the public items of a module.
@@ -960,6 +974,7 @@ impl Analysis {
                         kind: 14,
                         detail: "keyword".to_string(),
                         doc: docs::keyword(*k).map(|d| d.markdown()).unwrap_or_default(),
+                        deprecated: false,
                     });
                 }
             }
@@ -1202,6 +1217,8 @@ pub struct Fix {
     pub trigger: Span,
     pub edit: Span,
     pub new_text: String,
+    /// Further replacements that belong to the same fix (an import that the new name needs).
+    pub also: Vec<(Span, String)>,
 }
 
 impl Analysis {
@@ -1212,10 +1229,10 @@ impl Analysis {
             let Some(fix) = &d.fix else {
                 continue;
             };
-            let [edit] = fix.edits.as_slice() else {
+            let Some((edit, more)) = fix.edits.split_last() else {
                 continue;
             };
-            if edit.module != m {
+            if fix.edits.iter().any(|e| e.module != m) {
                 continue;
             }
             out.push(Fix {
@@ -1223,6 +1240,7 @@ impl Analysis {
                 trigger: d.span(),
                 edit: edit.span,
                 new_text: edit.text.clone(),
+                also: more.iter().map(|e| (e.span, e.text.clone())).collect(),
             });
         }
         out
@@ -1288,6 +1306,7 @@ impl Analysis {
                             trigger: at,
                             edit: whole,
                             new_text: String::new(),
+                            also: Vec::new(),
                         });
                     }
                 }
@@ -1308,6 +1327,7 @@ impl Analysis {
                             trigger: names[0].name.span,
                             edit: whole,
                             new_text: String::new(),
+                            also: Vec::new(),
                         });
                         continue;
                     }
@@ -1333,6 +1353,7 @@ impl Analysis {
                             trigger: Span::new(start as u32, end as u32),
                             edit,
                             new_text: String::new(),
+                            also: Vec::new(),
                         });
                     }
                 }

@@ -1634,3 +1634,36 @@ fn broken_promises_show_on_open_and_save_but_not_while_typing() {
     let out = shown(s.handle(&save));
     assert!(out.contains("E0602"), "{out}");
 }
+
+#[test]
+fn a_deprecated_name_is_struck_through_and_has_a_quick_fix() {
+    let mut s = Server::new();
+    let src = "fn add(a: int) -> int = a\n\n@deprecated(\"use add\")\nfn plus(a: int) -> int = add(a)\n\nfn main() { print(plus(1)) }\n";
+    let uri = "file:///work/deprecated.pel";
+    let published = open(&mut s, uri, src);
+    let shown = published
+        .iter()
+        .find_map(|m| m.get("params")?.get("diagnostics")?.arr()?.first().cloned())
+        .expect("a warning");
+    let tags = shown.get("tags").and_then(Json::arr).expect("tags");
+    assert_eq!(tags[0].int(), Some(2), "{shown:?}");
+    let actions = result(s.handle(&request(
+        1,
+        "textDocument/codeAction",
+        obj(vec![
+            ("textDocument", doc(uri)),
+            (
+                "range",
+                obj(vec![("start", pos(5, 19)), ("end", pos(5, 19))]),
+            ),
+            ("context", obj(vec![("diagnostics", Json::Arr(vec![]))])),
+        ]),
+    )));
+    let titles: Vec<&str> = actions
+        .arr()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.get("title")?.str())
+        .collect();
+    assert!(titles.contains(&"Write `add(1)`"), "{titles:?}");
+}

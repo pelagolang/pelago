@@ -120,7 +120,14 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_path(path: &str, embed_outside: bool) {
+/// Whether `--deny-deprecated` turns what is left into a failure.
+fn denied(diags: &[Diagnostic]) -> bool {
+    diags
+        .iter()
+        .any(|d| d.code == Some(crate::codes::Code::Deprecated))
+}
+
+pub fn check_path(path: &str, embed_outside: bool, deny_deprecated: bool) {
     let mut program = crate::serve::program_with_core();
     program.embed_outside = embed_outside;
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
@@ -138,6 +145,7 @@ pub fn check_path(path: &str, embed_outside: bool) {
     diags.dedup();
     crate::diag::emit(&program, &diags);
     let warnings = diags.iter().filter(|d| !d.is_error()).count();
+    let refused = deny_deprecated && denied(&diags);
     let diags: Vec<_> = diags.into_iter().filter(|d| d.is_error()).collect();
     let modules = program.modules.len();
     println!(
@@ -151,15 +159,94 @@ pub fn check_path(path: &str, embed_outside: bool) {
     if warnings > 0 {
         println!("{warnings} warning{}", if warnings == 1 { "" } else { "s" });
     }
-    if !diags.is_empty() {
+    if !diags.is_empty() || refused {
         std::process::exit(1);
     }
+}
+
+/// `pelago fix`: rewrites uses of deprecated names where that is safe. With `diff`, only shows the changes.
+pub fn fix_path(path: &str, diff: bool) {
+    use crate::package::Edit;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut changed = BTreeSet::new();
+    // A rewrite can sit inside another (`old(old(x))`), so look again until nothing is left to do.
+    for _ in 0..8 {
+        let mut program = crate::serve::program_with_core();
+        if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        let resolved = crate::resolve::resolve(&program);
+        let typed = crate::typecheck::check(&program, &resolved);
+        let mut edits: BTreeMap<u32, Vec<&Edit>> = BTreeMap::new();
+        if typed.diagnostics.iter().any(Diagnostic::is_error) {
+            crate::diag::emit(&program, &typed.diagnostics);
+            eprintln!("`pelago fix` needs a program without errors");
+            std::process::exit(1);
+        }
+        for fix in typed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(crate::codes::Code::Deprecated))
+            .filter_map(|d| d.fix.as_ref())
+        {
+            for e in &fix.edits {
+                edits.entry(e.module.0).or_default().push(e);
+            }
+        }
+        let mut wrote = false;
+        for (module, mut list) in edits {
+            let m = &program.modules[module as usize];
+            let Some(file) = &m.disk else {
+                continue;
+            };
+            let Ok(old) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            list.sort_by_key(|e| (e.span.start, e.span.end, e.text.clone()));
+            list.dedup();
+            let mut new = String::new();
+            let mut at = 0;
+            for e in list {
+                let (from, to) = (e.span.start as usize, e.span.end as usize);
+                if from < at || to > old.len() {
+                    continue;
+                }
+                new.push_str(&old[at..from]);
+                new.push_str(&e.text);
+                at = to;
+            }
+            new.push_str(&old[at..]);
+            if new == old {
+                continue;
+            }
+            if diff {
+                println!("--- {}", file.display());
+                for (n, (a, b)) in old.lines().zip(new.lines()).enumerate() {
+                    if a != b {
+                        println!("@@ line {}\n-{a}\n+{b}", n + 1);
+                    }
+                }
+            } else if let Err(e) = std::fs::write(file, &new) {
+                eprintln!("cannot write `{}`: {e}", file.display());
+                std::process::exit(2);
+            }
+            changed.insert(file.clone());
+            wrote = true;
+        }
+        if diff || !wrote {
+            break;
+        }
+    }
+    let n = changed.len();
+    let verb = if diff { "would change" } else { "changed" };
+    println!("{n} file{} {verb}", if n == 1 { "" } else { "s" });
 }
 
 /// `check` of several projects in one program: what they share is parsed and checked once. After the
 /// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
 /// fails on an error in its own code or in anything it imports.
-pub fn check_paths(paths: &[String], embed_outside: bool) {
+pub fn check_paths(paths: &[String], embed_outside: bool, deny_deprecated: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     let mut program = crate::serve::program_with_core();
     program.embed_outside = embed_outside;
@@ -204,7 +291,7 @@ pub fn check_paths(paths: &[String], embed_outside: bool) {
     for d in diags.iter().filter(|d| d.is_error()) {
         broken.insert(program.module(d.module()).package.0);
     }
-    let mut failed = false;
+    let mut failed = deny_deprecated && denied(&diags);
     for (path, root) in paths.iter().zip(&roots) {
         let ok = root.is_some_and(|id| {
             let (mut seen, mut todo) = (BTreeSet::new(), vec![id]);
@@ -295,6 +382,7 @@ pub fn ir_or_run(
     if let Some(entry) = cached.as_ref().filter(|e| e.exists()) {
         timer.lap("cache hit");
         timer.report();
+        eprint!("{}", entry.warnings());
         run_built(entry.path(), flags, &prog_args, false);
     }
     let resolved = crate::resolve::resolve(&program);
@@ -304,7 +392,9 @@ pub fn ir_or_run(
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
     timer.lap("value checks");
-    crate::diag::emit(&program, diags.iter().filter(|d| d.is_error()));
+    // Deprecated names are reported by every command that compiles, not by `check` alone.
+    let shown = |d: &&Diagnostic| d.is_error() || crate::runcache::replayed(d);
+    crate::diag::emit(&program, diags.iter().filter(shown));
     let mut failed = diags.iter().any(|d| d.is_error());
     if failed {
         std::process::exit(1);
@@ -415,8 +505,15 @@ pub fn ir_or_run(
         if failed {
             std::process::exit(1);
         }
-        // A hit prints no diagnostics, so a program with warnings or notes is not cached.
-        let quiet = diags.is_empty() && lowered.diagnostics.is_empty();
+        // A hit prints only what was stored: the warnings about deprecated names. A program with other
+        // warnings or notes is not cached.
+        let quiet = diags.iter().all(crate::runcache::replayed) && lowered.diagnostics.is_empty();
+        let cached = cached.map(|e| {
+            e.with_warnings(crate::diag::stored(
+                &program,
+                diags.iter().filter(|d| crate::runcache::replayed(d)),
+            ))
+        });
         native_build(
             &module,
             path,

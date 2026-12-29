@@ -526,6 +526,10 @@ pub struct Package {
     pub project: bool,
     /// The folder its embeds must stay inside; `None` for a package not read from disk.
     pub folder: Option<std::path::PathBuf>,
+    /// `deprecated: allow:` of the package's `pelago.yaml`.
+    pub allow_deprecated: Vec<String>,
+    /// What is wrong with that `pelago.yaml`, if it could not be read.
+    pub settings_error: Option<String>,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -720,6 +724,8 @@ impl Program {
             dependency: false,
             project: false,
             folder: None,
+            allow_deprecated: Vec::new(),
+            settings_error: None,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
@@ -916,10 +922,22 @@ impl Program {
         let pid = self.add_package(&name, &refs);
         self.packages[pid.0 as usize].folder = Some(crate::embedfile::package_folder(root));
         self.set_disk(pid, root);
+        self.read_settings(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }
         Ok(pid)
+    }
+}
+
+impl Program {
+    /// Reads what the `pelago.yaml` above `root` says about the package.
+    pub(crate) fn read_settings(&mut self, pid: PackageId, root: &Path) {
+        let package = &mut self.packages[pid.0 as usize];
+        match crate::config::Config::find(root) {
+            Ok(c) => package.allow_deprecated = c.allow_deprecated,
+            Err(e) => package.settings_error = Some(e),
+        }
     }
 }
 
