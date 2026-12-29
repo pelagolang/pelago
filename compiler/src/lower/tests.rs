@@ -558,7 +558,15 @@ fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
     // Tier 1 alone, and with all of tier 2 and every loop's optimised variant in use from the start.
     for (tiered, what) in [(false, "tier 1"), (true, "tier 2 and OSR")] {
         let base = load::reserve().unwrap();
-        let mut jit = match Jit::start(m, base, JitOptions { limit: 0, tiered }) {
+        let mut jit = match Jit::start(
+            m,
+            base,
+            JitOptions {
+                limit: 0,
+                tiered,
+                process: false,
+            },
+        ) {
             Ok(j) => j,
             Err(e) => panic!("the {what} build failed: {e}\n{src}"),
         };

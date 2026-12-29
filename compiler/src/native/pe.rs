@@ -1,8 +1,9 @@
 //! Writes a Windows executable (PE32+, console subsystem) for x86-64 or ARM64 that imports a few
 //! functions from `kernel32.dll` and `SystemFunction036` (`RtlGenRandom`) from `advapi32.dll`.
 //!
-//! Layout (file alignment 0x200, section alignment 0x1000, image base 0x1_4000_0000, no relocations:
-//! the image does not ask for address randomisation):
+//! Layout (file alignment 0x200, section alignment 0x1000, preferred image base 0x1_4000_0000). The image asks
+//! to be loaded at a random address (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`), with relocations for the addresses
+//! linked C data holds; only a linked object with an address that cannot be adjusted keeps it in place:
 //!
 //! ```text
 //! headers   DOS header, PE signature, COFF header, optional header, section table
@@ -205,7 +206,8 @@ pub fn write(
         bss,
         imports,
         None,
-        &[],
+        &asm.rebases,
+        asm.fixed,
     )
 }
 
@@ -235,6 +237,7 @@ pub fn write_dll(
         imports,
         Some(dll),
         &[],
+        false,
     )
 }
 
@@ -257,6 +260,7 @@ pub fn write_a64_dll(
         imports,
         Some(dll),
         &[],
+        false,
     )
 }
 
@@ -323,6 +327,7 @@ pub fn write_a64(
         imports,
         None,
         &asm.rebases,
+        false,
     )
 }
 
@@ -341,6 +346,7 @@ fn write_with(
     imports: &[(String, String)],
     dll: Option<&Dll>,
     rebases: &[u32],
+    fixed: bool,
 ) -> Result<Vec<u8>, String> {
     let text_rva = SECT_ALIGN;
     let ro_rva = align_up(text_rva + code_len as u64, SECT_ALIGN);
@@ -348,14 +354,13 @@ fn write_with(
     let data_mem = data.bytes.len() as u64 + bss as u64;
     let id_rva = align_up(data_rva + data_mem.max(1), SECT_ALIGN);
     let (id, dir_at, dir_len) = idata(id_rva as u32, imports);
-    // ARM64 images must be relocatable (the system moves them): the import section ends with a
-    // relocation table. Our code is position independent and the loader fills in the import table, so only
+    // The system moves the image (ARM64 requires it): the import section ends with a relocation table. Our code is position independent and the loader fills in the import table, so only
     // linked C data holds addresses to fix; without any there is one block of padding.
     let arm = machine == MACHINE_ARM64;
     let mut id = id;
     let mut reloc = (0u32, 0u32);
-    // So must a DLL, which shares the address space with whatever loads it.
-    let moves = arm || dll.is_some();
+    // A DLL always moves: it shares the address space with whatever loads it.
+    let moves = arm || dll.is_some() || !fixed;
     if moves {
         while !id.len().is_multiple_of(4) {
             id.push(0);
@@ -403,8 +408,8 @@ fn write_with(
     w.u32(0);
     w.u32(0);
     w.u16(240); // size of the optional header
-                // Executable, can handle addresses above 2 GB; on x86-64 also no relocations.
-    w.u16(match (dll, arm) {
+                // Executable, can handle addresses above 2 GB (and, if it cannot move, no relocations).
+    w.u16(match (dll, moves) {
         (Some(_), _) => 0x2022,
         (None, true) => 0x0022,
         (None, false) => 0x0023,
@@ -436,8 +441,9 @@ fn write_with(
     w.u32(HEADERS as u32);
     w.u32(0); // checksum
     w.u16(3); // console
-              // Terminal server aware, no-execute compatible; ARM64 also asks to be moved (dynamic base).
-    w.u16(if moves { 0x8140 } else { 0x8100 });
+              // Terminal server aware, no-execute compatible; a movable image asks for a random address
+              // (dynamic base) anywhere in 64 bits (high entropy).
+    w.u16(if moves { 0x8160 } else { 0x8100 });
     w.u64(0x10_0000); // stack reserve
     w.u64(0x1000);
     w.u64(0x10_0000); // heap reserve
