@@ -3187,6 +3187,11 @@ fn native_runaway_recursion_stops_cleanly() {
                 "{os:?} in {src}"
             );
         }
+        // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
+        // whose number differs between architectures.
+        if src.contains("workers") && !cfg!(target_arch = "aarch64") {
+            continue;
+        }
         if let Some(r) = exec::build_and_run_a64(&l.module, false) {
             assert_eq!(
                 (r.out.trim_end(), r.err.trim_end(), r.code),
