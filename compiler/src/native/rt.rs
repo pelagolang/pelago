@@ -3002,6 +3002,7 @@ fn emit_os(
     // block, found through `fs:0` once a thread has started (the main thread's block in `.data` before); Windows: the
     // block the thread routine put in the last thread-local slot of the thread's TEB (`gs:[0x1678]`, `TlsSlots[63]`; `ArbitraryUserPointer` is used by the loader), the static words
     // for the main thread; anywhere else the static words.
+    cpu_bits(a, rt.os[os_index(OsKind::CpuBits)]);
     a.bind(rt.os[25]);
     if win {
         let have = a.new_label();
@@ -4264,4 +4265,29 @@ fn emit_os(
 /// Where a system call's routine is among [`Runtime::os`].
 fn os_index(kind: OsKind) -> usize {
     OsKind::ALL.iter().position(|k| *k == kind).unwrap_or(0)
+}
+
+/// `OsKind::CpuBits`: `cpuid` leaf 1's `ecx`, the FMA bit (12) cleared unless the system saves the AVX registers
+/// (`OSXSAVE` and `XCR0` bits 1 and 2), and bit 62 set.
+fn cpu_bits(a: &mut Asm, at: Label) {
+    let (no_fma, done) = (a.new_label(), a.new_label());
+    a.bind(at);
+    a.push(RBX);
+    a.mov_ri(RAX, 1);
+    a.cpuid();
+    a.mov_rr(R8, RCX, 4);
+    a.alu_ri(Alu::And, RCX, 1 << 27, 4);
+    a.jcc(Cc::E, no_fma);
+    a.alu_rr(Alu::Xor, RCX, RCX, 4);
+    a.xgetbv();
+    a.alu_ri(Alu::And, RAX, 6, 4);
+    a.alu_ri(Alu::Cmp, RAX, 6, 4);
+    a.jcc(Cc::E, done);
+    a.bind(no_fma);
+    a.alu_ri(Alu::And, R8, !(1 << 12), 4);
+    a.bind(done);
+    a.mov_ri(RAX, 1 << 62);
+    a.alu_rr(Alu::Or, RAX, R8, 8);
+    a.pop(RBX);
+    a.ret();
 }
