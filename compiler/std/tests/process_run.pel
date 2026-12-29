@@ -60,6 +60,11 @@ fn main() -> void ! io_error {
     const has = after.text()?
     print(had == has)
 
+    /// Text with a zero byte cannot be passed on, and nothing is started with a part of it.
+    print(shell("exit 0").arg("a\0b").run() is err(_))
+    print(shell("exit 0").env("A", "b\0c").run() is err(_))
+    print(shell("exit 0").dir("a\0b").run() is err(_))
+
     var long = sleeper().start()?
     long.kill!()?
     const stopped = long.wait!()?

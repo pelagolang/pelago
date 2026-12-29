@@ -283,7 +283,35 @@ fn environment(c: command) -> [string] {
     out
 }
 
+/// Which part of the command holds a zero byte: the systems end a text there, so it cannot be passed on whole.
+fn zeroByteIn(c: command) -> string? {
+    if hasZero(c.program) { return "the program's name" }
+    for a in c.args {
+        if hasZero(a) { return "an argument" }
+    }
+    for n in c.names {
+        if hasZero(n) { return "the name of a variable" }
+    }
+    for v in c.values {
+        if hasZero(v) { return "the value of a variable" }
+    }
+    if hasZero(c.folder) { return "the folder" }
+    none
+}
+
+fn hasZero(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byteAt(i) == 0 { return true }
+    }
+    false
+}
+
 fn launch(c: command, capture: bool) -> child ! io_error {
+    const bad = zeroByteIn(c)
+    if !(bad is none) {
+        const part = bad ?? ""
+        return err(io_error { kind: io_kind.invalid, code: 0, message: "starting #(c.program): #part holds a zero byte" })
+    }
     var input = modeOf(c.input)
     var out = modeOf(c.outputs)
     var errors = modeOf(c.errors)
