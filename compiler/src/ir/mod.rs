@@ -7,6 +7,8 @@
 //! This first version has scalar types and pointers; aggregates arrive with the lowering of
 //! structs and enums.
 
+mod effects;
+pub use effects::check as check_noalloc;
 pub mod image;
 mod interp;
 pub mod opt;
@@ -721,6 +723,9 @@ pub struct Func {
     /// Set for a function written `@leaf`: a promise that, once optimised, it makes no calls and keeps
     /// no stack slot, so the code generator needs no frame for it; the build fails otherwise.
     pub leaf: Option<(u32, Span)>,
+    /// Set for a function written `@noalloc`: the build fails if it, or anything it calls, can allocate or free
+    /// (`effects`).
+    pub noalloc: Option<(u32, Span)>,
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
     /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
     pub c_callback: bool,
@@ -918,6 +923,7 @@ impl Func {
             checkfree: None,
             inline_always: None,
             leaf: None,
+            noalloc: None,
             c_callback: false,
             c_abi: None,
             let_ptrs: Vec::new(),

@@ -15,7 +15,7 @@
 //! * `switch` has at most one `default`, and it comes last; map builders give `key : value`;
 //!   struct literals and calls do not repeat a field or argument name;
 //! * attributes are known ones (`@derive`, `@json`, `@regex`, `@checkfree`, `@inline_always`,
-//!   `@leaf`, `@meta_limit`) and `@derive` names derivable interfaces, so a misspelling is an error, not a silent no-op.
+//!   `@leaf`, `@noalloc`, `@meta_limit`) and `@derive` names derivable interfaces, so a misspelling is an error, not a silent no-op.
 
 use crate::ast::*;
 use crate::codes::Code;
@@ -37,7 +37,7 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 17] = [
+const KNOWN_ATTRS: [&str; 18] = [
     "c",
     "longdouble",
     "vector",
@@ -54,6 +54,7 @@ const KNOWN_ATTRS: [&str; 17] = [
     "checkfree",
     "inline_always",
     "leaf",
+    "noalloc",
     "meta_limit",
 ];
 
