@@ -1326,11 +1326,11 @@ pub fn rtChanFree<T>(ch: ptr) {
 //~ a capacity of 0 means unbounded.
 pub fn chan<T>(capacity: int = 0) -> (sender<T>, receiver<T>) {
     const slot = if rtSizeOf<T>() == 0 { 8 } else { rtSizeOf<T>() }
-    const ch = rtAlloc(80 + slot)
+    const ch = rtAllocOuter(80 + slot)
     rtStoreInt(rtOffset(ch, 64), 0)
     rtStoreInt(rtOffset(ch, 72), 0)
     const cap = if capacity > 0 { capacity } else { 8 }
-    rtStorePtr(ch, rtAlloc(cap * slot))
+    rtStorePtr(ch, rtAllocOuter(cap * slot))
     rtStoreInt(rtOffset(ch, 8), cap)
     rtStoreInt(rtOffset(ch, 32), 1)
     rtStoreInt(rtOffset(ch, 40), 1)
@@ -1344,7 +1344,7 @@ fn rtChanGrow(ch: ptr) {
     const cap = rtLoadInt(rtOffset(ch, 8))
     const slot = rtLoadInt(rtOffset(ch, 56))
     const len = rtLoadInt(rtOffset(ch, 24))
-    const fresh = rtAlloc(cap * 2 * slot)
+    const fresh = rtAllocOuter(cap * 2 * slot)
     var i = 0
     while i < len {
         rtCopy(rtOffset(fresh, i * slot), rtChanSlot(ch, i), slot)
@@ -1562,9 +1562,9 @@ pub struct shared<T> {
     p: ptr
 
     init(sink value: T) {
-        const p = rtAlloc(8 + rtSizeOf<T>())
+        const p = rtAllocOuter(8 + rtSizeOf<T>())
         rtStoreInt(p, 1)
-        rtWrite<T>(rtOffset(p, 8), sink value)
+        rtWrite<T>(rtOffset(p, 8), sink rtDomOut<T>(sink value))
         self.p = p
     }
 
@@ -1594,9 +1594,9 @@ pub struct lock<T> {
 
     init(sink value: T) {
         /// The block: [held: 0 or 1][handles][value].
-        const p = rtAlloc(16 + rtSizeOf<T>())
+        const p = rtAllocOuter(16 + rtSizeOf<T>())
         rtStoreInt(rtOffset(p, 8), 1)
-        rtWrite<T>(rtOffset(p, 16), sink value)
+        rtWrite<T>(rtOffset(p, 16), sink rtDomOut<T>(sink value))
         self.p = p
     }
 
@@ -1688,7 +1688,7 @@ pub struct semaphore {
 
     init(permits: int) {
         /// The block: [permits][handles].
-        const p = rtAlloc(16)
+        const p = rtAllocOuter(16)
         rtStoreInt(p, permits)
         rtStoreInt(rtOffset(p, 8), 1)
         self.p = p
@@ -1735,7 +1735,7 @@ pub struct atomic {
 
     init(value: int) {
         /// The block: [value][handles].
-        const p = rtAlloc(16)
+        const p = rtAllocOuter(16)
         rtStoreInt(p, value)
         rtStoreInt(rtOffset(p, 8), 1)
         self.p = p
@@ -1780,7 +1780,7 @@ pub struct barrier {
 
     init(n: int) {
         /// The block: [n][arrived][generation][handles].
-        const p = rtAlloc(32)
+        const p = rtAllocOuter(32)
         rtStoreInt(p, n)
         rtStoreInt(rtOffset(p, 8), 0)
         rtStoreInt(rtOffset(p, 16), 0)
@@ -1934,11 +1934,11 @@ pub struct rwLock<T> {
 
     init(sink value: T) {
         /// The block: [readers, or -1 with a writer][writers waiting][handles][value].
-        const p = rtAlloc(24 + rtSizeOf<T>())
+        const p = rtAllocOuter(24 + rtSizeOf<T>())
         rtStoreInt(p, 0)
         rtStoreInt(rtOffset(p, 8), 0)
         rtStoreInt(rtOffset(p, 16), 1)
-        rtWrite<T>(rtOffset(p, 24), sink value)
+        rtWrite<T>(rtOffset(p, 24), sink rtDomOut<T>(sink value))
         self.p = p
     }
 
@@ -1981,7 +1981,15 @@ impl<T> rwLock<T> {
         rtStoreInt(self.p, -1)
         var v = rtRead<T>(rtOffset(self.p, 24))
         rtUnlock()
+        /// As in `lock.with`; a stop in here still leaves the lock held (the ledger's work).
+        const d = rtDomSlot()
+        var before = 0
+        if d != 0 { before = rtDomOuter(d) }
         const r = f(inout v)
+        if d != 0 {
+            rtRehome<T>(rtAddrOf(v))
+            rtStoreInt(rtDomWord(d, 32), before)
+        }
         rtLock()
         rtWrite<T>(rtOffset(self.p, 24), sink v)
         rtStoreInt(self.p, 0)
@@ -2004,7 +2012,7 @@ pub struct once<T> {
 
     init() {
         /// The block: [0 empty, 1 being made, 2 there][handles][value].
-        const p = rtAlloc(16 + rtSizeOf<T>())
+        const p = rtAllocOuter(16 + rtSizeOf<T>())
         rtStoreInt(p, 0)
         rtStoreInt(rtOffset(p, 8), 1)
         self.p = p
@@ -2028,7 +2036,7 @@ impl<T: clone> once<T> {
         if rtLoadInt(self.p) == 0 {
             rtStoreInt(self.p, 1)
             rtUnlock()
-            const value = make()
+            const value = rtDomOut<T>(sink make())
             rtLock()
             rtWrite<T>(rtOffset(self.p, 16), sink value)
             rtStoreInt(self.p, 2)
@@ -2054,7 +2062,7 @@ pub struct condvar {
 
     init() {
         /// The block: [signals so far][handles].
-        const p = rtAlloc(16)
+        const p = rtAllocOuter(16)
         rtStoreInt(p, 0)
         rtStoreInt(rtOffset(p, 8), 1)
         self.p = p
@@ -2375,6 +2383,16 @@ fn rtDomOuter(d: int) -> int {
     const before = rtLoadInt(rtDomWord(d, 32))
     rtStoreInt(rtDomWord(d, 32), 1)
     before
+}
+
+/// The block behind a handle (a channel, a lock, a shared value) may outlive the domain that makes it.
+fn rtAllocOuter(n: int) -> ptr {
+    const d = rtDomSlot()
+    if d == 0 { return rtAlloc(n) }
+    const before = rtDomOuter(d)
+    const p = rtAlloc(n)
+    rtStoreInt(rtDomWord(d, 32), before)
+    p
 }
 
 pub fn rtDomOut<T>(sink value: T) -> T {

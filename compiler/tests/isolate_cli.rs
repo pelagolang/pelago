@@ -40,7 +40,9 @@ fn values_sent_out_of_a_domain_outlive_it() {
     let text = String::from_utf8_lossy(&out.stdout);
     let errors = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{text}{errors}");
-    for i in [0, 1, 2, 10, 11, 12] {
+    for i in [
+        0, 1, 2, 10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42, 69, 70, 71, 72, 80,
+    ] {
         let line = format!("a word long enough to be on the heap, number {i}");
         assert!(text.lines().any(|l| l == line), "no `{line}` in:\n{text}");
     }
