@@ -1,0 +1,36 @@
+interface source {
+    @noalloc
+    fn read(self) -> int
+    @noalloc
+    fn each(self, f: fn(int) -> int) -> int
+}
+struct good { v: int }
+impl source for good {
+    fn read(self) -> int = self.v
+    fn each(self, f: fn(int) -> int) -> int = f(self.v)
+}
+struct bad { v: int }
+impl source for bad {
+    fn read(self) -> int = "n#(self.v)".len()
+    fn each(self, f: fn(int) -> int) -> int = f(self.v)
+}
+open obj base {
+    v: int
+    @noalloc
+    open fn get(self) -> int = self.v
+}
+obj kid: base {
+    override fn get(self) -> int = "n#(self.v)".len()
+}
+@noalloc
+fn ok(x: any source) -> int = x.read() + x.each(n ~> n + 1)
+@noalloc
+fn worse(x: any source) -> int = x.each(n ~> "#n".len())
+@noalloc
+fn viaObj(x: base) -> int = x.get()
+fn main() {
+    const a: any source = good { v: 3 }
+    const b: any source = bad { v: 3 }
+    print(ok(a) + ok(b) + worse(a))
+    print(viaObj(kid { v: 1 }))
+}

@@ -10,6 +10,7 @@ use crate::ast::*;
 use crate::lexer::tokenize;
 use crate::span::{LineIndex, Span};
 use crate::token::TokenKind;
+use crate::visit::{self, Visitor};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -30,7 +31,16 @@ pub fn summary(dir: &Path) -> Result<Vec<String>, String> {
             let line = LineIndex::new(src).line_col(src, span.start).0;
             return Err(format!("{module}:{line}: does not parse"));
         }
-        let cx = Cx { src, module };
+        let mut marks = Marks {
+            src,
+            spans: Vec::new(),
+        };
+        marks.visit_file(&parsed.file);
+        let cx = Cx {
+            src,
+            module,
+            deprecated: marks.spans,
+        };
         for s in &parsed.file.stmts {
             cx.stmt(s, &mut out);
         }
@@ -45,6 +55,39 @@ fn public(v: Vis) -> bool {
 struct Cx<'a> {
     src: &'a str,
     module: &'a str,
+    /// The `@deprecated` attributes: marking a declaration does not change what code can do with it.
+    deprecated: Vec<Span>,
+}
+
+struct Marks<'a> {
+    src: &'a str,
+    spans: Vec<Span>,
+}
+
+impl Marks<'_> {
+    fn of(&mut self, attrs: &[Attr]) {
+        let src = self.src;
+        let found = attrs.iter().filter(|a| a.name.text(src) == "deprecated");
+        self.spans.extend(found.map(|a| a.span));
+    }
+}
+
+impl Visitor for Marks<'_> {
+    fn visit_item(&mut self, i: &Item) {
+        self.of(&i.attrs);
+        match &i.kind {
+            ItemKind::Struct(t) | ItemKind::Obj(t) | ItemKind::Interface(t) => {
+                for m in &t.members {
+                    if let Member::Field(f) = m {
+                        self.of(&f.attrs);
+                    }
+                }
+            }
+            ItemKind::Enum(e) => e.variants.iter().for_each(|v| self.of(&v.attrs)),
+            _ => {}
+        }
+        visit::walk_item(self, i);
+    }
 }
 
 impl Cx<'_> {
@@ -57,7 +100,11 @@ impl Cx<'_> {
                 continue;
             }
             let (a, b) = (span.start + t.span.start, span.start + t.span.end);
-            if !skip.iter().any(|s| a >= s.start && b <= s.end) {
+            if !skip
+                .iter()
+                .chain(&self.deprecated)
+                .any(|s| a >= s.start && b <= s.end)
+            {
                 words.push(&self.src[a as usize..b as usize]);
             }
         }

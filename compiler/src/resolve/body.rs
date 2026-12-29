@@ -509,6 +509,16 @@ impl<'p> Resolver<'p> {
         let want = self.text(self.cur_file, seg);
         let base_def = &self.defs[base.0 as usize];
         if let Some(scope) = base_def.scope {
+            if let Some(e) = self.scopes[scope].names.get(want) {
+                if let Some(note) = e.note {
+                    self.import_uses.push(ImportUse {
+                        module: self.cur_file,
+                        start: seg.span.start,
+                        def: e.def,
+                        note,
+                    });
+                }
+            }
             // A module: its exports, as seen from here.
             let exports = self.exports_of(scope, self.cur_scope);
             return match exports.iter().find(|(n, _)| n == want) {

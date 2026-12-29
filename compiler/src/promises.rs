@@ -19,7 +19,7 @@ pub(crate) fn promised(program: &Program) -> bool {
         let name = &program.package(m.package).name;
         name != "core"
             && name != "std"
-            && ["@leaf", "@checkfree", "@inline_always"]
+            && ["@leaf", "@checkfree", "@inline_always", "@noalloc"]
                 .iter()
                 .any(|a| m.src.contains(a))
     })
@@ -43,17 +43,36 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
             .filter(Diagnostic::is_error)
             .collect();
     }
+    // Judged before optimisation, so that every build says the same.
+    let allocating = allocations(program, &files, &module);
     opt::optimize(&mut module, opt::Options::default());
     if language_heap {
         opt::expand_heap(&mut module);
     }
-    let mut out = calls_left(program, &files, &module);
+    let mut out = allocating;
+    out.extend(calls_left(program, &files, &module));
     // A library has no `main`: all of it is judged.
     if module.funcs.iter().any(|f| f.name == "main") {
         prune(&mut module);
     }
     out.extend(checks_left(program, &files, &module));
     out
+}
+
+/// `@noalloc`: judged on the IR as lowered. The error shows the first calls on the way and what is at the end.
+pub fn allocations(program: &Program, files: &[ModuleId], module: &Module) -> Vec<Diagnostic> {
+    crate::ir::check_noalloc(module)
+        .into_iter()
+        .map(|b| {
+            let message = format!("`{}` is `@noalloc` but {}", b.name, b.what);
+            let d = Diagnostic::error(Code::NoallocBroken, ModuleId(b.at.0), b.at.1, message);
+            let mut places = b.places;
+            if places.len() > SHOWN {
+                places.drain(SHOWN - 1..places.len() - 1);
+            }
+            show(d, program, files, places)
+        })
+        .collect()
 }
 
 /// Drops the functions that neither `main` nor an export reaches.

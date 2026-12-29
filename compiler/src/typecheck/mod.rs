@@ -178,6 +178,8 @@ pub struct Typed {
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
+    /// (method of a type, interface method it stands for), from the declared conformances.
+    pub implements: Vec<(DefId, DefId)>,
     names: Vec<String>,
 }
 
@@ -309,6 +311,13 @@ pub fn check(program: &Program, resolved: &Resolved) -> Typed {
     c.check_arena_types();
     let mut typed = c.finish();
     crate::followon::tidy(program, &mut typed.diagnostics);
+    crate::deprecation::explain_removed(
+        program,
+        &mut typed.diagnostics,
+        crate::deprecation::REMOVED,
+    );
+    let warnings = crate::deprecation::check(program, resolved, &typed);
+    typed.diagnostics.extend(warnings);
     typed
 }
 
@@ -493,6 +502,7 @@ impl Exp {
 
 #[derive(Clone)]
 pub(crate) struct Checker<'p> {
+    pub(crate) implements: Vec<(DefId, DefId)>,
     program: &'p Program,
     res: &'p Resolved,
     tt: TypeTable,
@@ -626,6 +636,7 @@ fn int_text(text: &str) -> Option<u128> {
 impl<'p> Checker<'p> {
     fn new(program: &'p Program, res: &'p Resolved) -> Checker<'p> {
         Checker {
+            implements: Vec::new(),
             program,
             res,
             tt: TypeTable::new(),
@@ -866,6 +877,7 @@ impl<'p> Checker<'p> {
             calls,
             member_uses: self.member_uses,
             iface_eq_hash,
+            implements: std::mem::take(&mut self.implements),
             tys,
             local_tys,
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
@@ -2757,12 +2769,12 @@ impl<'p> Checker<'p> {
         // The body of an `async fn` gives the value itself; the call starts it as a task and gives a `future`.
         if let Some(inner) = self.async_inner.get(&def) {
             sig.ret = *inner;
-            // The body runs on a stack of its own, so what it takes must move in: a borrow cannot cross.
+            // The body runs on a stack of its own, so what it takes must move in: a view cannot cross.
             for p in &f.params {
                 if p.mode == Some(Mode::Inout) {
                     self.err(Code::BadParameterList,
                         p.name.span,
-                        "an `async fn` runs as a task, so it cannot borrow `inout`: take it with `sink` and return what changed",
+                        "an `async fn` runs as a task, so it cannot take `inout`: take it with `sink` and return what changed",
                     );
                 }
             }

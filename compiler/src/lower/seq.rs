@@ -1313,7 +1313,7 @@ impl<'a> Lowerer<'a> {
             _ => (iter, Vec::new()),
         };
         // An iterator ending that may read the list in place says which `.iter()` to leave out.
-        let iter = match (self.f.borrow_source.take(), &iter.kind) {
+        let iter = match (self.f.in_place_source.take(), &iter.kind) {
             (Some(at), ExprKind::Call { callee, .. }) => match &callee.kind {
                 ExprKind::Field { base, .. } if (base.span.start, base.span.end) == at => base,
                 _ => iter,

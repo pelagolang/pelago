@@ -523,6 +523,10 @@ pub struct Package {
     pub dependency: bool,
     /// One of several projects checked together: its name is no import path for the others.
     pub project: bool,
+    /// `deprecated: allow:` of the package's `pelago.yaml`.
+    pub allow_deprecated: Vec<String>,
+    /// What is wrong with that `pelago.yaml`, if it could not be read.
+    pub settings_error: Option<String>,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -714,6 +718,8 @@ impl Program {
             majors: BTreeMap::new(),
             dependency: false,
             project: false,
+            allow_deprecated: Vec::new(),
+            settings_error: None,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
@@ -904,10 +910,22 @@ impl Program {
             };
             m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
         }
+        self.read_settings(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }
         Ok(pid)
+    }
+}
+
+impl Program {
+    /// Reads what the `pelago.yaml` above `root` says about the package.
+    pub(crate) fn read_settings(&mut self, pid: PackageId, root: &Path) {
+        let package = &mut self.packages[pid.0 as usize];
+        match crate::config::Config::find(root) {
+            Ok(c) => package.allow_deprecated = c.allow_deprecated,
+            Err(e) => package.settings_error = Some(e),
+        }
     }
 }
 
