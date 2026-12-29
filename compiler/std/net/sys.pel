@@ -838,6 +838,10 @@ meta if target.os == windows {
     ) -> int32
 
     @link("kernel32")
+    @symbol("PostQueuedCompletionStatus")
+    ext "C" fn winPost(port: int, bytes: uint32, key: int, overlapped: ptr) -> int32
+
+    @link("kernel32")
     @symbol("CancelIoEx")
     ext "C" fn winCancel(handle: int, overlapped: ptr) -> int32
 
@@ -1003,67 +1007,136 @@ meta if target.os == windows {
         fd
     }
 
-    //~ Makes the program's completion port, which every socket joins and the waiting is done on.
-    pub fn openQueue(inout q: [int]) -> int {
-        const port = unsafe { winPort(-1, 0, 0, 1) }
-        if port == 0 { return lastError() }
-        q.push!(port)
-        0
+    //~ Makes the completion port, which every socket joins. It needs nothing of its own to be poked.
+    pub fn makeQueue(inout queue: int, inout pokeFd: int) -> int {
+        queue = unsafe { winPort(-1, 0, 0, 0) }
+        pokeFd = 0
+        queue == 0 ? lastError() : 0
     }
 
-    fn join(fd: int) -> int {
-        var port = 0
-        var failed = 0
-        waiting.with([inout port, inout failed] (inout w) ~> {
-            if w.queue.len() == 0 { failed = openQueue(inout w.queue) }
-            if failed == 0 { port = w.queue[0] }
-        })
-        if failed < 0 { return failed }
-        if (unsafe { winPort(fd, port, 0, 0) }) == 0 { return lastError() }
-        0
+    //~ Ends another thread's wait for news: a completion with no operation.
+    pub fn pokeQueue() {
+        unsafe { winPost(rtPollQueue - 1, 0, 0, rtIntAddr(0)) }
     }
 
-    //~ Waits up to `millis` for operations to finish and puts the tags of those into `tags`.
-    pub fn collect(q: [int], millis: int, inout tags: [int]) -> int {
+    //~ Waits up to `nanos` (negative: for good) for operations to end and tells the scheduler.
+    pub fn askNews(nanos: int) {
+        const _ = collect(nanos < 0 ? -1 : (nanos + 999999) / 1000000)
+    }
+
+    /// Takes the ended operations off the port and wakes their tasks. True when a poke was among them.
+    fn collect(millis: int) -> bool {
         /// `OVERLAPPED_ENTRY`: the key, the operation at 8, a status and the byte count.
         const entries = zeroed(64 * 32)
         const removed = zeroed(8)
-        const some = unsafe { winCompletions(q[0], entries, 64, removed, millis.wrapToUint32(), 0) }
-        for e of 0..(some != 0 ? rtLoadInt(removed) : 0) {
-            tags.push!(rtLoadInt(rtOffset(rtLoadPtr(rtOffset(entries, e * 32 + 8)), 32)))
+        const some = unsafe {
+            winCompletions(rtPollQueue - 1, entries, 64, removed, millis.wrapToUint32(), 0)
+        }
+        var poked = false
+        const n = some != 0 ? rtLoadInt(removed) & 4294967295 : 0
+        if n > 0 {
+            rtLock()
+            for e of 0..n {
+                const op = rtLoadPtr(rtOffset(entries, e * 32 + 8))
+                if rtAddrInt(op) == 0 {
+                    poked = true
+                } else {
+                    rtStoreInt(rtOffset(op, 48), 1)
+                    rtPollNews(rtLoadInt(rtOffset(op, 32)), rtLoadInt(rtOffset(op, 40)), 1)
+                }
+            }
+            rtUnlock()
         }
         rtFree(removed)
         rtFree(entries)
+        poked
+    }
+
+    fn join(fd: int) -> int {
+        const rc = ensureQueue()
+        if rc < 0 { return rc }
+        if (unsafe { winPort(fd, rtPollQueue - 1, 0, 0) }) == 0 { return lastError() }
         0
     }
 
-    /// An `OVERLAPPED` and, after it, the tag of the wait for it.
-    fn operation() -> ptr = zeroed(48)
+    /// The operations: an `OVERLAPPED` each, then its place (at 32), the number of its registration there (40) and
+    /// whether it has ended (48). The scheduler knows a wait by the place, as it knows a descriptor elsewhere.
+    struct operations {
+        blocks: [int]
+        free: [int]
+        used: int
+    }
+
+    var table: lock<operations> = lock(operations { blocks: [], free: [], used: 0 })
+
+    /// A place for one operation, registered before it starts so that its end cannot be missed.
+    fn operation() -> ptr {
+        var at = 0
+        table.with([inout at] (inout t) ~> {
+            if t.free.len() > 0 {
+                at = t.free.pop!() ?? 0
+            } else {
+                at = t.blocks.len()
+                t.blocks.push!(rtAddrInt(zeroed(56)))
+            }
+            t.used += 1
+        })
+        var block = 0
+        table.with([inout block] (inout t) ~> { block = t.blocks[at] })
+        const op = rtIntAddr(block)
+        for k of 0..7 { rtStoreInt(rtOffset(op, 8 * k), 0) }
+        rtStoreInt(rtOffset(op, 32), at)
+        rtStoreInt(rtOffset(op, 40), rtPollOpen(at))
+        op
+    }
+
+    /// Gives a place back once the system is done with it. The last one takes the table's memory along, so that a
+    /// finished program holds none of it.
+    fn release(op: ptr) {
+        const at = rtLoadInt(rtOffset(op, 32))
+        rtPollForget(at)
+        table.with((inout t) ~> {
+            t.free.push!(at)
+            t.used -= 1
+            if t.used == 0 {
+                for i of 0..t.blocks.len() { rtFree(rtIntAddr(t.blocks[i])) }
+                t.blocks = []
+                t.free = []
+            }
+        })
+    }
+
+    fn ended(op: ptr) -> bool {
+        rtLock()
+        const done = rtLoadInt(rtOffset(op, 48)) != 0
+        rtUnlock()
+        done
+    }
 
     /// Ends an operation that was started on `fd` (`started` is what the call returned): waits for it and gives the
-    /// bytes it moved, or a negative error. The operation was enrolled before it was started, so that its end
-    /// cannot be missed. An operation that is given up is cancelled and still waited for: until then the system may
-    /// write into its buffers.
-    fn finish(
-        fd: int,
-        op: ptr,
-        started: bool,
-        tag: int,
-        rx: receiver<int>,
-        leads: bool,
-        deadline: int,
-    ) -> int {
+    /// bytes it moved, or a negative error. An operation that is given up is cancelled and still waited for: until
+    /// then the system may write into its buffers.
+    fn finish(fd: int, op: ptr, started: bool, deadline: int) -> int {
         if !started {
             /// Read before anything else can change it.
             const e = (unsafe { wsaLastError() }) to int
             /// `WSA_IO_PENDING`
-            if e != 997 {
-                const _ = remove(tag)
-                if leads { handOn() }
-                return named(e)
+            if e != 997 { return named(e) }
+        }
+        const at = rtLoadInt(rtOffset(op, 32))
+        var reason = 0
+        while reason == 0 && !ended(op) {
+            const got = rtPollWait(at, false, deadline)
+            if got != 0 && !ended(op) { reason = 0 - (got == 1 ? eTimedOut : eInterrupted) }
+        }
+        if reason != 0 {
+            unsafe { winCancel(fd, op) }
+            /// A cancelled task cannot park, so it looks for the end itself and lets others run between looks.
+            while !ended(op) {
+                if collect(0) { pokeQueue() }
+                if !ended(op) { yield_now() }
             }
         }
-        const reason = settle(tag, rx, leads, fd, op, deadline)
         const moved = zeroed(8)
         const flags = zeroed(8)
         var r = 0
@@ -1092,36 +1165,22 @@ meta if target.os == windows {
         const op = operation()
         const v = buffer(data, n)
         const flags = zeroed(8)
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, false, op, inout tag, inout leads, inout failed)
-        var r = failed
-        if failed == 0 {
-            const rc = unsafe { winReceiveParts(fd, v, 1, rtIntAddr(0), flags, op, rtIntAddr(0)) }
-            r = finish(fd, op, rc == 0, tag, rx, leads, deadline)
-        }
+        const rc = unsafe { winReceiveParts(fd, v, 1, rtIntAddr(0), flags, op, rtIntAddr(0)) }
+        var r = finish(fd, op, rc == 0, deadline)
         rtFree(flags)
         rtFree(v)
-        rtFree(op)
+        release(op)
         /// Given up by the other half's `abort`: the end, as elsewhere.
         r == -32 ? 0 : r
     }
 
     fn writeBuffers(fd: int, vectors: ptr, count: int, deadline: int) -> int {
         const op = operation()
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, true, op, inout tag, inout leads, inout failed)
-        var r = failed
-        if failed == 0 {
-            const rc = unsafe {
-                winSendParts(fd, vectors, count.wrapToUint32(), rtIntAddr(0), 0, op, rtIntAddr(0))
-            }
-            r = finish(fd, op, rc == 0, tag, rx, leads, deadline)
+        const rc = unsafe {
+            winSendParts(fd, vectors, count.wrapToUint32(), rtIntAddr(0), 0, op, rtIntAddr(0))
         }
-        rtFree(op)
+        var r = finish(fd, op, rc == 0, deadline)
+        release(op)
         r
     }
 
@@ -1160,18 +1219,11 @@ meta if target.os == windows {
         const size = encode(p, at).wrapToInt32()
         const v = buffer(data, n)
         const op = operation()
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, true, op, inout tag, inout leads, inout failed)
-        var r = failed
-        if failed == 0 {
-            const rc = unsafe {
-                winSendPartsTo(fd, v, 1, rtIntAddr(0), 0, p, size, op, rtIntAddr(0))
-            }
-            r = finish(fd, op, rc == 0, tag, rx, leads, deadline)
+        const rc = unsafe {
+            winSendPartsTo(fd, v, 1, rtIntAddr(0), 0, p, size, op, rtIntAddr(0))
         }
-        rtFree(op)
+        var r = finish(fd, op, rc == 0, deadline)
+        release(op)
         rtFree(v)
         rtFree(p)
         r
@@ -1185,19 +1237,12 @@ meta if target.os == windows {
         const v = buffer(data, n)
         const flags = zeroed(8)
         const op = operation()
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, false, op, inout tag, inout leads, inout failed)
-        var r = failed
-        if failed == 0 {
-            const rc = unsafe { winReceivePartsFrom(fd, v, 1, rtIntAddr(0), flags, p, size, op, rtIntAddr(0)) }
-            r = finish(fd, op, rc == 0, tag, rx, leads, deadline)
-        }
+        const rc = unsafe { winReceivePartsFrom(fd, v, 1, rtIntAddr(0), flags, p, size, op, rtIntAddr(0)) }
+        var r = finish(fd, op, rc == 0, deadline)
         /// `WSAEMSGSIZE`
         if r == -10040 { r = n + 1 }
         if r >= 0 { from = decode(p) }
-        rtFree(op)
+        release(op)
         rtFree(flags)
         rtFree(v)
         rtFree(size)
@@ -1223,18 +1268,11 @@ meta if target.os == windows {
         const names = zeroed(2 * room)
         const got = zeroed(8)
         const op = operation()
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, false, op, inout tag, inout leads, inout failed)
-        var r = failed
-        if failed == 0 {
-            const ok = unsafe {
-                winAcceptOn(fd, made, names, 0, room.wrapToUint32(), room.wrapToUint32(), got, op)
-            }
-            r = finish(fd, op, ok != 0, tag, rx, leads, deadline)
+        const ok = unsafe {
+            winAcceptOn(fd, made, names, 0, room.wrapToUint32(), room.wrapToUint32(), got, op)
         }
-        rtFree(op)
+        var r = finish(fd, op, ok != 0, deadline)
+        release(op)
         rtFree(got)
         rtFree(names)
         if r < 0 {
@@ -1281,16 +1319,9 @@ meta if target.os == windows {
         const p = zeroed(addressRoom)
         const size = encode(p, at).wrapToInt32()
         const op = operation()
-        var tag = 0
-        var leads = false
-        var failed = 0
-        const rx = enrol(fd, true, op, inout tag, inout leads, inout failed)
-        r = failed
-        if failed == 0 {
-            const ok = unsafe { connectOn(fd, p, size, rtIntAddr(0), 0, rtIntAddr(0), op) }
-            r = finish(fd, op, ok != 0, tag, rx, leads, deadline)
-        }
-        rtFree(op)
+        const ok = unsafe { connectOn(fd, p, size, rtIntAddr(0), 0, rtIntAddr(0), op) }
+        r = finish(fd, op, ok != 0, deadline)
+        release(op)
         rtFree(p)
         /// `SO_UPDATE_CONNECT_CONTEXT`
         if r >= 0 { unsafe { winSetOption(fd, 65535, 28688, rtIntAddr(0), 0) } }
@@ -1435,12 +1466,6 @@ meta if target.os == windows {
         r
     }
 
-    //~ The waiter gives up: the operation is cancelled, and its end is still to come.
-    pub fn giveUp(fd: int, op: ptr) -> bool {
-        unsafe { winCancel(fd, op) }
-        false
-    }
-
     /// Waits for any of the sockets: `ready[i]` says whether `fds[i]` can be used (or has failed).
     pub fn pollAll(fds: [int], writes: [bool], millis: int, inout ready: [bool]) -> int {
         /// `WSAPOLLFD` each: the socket (8 bytes), then the events asked and found.
@@ -1522,20 +1547,20 @@ meta if target.os != windows {
         const got = rtPollWait(fd, forWrite, deadline)
         got == 0 ? 0 : 0 - (got == 1 ? eTimedOut : eInterrupted)
     }
+}
 
-    /// Makes the queue at the first wait of the program.
-    fn ensureQueue() -> int {
-        rtLock()
-        var rc = 0
-        if rtPollQueue == 0 {
-            var queue = 0
-            var pokeFd = 0
-            rc = makeQueue(inout queue, inout pokeFd)
-            if rc == 0 { rtPollSet(askNews, pokeQueue, queue, pokeFd) }
-        }
-        rtUnlock()
-        rc
+/// Makes the queue at the first use of the program.
+fn ensureQueue() -> int {
+    rtLock()
+    var rc = 0
+    if rtPollQueue == 0 {
+        var queue = 0
+        var pokeFd = 0
+        rc = makeQueue(inout queue, inout pokeFd)
+        if rc == 0 { rtPollSet(askNews, pokeQueue, queue, pokeFd) }
     }
+    rtUnlock()
+    rc
 }
 
 //~ The options `std.net` sets. A level or a name differs between the systems; a name of -1 is one the system
@@ -1605,196 +1630,4 @@ pub fn passed(deadline: int) -> bool = deadline != 0 && rtNow() >= deadline
 pub fn poll(fd: int, forWrite: bool, millis: int) -> int {
     var ready: [bool] = []
     pollAll([fd], [forWrite], millis, inout ready)
-}
-
-meta if target.os == windows {
-    /// One task waiting for its socket. `wake` gets `woken` when the socket is ready, `lead` when the task has to
-    /// do the watching itself from now on.
-    /// A task waiting for a socket. `tag` names this wait (its place in the table below the number of the wait), and
-    /// is 0 once the place is free.
-    struct waiter {
-        tag: int
-        fd: int
-        forWrite: bool
-        /// How the leader tells the task; `none` once the place is free, so that the channel goes with the wait.
-        wake: sender<int>?
-    }
-
-    const woken = 1
-    const lead = 2
-
-    struct waiters {
-        last: int
-        led: bool
-        queue: [int]
-        /// The places of the table, and the ones that are free: taking and giving back a place costs nothing, however
-        /// many tasks wait.
-        slots: list<waiter>
-        free: [int]
-    }
-
-    var waiting: lock<waiters> = lock(
-        waiters { last: 0, led: false, queue: [], slots: [], free: [] },
-    )
-
-    //~ Windows only. The tasks that wait are parked, and one of them, the leader, asks the completion port about all
-    //~ of them in one call and wakes the ones that can go on. A wait is for an operation that is under way (`op`).
-    fn enrol(
-        fd: int,
-        forWrite: bool,
-        op: ptr,
-        inout tag: int,
-        inout leads: bool,
-        inout failed: int,
-    ) -> receiver<int> {
-        var made = 0
-        var first = false
-        var bad = 0
-        const rx = waiting.with([inout made, inout first, inout bad] (inout w) ~> {
-            const (tx, rx) = chan<int>(1)
-            if w.queue.len() == 0 { bad = openQueue(inout w.queue) }
-            var at = w.slots.len()
-            if w.free.len() > 0 { at = w.free.pop!() ?? at }
-            w.last += 1
-            made = w.last << 32 | at
-            const entry = waiter { tag: made, fd: fd, forWrite: forWrite, wake: tx }
-            if at == w.slots.len() {
-                w.slots.push!(entry)
-            } else {
-                w.slots[at] = entry
-            }
-            if bad == 0 {
-                first = !w.led
-                w.led = true
-            }
-            rx
-        })
-        tag = made
-        leads = first
-        failed = bad
-        /// Where the system's news will find the tag, before the operation is started.
-        rtStoreInt(rtOffset(op, 32), made)
-        rx
-    }
-
-    //~ Waits for the enrolled wait to end: 0, or why it was given up (`-eTimedOut`, `-eInterrupted`).
-    fn settle(tag: int, rx: receiver<int>, leads: bool, fd: int, op: ptr, deadline: int) -> int {
-        var reason = 0
-        if !leads {
-            var said = rx.recvOrCancel(deadline) ?? 0
-            if said == 0 {
-                reason = 0 - (cancelled() ? eInterrupted : eTimedOut)
-                if giveUp(fd, op) {
-                    if remove(tag) {
-                        /// The lead may have been handed to this task while it gave up: it goes on to another, or
-                        /// nobody would watch again.
-                        if (rx.tryRecv() ?? 0) == lead { handOn() }
-                        return reason
-                    }
-                    reason = 0
-                }
-                /// Its message is on the way.
-                said = rx.recv() ?? woken
-            }
-            if said == woken { return reason }
-        }
-        watch(tag, fd, op, deadline, reason)
-    }
-
-    /// Gives a place back (the table is locked).
-    fn free(inout w: waiters, at: int) {
-        w.slots[at].tag = 0
-        w.slots[at].wake = none
-        w.free.push!(at)
-    }
-
-    /// Tells the task in a place something (the table is locked).
-    fn tell(inout w: waiters, at: int, what: int) {
-        if w.slots[at].wake is some(tx) {
-            const _ = tx.send(what)
-        }
-    }
-
-    /// Frees the place of a wait; false when it is free already.
-    fn remove(tag: int) -> bool {
-        var found = false
-        waiting.with([inout found] (inout w) ~> {
-            const at = tag & 4294967295
-            if at < w.slots.len() && w.slots[at].tag == tag {
-                free(w!, at)
-                found = true
-            }
-        })
-        found
-    }
-
-    /// The leader leaves: the next waiter leads, if there is one.
-    fn handOn() {
-        waiting.with((inout w) ~> {
-            var i = 0
-            while i < w.slots.len() && w.slots[i].tag == 0 { i += 1 }
-            if i == w.slots.len() {
-                /// Nobody waits: the table's memory goes back, so that a finished program holds none of it.
-                w.led = false
-                w.slots = []
-                w.free = []
-            } else {
-                tell(w!, i, lead)
-            }
-        })
-    }
-
-    /// Asks the system what has become of the waits. The queue is made before the first one and stays.
-    fn gather(millis: int, inout tags: [int]) -> int {
-        var queue: [int] = []
-        waiting.with([inout queue] (inout w) ~> {
-            for i of 0..w.queue.len() { queue.push!(w.queue[i]) }
-        })
-        collect(queue, millis, inout tags)
-    }
-
-    /// The leader's work, until its own wait is over; another waiter leads then. `reason` is why it was given up
-    /// already, if it was.
-    fn watch(own: int, fd: int, op: ptr, deadline: int, reason: int) -> int {
-        var nap = 0
-        var result = reason
-        var done = false
-        while !done {
-            var tags: [int] = []
-            /// With other tasks ready to run, only a look; with none, a sleep in the system.
-            const rc = gather(rtQueued == 0 ? nap : 0, inout tags)
-            if rc < 0 && rc != 0 - eInterrupted {
-                result = rc
-                done = true
-            }
-            waiting.with([inout done] (inout w) ~> {
-                for k of 0..tags.len() {
-                    const at = tags[k] & 4294967295
-                    /// News of a wait that has ended is dropped.
-                    if at >= w.slots.len() || w.slots[at].tag != tags[k] { continue }
-                    if tags[k] == own {
-                        done = true
-                    } else {
-                        tell(w!, at, woken)
-                    }
-                    free(w!, at)
-                }
-            })
-            if !done && result == 0 && cancelled() {
-                result = 0 - eInterrupted
-                done = giveUp(fd, op)
-            }
-            if !done && result == 0 && deadline != 0 && rtNow() >= deadline {
-                result = 0 - eTimedOut
-                done = giveUp(fd, op)
-            }
-            if !done {
-                yield_now()
-                if nap < 10 { nap += 1 }
-            }
-        }
-        const _ = remove(own)
-        handOn()
-        result
-    }
 }
