@@ -766,7 +766,8 @@ pub fn rtPollWait(fd: int, forWrite: bool, deadline: int) -> int {
 fn rtIdleWait(main: bool, nap: int) -> bool {
     const wake = rtOffset(rtCast<int, ptr>(rtSched), if main { 24 } else { 8 })
     const seen = rtAtomicAdd(wake, 0)
-    var ns = rtUntilDeadline()
+    const due = rtUntilDeadline()
+    var ns = due
     const watch = !main && rtWatcher == 0 && rtRunning > 0
     var taken = 0
     if watch {
@@ -775,7 +776,8 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
         for n of rtTaken { taken += n }
     }
     var mine = 0
-    if ns >= 0 {
+    /// Only a sleep that a deadline bounds is recorded, so a watcher's nap alone reads no clock.
+    if due >= 0 {
         const at = rtNow() + ns
         if rtAlarm == 0 || at < rtAlarm {
             rtAlarm = at
@@ -815,8 +817,6 @@ fn rtIdleWait(main: bool, nap: int) -> bool {
     rtQueued > 0 && now_taken == taken
 }
 
-//~ The loop of a worker thread; `until` is `main`'s block when `main` waits (the loop ends when `main` can go on),
-//~ 0 for a worker thread (ends when `main` has ended). Holds the big lock.
 //~ This worker goes off to run a task, perhaps for long. A sleeper that went to sleep before the first deadline
 //~ was set does not know of it: unless one is due to wake in time, one is woken to sleep until then.
 fn rtKeepTime() {
@@ -826,6 +826,8 @@ fn rtKeepTime() {
     if rtIdle > 0 || rtPoller != 0 { rtWakeIdle(1) } else { rtWakeMain() }
 }
 
+//~ The loop of a worker thread; `until` is `main`'s block when `main` waits (the loop ends when `main` can go on),
+//~ 0 for a worker thread (ends when `main` has ended). Holds the big lock.
 fn rtLoop(until: int) {
     /// `lone`: a queued task has waited long enough to be taken from a queue that holds only it.
     var lone = false

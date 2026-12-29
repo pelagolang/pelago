@@ -73,11 +73,10 @@ pub ext fn rtOsArgv() -> int
 pub ext fn rtOsOpen(path: ptr, mode: int) -> int
 pub ext fn rtOsClose(fd: int) -> int
 //~ `rtOsClock(which, p)` writes a clock as two `int`s at `p` (seconds, nanoseconds): `which` 0 is the wall clock
-//~ (since 1970-01-01 UTC), 1 the monotonic clock. 0 on success, a negative error otherwise (-3 where the
-//~ target has no clock call yet: Windows, macOS).
+//~ (since 1970-01-01 UTC), 1 the monotonic clock. 0 on success, a negative error otherwise.
 pub ext fn rtOsClock(which: int, p: ptr) -> int
 //~ `rtOsSleep(seconds, nanoseconds)` lets the process sleep (`nanosleep`); it may return early. 0, or a negative
-//~ error (-3 where the target has no such call yet: Windows, macOS).
+//~ error.
 pub ext fn rtOsSleep(secs: int, nanos: int) -> int
 //~ Atomics on the 8 bytes at an 8-aligned address, all sequentially consistent, all giving the old value:
 //~ `rtAtomicCas(p, expected, desired)` stores `desired` only when the word equals `expected`; `rtAtomicAdd(p, d)`
