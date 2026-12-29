@@ -20,10 +20,11 @@
 /// instead. Revocation is checked only against what the program gives (lists added to the roots) and what a
 /// server staples; nothing is fetched.
 ///
-/// Also here: client certificates, resumption, 0-RTT early data (**which can be replayed**), Encrypted Client
-/// Hello, a key log and exporters. **Not supported: SSL 3, TLS 1.0 and TLS 1.1**, so a server or client that
-/// speaks nothing newer cannot be reached. Not here yet either: P-384 key exchange, resumption under TLS 1.2 or
-/// together with Encrypted Client Hello.
+/// Also here: client certificates, resumption (TLS 1.3 and 1.2), a choice of key exchanges (X25519MLKEM768,
+/// X25519, P-256, P-384), 0-RTT early data (**which can be replayed**), Encrypted Client Hello, a key log and
+/// exporters. **Not supported: SSL 3, TLS 1.0 and TLS 1.1**, so a server or client that speaks nothing newer
+/// cannot be reached. Not here yet: resumption together with Encrypted Client Hello. A TLS 1.2 peer without the
+/// extended master secret is accepted, without resumption or exporters for that connection.
 ///
 /// The protocol is in `engine`, a value with no input or output of its own: give it the bytes that arrive and send
 /// the bytes it has to say. `stream` is an engine joined to a TCP connection.
@@ -674,7 +675,7 @@ pub struct client_config {
     pub ech: [byte] = []
     //~ The key exchanges to use; empty for all of them. To avoid one, leave it out.
     pub groups: [key_group] = []
-    //~ A session from an earlier connection to the same name, to resume it without certificates (TLS 1.3 only).
+    //~ A session from an earlier connection to the same name, to resume it without certificates.
     pub session: session? = none
 }
 
@@ -1499,6 +1500,8 @@ struct ech_offer {
     /// The transcript of the hello inside.
     inner: [byte]
     accepted: bool
+    /// The extension as the first outer hello carried it, sent again as it is if a retry request refuses the offer.
+    sent: [byte]
     retry: [byte]
 }
 
@@ -1574,6 +1577,7 @@ fn chooseEch(inout e: engine, list: [byte]) -> ech_offer ! tls_error {
                         random: e.random.bytes!(32),
                         inner: [],
                         accepted: false,
+                        sent: [],
                         retry: [],
                     })
                 }
@@ -1588,6 +1592,17 @@ fn chooseEch(inout e: engine, list: [byte]) -> ech_offer ! tls_error {
 
 /// The two hellos: the real one, encrypted inside one that shows only the public name.
 fn sendHiddenHello(inout e: engine, cookie: [byte]) {
+    if e.retried && !e.ech[0].accepted {
+        /// The handshake goes on with the outer hello, and only what a retry may change changes.
+        const publicName = "#(e.ech[0].publicName)"
+        const outerRandom = copy e.helloRandom
+        const again = copy e.ech[0].sent
+        const outer = helloBody(e!, cookie, publicName, outerRandom, true, again)
+        var outerBody = copy outer.0
+        vector(outerBody!, 2, outer.1)
+        sendHandshake(e!, 1, outerBody)
+        return
+    }
     const name = "#(e.name)"
     const random = copy e.ech[0].random
     const built = helloBody(e!, cookie, name, random, true, [0xfe, 0x0d, 0, 1, 1])
@@ -1625,6 +1640,10 @@ fn sendHiddenHello(inout e: engine, cookie: [byte]) {
     /// The whole outer hello, payload zeroed, is authenticated with what it carries.
     const sealed = e.ech[0].context.seal!(encoded, outerBody)
     for i of 0..sealed.len() { outerBody[outerBody.len() - sealed.len() + i] = sealed[i] }
+    if !e.retried {
+        /// Kept with the payload in place; the extension is the last thing in the hello.
+        e.ech[0].sent = cut(outerBody, outerBody.len() - tail.len(), outerBody.len())
+    }
     sendHandshake(e!, 1, outerBody)
 }
 
@@ -2295,13 +2314,12 @@ fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_err
             const message = cut(e.pending, from, from + 4 + length)
             from += 4 + length
             const epochBefore = copy e.readKeys.secret
-            const retriedBefore = e.retried
-            handleMessage(e!, message)?
-            /// Nothing may follow a retry request: the other side is waiting for the new hello.
+            /// Nothing may follow a retry request or the end of a TLS 1.2 server's first flight: the other side is
+            /// waiting for an answer. It is checked first, so that no answer goes out with the alert.
             if !e.isServer &&
-                e.retried &&
-                !retriedBefore &&
-                from != e.pending.len() { return err(unexpected()) }
+                from != e.pending.len() &&
+                endsFlight(message) { return err(unexpected()) }
+            handleMessage(e!, message)?
             /// Keys may only change at the end of a record.
             if e.readKeys.secret != epochBefore &&
                 from != e.pending.len() { return err(unexpected()) }
@@ -2311,6 +2329,10 @@ fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_err
         return err(unexpected())
     }
 }
+
+fn endsFlight(message: [byte]) -> bool =
+    message[0] == 14 ||
+        (message[0] == 2 && message.len() >= 38 && cut(message, 6, 38) == retryRandom())
 
 fn quietRecord(inout e: engine) -> void ! tls_error {
     e.quiet += 1
@@ -2545,6 +2567,7 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     if ext.bodies[v] != [3, 4] {
         return err(fault(tls_kind.noCommonVersion, 70, "the server chose a version that was not offered"))
     }
+    if compression != 0 && random == retryRandom() { return err(decodeError()) }
     if legacy != 0x0303 ||
         session != e.sessionId ||
         compression != 0 { return err(illegal("the server hello is wrong")) }
