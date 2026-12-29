@@ -817,6 +817,10 @@ impl Printer<'_> {
                 v.push(self.id(&f.name));
                 v.push(atom(":"));
                 v.push(self.ty(&f.ty));
+                if let Some(b) = &f.bits {
+                    v.push(atom(":"));
+                    v.push(self.expr(b));
+                }
                 if let Some(d) = &f.default {
                     v.push(atom("="));
                     v.push(self.expr(d));

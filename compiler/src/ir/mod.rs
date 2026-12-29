@@ -658,6 +658,8 @@ pub enum Op {
     /// Call a function of a foreign library, by its number in `Module::foreign`. The operands past the
     /// declared parameters (a C variadic's) carry their own types.
     CallForeign(u32, Vec<Value>),
+    /// The address of a foreign variable (`ext "C" var`), by its number in `Module::foreign`.
+    ForeignAddr(u32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -794,6 +796,8 @@ pub struct ForeignFn {
     pub ret_regs: Vec<(AbiLoc, u32, IrTy)>,
     /// A C variadic function.
     pub variadic: bool,
+    /// A variable, not a function: only its address is asked for (see `Op::ForeignAddr`).
+    pub data: bool,
 }
 
 /// The C convention of one function that C calls.
