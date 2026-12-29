@@ -410,7 +410,8 @@ fn readExtension(
         while at < all.end {
             const list = next(data, at, all.end)?
             /// An empty list of subtrees is not allowed (RFC 5280 4.2.1.10).
-            if (list.tag != 0xa0 && list.tag != 0xa1) || list.body == list.end { return err(broken()) }
+            if (list.tag != 0xa0 && list.tag != 0xa1) ||
+                list.body == list.end { return err(broken()) }
             readSubtrees(c!, data, list, list.tag == 0xa0)?
             at = list.end
         }
@@ -536,7 +537,10 @@ pub fn parseCrl(raw: [byte]) -> crl ! x509_error {
 
     var field = next(raw, tbs.body, tbs.end)?
     if field.tag == der.integer { field = next(raw, field.end, tbs.end)? }
-    if field.tag != der.sequence || der.contents(raw, field) != der.contents(raw, algorithm) { return err(broken()) }
+    if field.tag != der.sequence || der.contents(raw, field) != der.contents(
+        raw,
+        algorithm,
+    ) { return err(broken()) }
     const issuer = expect(raw, field.end, tbs.end, der.sequence)?
     const from = next(raw, issuer.end, tbs.end)?
     /// RFC 5280 requires `nextUpdate`; without it a list would never go stale.
@@ -562,7 +566,9 @@ pub fn parseCrl(raw: [byte]) -> crl ! x509_error {
                 const extension = expect(raw, item, list.end, der.sequence)?
                 const name = expect(raw, extension.body, extension.end, der.objectId)?
                 const value = next(raw, name.end, extension.end)?
-                const critical = value.tag == der.boolean && value.end - value.body == 1 && raw[value.body] != 0
+                const critical = value.tag == der.boolean &&
+                    value.end - value.body == 1 &&
+                    raw[value.body] != 0
                 if critical {
                     return err(fail(x509_kind.unsupported, "the revocation list has a critical extension"))
                 }
@@ -575,7 +581,10 @@ pub fn parseCrl(raw: [byte]) -> crl ! x509_error {
     }
     if !numbered { return err(broken()) }
     ok(crl {
-        signed: signed, issuer: der.slice(raw, issuer.at, issuer.end), thisUpdate: readTime(raw, from)?,
+        signed: signed, issuer: der.slice(raw, issuer.at, issuer.end), thisUpdate: readTime(
+            raw,
+            from,
+        )?,
         nextUpdate: readTime(raw, until)?, serials: serials
     })
 }
@@ -1175,7 +1184,10 @@ fn constrains(inout s: search, signer: certificate) -> bool {
         const i = s.used[k]
         if s.others[i].subject == s.others[i].issuer { continue }
         if !allowed(s.others[i], signer, s.comparisons!) {
-            s.reason = fail(x509_kind.nameMismatch, "#(signer.commonName): its name constraints do not allow a certificate on the path")
+            s.reason = fail(
+                x509_kind.nameMismatch,
+                "#(signer.commonName): its name constraints do not allow a certificate on the path",
+            )
             return false
         }
     }
@@ -1263,7 +1275,13 @@ fn addressBytes(a: ip.address) -> [byte] {
 meta if target.os == windows {
     @link("crypt32")
     @symbol("CertOpenStore")
-    ext "C" fn storeOpen(provider: int, encoding: uint32, crypto: int, flags: uint32, parameter: int) -> int
+    ext "C" fn storeOpen(
+        provider: int,
+        encoding: uint32,
+        crypto: int,
+        flags: uint32,
+        parameter: int,
+    ) -> int
 
     @link("crypt32")
     @symbol("CertCloseStore")
@@ -1271,7 +1289,14 @@ meta if target.os == windows {
 
     @link("crypt32")
     @symbol("CertAddEncodedCertificateToStore")
-    ext "C" fn storeAdd(store: int, encoding: uint32, data: ptr, length: uint32, how: uint32, out: ptr) -> int32
+    ext "C" fn storeAdd(
+        store: int,
+        encoding: uint32,
+        data: ptr,
+        length: uint32,
+        how: uint32,
+        out: ptr,
+    ) -> int32
 
     @link("crypt32")
     @symbol("CertCreateCertificateContext")
@@ -1300,7 +1325,10 @@ meta if target.os == windows {
     /// Asks Windows whether `chain` leads to a root it trusts, for `name` and the use `what`, at `now`.
     /// The structures passed are laid out as 64-bit words.
     fn windowsVerify(chain: [certificate], name: str, now: int, what: usage) -> void ! x509_error {
-        const broke = fail(x509_kind.badCertificate, "Windows could not check the certificate chain")
+        const broke = fail(
+            x509_kind.badCertificate,
+            "Windows could not check the certificate chain",
+        )
         /// X.509 and PKCS #7 encodings; an in-memory store for what the peer sent.
         const encoding: uint32 = 65537
         const store = unsafe { storeOpen(2, 0, 0, 0, 0) }
@@ -1358,7 +1386,10 @@ meta if target.os == windows {
     fn windowsProblem(code: int, subject: str) -> x509_error {
         if code == 0x800b0101 { return fail(x509_kind.expired, "#subject: the certificate has expired or is not yet valid") }
         if code == 0x800b0109 || code == 0x800b010a {
-            return fail(x509_kind.unknownIssuer, "#subject: issued by an authority that is not trusted")
+            return fail(
+                x509_kind.unknownIssuer,
+                "#subject: issued by an authority that is not trusted",
+            )
         }
         if code == 0x800b010f { return fail(x509_kind.nameMismatch, "#subject: the certificate is for another name") }
         if code == 0x800b0110 { return fail(x509_kind.badUsage, "#subject: not allowed for this use") }
@@ -1387,11 +1418,13 @@ pub fn verify(
     if !leaf.isCa && (leaf.keyUsage >= 0 && leaf.keyUsage & 32 != 0) {
         return err(fail(x509_kind.badUsage, "#(leaf.commonName): may sign certificates but is not an authority"))
     }
-    if !leaf.isCa && (leaf.otherConstraints || leaf.permittedNames.len() + leaf.excludedNames.len() +
+    if !leaf.isCa &&
+        (leaf.otherConstraints || leaf.permittedNames.len() + leaf.excludedNames.len() +
         leaf.permittedRanges.len() + leaf.excludedRanges.len() > 0) {
         return err(fail(x509_kind.badCertificate, "#(leaf.commonName): name constraints belong to an authority"))
     }
-    if leaf.keyKind == key_kind.other || (leaf.keyKind == key_kind.rsa && leaf.publicKey.len() < minRsaBytes) {
+    if leaf.keyKind == key_kind.other ||
+        (leaf.keyKind == key_kind.rsa && leaf.publicKey.len() < minRsaBytes) {
         return err(fail(x509_kind.unsupported, "#(leaf.commonName): its key is of an unsupported kind or too short"))
     }
     if !name.isEmpty() && !names(leaf, name) {
@@ -1463,5 +1496,10 @@ fn climbTo(chain: [certificate], trusted: roots, what: usage, now: int) -> void 
             "#(leaf.commonName): issued by an authority that is not trusted",
         )
     }
-    if !direct && !climb(s!, trusted.lists, leaf, 0) { return err(fail(s.reason.kind, copy s.reason.message)) }
+    if !direct && !climb(
+        s!,
+        trusted.lists,
+        leaf,
+        0,
+    ) { return err(fail(s.reason.kind, copy s.reason.message)) }
 }
