@@ -16,7 +16,8 @@ impl Span {
 
     /// Inside the IR a span is a source *location*, so it keeps its meaning when the inliner moves an
     /// instruction into another function: `start` packs the file number (12 bits, from 1) over the line
-    /// (20 bits, from 1) and `end` is the same. `Span::default()` is "no location".
+    /// (20 bits, from 1) and `end` is the same. `Span::default()` is "no location". In a program that makes a
+    /// promise about its code (`promises.rs`), `end` also says where in the line: see [`Span::within`].
     pub const fn at(file: u32, line: u32) -> Span {
         if file == 0 || file > 0xFFF || line == 0 {
             return Span { start: 0, end: 0 };
@@ -24,6 +25,28 @@ impl Span {
         let line = if line > 0xF_FFFF { 0xF_FFFF } else { line };
         let n = (file << 20) | line;
         Span { start: n, end: n }
+    }
+
+    /// This location, narrowed to `len` bytes from byte `col` of its line. Each is cut at 65,535.
+    pub const fn within(self, col: u32, len: u32) -> Span {
+        if self.start == 0 {
+            return self;
+        }
+        let col = if col > 0xFFFF { 0xFFFF } else { col };
+        let len = if len > 0xFFFF { 0xFFFF } else { len };
+        Span {
+            start: self.start,
+            end: (col << 16) | len,
+        }
+    }
+
+    /// The byte offset in its line and the length of a location narrowed by [`Span::within`].
+    pub const fn columns(self) -> Option<(u32, u32)> {
+        if self.start == 0 || self.end == self.start {
+            None
+        } else {
+            Some((self.end >> 16, self.end & 0xFFFF))
+        }
     }
 
     /// The file number and line of a location made by [`Span::at`], or `None` for no location.

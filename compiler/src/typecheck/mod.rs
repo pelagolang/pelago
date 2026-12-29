@@ -30,7 +30,7 @@ mod tests;
 
 use crate::ast::*;
 use crate::codes::Code;
-use crate::package::{Diagnostic, Module, ModuleId, PackageId, Program};
+use crate::package::{Diagnostic, Edit, Module, ModuleId, PackageId, Program};
 use crate::resolve::{Def, DefId, DefKind, Resolved};
 use crate::span::Span;
 use crate::token::Punct;
@@ -138,6 +138,8 @@ pub struct Typed {
     pub c_long_doubles: std::collections::HashSet<DefId>,
     /// Those of them also written `@packed` or `@align(n)`.
     pub c_layouts: HashMap<DefId, CLayout>,
+    /// Of a struct with `@align` on a field: the least alignment of each field, or 0.
+    pub field_aligns: HashMap<DefId, Vec<u32>>,
     /// The members of the `@c struct`s that have bit fields.
     pub c_bits: HashMap<DefId, Vec<BitMember>>,
     pub diagnostics: Vec<Diagnostic>,
@@ -427,11 +429,16 @@ pub(crate) struct FnSig {
     pub self_mode: Option<Mode>,
 }
 
+/// Type parameter, the type it got, and the argument that settled it.
+type ChosenTypes = HashMap<(ModuleId, u32), Vec<(DefId, Ty, Span)>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct FnCtx {
     ret: Ty,
     /// In a generator, the type each `yield` gives.
     gen: Option<Ty>,
+    /// Where the return type is written.
+    ret_at: Option<Span>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -535,6 +542,7 @@ pub(crate) struct Checker<'p> {
     c_structs: std::collections::HashSet<DefId>,
     pub(crate) c_bits: HashMap<DefId, Vec<BitMember>>,
     c_layouts: HashMap<DefId, CLayout>,
+    field_aligns: HashMap<DefId, Vec<u32>>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
@@ -549,6 +557,8 @@ pub(crate) struct Checker<'p> {
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
     pending_bounds: Vec<iface::PendingBound>,
+    /// For a generic call, by where it starts: the argument that chose each type parameter.
+    chosen_at: ChosenTypes,
     core_ifaces: HashMap<String, DefId>,
     pat_ctors: HashMap<(ModuleId, u32, u32), exhaust::PatCtor>,
     pending_matches: Vec<exhaust::PendingMatch<'p>>,
@@ -654,6 +664,7 @@ impl<'p> Checker<'p> {
             c_vectors: std::collections::HashSet::new(),
             c_long_doubles: std::collections::HashSet::new(),
             c_layouts: HashMap::new(),
+            field_aligns: HashMap::new(),
             c_bits: HashMap::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
@@ -663,6 +674,7 @@ impl<'p> Checker<'p> {
             param_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
+            chosen_at: HashMap::new(),
             formats: Vec::new(),
             core_ifaces: HashMap::new(),
             pat_ctors: HashMap::new(),
@@ -862,6 +874,7 @@ impl<'p> Checker<'p> {
             c_vectors: self.c_vectors,
             c_long_doubles: self.c_long_doubles,
             c_layouts: self.c_layouts,
+            field_aligns: self.field_aligns,
             c_bits: self.c_bits,
             diagnostics,
         }
@@ -963,6 +976,42 @@ impl<'p> Checker<'p> {
     pub(crate) fn err(&mut self, code: Code, span: Span, message: impl Into<String>) {
         self.diags
             .push(Diagnostic::error(code, self.file, span, message));
+    }
+
+    /// Shows where `def` is declared under the errors reported since `from` that `about` picks.
+    pub(crate) fn declared_at(
+        &mut self,
+        from: usize,
+        def: DefId,
+        name: &str,
+        about: impl Fn(&Diagnostic) -> bool,
+    ) {
+        let d = self.def(def);
+        let (Some(file), span) = (d.file, d.span) else {
+            return;
+        };
+        let text = format!("`{name}` is declared here");
+        Diagnostic::amend(&mut self.diags, from, |found| {
+            if about(&found) {
+                found.label(file, span, text.clone())
+            } else {
+                found
+            }
+        });
+    }
+
+    /// Shows the written type that a mismatch reported since `from`, at `at`, comes from.
+    pub(crate) fn expected_from(&mut self, from: usize, at: Span, written: Option<Span>) {
+        let (Some(written), file) = (written, self.file) else {
+            return;
+        };
+        Diagnostic::amend(&mut self.diags, from, |d| {
+            if d.code == Some(Code::TypeMismatch) && d.span() == at {
+                d.label(file, written, "expected because of this type")
+            } else {
+                d
+            }
+        });
     }
 
     /// Remembers that the expression at `span` runs `def` with these type arguments.
@@ -1228,6 +1277,9 @@ impl<'p> Checker<'p> {
                     self.c_long_doubles.insert(def);
                 }
                 self.register_c_layout(file, def, &item.attrs);
+                if matches!(item.kind, ItemKind::Struct(_)) {
+                    self.register_field_aligns(file, def, &d.members);
+                }
                 self.register_bit_fields(file, def, &d.members);
                 if item.mods.is_linear {
                     self.linear.insert(def);
@@ -1534,18 +1586,9 @@ impl<'p> Checker<'p> {
                 layout.union |= name == "union";
                 continue;
             }
-            let n = match a.args.as_slice() {
-                [e] if matches!(e.kind, ExprKind::Int) => {
-                    let src = &self.program.module(file).src;
-                    src[e.span.start as usize..e.span.end as usize]
-                        .parse::<u32>()
-                        .ok()
-                }
-                _ => None,
-            };
-            match n {
-                Some(n @ (1 | 2 | 4 | 8 | 16)) => layout.align = n,
-                _ => self.err(
+            match self.align_of_attr(file, a) {
+                Some(n) => layout.align = n,
+                None => self.err(
                     Code::BadAttributeUse,
                     a.name.span,
                     "`@align` takes 1, 2, 4, 8 or 16",
@@ -1555,6 +1598,47 @@ impl<'p> Checker<'p> {
         if layout != CLayout::default() {
             self.c_layouts.insert(def, layout);
         }
+    }
+
+    /// The `n` of `@align(n)`, if it is one C can be asked for.
+    fn align_of_attr(&self, file: ModuleId, a: &Attr) -> Option<u32> {
+        let [e] = a.args.as_slice() else { return None };
+        if !matches!(e.kind, ExprKind::Int) {
+            return None;
+        }
+        let src = &self.program.module(file).src;
+        let n = src[e.span.start as usize..e.span.end as usize]
+            .parse()
+            .ok()?;
+        matches!(n, 1 | 2 | 4 | 8 | 16).then_some(n)
+    }
+
+    /// `@align(n)` on a field of a struct: C's `aligned` on a member, which raises its alignment and never
+    /// lowers it. A `@c struct` with a field aligned to 16 is itself an `@align(16)` one, which crosses by address.
+    fn register_field_aligns(&mut self, file: ModuleId, def: DefId, members: &[Member]) {
+        let aligns: Vec<u32> = members
+            .iter()
+            .filter_map(|m| match m {
+                Member::Field(f) if self.text_in(file, &f.name) != "_" => Some(f),
+                _ => None,
+            })
+            .map(|f| {
+                f.attrs
+                    .iter()
+                    .filter(|a| self.text_in(file, &a.name) == "align")
+                    .filter_map(|a| self.align_of_attr(file, a))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        if aligns.iter().all(|&n| n == 0) {
+            return;
+        }
+        if aligns.contains(&16) && self.c_structs.contains(&def) {
+            let layout = self.c_layouts.entry(def).or_default();
+            layout.align = layout.align.max(16);
+        }
+        self.field_aligns.insert(def, aligns);
     }
 
     /// `name: uint32 : 4`: the bit fields of a `@c struct`.
@@ -2740,7 +2824,8 @@ impl<'p> Checker<'p> {
         // A generator's body gives nothing: its values leave through `yield`.
         let ret = if gen.is_some() { self.tt.void } else { sig.ret };
         sig.ret = ret;
-        self.fn_ctx.push(FnCtx { ret, gen });
+        let ret_at = f.ret.as_ref().map(|t| t.span);
+        self.fn_ctx.push(FnCtx { ret, gen, ret_at });
         // An `init` ends by falling off the end (success) or by `return err(...)`; a function
         // returning `void ! E` may do the same.
         let void_ok = matches!(
@@ -2774,6 +2859,7 @@ impl<'p> Checker<'p> {
                 return;
             }
         };
+        let from = self.diags.len();
         if let Exp::Is(t) = exp {
             self.coerce_at(found, t, span, "this function's value");
         } else if void_ok {
@@ -2787,6 +2873,7 @@ impl<'p> Checker<'p> {
                 self.coerce_at(found, sig.ret, span, "this function's value");
             }
         }
+        self.expected_from(from, span, ret_at);
         self.meta_depth = saved_meta;
         self.unsafe_depth = saved_unsafe;
         self.fn_ctx.pop();
@@ -2850,6 +2937,7 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         self.check_block(body, Exp::Discard);
         self.fn_ctx.pop();
@@ -2866,6 +2954,7 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         for s in stmts {
             if let StmtKind::Expr(e) = &s.kind {
@@ -2901,11 +2990,14 @@ impl<'p> Checker<'p> {
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,
+            ret_at: None,
         });
         let declared = decl.ty.as_ref().map(|t| self.lower_type(t));
         let ty = match (&decl.init, declared) {
             (Some(init), Some(t)) => {
+                let from = self.diags.len();
                 self.check_coerce(init, t);
+                self.expected_from(from, init.span, decl.ty.as_ref().map(|t| t.span));
                 t
             }
             (Some(init), None) => self.check_expr(init, Exp::Any),
