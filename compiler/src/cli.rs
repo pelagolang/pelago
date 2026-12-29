@@ -160,6 +160,85 @@ pub fn check_path(path: &str, deny_deprecated: bool) {
     }
 }
 
+/// `pelago fix`: rewrites uses of deprecated names where that is safe. With `diff`, only shows the changes.
+pub fn fix_path(path: &str, diff: bool) {
+    use crate::package::Edit;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut changed = BTreeSet::new();
+    // A rewrite can sit inside another (`old(old(x))`), so look again until nothing is left to do.
+    for _ in 0..8 {
+        let mut program = crate::serve::program_with_core();
+        if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        let resolved = crate::resolve::resolve(&program);
+        let typed = crate::typecheck::check(&program, &resolved);
+        let mut edits: BTreeMap<u32, Vec<&Edit>> = BTreeMap::new();
+        if typed.diagnostics.iter().any(Diagnostic::is_error) {
+            crate::diag::emit(&program, &typed.diagnostics);
+            eprintln!("`pelago fix` needs a program without errors");
+            std::process::exit(1);
+        }
+        for fix in typed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(crate::codes::Code::Deprecated))
+            .filter_map(|d| d.fix.as_ref())
+        {
+            for e in &fix.edits {
+                edits.entry(e.module.0).or_default().push(e);
+            }
+        }
+        let mut wrote = false;
+        for (module, mut list) in edits {
+            let m = &program.modules[module as usize];
+            let Some(file) = &m.disk else {
+                continue;
+            };
+            let Ok(old) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            list.sort_by_key(|e| (e.span.start, e.span.end, e.text.clone()));
+            list.dedup();
+            let mut new = String::new();
+            let mut at = 0;
+            for e in list {
+                let (from, to) = (e.span.start as usize, e.span.end as usize);
+                if from < at || to > old.len() {
+                    continue;
+                }
+                new.push_str(&old[at..from]);
+                new.push_str(&e.text);
+                at = to;
+            }
+            new.push_str(&old[at..]);
+            if new == old {
+                continue;
+            }
+            if diff {
+                println!("--- {}", file.display());
+                for (n, (a, b)) in old.lines().zip(new.lines()).enumerate() {
+                    if a != b {
+                        println!("@@ line {}\n-{a}\n+{b}", n + 1);
+                    }
+                }
+            } else if let Err(e) = std::fs::write(file, &new) {
+                eprintln!("cannot write `{}`: {e}", file.display());
+                std::process::exit(2);
+            }
+            changed.insert(file.clone());
+            wrote = true;
+        }
+        if diff || !wrote {
+            break;
+        }
+    }
+    let n = changed.len();
+    let verb = if diff { "would change" } else { "changed" };
+    println!("{n} file{} {verb}", if n == 1 { "" } else { "s" });
+}
+
 /// `check` of several projects in one program: what they share is parsed and checked once. After the
 /// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
 /// fails on an error in its own code or in anything it imports.

@@ -129,6 +129,18 @@ fn real_main() {
                 }
             }
         }
+        Some("fix") => {
+            let mut paths: Vec<String> = args.collect();
+            let diff = paths.iter().any(|p| p == "--diff");
+            paths.retain(|p| p != "--diff");
+            match paths.as_slice() {
+                [one] if !one.starts_with('-') => pelago::cli::fix_path(one, diff),
+                _ => {
+                    eprintln!("usage: pelago fix [--diff] <file or directory>");
+                    std::process::exit(2);
+                }
+            }
+        }
         Some("check") => {
             let mut paths: Vec<String> = args.collect();
             let deny = paths.iter().any(|p| p == "--deny-deprecated");
@@ -301,6 +313,7 @@ fn usage() {
     eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
     eprintln!("  serve      run requests from standard input without the start-up cost of each");
     eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
+    eprintln!("  fix [--diff] <path>  rewrite uses of deprecated names where that is safe");
     eprintln!("             (with `ir`, `run`, `build`, `test`: --error-format=full|short|json, --color=auto|always|never)");
     eprintln!("  parse-bench <file>  time lexing plus parsing on a file");
     eprintln!("  lex <file> print the tokens of a source file (`-` reads standard input)");

@@ -5,9 +5,11 @@
 //! is itself deprecated, in installed dependencies and the library, in the tests of the declaring package,
 //! in code an attribute generated, and for names listed under `deprecated: allow:` in `pelago.yaml`.
 
+mod fix;
+
 use crate::ast::*;
 use crate::codes::Code;
-use crate::package::{Diagnostic, ModuleId, PackageId, Program};
+use crate::package::{Diagnostic, Edit, Fix, ModuleId, PackageId, Program};
 use crate::resolve::{DefId, Resolved};
 use crate::span::Span;
 use crate::typecheck::Typed;
@@ -266,21 +268,29 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
     if marked.defs.is_empty() && res.import_uses.is_empty() {
         return out;
     }
-    let mut uses: Vec<(ModuleId, u32, DefId, Option<&Deprecation>)> = res
+    let mut uses: Vec<(ModuleId, u32, DefId, Option<&Deprecation>, bool)> = res
         .uses
         .iter()
         .chain(typed.member_uses.iter())
         .filter(|(_, def)| marked.defs.contains_key(def))
-        .map(|(&(m, at), &def)| (m, at, def, marked.defs.get(&def)))
+        .map(|(&(m, at), &def)| (m, at, def, marked.defs.get(&def), false))
         .collect();
     uses.extend(
         res.import_uses
             .iter()
-            .map(|u| (u.module, u.start, u.def, res.import_notes.get(u.note))),
+            .map(|u| {
+                (
+                    u.module,
+                    u.start,
+                    u.def,
+                    res.import_notes.get(u.note),
+                    true,
+                )
+            }),
     );
     uses.sort_by_key(|u| (u.0 .0, u.1));
     uses.dedup_by_key(|u| (u.0, u.1));
-    for (module, start, def, note) in uses {
+    for (module, start, def, note, reexport) in uses {
         let m = program.module(module);
         let Some(note) = note else {
             continue;
@@ -318,14 +328,51 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
             message.push_str(&format!(": {why}"));
         }
         let span = Span::new(start, start + word.len() as u32);
-        out.push(Diagnostic::warning(
-            Code::Deprecated,
-            module,
-            span,
-            message,
-        ));
+        let mut d = Diagnostic::warning(Code::Deprecated, module, span, message);
+        let repair = if reexport {
+            rename_import(program, res, module, span, def)
+        } else {
+            fix::fix(program, res, module, span, def)
+        };
+        if let Some(f) = repair {
+            d = d.fix(f.title, f.edits);
+        }
+        out.push(d);
     }
     out
+}
+
+/// The repair of a use of a moved or renamed re-export: the name it stands for.
+fn rename_import(
+    program: &Program,
+    res: &Resolved,
+    module: ModuleId,
+    at: Span,
+    def: DefId,
+) -> Option<Fix> {
+    let src = &program.module(module).src;
+    let old = text_of(src, at);
+    let new = &res.def(def).name;
+    if old == new {
+        return None;
+    }
+    let before = src[..at.start as usize].trim_end();
+    let text = if before.ends_with('.') {
+        new.clone()
+    } else if before.ends_with('{') || before.ends_with(',') {
+        // In an import list: the local name can stay as it is.
+        format!("{new}: {old}")
+    } else {
+        return None;
+    };
+    Some(Fix {
+        title: format!("Use `{new}`"),
+        edits: vec![Edit {
+            module,
+            span: at,
+            text,
+        }],
+    })
 }
 
 /// `@deprecated` in a doc comment alone does nothing, which is worth saying.
