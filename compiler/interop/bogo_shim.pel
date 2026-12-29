@@ -7,6 +7,7 @@
 /// has no failures; without it, compare the failures with that list.
 ///
 /// A flag it does not know ends it with code 89, which the runner counts as not implemented.
+import std.base64
 import std.fs
 import std.io
 import std.net.ip
@@ -33,6 +34,10 @@ struct options {
     /// 0-RTT: offer what is written first with the resumed session, and whether the server is to refuse it.
     early: bool
     rejectExpected: bool
+    /// Encrypted Client Hello: the server's configurations, and what is to come of them.
+    ech: [byte]
+    echExpected: bool
+    retryExpected: [byte]
     alpn: [string]
     expectAlpn: string
 }
@@ -55,7 +60,7 @@ fn note(text: str) {
 fn parse(args: [string]) -> options {
     var o = options {
         port: 0, id: 0, six: false, trust: "", host: "test", highest: 772, resumes: 0, writesFirst: false, resumedWritesFirst: false, version: 0,
-        missExpected: false, early: false, rejectExpected: false, alpn: [], expectAlpn: "",
+        missExpected: false, early: false, rejectExpected: false, ech: [], echExpected: false, retryExpected: [], alpn: [], expectAlpn: "",
     }
     var i = 1
     while i < args.len() {
@@ -112,6 +117,18 @@ fn parse(args: [string]) -> options {
             used = 1
         } else if a == "-expect-early-data-reason" {
             used = 2
+        } else if a == "-ech-config-list" {
+            o.ech = base64.decode(b) ?? []
+        } else if a == "-expect-ech-retry-configs" {
+            o.retryExpected = base64.decode(b) ?? []
+        } else if a == "-expect-ech-accept" {
+            o.echExpected = true
+            used = 1
+        } else if a == "-expect-no-ech-retry-configs" ||
+            a == "-expect-no-ech-name-override" || a == "-reject-unusable-ech-config" {
+            used = 1
+        } else if a == "-expect-ech-name-override" {
+            used = 2
         } else if a == "-expect-session-miss" {
             o.missExpected = true
             used = 1
@@ -145,6 +162,7 @@ fn connection(o: options, kept: tls.session?, last: bool) -> tls.session? ! erro
     io.writeAll(socket!, id)?
     var config = tls.client_config { roots: copy roots, alpn: copy o.alpn }
     config.session = copy kept
+    config.ech = copy o.ech
     const writesFirst = o.writesFirst || (o.resumedWritesFirst && kept != none)
     const early = o.early && writesFirst && kept != none
     if early { config.earlyData = "hello".bytes().toList() }
@@ -194,12 +212,18 @@ fn connection(o: options, kept: tls.session?, last: bool) -> tls.session? ! erro
                 const alert = c.takeOutgoing!()
                 if alert.len() > 0 { io.writeAll(socket!, alert)? }
                 note("#e")
+                if e.retryConfigs != o.retryExpected &&
+                    o.retryExpected.len() > 0 { note("other retry configurations") }
                 /// Read what is still coming, so that closing does not reset the connection before the runner has
                 /// seen the alert.
                 drain(socket!)
                 os.exit(1)
             }
         }
+    }
+    if o.echExpected && !c.echAccepted() {
+        note("the hello was not taken")
+        os.exit(1)
     }
     if kept != none && c.resumed() == o.missExpected {
         note("resumption was not as expected")
