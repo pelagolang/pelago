@@ -28,6 +28,8 @@ pub struct Expansion {
     pub errors: Vec<(ErrorCode, Span, String)>,
     /// Things to tell the author that are not errors: a pattern that fell to the budgeted search.
     pub warnings: Vec<(ErrorCode, Span, String)>,
+    /// Which attribute wrote which part of `text`.
+    pub blocks: Vec<crate::derive::Block>,
 }
 
 // Instruction codes (the same numbers as `std/regex.pel`).
@@ -1495,6 +1497,11 @@ pub fn expand(src: &str, file: &File) -> Expansion {
             let mut warning = None;
             match one(src, attr, decl, &mut warning) {
                 Ok(text) => {
+                    out.blocks.push(crate::derive::Block {
+                        start: out.text.len(),
+                        attr: attr.span,
+                        by: "@regex".to_string(),
+                    });
                     out.text.push_str(&text);
                     if let Some(w) = warning {
                         out.warnings.push((ErrorCode::RegexBudget, attr.span, w));

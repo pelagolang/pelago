@@ -400,6 +400,108 @@ fn main() {
 const STRUCTS_OUT: &str = "11 42\n321\n5 6 7\n4321\n7 8 9 10\n4 3 3\n4 6\n3002001\n9 10 11\n5 10 15\n8605\n432\n321\n43228\n43228\n5307\n5039899988\n328\n2 12 300\n2.5 4612811918334230528\n8 31 4 6 42\n6039\n";
 
 /// Bit fields, against the C compiler's own layout of the same declarations.
+const FIELD_ALIGN: &str = r#"
+import std.ffi
+
+@c struct at_eight {
+    x: uint8
+    @align(8) y: uint32
+}
+
+@c struct at_four {
+    a: uint8
+    @align(4) b: uint8
+    c: uint16
+}
+
+@c struct at_floats {
+    f: float32
+    @align(8) g: float32
+}
+
+@c @packed struct at_packed {
+    a: uint8
+    @align(4) b: uint32
+    c: uint16
+}
+
+@c struct at_bits {
+    a: uint8 : 3
+    @align(4) b: uint8 : 4
+    c: uint8
+}
+
+@c @union struct at_union {
+    a: uint8
+    @align(8) b: uint32
+}
+
+@c struct at_sixteen {
+    a: uint8
+    @align(16) b: uint64
+}
+
+@link("LIB")
+ext "C" fn at_info(which: int32) -> int32
+
+@link("LIB")
+ext "C" fn at_next(v: at_eight) -> at_eight
+
+@link("LIB")
+ext "C" fn at_stacked(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, v: at_eight) -> int64
+
+@link("LIB")
+ext "C" fn at_small(v: at_four) -> int32
+
+@link("LIB")
+ext "C" fn at_two(v: at_floats) -> float32
+
+@link("LIB")
+ext "C" fn at_packed_step(p!: at_packed)
+
+@link("LIB")
+ext "C" fn at_bits_step(p!: at_bits)
+
+@link("LIB")
+ext "C" fn at_union_step(p!: at_union)
+
+@link("LIB")
+ext "C" fn at_sixteen_step(p!: at_sixteen)
+
+fn info<T>() -> int = ffi.sizeOf<T>() * 100 + ffi.alignOf<T>()
+
+fn main() {
+    print(info<at_eight>() == (unsafe { at_info(0) } to int))
+    print(info<at_four>() == (unsafe { at_info(1) } to int))
+    print(info<at_floats>() == (unsafe { at_info(2) } to int))
+    print(info<at_packed>() == (unsafe { at_info(3) } to int))
+    print(info<at_bits>() == (unsafe { at_info(4) } to int))
+    print(info<at_union>() == (unsafe { at_info(5) } to int))
+    print(info<at_sixteen>() == (unsafe { at_info(6) } to int))
+    const e = at_eight { x: 3, y: 9 }
+    const n = unsafe { at_next(e) }
+    print(n.x, n.y)
+    print(unsafe { at_stacked(1, 2, 3, 4, 5, 6, 7, e) })
+    print(unsafe { at_small(at_four { a: 1, b: 2, c: 3 }) })
+    print(unsafe { at_two(at_floats { f: 0.5, g: 1.5 }) })
+    var p = at_packed { a: 1, b: 2, c: 3 }
+    unsafe { at_packed_step(p!) }
+    print(p.a, p.b, p.c)
+    var b = at_bits { a: 1, b: 2, c: 3 }
+    unsafe { at_bits_step(b!) }
+    print(b.a, b.b, b.c)
+    var u = at_union { b: 41 }
+    unsafe { at_union_step(u!) }
+    print(u.b)
+    var s = at_sixteen { a: 1, b: 2 }
+    unsafe { at_sixteen_step(s!) }
+    print(s.a, s.b)
+}
+"#;
+
+const FIELD_ALIGN_OUT: &str =
+    "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\n";
+
 const BITS: &str = r##"
 import std.ffi
 
@@ -735,6 +837,14 @@ fn main() {
 
 const LONG_OUT: &str = "2.5\n8.25\n16\n0\n";
 
+/// `LONG` against a MinGW library, whose `long double` is x87's even on Windows.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn mingw_long() -> String {
+    LONG.replace("ffi.clongdouble", "ffi.mingwlongdouble")
+        .replace("ffi.toLongDouble", "ffi.toMingwLongDouble")
+        .replace("ffi.fromLongDouble", "ffi.fromMingwLongDouble")
+}
+
 /// `float128` as C's `__float128`, which only Linux has.
 const QUAD: &str = r#"
 @link("LIB")
@@ -784,6 +894,7 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     run_against(dir, link, flags, runner, STRUCTS, STRUCTS_OUT);
     run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
     run_against(dir, link, flags, runner, BITS, BITS_OUT);
+    run_against(dir, link, flags, runner, FIELD_ALIGN, FIELD_ALIGN_OUT);
     run_against(dir, link, flags, runner, RARE, RARE_OUT);
     run_against(dir, link, flags, runner, LONG, LONG_OUT);
     if cfg!(target_os = "linux") {
@@ -1331,6 +1442,16 @@ mod windows {
         let (out, err, code, _) = pelago(&["run"], src);
         assert_eq!(out, "true\n", "{err}");
         assert_eq!(code, 0);
+    }
+
+    /// The runner's `gcc` is MinGW's; Clang here follows MSVC, whose `long double` is a `double`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_mingw_long_double_crosses() {
+        if let Some(dir) = c_library(&["gcc"], "mg.dll") {
+            let lib = format!("--lib-path={}", dir.display());
+            run_against(&dir, "mg", &[&lib], &[], &mingw_long(), LONG_OUT);
+        }
     }
 
     #[test]
