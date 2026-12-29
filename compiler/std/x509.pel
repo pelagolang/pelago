@@ -43,6 +43,8 @@ const oidExtendedUsage: [byte] = [0x55, 0x1d, 0x25]
 const oidAnyUsage: [byte] = [0x55, 0x1d, 0x25, 0x00]
 const oidServerAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 1]
 const oidClientAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 2]
+const oidOcspSigning: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 9]
+const oidOcspBasic: [byte] = [0x2b, 6, 1, 5, 5, 7, 48, 1, 1]
 const oidEd25519: [byte] = [0x2b, 0x65, 0x70]
 const oidRsa: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]
 const oidEc: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
@@ -159,6 +161,8 @@ pub struct certificate {
     pub hasExtendedUsage: bool
     pub serverAuth: bool
     pub clientAuth: bool
+    /// May sign an issuer's OCSP responses; only an explicit key purpose counts.
+    ocspSigning: bool
     pub permittedNames: [string]
     pub excludedNames: [string]
     pub permittedRanges: [address_range]
@@ -272,7 +276,7 @@ fn blank() -> certificate = certificate {
     raw: [], tbs: [], serial: [], issuer: [], subject: [], commonName: "", notBefore: 0, notAfter: 0,
     keyKind: key_kind.other, publicKey: [], exponent: [], signatureAlgorithm: [], signatureParameters: [],
     signature: [], dnsNames: [], addresses: [], isCa: false, pathLength: -1, keyUsage: -1,
-    hasExtendedUsage: false, serverAuth: false, clientAuth: false, permittedNames: [], excludedNames: [],
+    hasExtendedUsage: false, serverAuth: false, clientAuth: false, ocspSigning: false, permittedNames: [], excludedNames: [],
     permittedRanges: [], excludedRanges: [], otherConstraints: false, version: 1
 }
 
@@ -403,6 +407,7 @@ fn readExtension(
             const which = der.contents(data, one)
             if which == oidServerAuth || which == oidAnyUsage { c.serverAuth = true }
             if which == oidClientAuth || which == oidAnyUsage { c.clientAuth = true }
+            if which == oidOcspSigning { c.ocspSigning = true }
             at = one.end
         }
     } else if oid == oidAltName {
@@ -676,6 +681,19 @@ pub struct roots {
     }
 
     fn len(self) -> int = self.list.len()
+
+    //~ The certificate that signed `c`, among those sent with it and those trusted.
+    fn issuerOf(self, c: certificate, sent: [certificate]) -> certificate? {
+        for i of 0..sent.len() + self.list.len() {
+            const signer = copy (i < sent.len() ? sent[i] : self.list[i - sent.len()])
+            if signer.subject != c.issuer { continue }
+            switch checkSignature(c, signer) {
+                case ok(_): return copy signer
+                case err(_): {}
+            }
+        }
+        none
+    }
 
     fn add(inout self, sink c: certificate) { self.list.push!(sink c) }
 
@@ -1450,6 +1468,121 @@ pub fn verify(
         }
     }
     if !bySystem { climbTo(chain, trusted, what, now)? }
+}
+
+/// ---- OCSP -------------------------------------------------------------------------------------
+
+//~ Checks an OCSP response, such as a server staples to its handshake, for `leaf`, which `issuer` issued. It must
+//~ be signed by the issuer or by a responder the issuer certified for that, be current at `at`, and say that
+//~ the certificate is good.
+pub fn checkOcsp(
+    response: [byte],
+    leaf: certificate,
+    issuer: certificate,
+    at: time.moment,
+) -> void ! x509_error {
+    const now = at.unixSeconds()
+    const outer = expect(response, 0, response.len(), der.sequence)?
+    if outer.end != response.len() { return err(badResponse()) }
+    const status = expect(response, outer.body, outer.end, 0x0a)?
+    if der.contents(response, status) != [0] { return err(badResponse()) }
+    const wrapper = expect(response, status.end, outer.end, 0xa0)?
+    const bytes = expect(response, wrapper.body, wrapper.end, der.sequence)?
+    const kind = expect(response, bytes.body, bytes.end, der.objectId)?
+    if der.contents(response, kind) != oidOcspBasic { return err(badResponse()) }
+    const octets = expect(response, kind.end, bytes.end, der.octetString)?
+
+    const basic = expect(response, octets.body, octets.end, der.sequence)?
+    const tbs = expect(response, basic.body, basic.end, der.sequence)?
+    const algorithm = expect(response, tbs.end, basic.end, der.sequence)?
+    const signature = expect(response, algorithm.end, basic.end, der.bitString)?
+    if signature.end == signature.body ||
+        response[signature.body] != 0 { return err(badResponse()) }
+    const oid = expect(response, algorithm.body, algorithm.end, der.objectId)?
+    var signed = blank()
+    signed.commonName = "the OCSP response"
+    signed.tbs = der.slice(response, tbs.at, tbs.end)
+    signed.signatureAlgorithm = der.contents(response, oid)
+    signed.signatureParameters = der.slice(response, oid.end, algorithm.end)
+    signed.signature = der.slice(response, signature.body + 1, signature.end)
+
+    var trusted = false
+    switch checkSignature(signed, issuer) {
+        case ok(_): trusted = true
+        case err(_): {}
+    }
+    if !trusted && signature.end < basic.end {
+        const tagged = expect(response, signature.end, basic.end, 0xa0)?
+        const list = expect(response, tagged.body, tagged.end, der.sequence)?
+        var item = list.body
+        while item < list.end {
+            const sent = next(response, item, list.end)?
+            item = sent.end
+            const responder = parse(der.slice(response, sent.at, sent.end))?
+            if !trusted && certifiedResponder(signed, responder, issuer, now) { trusted = true }
+        }
+    }
+    if !trusted { return err(fail(x509_kind.badSignature, "the OCSP response is not signed by the issuer")) }
+
+    var field = next(response, tbs.body, tbs.end)?
+    if field.tag == 0xa0 { field = next(response, field.end, tbs.end)? }
+    const produced = next(response, field.end, tbs.end)?
+    const responses = expect(response, produced.end, tbs.end, der.sequence)?
+    var item = responses.body
+    var found = false
+    while item < responses.end {
+        const single = expect(response, item, responses.end, der.sequence)?
+        item = single.end
+        const id = expect(response, single.body, single.end, der.sequence)?
+        const hashing = next(response, id.body, id.end)?
+        const nameHash = next(response, hashing.end, id.end)?
+        const keyHash = next(response, nameHash.end, id.end)?
+        const serial = expect(response, keyHash.end, id.end, der.integer)?
+        if der.contents(response, serial) != leaf.serial { continue }
+        const state = next(response, id.end, single.end)?
+        if state.tag == 0xa1 {
+            return err(fail(x509_kind.revoked, "#(leaf.commonName): the certificate has been revoked"))
+        }
+        if state.tag != 0x80 { return err(fail(x509_kind.badCertificate, "the OCSP responder does not know the certificate")) }
+        const from = next(response, state.end, single.end)?
+        const thisUpdate = readTime(response, from)?
+        /// Without a next update, a response is taken for a week.
+        var nextUpdate = thisUpdate + 604800
+        if from.end < single.end {
+            const later = next(response, from.end, single.end)?
+            if later.tag == 0xa0 { nextUpdate = readTime(response, next(response, later.body, later.end)?)? }
+        }
+        /// Five minutes for clocks that differ.
+        if now + 300 < thisUpdate || now > nextUpdate {
+            return err(fail(x509_kind.expired, "the OCSP response is out of date"))
+        }
+        found = true
+    }
+    if !found { return err(badResponse()) }
+}
+
+fn badResponse() -> x509_error = fail(x509_kind.malformed, "not a usable OCSP response")
+
+fn certifiedResponder(
+    signed: certificate,
+    responder: certificate,
+    issuer: certificate,
+    now: int,
+) -> bool {
+    var good = false
+    if responder.ocspSigning && responder.issuer == issuer.subject && now >= responder.notBefore &&
+        now <= responder.notAfter {
+        switch checkSignature(responder, issuer) {
+            case ok(_): {
+                switch checkSignature(signed, responder) {
+                    case ok(_): good = true
+                    case err(_): {}
+                }
+            }
+            case err(_): {}
+        }
+    }
+    good
 }
 
 meta if target.os == windows {

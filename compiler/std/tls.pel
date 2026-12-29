@@ -347,11 +347,16 @@ pub struct identity {
     kind: secret_kind
     scalar: [byte]
     rsaParts: [[byte]]
+    stapled: [byte]
 
     deinit {
         secret.wipe(self.scalar!)
         for i of 0..self.rsaParts.len() { secret.wipe(self.rsaParts[i]!) }
     }
+
+    //~ An OCSP response (DER) for the leaf, sent to the clients that ask. Fetching it, and a fresh one before
+    //~ it goes stale, is the program's job.
+    fn staple(inout self, response: [byte]) { self.stapled = copy response }
 
     //~ From PEM texts: the chain, leaf first, and its key (PKCS #8, or the older RSA and EC forms).
     fn fromPem(chainText: str, keyText: str) -> identity ! tls_error {
@@ -360,7 +365,7 @@ pub struct identity {
             -1,
             "the private key or certificate chain cannot be read",
         )
-        var out = identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [] }
+        var out = identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [], stapled: [] }
         if pem.decode(chainText) is some(blocks) {
             for b of blocks {
                 if b.label == "CERTIFICATE" { out.chain.push!(copy b.data) }
@@ -687,6 +692,9 @@ pub struct engine {
     nextRead: keys
     leaf: [x509.certificate]
     certificateAsked: bool
+    /// The client asked for a stapled response; a client keeps who issued the server's certificate.
+    stapleWanted: bool
+    issuer: [x509.certificate]
     requestContext: [byte]
     /// A client: the signature schemes the server's request accepts.
     requestSchemes: [int]
@@ -894,7 +902,7 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         name: "",
         roots: x509.roots.empty(),
         offeredAlpn: [],
-        id: identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [] },
+        id: identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [], stapled: [] },
         more: [],
         random: csprng.csrng.fromKey(entropy),
         now: now,
@@ -914,6 +922,8 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         nextRead: noKeys(),
         leaf: [],
         certificateAsked: false,
+        stapleWanted: false,
+        issuer: [],
         requestContext: [],
         requestSchemes: [],
         clientRoots: [],
@@ -1037,6 +1047,7 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     } else {
         extension(ext!, 43, [4, 3, 4, 3, 3])
     }
+    extension(ext!, 5, [1, 0, 0, 0, 0])
     extension(ext!, 11, [1, 0])
     extension(ext!, 23, [])
     extension(ext!, 0xff01, [0])
@@ -1070,6 +1081,35 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     } else {
         vector(body!, 2, ext)
         sendHandshake(e!, 1, body)
+    }
+}
+
+/// ---- Stapled certificate status ----------------------------------------------------------------
+
+/// The body that carries an OCSP response, in an extension (1.3) or a message of its own (1.2).
+fn certificateStatus(response: [byte]) -> [byte] {
+    var out: [byte] = [1]
+    vector(out!, 3, response)
+    out
+}
+
+/// A client: judges what the server stapled. A response that cannot be relied on ends the connection, as a
+/// revoked certificate does. Without the issuer's certificate (Windows may know one the server did not send)
+/// there is nothing to judge it with.
+fn checkStaple(e: engine, body: [byte]) -> void ! tls_error {
+    var r = readerOf(body)
+    const kind = r.number!(1)?
+    const response = r.vec!(3)?
+    r.done()?
+    if kind != 1 { return err(decodeError()) }
+    if e.issuer.len() > 0 {
+        switch x509.checkOcsp(response, e.leaf[0], e.issuer[0], e.now) {
+            case ok(_): {}
+            case err(problem): {
+                const alert = problem.kind == x509.x509_kind.revoked ? 44 : 113
+                return err(fault(tls_kind.certificate, alert, problem.message))
+            }
+        }
     }
 }
 
@@ -1234,13 +1274,15 @@ fn sendFinished(inout e: engine, trafficSecret: [byte]) {
     sendHandshake(e!, 20, hmac(size, key, digest(size, e.transcript)))
 }
 
-fn sendCertificate(inout e: engine, context: [byte], chain: [[byte]]) {
+fn sendCertificate(inout e: engine, context: [byte], chain: [[byte]], staple: [byte]) {
     var body: [byte] = []
     vector(body!, 1, context)
     var list: [byte] = []
-    for c of chain {
-        vector(list!, 3, c)
-        put(list!, 0, 2)
+    for i of 0..chain.len() {
+        vector(list!, 3, chain[i])
+        var ext: [byte] = []
+        if i == 0 && staple.len() > 0 { extension(ext!, 5, certificateStatus(staple)) }
+        vector(list!, 2, ext)
     }
     vector(body!, 3, list)
     sendHandshake(e!, 11, body)
@@ -1732,9 +1774,14 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
     if context.len() != 0 { return err(illegal("the certificate message is wrong")) }
     var chain: [x509.certificate] = []
     var count = 0
+    var stapled: [byte] = []
     while list.left() > 0 {
         const raw = list.vec!(3)?
-        if !e.old { list.vec!(2)? }
+        if !e.old {
+            const ext = readExtensions(list.vec!(2)?)?
+            const st = ext.find(5)
+            if count == 0 && st >= 0 { stapled = copy ext.bodies[st] }
+        }
         count += 1
         if count > 16 { return err(fault(tls_kind.certificate, 42, "the server sent too many certificates")) }
         switch x509.parse(raw) {
@@ -1759,6 +1806,10 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
         }
     }
     e.leaf = [copy chain[0]]
+    if !e.isServer {
+        if e.roots.issuerOf(chain[0], chain) is some(signer) { e.issuer = [copy signer] }
+        if stapled.len() > 0 { checkStaple(e, stapled)? }
+    }
 }
 
 fn refused(problem: x509.x509_error) -> tls_error {
@@ -1783,10 +1834,10 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     if e.certificateAsked {
         const scheme = chooseScheme(e.id.kind, e.requestSchemes)
         if scheme == 0 {
-            sendCertificate(e!, context, [])
+            sendCertificate(e!, context, [], [])
         } else {
             const chain = copy e.id.chain
-            sendCertificate(e!, context, chain)
+            sendCertificate(e!, context, chain, [])
             const content = signedContent(false, digest(size, e.transcript))
             const signature = sign(e.id, scheme, content, e.random.bytes!(64))?
             var verify: [byte] = []
@@ -2021,7 +2072,8 @@ fn proveIdentity(inout e: engine, scheme: int) -> void ! tls_error {
         sendHandshake(e!, 13, request)
     }
     const chain = copy e.id.chain
-    sendCertificate(e!, [], chain)
+    const staple = copy (e.stapleWanted ? e.id.stapled : [])
+    sendCertificate(e!, [], chain, staple)
     const signature = sign(
         e.id,
         scheme,
@@ -2052,6 +2104,9 @@ fn readNames(inout e: engine, ext: extensions) -> void ! tls_error {
             e.serverName = text
         }
     }
+
+    const st = ext.find(5)
+    if st >= 0 && ext.bodies[st].len() > 0 && ext.bodies[st][0] == 1 { e.stapleWanted = true }
 
     const a = ext.find(16)
     if a >= 0 && e.offeredAlpn.len() > 0 {
@@ -2185,6 +2240,9 @@ fn acceptOldHello(
             if ext.bodies[i] != [0] { return err(illegal("the server sent renegotiation data")) }
         } else if kind == 16 {
             chosenProtocol(e!, ext.bodies[i])?
+        } else if kind == 5 && ext.bodies[i].len() == 0 {
+            /// A certificate status message follows the certificate.
+            e.stapleWanted = true
         } else if kind != 0 && kind != 11 {
             return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
         }
@@ -2241,6 +2299,10 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
         if rsaKey != forRsa(e.suite) { return err(illegal("the certificate does not fit the suite")) }
         append(e.transcript!, message)
         e.at = stage.keyExchange
+    } else if !e.isServer && e.at == stage.keyExchange && kind == 22 && e.stapleWanted {
+        e.stapleWanted = false
+        checkStaple(e, r.data)?
+        append(e.transcript!, message)
     } else if !e.isServer && e.at == stage.keyExchange && kind == 12 {
         onKeyExchange(e!, r!)?
         append(e.transcript!, message)
@@ -2388,6 +2450,8 @@ fn answerOldHello(
     extension(helloExt!, 0xff01, [0])
     extension(helloExt!, 23, [])
     if ext.find(11) >= 0 { extension(helloExt!, 11, [1, 0]) }
+    const stapling = e.stapleWanted && e.id.stapled.len() > 0
+    if stapling { extension(helloExt!, 5, []) }
     if e.alpnChosen.len() > 0 { extension(helloExt!, 16, protocolList(e.alpnChosen)) }
     /// A new session id would offer resumption; echoing the client's would claim it.
     e.sessionId = []
@@ -2398,6 +2462,7 @@ fn answerOldHello(
     var certificates: [byte] = []
     vector(certificates!, 3, list)
     sendHandshake(e!, 11, certificates)
+    if stapling { sendHandshake(e!, 22, certificateStatus(e.id.stapled)) }
 
     const mine = publicShare(e!)
     var params: [byte] = [3]

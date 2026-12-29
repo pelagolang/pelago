@@ -71,6 +71,48 @@ def certificates():
     return ca, leaf, private, client, second
 
 
+def responses():
+    """OCSP responses about the server's certificate, in hex."""
+    from cryptography.x509 import ocsp
+    now = dt.datetime.fromtimestamp(1800000000, dt.timezone.utc).replace(tzinfo=None)
+    hour = dt.timedelta(hours=1)
+    ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([1] * 32))
+    other_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([3] * 32))
+    ca_pem, leaf_pem = certificates()[0:2]
+    ca = x509.load_pem_x509_certificate(ca_pem.encode())
+    leaf = x509.load_pem_x509_certificate(leaf_pem.encode())
+
+    def responder(use):
+        return (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "responder")]))
+                .issuer_name(ca.subject).public_key(other_key.public_key()).serial_number(9)
+                .not_valid_before(dt.datetime(2025, 1, 1)).not_valid_after(dt.datetime(2035, 1, 1))
+                .add_extension(x509.ExtendedKeyUsage([use]), False).sign(ca_key, None))
+
+    def build(status=ocsp.OCSPCertStatus.GOOD, age=hour, by=ca, key=ca_key, send=None):
+        revoked = status == ocsp.OCSPCertStatus.REVOKED
+        b = (ocsp.OCSPResponseBuilder()
+             .add_response(cert=leaf, issuer=ca, algorithm=hashes.SHA256(), cert_status=status,
+                           this_update=now - age, next_update=now - age + 2 * hour,
+                           revocation_time=now - 2 * hour if revoked else None, revocation_reason=None)
+             .responder_id(ocsp.OCSPResponderEncoding.HASH, by))
+        if send is not None:
+            b = b.certificates([send])
+        return b.sign(key, None).public_bytes(serialization.Encoding.DER).hex()
+
+    delegate = responder(ExtendedKeyUsageOID.OCSP_SIGNING)
+    plain = responder(ExtendedKeyUsageOID.SERVER_AUTH)
+    return [
+        ("good", build()),
+        ("revoked", build(ocsp.OCSPCertStatus.REVOKED)),
+        ("unknown", build(ocsp.OCSPCertStatus.UNKNOWN)),
+        ("stale", build(age=5 * hour)),
+        ("forged", build(by=responder(ExtendedKeyUsageOID.OCSP_SIGNING), key=other_key)),
+        ("delegated", build(by=delegate, key=other_key, send=delegate)),
+        ("not a responder", build(by=plain, key=other_key, send=plain)),
+        ("junk", "3003020100"),
+    ]
+
+
 def lit(text):
     return '"' + text.replace("\n", "\\n") + '"'
 
@@ -93,6 +135,7 @@ def main():
     flight = t[("server", "send handshake record+")]
     ca, leaf, private, client, second = certificates()
 
+    staples = "".join(f'    stapled({lit(n)}, "{r}", {v})?\n' for n, r in responses() for v in (772, 771)).rstrip()
     out = f'''/// Written by `gen_tls.py`; do not edit.
 import std.aes
 import std.hash
@@ -417,6 +460,34 @@ fn byName(asked: string, highest: int) -> int ! error {{
     ok(0)
 }}
 
+/// A server that staples an OCSP response to its certificate.
+fn stapled(label: str, response: str, highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(highest, "pelago.test", tls.client_config {{ roots: copy roots, alpn: [] }}, entropy(3), at)?
+    var id = tls.identity.fromPem(leafPem, keyPem)?
+    id.staple!(hash.fromHex(response) ?? [])
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [] }}, entropy(4), at)?
+    var said = ""
+    for i of 0..4 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                if said == "" {{ said = "server: #(describe(e))" }}
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                if said == "" {{ said = "client: #(describe(e))" }}
+            }}
+        }}
+    }}
+    print("stapled #label #highest: #(c.established()) #said")
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -447,6 +518,7 @@ fn main() -> void ! error {{
         byName("other.test", version)?
         byName("third.test", version)?
     }}
+{staples}
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
