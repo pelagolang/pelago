@@ -15,11 +15,13 @@
 //! - **Exclusive access.** A call may not change a place and also pass an overlapping place to
 //!   another argument: `swap(inout a[0], inout a[1])`, `xs.extend!(xs)`. Temporaries computed by
 //!   other arguments are evaluated first and do not count.
-//! - **Views follow their text.** A name that holds a `str` view (`const w = s[0..3]`, `s.trim()`) is unusable
-//!   once the text it points into is reassigned, changed in place or moved: `s = ...`, `s.clear!()`, `take(sink s)`.
-//!   Use the view before that, or keep a `string`. Views returned by ordinary calls are not tracked yet.
+//! - **Views follow their text.** A `str`, a window, a strand or an iterator, and whatever holds one, is
+//!   unusable once what it points into is reassigned, changed in place or moved, and may not outlive it. A
+//!   view a call returns may point into any argument it was not given with `sink` (`borrow.rs`).
 //!   A `strand` follows its braid the same way, but only a move leaves it behind: writing the braid's slots
 //!   is writing what the strand reads.
+//! - **Lent until done.** What a `scope` task or a `for` loop still uses stays as it is until it ends, and a
+//!   closure that points at local variables cannot go to a `sink` parameter, which may keep it.
 //! - **Closures** change outer variables only when they capture them with `inout`.
 //!
 //! Moves are tracked through branches and loops: after an `if`, a variable is moved when either
