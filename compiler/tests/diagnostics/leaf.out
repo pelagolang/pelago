@@ -1,0 +1,6 @@
+error[E0601]: `f` is `@leaf` but makes a call or keeps a stack slot
+ --> leaf.pel:2:4
+  |
+2 | fn f(n: int) -> int {
+  |    ^
+  |

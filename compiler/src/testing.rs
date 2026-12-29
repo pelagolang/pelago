@@ -387,26 +387,16 @@ pub fn command(args: &[String]) -> i32 {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    let mut failed = false;
-    for d in diags.iter().filter(|d| d.is_error()) {
-        let module = program.module(d.module());
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span().start);
-        eprintln!("{}:{line}:{col}: {}: {}", module.path, d.head(), d.message);
-        failed = true;
-    }
-    if failed {
+    crate::diag::emit(&program, diags.iter().filter(|d| d.is_error()));
+    if diags.iter().any(|d| d.is_error()) {
         return 1;
     }
     let lowered = crate::lower::lower(&program, &resolved, &typed);
-    for d in lowered.diagnostics.iter().filter(|d| d.is_error()) {
-        let module = program.module(d.module());
-        let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span().start);
-        eprintln!("{}:{line}:{col}: {}: {}", module.path, d.head(), d.message);
-        failed = true;
-    }
-    if failed {
+    crate::diag::emit(
+        &program,
+        lowered.diagnostics.iter().filter(|d| d.is_error()),
+    );
+    if lowered.diagnostics.iter().any(|d| d.is_error()) {
         return 1;
     }
     let module = lowered.module;
