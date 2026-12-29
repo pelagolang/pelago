@@ -726,6 +726,8 @@ pub struct Func {
     /// Set for a function written `@noalloc`: the build fails if it, or anything it calls, can allocate or free
     /// (`effects`).
     pub noalloc: Option<(u32, Span)>,
+    /// The calls (instruction numbers) that go through a method table, for `effects`.
+    pub dyn_calls: std::collections::BTreeMap<usize, DynCall>,
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
     /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
     pub c_callback: bool,
@@ -741,6 +743,17 @@ pub struct Func {
     /// The source variables of the function, for a debugger. Set by lowering; the optimiser does not
     /// keep them in step, so a debug run is not optimised.
     pub vars: Vec<DebugVar>,
+}
+
+/// A call through a method table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynCall {
+    /// Any method in the slot `Module::methods` names.
+    Any((u32, u32)),
+    /// The same, for a method declared `@noalloc`: each of them is checked where it is written.
+    Promised((u32, u32)),
+    /// The drop of a boxed value, which frees its heap copy.
+    Frees,
 }
 
 /// How a debugger shows a variable.
@@ -864,6 +877,9 @@ pub struct Module {
     /// The source files that locations (`Span::at`) name: file number `n` is `files[n - 1]`, written as a
     /// diagnostic writes it (`core.rt`, `main`).
     pub files: Vec<String>,
+    /// What each method table slot can hold, by (interface or root `obj`, slot): filled in by lowering as
+    /// it builds the tables, and read by `effects`.
+    pub methods: std::collections::BTreeMap<(u32, u32), std::collections::BTreeSet<FuncId>>,
 }
 
 /// The words `rtDataWord` can name: the library keeps its own state there (the heap's chunk lists).
@@ -924,6 +940,7 @@ impl Func {
             inline_always: None,
             leaf: None,
             noalloc: None,
+            dyn_calls: Default::default(),
             c_callback: false,
             c_abi: None,
             let_ptrs: Vec::new(),

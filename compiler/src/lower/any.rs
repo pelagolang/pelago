@@ -48,6 +48,18 @@ impl<'a> Lowerer<'a> {
         ms.iter().position(|x| *x == m).map(|i| FIRST_METHOD + i)
     }
 
+    /// What names a method table slot in `Module::methods`: the interface, or the root of the `obj`
+    /// hierarchy, and the slot.
+    pub(crate) fn method_key(&mut self, m: DefId, slot: usize) -> Option<(u32, u32)> {
+        let owner = self.res.def(m).parent?;
+        if self.res.def(owner).kind != DefKind::Obj {
+            return Some((owner.0, slot as u32));
+        }
+        let ty = self.types.mk(TyKind::Adt(owner, vec![]));
+        let root = self.obj_chain(ty).last().and_then(|t| self.obj_def(*t));
+        Some((root.unwrap_or(owner).0, slot as u32))
+    }
+
     /// The data block of the table for `t` seen as `iface` (made empty on first use; the table is
     /// filled in by the first code that needs a value in it).
     fn any_table_data(&mut self, t: Ty, iface: DefId) -> u32 {
@@ -163,6 +175,8 @@ impl<'a> Lowerer<'a> {
                         let map: HashMap<DefId, Ty> =
                             g.unwrap_or_default().into_iter().zip([t]).collect();
                         if let Some(id) = self.request_fn(def, &map) {
+                            let key = (iface.0, (FIRST_METHOD + i) as u32);
+                            self.module.methods.entry(key).or_default().insert(id);
                             if let Some(a) = self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), sp) {
                                 self.store_at(vt, ((FIRST_METHOD + i) * 8) as u32, a);
                             }
@@ -208,6 +222,8 @@ impl<'a> Lowerer<'a> {
                 Term::Stop("not lowered yet".to_string(), Span::default()),
             );
             let id = self.module.add(func);
+            let key = (iface.0, (FIRST_METHOD + i) as u32);
+            self.module.methods.entry(key).or_default().insert(id);
             self.any_thunks.push(AnyThunkJob { id, target, sig });
             if let Some(a) = self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), sp) {
                 self.store_at(vt, ((FIRST_METHOD + i) * 8) as u32, a);
@@ -287,6 +303,7 @@ impl<'a> Lowerer<'a> {
             None,
             sp,
         );
+        self.mark_dyn(crate::ir::DynCall::Frees);
     }
 
     pub(crate) fn clone_any(&mut self, _s: Value, _d: Value, _ty: Ty) {

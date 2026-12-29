@@ -876,6 +876,58 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether the function is written `@noalloc`, or stands for a method that is: one of an interface its
+    /// type provides, or one it overrides.
+    pub(crate) fn promises_noalloc(&mut self, def: DefId) -> bool {
+        // Nothing to look for in a program that makes no promise.
+        if !self.columns {
+            return false;
+        }
+        if self.written_noalloc(def) {
+            return true;
+        }
+        let from_iface: Vec<DefId> = self
+            .typed
+            .implements
+            .iter()
+            .filter(|(own, _)| *own == def)
+            .map(|(_, m)| *m)
+            .collect();
+        if from_iface.into_iter().any(|m| self.written_noalloc(m)) {
+            return true;
+        }
+        let Some(owner) = self.res.def(def).parent else {
+            return false;
+        };
+        if self.res.def(owner).kind != DefKind::Obj {
+            return false;
+        }
+        let ty = self.types.mk(TyKind::Adt(owner, vec![]));
+        let name = self.res.def(def).name.clone();
+        for base in self.obj_chain(ty) {
+            if let Some(m) = self.obj_def(base).and_then(|d| self.res.member(d, &name)) {
+                if self.written_noalloc(m) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn written_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| a.name.text(src) == "noalloc")
+        })
+    }
+
+    /// Marks the call just emitted as one through a method table.
+    pub(crate) fn mark_dyn(&mut self, call: crate::ir::DynCall) {
+        if let Some(last) = self.f.func.insts.len().checked_sub(1) {
+            self.f.func.dyn_calls.insert(last, call);
+        }
+    }
+
     fn lower_fn_job(&mut self, id: FuncId, def: DefId, subst: HashMap<DefId, Ty>) {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return;
@@ -917,7 +969,7 @@ impl<'a> Lowerer<'a> {
                 if attrs.iter().any(|a| a.name.text(src) == "leaf") {
                     func.leaf = Some((file.0, decl.name.span));
                 }
-                if attrs.iter().any(|a| a.name.text(src) == "noalloc") {
+                if self.promises_noalloc(def) {
                     func.noalloc = Some((file.0, decl.name.span));
                 }
                 self.module.funcs[id.0 as usize] = func;

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Const, Func, FuncId, Module, Op, Term, Value};
+use super::{Const, DynCall, Func, FuncId, Module, Op, Term, Value};
 use crate::span::Span;
 
 /// How deep a value may nest (slots inside slots, loads of loads) before it is given up as `Unknown`.
@@ -423,9 +423,32 @@ fn step(
             one(Atom::Unknown)
         }
         Op::CallPtr(_, _, code, args) => {
-            let code = fr.get(*code);
             let args: Vec<Set> = args.iter().map(|a| fr.get(*a)).collect();
-            call_value(m, fr, &code, &args, at, all, out, 0);
+            match func.dyn_calls.get(&inst) {
+                // Through a method table: every method the slot can hold.
+                Some(DynCall::Any(key)) => {
+                    for &g in m.methods.get(key).into_iter().flatten() {
+                        call(m, fr, g, &args, at, all, out);
+                    }
+                }
+                // A promised method: what each one does itself is its own error, but the function
+                // values passed to it are still this call's.
+                Some(DynCall::Promised(key)) => {
+                    for &g in m.methods.get(key).into_iter().flatten() {
+                        let before = out.bad.clone();
+                        let own = all[g.0 as usize].bad.is_some();
+                        call(m, fr, g, &args, at, all, out);
+                        if own {
+                            out.bad = before;
+                        }
+                    }
+                }
+                Some(DynCall::Frees) => out.fail("frees heap memory", at, Vec::new()),
+                None => {
+                    let code = fr.get(*code);
+                    call_value(m, fr, &code, &args, at, all, out, 0);
+                }
+            }
             one(Atom::Unknown)
         }
         // Anything else could be an address made some way that is not followed.
@@ -547,6 +570,17 @@ pub fn check(m: &Module) -> Vec<Broken> {
     while let Some(i) = todo.pop() {
         for inst in &m.funcs[i].insts {
             if let Op::Call(g, _) | Op::FuncAddr(g) = &inst.op {
+                if !reach[g.0 as usize] {
+                    reach[g.0 as usize] = true;
+                    todo.push(g.0 as usize);
+                }
+            }
+        }
+        for call in m.funcs[i].dyn_calls.values() {
+            let (DynCall::Any(key) | DynCall::Promised(key)) = call else {
+                continue;
+            };
+            for g in m.methods.get(key).into_iter().flatten() {
                 if !reach[g.0 as usize] {
                     reach[g.0 as usize] = true;
                     todo.push(g.0 as usize);
