@@ -1,0 +1,163 @@
+//~ Damaged input to the parsers of the standard library: nothing may stop the program or leak.
+
+import std.io
+import std.url
+import std.compress
+import std.compress.brotli
+import std.compress.flate
+import std.compress.gzip
+import std.compress.lz4
+import std.compress.zlib
+import std.compress.zstd
+
+fn next(state!: int) -> int {
+    state = (state * 1103515245 + 12345) % 2147483648
+    state / 65536
+}
+
+fn mutate(state!: int, base: [byte]) -> [byte] {
+    var out = copy base
+    for _ of 0..1 + next(state!) % 4 {
+        if out.len() == 0 { out.push!(next(state!).wrapToByte()) }
+        const at = next(state!) % out.len()
+        const how = next(state!) % 4
+        if how == 0 { out[at] = next(state!).wrapToByte() }
+        if how == 1 { out[at] = (next(state!) % 2 == 0 ? 0 : 255).wrapToByte() }
+        if how == 2 {
+            var cut: [byte] = []
+            for i in 0..at { cut.push!(out[i]) }
+            out = cut
+        }
+        if how == 3 {
+            const from = next(state!) % out.len()
+            for i in 0..1 + next(state!) % 32 {
+                if at + i < out.len() && from + i < out.len() { out[at + i] = out[from + i] }
+            }
+        }
+    }
+    out
+}
+
+fn decode(kind: int, data: [byte]) -> [byte] ! compress.compress_error {
+    if kind == 0 { return gzip.decompress(data[..], 100000) }
+    if kind == 1 { return zlib.decompress(data[..], 100000) }
+    if kind == 2 { return flate.decompress(data[..], 100000) }
+    if kind == 3 { return lz4.decompress(data[..], 100000) }
+    if kind == 4 { return zstd.decompress(data[..], 100000) }
+    if kind == 5 { return brotli.decompress(data[..], 100000) }
+    lz4.decompressBlock(data[..], 70000)
+}
+
+fn streamed(kind: int, data: [byte]) -> int {
+    var c = io.cursorOf(data)
+    if kind == 0 {
+        var r = gzip.reader(c!!)
+        return switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+    }
+    if kind == 1 {
+        var r = zlib.reader(c!!)
+        return switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+    }
+    if kind == 2 {
+        var r = flate.reader(c!!)
+        return switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+    }
+    if kind == 3 {
+        var r = lz4.reader(c!!)
+        return switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+    }
+    if kind == 4 {
+        var r = zstd.reader(c!!)
+        return switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+    }
+    var r = brotli.reader(c!!)
+    switch io.readToEnd(inout r) { case ok(v): v.len() case err(_): -1 }
+}
+
+/// The text the zstd and brotli seeds hold.
+fn plain() -> [byte] {
+    var out: [byte] = []
+    for _ of 0..6 {
+        for b of "the open sea is wide, and the open sea is deep. ".bytes() { out.push!(b) }
+    }
+    for i in 0..64 { out.push!(i.wrapToByte()) }
+    for _ of 0..300 { out.push!(0) }
+    out
+}
+
+fn compressed(rounds: int, state!: int) {
+    const text = plain()
+    const zstdSeed: [byte] = [
+        40, 181, 47, 253, 4, 104, 133, 3, 0, 20, 6, 116, 104, 101, 32, 111,
+        112, 101, 110, 32, 115, 101, 97, 32, 105, 115, 32, 119, 105, 100, 101, 44,
+        32, 97, 110, 100, 32, 100, 101, 101, 112, 46, 32, 0, 1, 2, 3, 4,
+        5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+        37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+        53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 0, 3, 0, 1, 202,
+        171, 198, 246, 84, 84, 177, 145, 57, 6, 51, 98, 221, 33,
+    ]
+    const brotliSeed: [byte] = [
+        31, 139, 2, 224, 30, 9, 118, 76, 226, 39, 88, 12, 158, 84, 104, 116,
+        135, 235, 150, 226, 205, 124, 40, 101, 118, 89, 154, 219, 28, 216, 128, 3,
+        246, 33, 130, 1, 71, 92, 72, 23, 193, 193, 57, 22, 170, 89, 49, 15,
+        219, 239, 126, 48, 9, 115, 131, 63, 66, 81, 239, 62, 136, 117, 230, 124,
+        170, 50, 44, 132, 138, 240, 145, 165, 116, 151, 49, 161, 140, 11, 169, 180,
+        177, 206, 135, 152, 114, 169, 173, 143, 105, 94, 214, 109, 63, 206, 11, 9,
+    ]
+    const seeds = [
+        gzip.compress(text[..], compress.level.balanced),
+        zlib.compress(text[..], compress.level.balanced),
+        flate.compress(text[..], compress.level.balanced),
+        lz4.compress(text[..], compress.level.balanced),
+        copy zstdSeed,
+        copy brotliSeed,
+    ]
+    for kind in 0..6 {
+        const whole = switch decode(kind, seeds[kind]) { case ok(v): v.len() case err(_): -1 }
+        print(kind, whole == text.len(), streamed(kind, seeds[kind]) == text.len())
+    }
+    for r in 0..rounds {
+        const kind = r % 6
+        const bad = mutate(state!, seeds[kind])
+        switch decode(kind, bad) { case ok(_): {} case err(_): {} }
+        if r % 7 == 0 { const n = streamed(kind, bad) }
+        if kind == 3 { switch decode(6, bad) { case ok(_): {} case err(_): {} } }
+    }
+}
+
+fn addresses(rounds: int, state!: int) {
+    const seeds = [
+        "http://example.com:8080/a/b%20c/../d?x=1&y=%41\#top",
+        "https://[::1]:443/?q=a+b&&=",
+        "//host/./..//%zz",
+        "file:///tmp/x?\#",
+        "../relative/path?only",
+    ]
+    const base = switch url.parse(seeds[0]) { case ok(u): u case err(e): {
+        print(e)
+        return
+    } }
+    var parsed = 0
+    for r in 0..rounds {
+        const bytes = mutate(state!, seeds[r % seeds.len()].bytes().toList())
+        var c = io.cursorOf(bytes)
+        const text = switch io.readText(inout c) { case ok(t): t case err(_): continue }
+        switch url.parse(text) {
+            case ok(u):
+                parsed += 1
+                const parts = u.pathSegments()
+                const pairs = u.queryPairs()
+                const again = url.parse("#u")
+            case err(_):
+        }
+        switch base.join(text) { case ok(u): { const s = "#u" } case err(_): {} }
+    }
+    print(parsed > 0)
+}
+
+fn main() {
+    var state = 7
+    compressed(30000, state!)
+    addresses(30000, state!)
+}

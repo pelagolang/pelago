@@ -3160,12 +3160,21 @@ fn native_runaway_recursion_stops_cleanly() {
     let programs = [
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n print(d(1)) }",
         "fn big(n: int) -> int {\n var a = [0; 200000]\n a[n % 200000] = n\n if n > 100000000 { return a[1] }\n a[0] + big(n + 1) * 2\n}\nfn main() { print(\"before\")\n print(big(1)) }",
+        // A task's stack is not `main`'s, on the thread it starts on or another.
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
+        // `main` is busy, so another thread runs the task.
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n const until = rtNow() + 500000000\n while rtNow() < until {}\n print(t.join!!()) }",
     ];
     for src in programs {
         // Not optimised, so the recursion stays a recursion.
         let l = lowered(src);
         for os in [Os::Linux, Os::Windows] {
             if !exec::can_run(os) {
+                continue;
+            }
+            // Windows cannot yet run its handler on a task's stack once that is used up.
+            if os == Os::Windows && src.contains("spawn") {
                 continue;
             }
             let opts = gen::Options {
@@ -3185,6 +3194,11 @@ fn native_runaway_recursion_stops_cleanly() {
                 ("before", "stopped: stack overflow", 1),
                 "{os:?} in {src}"
             );
+        }
+        // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
+        // whose number differs between architectures.
+        if src.contains("workers") && !cfg!(target_arch = "aarch64") {
+            continue;
         }
         if let Some(r) = exec::build_and_run_a64(&l.module, false) {
             assert_eq!(

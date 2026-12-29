@@ -847,6 +847,29 @@ fn main() {
     assert!(err.contains("stack overflow"), "{err}");
 }
 
+/// Running off a task's stack stops with the same words as running off `main`'s, on whichever thread it runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_task_that_runs_out_of_stack_says_so() {
+    for start in ["", "const _ = workers(4)"] {
+        let src = format!(
+            "fn deep(n: int) -> int {{ deep(n + 1) * n }}
+fn main() {{
+    {start}
+    const t = spawn(() ~> deep(1))
+    /// `main` stays busy, so that with several workers another thread runs the task.
+    const until = rtNow() + 500000000
+    while rtNow() < until {{}}
+    print(t.join!!())
+}}
+"
+        );
+        let (_, err, code) = run(&["--native"], &src);
+        assert_ne!(code, 0);
+        assert!(err.contains("stack overflow"), "{start}: {err}");
+    }
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {
@@ -1611,4 +1634,113 @@ fn a_value_left_unfinished_drops_its_parts() {
         assert!(!err.contains("leaked"), "{flags:?}: {err}");
         assert_eq!(code, 0, "{flags:?}");
     }
+}
+
+/// Output is written, or the program can tell that it was not: a full device fails `flush` and the exit status,
+/// and a descriptor that would block is waited for.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn output_that_cannot_be_written_is_not_lost_silently() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("pelago-run-cli-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |name: &str, src: &str| {
+        let file = dir.join(format!("{name}.pel"));
+        std::fs::write(&file, src).unwrap();
+        let exe = dir.join(name);
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        exe
+    };
+    let full = || {
+        Stdio::from(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    };
+
+    let many = build(
+        "many",
+        "fn main() {\n    for i of 0..200000 { print(\"line #i\") }\n}\n",
+    );
+    let status = Command::new(&many).stdout(full()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    let flush = build(
+        "flush",
+        "use std.io\nuse std.os\n\nfn main() {\n    print(\"hello\")\n    var out = io.stdout()\n    \
+         switch out.flush!() {\n        case ok(_): os.exit(0)\n        case err(_): os.exit(7)\n    }\n}\n",
+    );
+    let status = Command::new(&flush).stdout(full()).status().unwrap();
+    assert_eq!(status.code(), Some(7));
+
+    // A socket that is non-blocking and not read at first answers "would block".
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut command = Command::new(&many);
+    command.stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)));
+    let mut child = command.spawn().unwrap();
+    drop(command); // the parent's copy of the writing end, so that the reader sees the end
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut out = String::new();
+    reader.read_to_string(&mut out).unwrap();
+    assert_eq!(out.lines().count(), 200000);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn an_outcome_is_reported_when_child_signals_are_ignored() {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-run-cli-chld-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.pel");
+    std::fs::write(&file, "fn main() {\n    print(\"hello\")\n}\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pelago"));
+    command
+        .args(["run", "--outcome"])
+        .arg(&file)
+        .stdout(std::process::Stdio::piped());
+    // SAFETY: `signal` is safe to call between fork and exec. 17 is SIGCHLD, 1 is SIG_IGN.
+    unsafe {
+        command.pre_exec(|| {
+            signal(17, 1);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed().as_secs() > 60 {
+            let _ = child.kill();
+            panic!("the run never returned");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hello"),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
