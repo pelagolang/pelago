@@ -69,7 +69,7 @@ fn finish2(xs!!: [int]) -> int = xs.len()
 clear2(scores!)
 finish2(scores!!)
 
-/// A window `[T..]` (long spelling `slice<T>`) borrows part of a list or array.
+/// A window `[T..]` (long spelling `slice<T>`) is a view of part of a list or array.
 fn shift(xs!: [int..], by: int) {
     for inout x of xs { x += by }
 }
@@ -90,6 +90,10 @@ fn find(xs: [string], name: string) -> int? { none }
 const index = find(names, "Dennis") ?? -1
 
 @inline_always fn square(x: int) -> int = x * x
+
+/// A name on its way out: uses of it warn, and the body says what to write instead.
+@deprecated("use `square`", since: "0.3.0")
+fn squared(x: int) -> int = square(x)
 
 @checkfree
 fn dot(a: [int], b: [int]) -> int {

@@ -516,7 +516,7 @@ fn a_closure_parameter_is_read_only_like_a_function_parameter() {
 fn a_window_cannot_change_its_length() {
     flagged(
         "fn t() { var xs = [3, 1, 2]\n xs[0..2].push!(9) }",
-        "only borrows part of a list",
+        "is only a view of part of a list",
     );
     flagged(
         "fn t() { var xs = [3, 1, 2]\n xs[1..].clear!() }",
@@ -530,7 +530,7 @@ fn a_window_cannot_change_its_length() {
 fn a_window_parameter_cannot_change_its_length() {
     flagged(
         "fn f(w!: [int..]) { w.push!(1) }\nfn t() { var xs = [1]\n f(xs!) }",
-        "only borrows part of a list",
+        "is only a view of part of a list",
     );
     clean("fn f(w!: [int..]) { w.sort!() }\nfn t() { var xs = [3, 1]\n f(xs!) }");
 }
@@ -729,7 +729,7 @@ fn a_value_made_each_round_can_be_given_to_its_own_task() {
 }
 
 #[test]
-fn a_task_cannot_borrow_from_a_block_that_ends_before_the_scope() {
+fn a_task_cannot_use_views_of_a_block_that_ends_before_the_scope() {
     clean("fn t() { scope s { const n = \"a\" + \"b\"\n s.spawn(() ~> print(n)) } }");
     clean("fn t() { scope s { for i in 0..3 { s.spawn(() ~> print(i)) } } }");
     flagged(
@@ -870,7 +870,7 @@ fn views_that_stay_in_reach_are_fine() {
 }
 
 #[test]
-fn borrowed_by_something_still_running() {
+fn used_by_something_still_running() {
     const GEN: &str = "fn gen(xs: [int]) -> iter<int> { for x of xs { yield x } }\n";
     flagged(
         &format!("{GEN}fn t() {{ var xs = [1]\n for x of gen(xs) {{ xs.push!(x) }} }}"),

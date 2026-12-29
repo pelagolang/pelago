@@ -12,6 +12,7 @@ pub mod cli;
 pub mod codes;
 pub mod config;
 pub mod dap;
+pub mod deprecation;
 pub mod deps;
 pub mod derive;
 pub mod diag;

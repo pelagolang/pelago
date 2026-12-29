@@ -1,4 +1,4 @@
-/// The window type `[T..]` (long spelling `slice<T>`): a borrowed part of a list or array.
+/// The window type `[T..]` (long spelling `slice<T>`): a view of part of a list or array.
 fn bump(xs!: [int..]) {
     for inout x of xs {
         x += 100

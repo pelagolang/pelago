@@ -537,7 +537,7 @@ impl<'a> Lowerer<'a> {
                     if mode != Some(Mode::Sink) {
                         self.f.stack_env = Some((sp.start, sp.end));
                     } else if self.f.free_call {
-                        self.f.no_borrow = Some((sp.start, sp.end));
+                        self.f.no_ref = Some((sp.start, sp.end));
                     }
                 }
                 arg

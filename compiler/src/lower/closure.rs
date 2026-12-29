@@ -164,8 +164,7 @@ impl<'a> Lowerer<'a> {
                 }
                 None => continue,
             };
-            if matches!(kind, CapKind::Ref) && self.f.no_borrow == Some((e.span.start, e.span.end))
-            {
+            if matches!(kind, CapKind::Ref) && self.f.no_ref == Some((e.span.start, e.span.end)) {
                 let name = self.res.def(*d).name.clone();
                 return self.unsupported(
                     e.span,

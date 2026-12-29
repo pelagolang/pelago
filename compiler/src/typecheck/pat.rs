@@ -395,6 +395,9 @@ impl<'p> Checker<'p> {
         let Some(owner) = self.def(v).parent else {
             return;
         };
+        if leading_dot {
+            self.note_member(last.span, v);
+        }
         self.record_ctor(p, exhaust::PatCtor::Variant(v));
         let gens = self.adt_generics(owner);
         let map = self.fresh_map(&gens, p.span);
