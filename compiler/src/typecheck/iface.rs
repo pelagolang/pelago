@@ -1349,6 +1349,7 @@ impl<'p> Checker<'p> {
                 }
                 continue;
             };
+            self.implements.push((found.def, m));
             let Some(want) = self.fn_sig(m) else { continue };
             let mark = self.tt.snapshot();
             let mut ok = want.params.len() == found.sig.params.len()

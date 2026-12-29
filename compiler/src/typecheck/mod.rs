@@ -178,6 +178,8 @@ pub struct Typed {
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
+    /// (method of a type, interface method it stands for), from the declared conformances.
+    pub implements: Vec<(DefId, DefId)>,
     names: Vec<String>,
 }
 
@@ -493,6 +495,7 @@ impl Exp {
 
 #[derive(Clone)]
 pub(crate) struct Checker<'p> {
+    pub(crate) implements: Vec<(DefId, DefId)>,
     program: &'p Program,
     res: &'p Resolved,
     tt: TypeTable,
@@ -629,6 +632,7 @@ fn int_text(text: &str) -> Option<u128> {
 impl<'p> Checker<'p> {
     fn new(program: &'p Program, res: &'p Resolved) -> Checker<'p> {
         Checker {
+            implements: Vec::new(),
             program,
             res,
             tt: TypeTable::new(),
@@ -871,6 +875,7 @@ impl<'p> Checker<'p> {
             calls,
             member_uses: self.member_uses,
             iface_eq_hash,
+            implements: std::mem::take(&mut self.implements),
             tys,
             local_tys,
             names: self.res.defs.iter().map(|d| d.name.clone()).collect(),
