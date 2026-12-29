@@ -67,6 +67,8 @@ impl Mode {
 pub struct Attr {
     pub name: Ident,
     pub args: Vec<Expr>,
+    /// The name written before an argument (`since: "0.3.0"`), one entry for each of `args`.
+    pub labels: Vec<Option<Ident>>,
     pub span: Span,
 }
 

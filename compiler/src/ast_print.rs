@@ -868,7 +868,12 @@ impl Printer<'_> {
 
     fn attr(&self, a: &Attr) -> Sexp {
         let mut v = vec![self.id(&a.name)];
-        v.extend(self.exprs(&a.args));
+        for (label, arg) in a.labels.iter().zip(self.exprs(&a.args)) {
+            match label {
+                Some(l) => v.push(list("named", vec![atom(self.text(l.span)), arg])),
+                None => v.push(arg),
+            }
+        }
         list("@", v)
     }
 

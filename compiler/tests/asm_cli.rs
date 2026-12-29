@@ -160,6 +160,10 @@ fn asm_mistakes_are_compile_errors() {
             "cannot be in a register",
         ),
         (
+            "@noalloc fn f() { unsafe { asm x86_64 { \"nop\" } } }\nfn main() { f() }",
+            "has an `asm` block",
+        ),
+        (
             "fn main() { unsafe { asm aarch64 { \"nop\" } } }",
             "the target is x86_64",
         ),

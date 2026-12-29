@@ -27,6 +27,7 @@ mod consume;
 mod ctl;
 mod export;
 mod expr;
+mod fit;
 mod foreign;
 mod func;
 mod generator;
@@ -340,7 +341,7 @@ fn lower_inner(
 impl Lowerer<'_> {
     /// `fn main(args: [string])` takes the argument list; the process starts `main` with nothing. So the
     /// function gets another name and a new `main` builds the list from the start-up block
-    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are borrowed).
+    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are not owned).
     fn add_entry(&mut self) {
         if !self.main_takes_args && self.main_result.is_none() {
             return;
@@ -892,6 +893,71 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether the function is written `@noalloc`, or stands for a method that is: one of an interface its
+    /// type provides, or one it overrides.
+    pub(crate) fn promises_noalloc(&mut self, def: DefId) -> bool {
+        // Nothing to look for in a program that makes no promise.
+        if !self.columns {
+            return false;
+        }
+        if self.written_noalloc(def) {
+            return true;
+        }
+        let from_iface: Vec<DefId> = self
+            .typed
+            .implements
+            .iter()
+            .filter(|(own, _)| *own == def)
+            .map(|(_, m)| *m)
+            .collect();
+        if from_iface.into_iter().any(|m| self.written_noalloc(m)) {
+            return true;
+        }
+        let Some(owner) = self.res.def(def).parent else {
+            return false;
+        };
+        if self.res.def(owner).kind != DefKind::Obj {
+            return false;
+        }
+        let ty = self.types.mk(TyKind::Adt(owner, vec![]));
+        let name = self.res.def(def).name.clone();
+        for base in self.obj_chain(ty) {
+            if let Some(m) = self.obj_def(base).and_then(|d| self.res.member(d, &name)) {
+                if self.written_noalloc(m) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a C function is declared `@assume(noalloc)`.
+    pub(crate) fn assumes_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| {
+                a.name.text(src) == "assume"
+                    && a.args.iter().any(|w| {
+                        src[w.span.start as usize..w.span.end as usize].trim() == "noalloc"
+                    })
+            })
+        })
+    }
+
+    fn written_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| a.name.text(src) == "noalloc")
+        })
+    }
+
+    /// Marks the call just emitted as one through a method table.
+    pub(crate) fn mark_dyn(&mut self, call: crate::ir::DynCall) {
+        if let Some(last) = self.f.func.insts.len().checked_sub(1) {
+            self.f.func.dyn_calls.insert(last, call);
+        }
+    }
+
     fn lower_fn_job(&mut self, id: FuncId, def: DefId, subst: HashMap<DefId, Ty>) {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return;
@@ -932,6 +998,9 @@ impl<'a> Lowerer<'a> {
                 }
                 if attrs.iter().any(|a| a.name.text(src) == "leaf") {
                     func.leaf = Some((file.0, decl.name.span));
+                }
+                if self.promises_noalloc(def) {
+                    func.noalloc = Some((file.0, decl.name.span));
                 }
                 self.module.funcs[id.0 as usize] = func;
             }

@@ -1,0 +1,25 @@
+/// A `T: integer` has the bit operators, the wrapping operators and `to` of every integer.
+fn low<T: integer>(x: T, n: int) -> T = x & ((1 to T) << n) -% 1
+fn pack<T: integer, U: integer>(high: T, low: T) -> U = (high to U) << 8 | (low to U)
+fn mix<T: integer, U: integer>(x: T, n: U) -> T {
+    var r = x
+    r ^= r << n
+    r |= ~x >> 1
+    r *%= 3
+    return r
+}
+fn conv<T: integer, U: integer>(x: T) -> U = x to U
+fn real<T: integer>(x: T) -> float = x to float
+
+fn main() {
+    print(low(255 to uint8, 3), low(-1 to int256, 4))
+    var two: uint8 = 2
+    var port: uint16 = pack(two, two)
+    var wide: int128 = pack(two, two)
+    print(port, wide)
+    print(mix(5 to int8, 2), mix(5 to uint64, 2 to uint256), mix(5 to int128, 2 to int8))
+    var least: int8 = conv(-128 to int64)
+    var huge: int256 = conv(18446744073709551615 to uint64)
+    var back: uint64 = conv(huge)
+    print(least, huge, back, real(two), real(huge))
+}

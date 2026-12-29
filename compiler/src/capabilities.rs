@@ -295,6 +295,8 @@ mod tests {
             ("zone", "time"),
             ("timefmt", "time"),
             ("x509", "env"),
+            // On macOS only, to ask the system's `security` tool about a chain: a fixed program, not the user's.
+            ("x509", "process"),
             ("x509", "time"),
             ("net.sys", "time"),
             ("net.dns", "fs"),

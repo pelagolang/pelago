@@ -1351,6 +1351,15 @@ fn very_deep_nesting_is_one_error() {
 }
 
 #[test]
+fn attributes_take_named_arguments() {
+    assert_clean("@deprecated(\"old\", since: \"1.0.0\") fn f() = 1");
+    assert_flagged(
+        "@checkfree(since: 1) fn f() = 1",
+        "takes no named arguments",
+    );
+}
+
+#[test]
 fn asm_blocks() {
     let src = "asm x86_64 (in a, out b, c!) clobbers (rcx) { \"mov #b, #a\" }\nasm()\n";
     assert_eq!(all(src).len(), 2);

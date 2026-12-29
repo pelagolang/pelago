@@ -435,6 +435,7 @@ pub(crate) fn write_with(f: &Func, spans: &mut Spans) -> Vec<u8> {
     w.mark(f.checkfree);
     w.mark(f.inline_always);
     w.mark(f.leaf);
+    w.mark(f.noalloc);
     w.flag(f.c_callback);
     w.vals(&f.let_ptrs);
     let mut frozen: Vec<usize> = f.frozen.iter().copied().collect();
@@ -690,6 +691,8 @@ pub(crate) fn read(bytes: &[u8], spans: &Spans) -> Option<Func> {
         checkfree: r.mark()?,
         inline_always: r.mark()?,
         leaf: r.mark()?,
+        noalloc: r.mark()?,
+        dyn_calls: Default::default(),
         c_callback: r.flag()?,
         c_abi: None,
         let_ptrs: r.vals()?,
@@ -725,6 +728,8 @@ mod tests {
             checkfree: None,
             inline_always: Some((2, at(9))),
             leaf: None,
+            noalloc: None,
+            dyn_calls: Default::default(),
             c_abi: None,
             c_callback: false,
             let_ptrs: Vec::new(),

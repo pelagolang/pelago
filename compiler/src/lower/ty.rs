@@ -306,7 +306,7 @@ impl<'a> Lowerer<'a> {
                     })
                     .collect()
             }
-            // string: pointer, length, capacity (capacity 0 means the text is borrowed or static).
+            // string: pointer, length, capacity (capacity 0 means the text is not owned, or static).
             TyKind::String | TyKind::List(_) | TyKind::Iter(_) => vec![ptr, int, int],
             // `soa<T>`: one list of each field's type.
             TyKind::Soa(e, _) => self.soa_column_types(e),

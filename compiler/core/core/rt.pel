@@ -33,6 +33,8 @@ pub ext fn rtOsState() -> int
 pub ext fn rtIntAddr(n: int) -> ptr
 //~ The address of the k-th (0 to 127, a literal; 64 and up belong to `heap.pel`) word of a zeroed, writable block of static data the compiler keeps for the library's own state.
 pub ext fn rtDataWord(k: int) -> ptr
+//~ What the processor can do, as `OsKind::CpuBits` describes. Slow: use `rtCpuHas`.
+pub ext fn rtCpuBits() -> int
 //~ A context: a stack at `base` of `size` bytes that starts by calling `code(env)` (a closure's two words), which must never return.
 //~ Nothing runs until something switches to the handle it returns.
 pub ext fn rtCtxInit(base: ptr, size: int, code: ptr, env: ptr) -> ptr
@@ -73,11 +75,10 @@ pub ext fn rtOsArgv() -> int
 pub ext fn rtOsOpen(path: ptr, mode: int) -> int
 pub ext fn rtOsClose(fd: int) -> int
 //~ `rtOsClock(which, p)` writes a clock as two `int`s at `p` (seconds, nanoseconds): `which` 0 is the wall clock
-//~ (since 1970-01-01 UTC), 1 the monotonic clock. 0 on success, a negative error otherwise (-3 where the
-//~ target has no clock call yet: Windows, macOS).
+//~ (since 1970-01-01 UTC), 1 the monotonic clock. 0 on success, a negative error otherwise.
 pub ext fn rtOsClock(which: int, p: ptr) -> int
 //~ `rtOsSleep(seconds, nanoseconds)` lets the process sleep (`nanosleep`); it may return early. 0, or a negative
-//~ error (-3 where the target has no such call yet: Windows, macOS).
+//~ error.
 pub ext fn rtOsSleep(secs: int, nanos: int) -> int
 //~ Atomics on the 8 bytes at an 8-aligned address, all sequentially consistent, all giving the old value:
 //~ `rtAtomicCas(p, expected, desired)` stores `desired` only when the word equals `expected`; `rtAtomicAdd(p, d)`
@@ -272,7 +273,7 @@ fn rtArgsBlock(blk: ptr) -> int {
 }
 
 //~ Writes the program's arguments as a `[string]` header (pointer, length, capacity) at `dst`. The texts stay
-//~ in the start-up block (capacity 0: borrowed); only the array of headers is allocated, and its owner frees it.
+//~ in the start-up block (capacity 0: not owned); only the array of headers is allocated, and its owner frees it.
 pub fn rtArgsInto(dst: ptr) {
     const blk = rtIntAddr(rtOsArgv())
     const n = rtArgsBlock(blk)
