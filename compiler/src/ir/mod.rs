@@ -756,6 +756,8 @@ pub enum DynCall {
     Frees,
     /// A C function declared `@assume(noalloc)`.
     Assumed,
+    /// A call of a function value: where it cannot be traced, it may be any of `Module::values`.
+    Value,
 }
 
 /// How a debugger shows a variable.
@@ -885,6 +887,8 @@ pub struct Module {
     pub files: Vec<String>,
     /// What each method table slot can hold, by (interface or root `obj`, slot): filled in by lowering as
     /// it builds the tables, and read by `effects`.
+    /// The functions that are used as values (closures, and functions passed or stored by name).
+    pub values: std::collections::BTreeSet<FuncId>,
     pub methods: std::collections::BTreeMap<(u32, u32), std::collections::BTreeSet<FuncId>>,
 }
 

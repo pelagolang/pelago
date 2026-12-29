@@ -6,7 +6,9 @@
 //! Each function gets a summary: what it does itself (`bad`), the calls it makes through a value that came
 //! from its own parameters (`needs`), and the parameters it stores through (`writes`). A caller resolves
 //! `needs` against what it passes. A closure is two words, code and environment, so a value is followed
-//! through stack slots and loads. Anything that cannot be followed is `Unknown`, and calling it fails.
+//! through stack slots and loads. A function value that cannot be followed (kept in a list, a field of a
+//! heap value or a module) may be any function of the program used as a value with the same IR signature.
+//! Any other call through an address that cannot be followed fails.
 //!
 //! Blocks that can only end in a stop are not looked at: building a panic message may allocate.
 
@@ -49,6 +51,8 @@ struct Need {
     args: Vec<Set>,
     /// The location of the call (`Span::at`).
     at: u32,
+    /// Set for the call of a function value: the function and instruction, which give its signature.
+    origin: Option<(u32, u32)>,
 }
 
 /// Why a function is not `@noalloc`: the calls that lead there, then what it does.
@@ -100,7 +104,11 @@ struct Frame<'a> {
     mem: Mem,
     /// The integer constants, by value number.
     ints: HashMap<Value, i64>,
+    /// The signatures whose every function value is being looked at, so that they end.
+    expanding: Vec<Signature>,
 }
+
+type Signature = (Vec<super::IrTy>, super::IrTy);
 
 impl Frame<'_> {
     fn get(&self, v: Value) -> Set {
@@ -286,6 +294,7 @@ fn sum_up(m: &Module, id: usize, all: &[Summary]) -> Summary {
         f,
         vals: vec![Set::new(); f.values.len()],
         mem: Mem::default(),
+        expanding: Vec::new(),
         ints: f
             .insts
             .iter()
@@ -310,7 +319,7 @@ fn sum_up(m: &Module, id: usize, all: &[Summary]) -> Summary {
             for &i in &block.insts {
                 let inst = &fr.f.insts[i];
                 let at = inst.span;
-                let result = step(m, &mut fr, i, at, all, &mut out);
+                let result = step(m, &mut fr, (id, i), at, all, &mut out);
                 if let Some(r) = inst.result {
                     fr.vals[r.0 as usize].extend(result);
                 }
@@ -357,7 +366,7 @@ fn size(fr: &Frame) -> usize {
 fn step(
     m: &Module,
     fr: &mut Frame,
-    inst: usize,
+    (id, inst): (usize, usize),
     at: Span,
     all: &[Summary],
     out: &mut Summary,
@@ -455,9 +464,11 @@ fn step(
                     }
                 }
                 Some(DynCall::Frees) => out.fail("frees heap memory", at, Vec::new()),
-                Some(DynCall::Assumed) | None => {
+                kind @ (Some(DynCall::Assumed | DynCall::Value) | None) => {
                     let code = fr.get(*code);
-                    call_value(m, fr, &code, &args, at, all, out, 0);
+                    let origin =
+                        (kind == Some(&DynCall::Value)).then_some((id as u32, inst as u32));
+                    call_value(m, fr, &code, &args, origin, at, all, out, 0);
                 }
             }
             one(Atom::Unknown)
@@ -510,7 +521,17 @@ fn call(
             start: need.at,
             end: need.at,
         };
-        call_value(m, fr, &code, &passed, at_need, all, &mut inner, 0);
+        call_value(
+            m,
+            fr,
+            &code,
+            &passed,
+            need.origin,
+            at_need,
+            all,
+            &mut inner,
+            0,
+        );
         // Seen from here the chain goes through `g`.
         if let Some(b) = inner.bad {
             let mut chain = vec![(name.clone(), at)];
@@ -533,6 +554,7 @@ fn call_value(
     fr: &mut Frame,
     code: &Set,
     args: &[Set],
+    origin: Option<(u32, u32)>,
     at: Span,
     all: &[Summary],
     out: &mut Summary,
@@ -549,15 +571,50 @@ fn call_value(
                     code,
                     args,
                     at: at.start,
+                    origin,
                 });
             }
-            _ => out.fail(
-                "calls a function value the compiler cannot trace",
-                at,
-                Vec::new(),
-            ),
+            _ => match origin.and_then(|o| signature(m, o)) {
+                Some(sig) => any_value(m, fr, sig, args, at, all, out),
+                None => out.fail(
+                    "calls through an address the compiler cannot trace",
+                    at,
+                    Vec::new(),
+                ),
+            },
         }
     }
+}
+
+/// The signature of the call at `origin`.
+fn signature(m: &Module, (f, inst): (u32, u32)) -> Option<Signature> {
+    match &m.funcs[f as usize].insts[inst as usize].op {
+        Op::CallPtr(params, ret, ..) => Some((params.clone(), *ret)),
+        _ => None,
+    }
+}
+
+/// A call of a function value that could be any of the program's with this signature.
+fn any_value(
+    m: &Module,
+    fr: &mut Frame,
+    sig: Signature,
+    args: &[Set],
+    at: Span,
+    all: &[Summary],
+    out: &mut Summary,
+) {
+    if fr.expanding.contains(&sig) {
+        return;
+    }
+    fr.expanding.push(sig.clone());
+    for &g in &m.values {
+        let f = &m.funcs[g.0 as usize];
+        if f.params == sig.0 && f.ret == sig.1 {
+            call(m, fr, g, args, at, all, out);
+        }
+    }
+    fr.expanding.pop();
 }
 
 /// A broken `@noalloc` promise.
@@ -588,10 +645,12 @@ pub fn check(m: &Module) -> Vec<Broken> {
             }
         }
         for call in m.funcs[i].dyn_calls.values() {
-            let (DynCall::Any(key) | DynCall::Promised(key)) = call else {
-                continue;
+            let targets = match call {
+                DynCall::Any(key) | DynCall::Promised(key) => m.methods.get(key),
+                DynCall::Value => Some(&m.values),
+                DynCall::Frees | DynCall::Assumed => None,
             };
-            for g in m.methods.get(key).into_iter().flatten() {
+            for g in targets.into_iter().flatten() {
                 if !reach[g.0 as usize] {
                     reach[g.0 as usize] = true;
                     todo.push(g.0 as usize);

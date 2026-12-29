@@ -151,3 +151,26 @@ fn main() {
 fn promised_methods_fixed_arenas_and_assumed_c_allocate_nothing() {
     assert_eq!(refused("tables", TABLES_AND_ARENAS), Vec::<String>::new());
 }
+
+const STORED: &str = r#"
+@noalloc
+fn first(fs: [fn(int) -> int], x: int) -> int = fs[0](x)
+
+fn main() {
+    const hold: [fn(int) -> int] = [n ~> n + 1]
+    const inner = hold[0]
+    const again: [fn(int) -> int] = [n ~> inner(n)]
+    print(first(again, 2))
+}
+"#;
+
+#[test]
+fn stored_function_values_are_any_with_that_signature() {
+    assert_eq!(refused("stored", STORED), Vec::<String>::new());
+    // One function of the same signature that allocates, anywhere, is enough.
+    let worse = STORED.replace(
+        "    print(",
+        "    const bad: [fn(int) -> int] = [n ~> \"#n\".len()]\n    print(",
+    );
+    assert_eq!(refused("stored-bad", &worse), ["first"]);
+}
