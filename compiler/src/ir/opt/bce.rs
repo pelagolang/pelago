@@ -174,6 +174,21 @@ pub fn kept_checks(f: &Func) -> usize {
         .count()
 }
 
+/// Where each of those tests stops the program (`Span::at` locations).
+pub fn kept_check_places(f: &Func) -> Vec<crate::span::Span> {
+    f.blocks
+        .iter()
+        .filter(|b| !b.slow && is_check(f, b))
+        .filter_map(|b| match &b.term {
+            Some(Term::Branch(_, t, e)) => [t, e]
+                .into_iter()
+                .find(|x| x.args.is_empty() && is_stop(f, x.block, Some(MSG)))
+                .map(|x| crate::promises::stop_place(&f.blocks[x.block.0 as usize].term)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn once(f: &mut Func) -> bool {
     let dom = Dom::new(f);
     for lp in loops::find(f, &dom) {
