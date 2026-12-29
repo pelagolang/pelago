@@ -8,7 +8,7 @@
 //! structs and enums.
 
 mod effects;
-pub use effects::check as check_noalloc;
+pub use effects::{check as check_noalloc, Broken};
 pub mod image;
 mod interp;
 pub mod opt;

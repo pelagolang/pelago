@@ -16,7 +16,10 @@ fn refused(name: &str, src: &str) -> Vec<String> {
     let text = String::from_utf8_lossy(&out.stderr).into_owned();
     let mut names: Vec<String> = text
         .lines()
-        .filter_map(|l| l.strip_prefix("error: `")?.split_once("` is `@noalloc`"))
+        .filter_map(|l| {
+            l.strip_prefix("error[E0604]: `")?
+                .split_once("` is `@noalloc`")
+        })
         .map(|(n, _)| n.to_string())
         .collect();
     names.sort();

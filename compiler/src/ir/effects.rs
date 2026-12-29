@@ -526,8 +526,18 @@ fn call_value(
     }
 }
 
-/// The broken `@noalloc` promises, as messages.
-pub fn check(m: &Module) -> Vec<String> {
+/// A broken `@noalloc` promise.
+pub struct Broken {
+    /// The function that promised, and where: the file's module number and the name's span.
+    pub name: String,
+    pub at: (u32, Span),
+    /// What it can do: "allocates", "frees heap memory", ...
+    pub what: &'static str,
+    /// The way there, as locations (`Span::at`) with what is at each: the calls, then the operation.
+    pub places: Vec<(Span, String)>,
+}
+
+pub fn check(m: &Module) -> Vec<Broken> {
     if m.funcs.iter().all(|f| f.noalloc.is_none()) {
         return Vec::new();
     }
@@ -559,26 +569,23 @@ pub fn check(m: &Module) -> Vec<String> {
             break;
         }
     }
-    let place = |s: Span| {
-        let (file, line) = (s.start >> 20, s.start & 0xF_FFFF);
-        match (file as usize).checked_sub(1).and_then(|i| m.files.get(i)) {
-            Some(f) => format!("{f}:{line}"),
-            None => "?".to_string(),
-        }
-    };
     let mut out = Vec::new();
-    for (f, s) in m.funcs.iter().zip(&all) {
-        if f.noalloc.is_none() {
+    for (f, s) in m.funcs.iter().zip(all) {
+        let (Some(at), Some(b)) = (f.noalloc, s.bad) else {
             continue;
-        }
-        if let Some(b) = &s.bad {
-            let mut msg = format!("`{}` is `@noalloc` but {}", f.name, b.what);
-            for (name, at) in &b.chain {
-                msg.push_str(&format!("\n  {}: calls `{name}`", place(*at)));
-            }
-            msg.push_str(&format!("\n  {}: {} here", place(b.at), b.what));
-            out.push(msg);
-        }
+        };
+        let mut places: Vec<(Span, String)> = b
+            .chain
+            .into_iter()
+            .map(|(name, at)| (at, format!("this calls `{name}`")))
+            .collect();
+        places.push((b.at, format!("this {}", b.what)));
+        out.push(Broken {
+            name: f.name.clone(),
+            at,
+            what: b.what,
+            places,
+        });
     }
     out
 }

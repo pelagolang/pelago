@@ -325,6 +325,11 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
+    // `@noalloc` is judged on the module as lowered, so that every build says the same.
+    let allocating = crate::promises::allocations(&program, &lowered.files, &module);
+    failed |= !allocating.is_empty();
+    crate::diag::emit(&program, &allocating);
+    timer.lap("noalloc check");
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
@@ -339,15 +344,6 @@ pub fn ir_or_run(
                 std::process::exit(2);
             }
         }
-    }
-    // `@noalloc` is judged before optimisation, so every build says the same.
-    let broken = crate::ir::check_noalloc(&module);
-    timer.lap("noalloc check");
-    if !broken.is_empty() {
-        for m in &broken {
-            eprintln!("error: {m}");
-        }
-        std::process::exit(1);
     }
     if optimise {
         if timer.on {
