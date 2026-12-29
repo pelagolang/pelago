@@ -847,6 +847,29 @@ fn main() {
     assert!(err.contains("stack overflow"), "{err}");
 }
 
+/// Running off a task's stack stops with the same words as running off `main`'s, on whichever thread it runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_task_that_runs_out_of_stack_says_so() {
+    for start in ["", "const _ = workers(4)"] {
+        let src = format!(
+            "fn deep(n: int) -> int {{ deep(n + 1) * n }}
+fn main() {{
+    {start}
+    const t = spawn(() ~> deep(1))
+    /// `main` stays busy, so that with several workers another thread runs the task.
+    const until = rtNow() + 500000000
+    while rtNow() < until {{}}
+    print(t.join!!())
+}}
+"
+        );
+        let (_, err, code) = run(&["--native"], &src);
+        assert_ne!(code, 0);
+        assert!(err.contains("stack overflow"), "{start}: {err}");
+    }
+}
+
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
 #[test]
 fn files_are_written_and_read_back() {
