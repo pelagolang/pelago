@@ -27,6 +27,7 @@ mod string;
 mod ty;
 
 use crate::ast::File;
+use crate::codes::Code;
 use crate::keyword::{foreign_keyword_hint, Keyword};
 use crate::lexer::{tokenize, LexError};
 use crate::span::Span;
@@ -39,6 +40,7 @@ const TOO_DEEP: &str = "this is nested too deeply";
 /// A syntax error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
+    pub code: Code,
     pub span: Span,
     pub message: String,
 }
@@ -147,12 +149,17 @@ fn parse_fragment(
                 spec_at = Some(span.start);
                 if spec.is_none() {
                     p.error(
+                        Code::BadFormatSpec,
                         whole,
                         "not a format: write `[[fill]<^>][+][0][width][.precision][x|X|o|b][?]`",
                     );
                 }
             }
-            None => p.error(span, "unexpected text after the expression in `#( )`"),
+            None => p.error(
+                Code::BadFormatSpec,
+                span,
+                "unexpected text after the expression in `#( )`",
+            ),
         }
     }
     // What follows the `:` is not code, so the lexer's complaints about it do not count.
@@ -162,6 +169,7 @@ fn parse_fragment(
         .filter(|e| spec_at.is_none_or(|at| e.span.start + offset < at))
     {
         p.errors.push(ParseError {
+            code: e.kind.code(),
             span: Span::new(e.span.start + offset, e.span.end + offset),
             message: e.kind.message().to_string(),
         });
@@ -494,7 +502,7 @@ impl<'a> Parser<'a> {
 
     // ---- Errors --------------------------------------------------------------
 
-    fn error(&mut self, span: Span, message: impl Into<String>) {
+    fn error(&mut self, code: Code, span: Span, message: impl Into<String>) {
         // Nothing after giving up on a file that is nested too deeply is worth saying.
         if self.errors.last().is_some_and(|e| e.message == TOO_DEEP) {
             return;
@@ -504,6 +512,7 @@ impl<'a> Parser<'a> {
             return;
         }
         self.errors.push(ParseError {
+            code,
             span,
             message: message.into(),
         });
@@ -521,9 +530,11 @@ impl<'a> Parser<'a> {
         let t = self.tok();
         let found = self.describe(t);
         let mut msg = format!("expected {what}, found {found}");
+        let mut code = Code::ExpectedSyntax;
         if t.kind == TokenKind::Ident {
             if let Some(hint) = foreign_keyword_hint(self.text(t)) {
                 msg = format!("{msg}: {hint}");
+                code = Code::ForeignKeyword;
             }
         }
         let span = if t.kind == TokenKind::Newline || t.kind == TokenKind::Eof {
@@ -531,7 +542,7 @@ impl<'a> Parser<'a> {
         } else {
             t.span
         };
-        self.error(span, msg);
+        self.error(code, span, msg);
     }
 
     /// Consumes `p` or reports an error and returns an empty span at the current position.
@@ -583,7 +594,7 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_DEPTH {
             let span = self.tok().span;
-            self.error(span, TOO_DEEP);
+            self.error(Code::SourceTooLarge, span, TOO_DEEP);
             // Give up on the file: recovering through thousands of open brackets takes quadratic
             // time and reports nothing but knock-on errors.
             self.pos = self.toks.len() - 1;

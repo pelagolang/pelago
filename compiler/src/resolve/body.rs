@@ -1,6 +1,7 @@
 //! Phase 3: walking function bodies, blocks, patterns and types, looking every name up.
 
 use super::*;
+use crate::codes::Code;
 use crate::keyword::foreign_keyword_hint;
 use crate::token::Punct;
 
@@ -86,6 +87,7 @@ impl<'p> Resolver<'p> {
                     return existing;
                 }
                 self.error(
+                    Code::DuplicateDefinition,
                     id.span,
                     format!("`{name}` is already defined in this scope; pick another name"),
                 );
@@ -167,7 +169,7 @@ impl<'p> Resolver<'p> {
         } else if let Some(hint) = foreign_keyword_hint(name) {
             msg.push_str(&format!(": {hint}"));
         }
-        self.error(id.span, msg);
+        self.error(Code::UnknownName, id.span, msg);
     }
 
     /// Resolves a name used as a value or a type. Records the use.
@@ -185,7 +187,7 @@ impl<'p> Resolver<'p> {
                             .map(|d| format!("`{}`", self.def_path(*d)))
                             .collect::<Vec<_>>()
                             .join(" and ");
-                        self.error(
+                        self.error(Code::AmbiguousName,
                             id.span,
                             format!("`{name}` could be {list}; write the module name in front to choose"),
                         );
@@ -200,7 +202,7 @@ impl<'p> Resolver<'p> {
             }
             Err(outer) => {
                 let _ = outer;
-                self.error(
+                self.error(Code::OuterVariable,
                     id.span,
                     format!(
                         "`{name}` belongs to the enclosing function; a nested `fn` cannot use it (use a closure instead)"
@@ -428,6 +430,7 @@ impl<'p> Resolver<'p> {
                 None => {
                     if self.self_ty.is_empty() {
                         self.error(
+                            Code::SelfOutsideType,
                             t.span,
                             "`Self` is only available inside a type or an `impl`",
                         );
@@ -484,12 +487,12 @@ impl<'p> Resolver<'p> {
         let def = &self.defs[cur.0 as usize];
         if !def.kind.is_type() && def.kind != DefKind::Module {
             let msg = format!("`{}` is {}, not a type", def.name, def.kind.describe());
-            self.error(path.span, msg);
+            self.error(Code::NotAType, path.span, msg);
             return None;
         }
         if def.kind == DefKind::Module {
             let msg = format!("`{}` is a module, not a type", def.name);
-            self.error(path.span, msg);
+            self.error(Code::NotAType, path.span, msg);
             return None;
         }
         Some(cur)
@@ -522,7 +525,7 @@ impl<'p> Resolver<'p> {
                             msg.push_str(&format!("; did you mean `{s}`?"));
                         }
                     }
-                    self.error(seg.span, msg);
+                    self.error(Code::UnknownMember, seg.span, msg);
                     None
                 }
             };
@@ -562,6 +565,7 @@ impl<'p> Resolver<'p> {
                         .is_some_and(|f| f.names.contains_key(&name));
                     if dup {
                         self.error(
+                            Code::DuplicateDefinition,
                             span,
                             format!("`{name}` is already defined in this scope; pick another name"),
                         );
@@ -704,7 +708,7 @@ impl<'p> Resolver<'p> {
                     ) {
                         self.record_use(first, d);
                     } else {
-                        self.error(
+                        self.error(Code::UnknownName,
                             first.span,
                             format!("`{name}` is not an enum case; write cases as `.{name}` or `type.{name}`"),
                         );
@@ -712,6 +716,7 @@ impl<'p> Resolver<'p> {
                 }
                 _ => {
                     self.error(
+                        Code::UnknownName,
                         first.span,
                         format!("unknown case `{name}`; write cases as `.{name}` or `type.{name}`"),
                     );
@@ -731,7 +736,7 @@ impl<'p> Resolver<'p> {
                     if base.kind == DefKind::Enum {
                         let want = self.text(self.cur_file, seg);
                         let msg = format!("`{}` has no case `{want}`", base.name);
-                        self.error(seg.span, msg);
+                        self.error(Code::UnknownCase, seg.span, msg);
                     }
                     return;
                 }
@@ -798,11 +803,13 @@ impl<'p> Resolver<'p> {
             if kind == DefKind::Module {
                 let name = self.defs[d.0 as usize].name.clone();
                 self.error(
+                    Code::NotAValue,
                     e.span,
                     format!("`{name}` is a module, not a value; use `{name}.something`"),
                 );
             } else if kind == DefKind::BuiltinCase {
                 self.error(
+                    Code::NotAValue,
                     e.span,
                     "`some` is only a pattern; write the value itself, or `none`",
                 );
@@ -837,6 +844,7 @@ impl<'p> Resolver<'p> {
                         self.uses.insert((self.cur_file, e.span.start), d);
                     }
                     None => self.error(
+                        Code::SelfOutsideType,
                         e.span,
                         "`self` is only available inside a method that takes `self`",
                     ),
@@ -850,6 +858,7 @@ impl<'p> Resolver<'p> {
                         return Some(d);
                     }
                     None => self.error(
+                        Code::SelfOutsideType,
                         e.span,
                         "`Self` is only available inside a type or an `impl`",
                     ),
@@ -1052,7 +1061,7 @@ impl<'p> Resolver<'p> {
                 let then = match crate::meta::eval_cond(&i.cond, src, &self.program.target) {
                     Ok(b) => b,
                     Err((span, msg)) => {
-                        self.error(span, msg);
+                        self.error(Code::MetaCondition, span, msg);
                         true
                     }
                 };

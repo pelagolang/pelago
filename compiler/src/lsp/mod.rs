@@ -148,15 +148,19 @@ fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
 }
 
 fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
-    obj(vec![
+    let mut fields = vec![
         (
             "range",
-            range_json(map, d.span.start as usize, d.span.end as usize),
+            range_json(map, d.span().start as usize, d.span().end as usize),
         ),
-        ("severity", num(if d.warning { 2 } else { 1 })),
+        ("severity", num(if !d.is_error() { 2 } else { 1 })),
         ("source", text("pelago")),
         ("message", text(d.message.clone())),
-    ])
+    ];
+    if let Some(code) = d.code {
+        fields.push(("code", text(code.as_str().to_string())));
+    }
+    obj(fields)
 }
 
 fn range_json(map: &LineMap, start: usize, end: usize) -> Json {
@@ -391,10 +395,14 @@ impl Server {
         let map = LineMap::new(&src);
         let spans = lex
             .iter()
-            .map(|e| (e.span, e.kind.message().to_string()))
-            .chain(out.errors.iter().map(|e| (e.span, e.message.clone())));
+            .map(|e| (e.kind.code(), e.span, e.kind.message().to_string()))
+            .chain(
+                out.errors
+                    .iter()
+                    .map(|e| (e.code, e.span, e.message.clone())),
+            );
         let list: Vec<Json> = spans
-            .map(|(span, message)| {
+            .map(|(code, span, message)| {
                 obj(vec![
                     (
                         "range",
@@ -403,6 +411,7 @@ impl Server {
                     ("severity", num(1)),
                     ("source", text("pelago")),
                     ("message", text(message)),
+                    ("code", text(code.as_str().to_string())),
                 ])
             })
             .collect();
@@ -797,7 +806,7 @@ impl Server {
                 let list: Vec<Json> = a
                     .diags
                     .iter()
-                    .filter(|d| d.module == *m)
+                    .filter(|d| d.module() == *m)
                     .map(|d| diagnostic_json(&map, d))
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
@@ -843,7 +852,7 @@ impl Server {
                 let list: Vec<Json> = a
                     .diags
                     .iter()
-                    .filter(|d| d.module == *m && !d.warning)
+                    .filter(|d| d.module() == *m && d.is_error())
                     .map(|d| diagnostic_json(&map, d))
                     .collect();
                 if !list.is_empty() {
@@ -1532,10 +1541,10 @@ fn rename_breaks(
     let mut old: Vec<&str> = before
         .diags
         .iter()
-        .filter(|d| !d.warning)
+        .filter(|d| d.is_error())
         .map(|d| d.message.as_str())
         .collect();
-    for d in after.diags.iter().filter(|d| !d.warning) {
+    for d in after.diags.iter().filter(|d| d.is_error()) {
         match old.iter().position(|m| *m == d.message) {
             Some(i) => {
                 old.swap_remove(i);

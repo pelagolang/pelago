@@ -7,6 +7,7 @@
 //! with a concrete type is then checked.
 
 use super::*;
+use crate::codes::Code;
 use std::collections::HashSet;
 
 impl<'p> Checker<'p> {
@@ -73,7 +74,7 @@ impl<'p> Checker<'p> {
                 if reported.insert((*file, span.start)) {
                     let saved = self.file;
                     self.file = *file;
-                    self.err(*span, message);
+                    self.err(Code::LinearRestriction, *span, message);
                     self.file = saved;
                 }
             }

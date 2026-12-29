@@ -8,6 +8,7 @@
 
 use super::call::ArgSource;
 use super::*;
+use crate::codes::Code;
 use crate::visit::{self, Visitor};
 
 pub(crate) const ENV_HEADER: u32 = 16;
@@ -168,9 +169,12 @@ impl<'a> Lowerer<'a> {
                 let name = self.res.def(*d).name.clone();
                 return self.unsupported(
                     e.span,
-                    &format!(
-                        "error: this closure outlives the function that makes it, but uses `{name}` in place; write `[sink {name}]` to move it in"
-                    ),
+                    &super::mistake(
+Code::ClosureOutlives,
+format!(
+                        "this closure outlives the function that makes it, but uses `{name}` in place; write `[sink {name}]` to move it in"
+),
+),
                 );
             }
             tys.push(field_ty);

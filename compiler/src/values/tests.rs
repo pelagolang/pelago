@@ -444,8 +444,8 @@ fn unreachable_arms_are_warnings() {
     assert!(typed
         .diagnostics
         .iter()
-        .any(|d| d.warning && d.message.contains("can never match")));
-    assert!(typed.diagnostics.iter().all(|d| d.warning));
+        .any(|d| !d.is_error() && d.message.contains("can never match")));
+    assert!(typed.diagnostics.iter().all(|d| !d.is_error()));
 }
 
 #[test]

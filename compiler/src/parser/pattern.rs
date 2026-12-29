@@ -2,6 +2,7 @@
 
 use super::Parser;
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::Keyword;
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
@@ -256,7 +257,11 @@ impl Parser<'_> {
                 };
                 rests += 1;
                 if rests == 2 {
-                    self.error(dots, "a list pattern can have only one `...`");
+                    self.error(
+                        Code::BadPatternForm,
+                        dots,
+                        "a list pattern can have only one `...`",
+                    );
                 }
                 items.push(ListPatItem::Rest {
                     mode,
@@ -345,6 +350,7 @@ impl Parser<'_> {
             let before = self.pos;
             if has_rest {
                 self.error(
+                    Code::BadPatternForm,
                     self.tok().span,
                     "`..` must be the last thing in a struct pattern",
                 );
