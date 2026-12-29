@@ -61,6 +61,8 @@ pub enum tls_kind {
     //~ The certificate was refused; the message says why.
     certificate
     certificateRequired
+    //~ The server did not take the encrypted client hello. Nothing was sent to it under the real name.
+    echRequired
     badConfig
 }
 
@@ -69,6 +71,8 @@ pub struct tls_error {
     pub message: string
     //~ The alert number sent or received, or -1.
     pub alert: int
+    //~ After `echRequired`: the configurations the server says to use instead, for one new attempt.
+    pub retryConfigs: [byte]
 }
 
 impl show for tls_error {
@@ -76,7 +80,7 @@ impl show for tls_error {
 }
 
 fn fault(kind: tls_kind, alert: int, message: str) -> tls_error =
-    tls_error { kind: kind, message: "#message", alert: alert }
+    tls_error { kind: kind, message: "#message", alert: alert, retryConfigs: [] }
 
 fn decodeError() -> tls_error = fault(tls_kind.protocol, 50, "a handshake message is malformed")
 fn unexpected() -> tls_error = fault(tls_kind.protocol, 10, "a message arrived out of order")
@@ -167,7 +171,11 @@ pub fn expandLabel(size: int, key: [byte], label: str, context: [byte], length: 
     const full = "tls13 #label".bytes().toList()
     vector(info!, 1, full)
     vector(info!, 1, context)
-    /// HKDF-Expand (RFC 5869): as many blocks as the length takes, each fed the one before.
+    hkdfExpand(size, key, info, length)
+}
+
+/// HKDF-Expand (RFC 5869): as many blocks as the length takes, each fed the one before.
+fn hkdfExpand(size: int, key: [byte], info: [byte], length: int) -> [byte] {
     var out: [byte] = []
     var block: [byte] = []
     var n = 1
@@ -621,6 +629,10 @@ pub struct client_config {
     //~ experimental. **An attacker can replay them**: only send what is harmless to run twice. They are dropped
     //~ unless `earlyDataAccepted`, and then sending them again is the program's choice.
     pub earlyData: [byte] = []
+    //~ The server's `ECHConfigList`, as its HTTPS record in the DNS gives it. Set, the name and the rest of the
+    //~ hello are encrypted to that key (Encrypted Client Hello, RFC 9849), and only TLS 1.3 is offered. Nothing
+    //~ is resumed with it. Unaudited and experimental.
+    pub ech: [byte] = []
     //~ A session from an earlier connection to the same name, to resume it without certificates (TLS 1.3 only).
     pub session: session? = none
 }
@@ -658,6 +670,42 @@ pub struct server_config {
     //~ Set, resuming clients may send data with their hello (0-RTT), which `takeEarlyData` gives. One value,
     //~ made by `tls.earlyData`, has to serve every connection. Unaudited and experimental.
     pub earlyData: early_data? = none
+    //~ The keys for Encrypted Client Hello, made by `tls.echKey`. Publish `tls.echConfigList` of them in the DNS.
+    //~ Unaudited and experimental.
+    pub echKeys: [ech_key] = []
+}
+
+//~ One key a server takes encrypted client hellos with: the configuration clients are given, and the secret.
+pub struct ech_key {
+    pub config: [byte]
+    pub secret: [byte]
+}
+
+//~ A key under the number `id` (0 to 255, different for each key in use). `publicName` is the name clients show in
+//~ clear, which the server needs a certificate for. `secretKey` is 32 random bytes, to be kept as long as the
+//~ configuration is published.
+pub fn echKey(id: int, publicName: str, secretKey: [byte]) -> ech_key ! tls_error {
+    if id < 0 || id > 255 || secretKey.len() != 32 || !hostName(publicName.bytes().toList()) {
+        return err(fault(tls_kind.badConfig, -1, "an ECH key needs an id up to 255, a host name and 32 bytes"))
+    }
+    var contents: [byte] = [id.wrapToByte(), 0, 0x20]
+    vector(contents!, 2, x25519.publicKey(secretKey))
+    vector(contents!, 2, [0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 3])
+    contents.push!(64)
+    vector(contents!, 1, publicName.bytes().toList())
+    vector(contents!, 2, [])
+    var config: [byte] = [0xfe, 0x0d]
+    vector(config!, 2, contents)
+    ok(ech_key { config: config, secret: copy secretKey })
+}
+
+//~ The `ECHConfigList` for these keys, the most preferred first.
+pub fn echConfigList(keys: [ech_key]) -> [byte] {
+    var all: [byte] = []
+    for k of keys { append(all!, k.config) }
+    var out: [byte] = []
+    vector(out!, 2, all)
+    out
 }
 
 //~ What a server that takes 0-RTT data remembers, so that the same hello is not taken twice. It covers one
@@ -796,6 +844,13 @@ pub struct engine {
     earlyTaken: bool
     earlyMemory: [early_data]
     skippable: int
+    /// Encrypted Client Hello. A client: what it offers, at most one. A server: its keys, the decrypting state
+    /// it keeps for a retried hello, and what became of the offer.
+    ech: [ech_offer]
+    echKeys: [ech_key]
+    echOpen: [hpke]
+    echTaken: bool
+    echRefused: bool
 
     //~ A client that will check the server's certificate for `name` (a DNS name or an IP address) at time `now`.
     //~ `entropy` is 32 fresh random bytes. The first bytes to send are ready at once.
@@ -825,6 +880,13 @@ pub struct engine {
         e.offeredAlpn = copy config.alpn
         e.logKeys = config.logKeys
         e.early = copy config.earlyData
+        if config.ech.len() > 0 {
+            if e.capped { return err(fault(tls_kind.badConfig, -1, "Encrypted Client Hello needs TLS 1.3")) }
+            e.ech = [chooseEch(e!, config.ech)?]
+            /// Nothing from another connection goes with a hello that is meant to hide the name.
+            e.offer = []
+            e.early = []
+        }
         if config.identity is some(mine) { e.id = copy mine }
         if config.session is some(kept) {
             const age = now.unixSeconds() - kept.received
@@ -849,6 +911,7 @@ pub struct engine {
         e.id = copy config.identity
         e.logKeys = config.logKeys
         if config.earlyData is some(memory) { e.earlyMemory.push!(copy memory) }
+        e.echKeys = copy config.echKeys
         e.more = copy config.more
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
@@ -974,6 +1037,10 @@ pub struct engine {
         expandLabel(size, own, "exporter", digest(size, context), length)
     }
 
+    //~ Whether the hello was encrypted and the server read it (Encrypted Client Hello).
+    fn echAccepted(self) -> bool =
+        self.isServer ? self.echTaken : (self.ech.len() > 0 && self.ech[0].accepted)
+
     //~ A client: whether the server took the early data. Known once the handshake is over.
     fn earlyDataAccepted(self) -> bool = self.earlyTaken
 
@@ -1073,6 +1140,11 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         earlyTaken: false,
         earlyMemory: [],
         skippable: 0,
+        ech: [],
+        echKeys: [],
+        echOpen: [],
+        echTaken: false,
+        echRefused: false,
     }
 
 /// ---- Sending ----------------------------------------------------------------------------------
@@ -1132,30 +1204,57 @@ fn publicShare(inout e: engine) -> [byte] {
 fn isAddress(name: str) -> bool = ip.parse(name) is some(_)
 
 fn sendClientHello(inout e: engine, cookie: [byte]) {
+    if e.ech.len() > 0 {
+        sendHiddenHello(e!, cookie)
+        return
+    }
+    const name = "#(e.name)"
+    const random = copy e.helloRandom
+    const built = helloBody(e!, cookie, name, random, false, [])
+    if e.offer.len() > 0 {
+        offerSession(e!, built.0, built.1)
+    } else {
+        var body = copy built.0
+        vector(body!, 2, built.1)
+        sendHandshake(e!, 1, body)
+    }
+}
+
+/// A client hello up to its extensions, and the extensions. `only13` offers nothing older.
+fn helloBody(
+    inout e: engine,
+    cookie: [byte],
+    name: str,
+    random: [byte],
+    only13: bool,
+    tail: [byte],
+) -> ([byte], [byte]) {
     var body: [byte] = [3, 3]
-    append(body!, e.helloRandom)
+    append(body!, random)
     vector(body!, 1, e.sessionId)
-    put(body!, e.capped ? 12 : 18, 2)
+    put(body!, only13 ? 6 : (e.capped ? 12 : 18), 2)
     if !e.capped {
         put(body!, chacha, 2)
         put(body!, aes128, 2)
         put(body!, aes256, 2)
     }
-    for s of [
-        ecdsaChacha,
-        rsaChacha,
-        ecdsaAes128,
-        rsaAes128,
-        ecdsaAes256,
-        rsaAes256,
-    ] { put(body!, s, 2) }
+    if !only13 {
+        for s of [
+            ecdsaChacha,
+            rsaChacha,
+            ecdsaAes128,
+            rsaAes128,
+            ecdsaAes256,
+            rsaAes256,
+        ] { put(body!, s, 2) }
+    }
     body.push!(1)
     body.push!(0)
 
     var ext: [byte] = []
-    if !isAddress(e.name) {
+    if !isAddress(name) {
         var entry: [byte] = [0]
-        vector(entry!, 2, e.name.bytes().toList())
+        vector(entry!, 2, name.bytes().toList())
         var list: [byte] = []
         vector(list!, 2, entry)
         extension(ext!, 0, list)
@@ -1169,7 +1268,9 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     extension(ext!, 10, groups)
     const schemes = signatureSchemes()
     extension(ext!, 13, schemes)
-    if e.capped {
+    if only13 {
+        extension(ext!, 43, [2, 3, 4])
+    } else if e.capped {
         extension(ext!, 43, [2, 3, 3])
     } else {
         extension(ext!, 43, [4, 3, 4, 3, 3])
@@ -1207,12 +1308,447 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
     var shares: [byte] = []
     vector(shares!, 2, e.shares)
     extension(ext!, 51, shares)
-    if e.offer.len() > 0 {
-        offerSession(e!, body, ext)
-    } else {
-        vector(body!, 2, ext)
-        sendHandshake(e!, 1, body)
+    append(ext!, tail)
+    (copy body, copy ext)
+}
+
+/// ---- HPKE (RFC 9180): base mode, X25519 and HKDF-SHA256 -------------------------------------
+
+/// A sealing or opening context: each message takes the next nonce.
+struct hpke {
+    aead: int
+    key: [byte]
+    nonce: [byte]
+    seq: int
+}
+
+fn labeled(suite: [byte], salt: [byte], label: str, ikm: [byte]) -> [byte] {
+    var all = "HPKE-v1".bytes().toList()
+    append(all!, suite)
+    append(all!, "#label".bytes().toList())
+    append(all!, ikm)
+    extract(32, salt, all)
+}
+
+fn labeledExpand(suite: [byte], key: [byte], label: str, info: [byte], length: int) -> [byte] {
+    var all: [byte] = []
+    put(all!, length, 2)
+    append(all!, "HPKE-v1".bytes().toList())
+    append(all!, suite)
+    append(all!, "#label".bytes().toList())
+    append(all!, info)
+    hkdfExpand(32, key, all, length)
+}
+
+/// The key of a context from the X25519 result and the two public keys.
+fn hpkeSchedule(aeadId: int, dh: [byte], enc: [byte], theirs: [byte], info: [byte]) -> hpke {
+    var kemSuite = "KEM".bytes().toList()
+    put(kemSuite!, 0x0020, 2)
+    var context = copy enc
+    append(context!, theirs)
+    const prk = labeled(kemSuite, [], "eae_prk", dh)
+    const shared = labeledExpand(kemSuite, prk, "shared_secret", context, 32)
+    var suite = "HPKE".bytes().toList()
+    put(suite!, 0x0020, 2)
+    put(suite!, 0x0001, 2)
+    put(suite!, aeadId, 2)
+    var schedule: [byte] = [0]
+    append(schedule!, labeled(suite, [], "psk_id_hash", []))
+    append(schedule!, labeled(suite, [], "info_hash", info))
+    const root = labeled(suite, shared, "secret", [])
+    hpke {
+        aead: aeadId,
+        key: labeledExpand(suite, root, "key", schedule, aeadId == 1 ? 16 : 32),
+        nonce: labeledExpand(suite, root, "base_nonce", schedule, 12),
+        seq: 0,
     }
+}
+
+impl hpke {
+    fn next(inout self) -> [byte] {
+        var out: [byte] = copy self.nonce
+        for i of 0..4 { out[11 - i] = out[11 - i] ^ ((self.seq >> (8 * i)) & 255).wrapToByte() }
+        self.seq += 1
+        out
+    }
+
+    fn seal(inout self, plain: [byte], aad: [byte]) -> [byte] {
+        const nonce = self.next!()
+        self.aead == 3 ? aead.seal(self.key, nonce, plain, aad) : aes.seal(
+            self.key,
+            nonce,
+            plain,
+            aad,
+        )
+    }
+
+    fn open(inout self, sealed: [byte], aad: [byte]) -> [byte]? {
+        const nonce = self.next!()
+        self.aead == 3 ? aead.open(self.key, nonce, sealed, aad) : aes.open(
+            self.key,
+            nonce,
+            sealed,
+            aad,
+        )
+    }
+}
+
+/// What the HPKE context is bound to: the words "tls ech", a zero byte, and the configuration.
+fn echInfo(config: [byte]) -> [byte] {
+    var out = "tls ech".bytes().toList()
+    out.push!(0)
+    append(out!, config)
+    out
+}
+
+/// ---- Encrypted Client Hello (RFC 9849), the client's side -------------------------------------
+
+struct ech_offer {
+    id: int
+    maxName: int
+    publicName: string
+    aead: int
+    context: hpke
+    /// The encapsulated key, sent with the first hello only.
+    enc: [byte]
+    random: [byte]
+    /// The transcript of the hello inside.
+    inner: [byte]
+    accepted: bool
+    retry: [byte]
+}
+
+/// A dotted name of letters, digits and hyphens that cannot be read as an address.
+fn hostName(name: [byte]) -> bool {
+    var label = 0
+    var digits = true
+    var good = name.len() > 0 && name.len() < 254
+    for b of name {
+        const c = b to int
+        if c == 46 {
+            good = good && label > 0
+            label = 0
+            digits = true
+        } else {
+            const digit = c >= 48 && c <= 57
+            const letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            good = good && (digit || letter || c == 45)
+            digits = digits && digit
+            label += 1
+            good = good && label <= 63
+        }
+    }
+    good && label > 0 && !digits
+}
+
+/// The first configuration in the list that can be used.
+fn chooseEch(inout e: engine, list: [byte]) -> ech_offer ! tls_error {
+    var outer = readerOf(list)
+    var r = readerOf(outer.vec!(2)?)
+    outer.done()?
+    var chosen: [ech_offer] = []
+    while r.left() > 0 {
+        const version = r.number!(2)?
+        const contents = r.vec!(2)?
+        if version == 0xfe0d && chosen.len() == 0 {
+            var c = readerOf(contents)
+            const id = c.number!(1)?
+            const kem = c.number!(2)?
+            const theirs = c.vec!(2)?
+            var suites = readerOf(c.vec!(2)?)
+            const maxName = c.number!(1)?
+            const publicName = c.vec!(1)?
+            const extensions_ = readExtensions(c.vec!(2)?)?
+            c.done()?
+            var aeadId = 0
+            while suites.left() > 0 {
+                const kdf = suites.number!(2)?
+                const one = suites.number!(2)?
+                if aeadId == 0 && kdf == 1 && one >= 1 && one <= 3 { aeadId = one }
+            }
+            var mandatory = false
+            for kind of extensions_.kinds { mandatory = mandatory || kind >= 0x8000 }
+            if kem == 0x0020 &&
+                theirs.len() == 32 &&
+                aeadId != 0 &&
+                !mandatory &&
+                hostName(publicName) {
+                const secretKey = e.random.bytes!(32)
+                if x25519.shared(secretKey, theirs) is some(dh) {
+                    const enc = x25519.publicKey(secretKey)
+                    var whole: [byte] = [0xfe, 0x0d]
+                    vector(whole!, 2, contents)
+                    var name = ""
+                    for b of publicName { name.pushByte!(b) }
+                    chosen.push!(ech_offer {
+                        id: id,
+                        maxName: maxName,
+                        publicName: name,
+                        aead: aeadId,
+                        context: hpkeSchedule(aeadId, dh, enc, theirs, echInfo(whole)),
+                        enc: enc,
+                        random: e.random.bytes!(32),
+                        inner: [],
+                        accepted: false,
+                        retry: [],
+                    })
+                }
+            }
+        }
+    }
+    if chosen.len() == 0 {
+        return err(fault(tls_kind.badConfig, -1, "no usable configuration for Encrypted Client Hello"))
+    }
+    ok(copy chosen[0])
+}
+
+/// The two hellos: the real one, encrypted inside one that shows only the public name.
+fn sendHiddenHello(inout e: engine, cookie: [byte]) {
+    const name = "#(e.name)"
+    const random = copy e.ech[0].random
+    const built = helloBody(e!, cookie, name, random, true, [0xfe, 0x0d, 0, 1, 1])
+    var body = copy built.0
+    vector(body!, 2, built.1)
+    var message: [byte] = [1]
+    vector(message!, 3, body)
+    append(e.ech[0].inner!, message)
+
+    /// Sent without the session id, which the outer hello carries, and padded so that the name's length and the
+    /// message's say little.
+    const idEnd = 35 + e.sessionId.len()
+    var encoded = cut(body, 0, 34)
+    encoded.push!(0)
+    append(encoded!, cut(body, idEnd, body.len()))
+    const spare = isAddress(name) ? e.ech[0].maxName + 9 : e.ech[0].maxName - name.len()
+    for i of 0..spare { encoded.push!(0) }
+    while encoded.len() % 32 != 0 { encoded.push!(0) }
+
+    var outerExt: [byte] = [0, 0, 1]
+    put(outerExt!, e.ech[0].aead, 2)
+    outerExt.push!(e.ech[0].id.wrapToByte())
+    vector(outerExt!, 2, e.retried ? [] : e.ech[0].enc)
+    const sealedLength = encoded.len() + 16
+    put(outerExt!, sealedLength, 2)
+    for i of 0..sealedLength { outerExt.push!(0) }
+    var tail: [byte] = []
+    extension(tail!, 0xfe0d, outerExt)
+
+    const publicName = "#(e.ech[0].publicName)"
+    const outerRandom = copy e.helloRandom
+    const outer = helloBody(e!, cookie, publicName, outerRandom, true, tail)
+    var outerBody = copy outer.0
+    vector(outerBody!, 2, outer.1)
+    /// The whole outer hello, payload zeroed, is authenticated with what it carries.
+    const sealed = e.ech[0].context.seal!(encoded, outerBody)
+    for i of 0..sealed.len() { outerBody[outerBody.len() - sealed.len() + i] = sealed[i] }
+    sendHandshake(e!, 1, outerBody)
+}
+
+/// Eight bytes that only someone who read the inner hello can make, from the server's answer with the eight
+/// bytes at `at` still zero.
+fn echConfirmation(
+    suite: int,
+    innerRandom: [byte],
+    inner: [byte],
+    answer: [byte],
+    at: int,
+    label: str,
+) -> [byte] {
+    const size = hashSize(suite)
+    var transcript: [byte] = copy inner
+    var blank: [byte] = copy answer
+    for i of 0..8 { blank[at + i] = 0 }
+    append(transcript!, blank)
+    expandLabel(size, extract(size, zeros(size), innerRandom), label, digest(size, transcript), 8)
+}
+
+/// Where the body of the extension of this kind starts in a server hello message.
+fn extensionAt(message: [byte], kind: int) -> int {
+    var at = 4 + 34
+    at += 1 + (message[at] to int) + 3 + 2
+    var found = -1
+    while found < 0 && at + 4 <= message.len() {
+        const one = (message[at] to int) * 256 + (message[at + 1] to int)
+        if one == kind { found = at + 4 }
+        at += 4 + (message[at + 2] to int) * 256 + (message[at + 3] to int)
+    }
+    found
+}
+
+/// ---- Encrypted Client Hello, the server's side -----------------------------------------------
+
+/// The extension in a client hello: the cipher suite, the key's number, the encapsulated key and the sealed
+/// hello, and where that last one starts in the body.
+struct ech_outer {
+    kdf: int
+    aead: int
+    id: int
+    enc: [byte]
+    payload: [byte]
+    at: int
+}
+
+/// The extension's body inside a client hello's, and where it starts; -1 when there is none.
+fn findHidden(body: [byte]) -> (int, [byte]) ! tls_error {
+    var r = readerOf(body)
+    r.take!(34)?
+    r.vec!(1)?
+    r.vec!(2)?
+    r.vec!(1)?
+    var at = -1
+    var found: [byte] = []
+    if r.left() > 0 {
+        var list = readerOf(r.vec!(2)?)
+        var offset = body.len() - list.left()
+        while list.left() > 0 {
+            const kind = list.number!(2)?
+            const data = list.vec!(2)?
+            if kind == 0xfe0d {
+                at = offset + 4
+                found = copy data
+            }
+            offset += 4 + data.len()
+        }
+    }
+    r.done()?
+    ok((at, found))
+}
+
+/// A client hello as it arrived. Gives the one to go on with: the hidden one when it can be read, and otherwise
+/// the message itself.
+fn unwrapHello(inout e: engine, message: [byte]) -> [byte] ! tls_error {
+    const body = cut(message, 4, message.len())
+    const found = findHidden(body)?
+    if found.0 < 0 {
+        if e.echTaken { return err(fault(tls_kind.protocol, 109, "the second hello is no longer encrypted")) }
+        return ok(copy message)
+    }
+    var r = readerOf(found.1)
+    const type_ = r.number!(1)?
+    /// The inner form never comes over the network to the server that does the decrypting.
+    if type_ != 0 { return err(illegal("an inner client hello was sent in the clear")) }
+    const kdf = r.number!(2)?
+    const aeadId = r.number!(2)?
+    const id = r.number!(1)?
+    const enc = r.vec!(2)?
+    const payload = r.vec!(2)?
+    r.done()?
+    /// Refused once, the second hello's is not looked at.
+    if e.echRefused { return ok(copy message) }
+    var aad: [byte] = copy body
+    for i of 0..payload.len() { aad[found.0 + found.1.len() - payload.len() + i] = 0 }
+    var encoded: [byte] = []
+    if e.echTaken {
+        if aeadId != e.echOpen[0].aead || kdf != 1 || enc.len() != 0 {
+            return err(illegal("the second encrypted hello does not match the first"))
+        }
+        if e.echOpen[0].open!(payload, aad) is some(plain) {
+            encoded = copy plain
+        } else {
+            return err(fault(tls_kind.protocol, 51, "the second encrypted hello could not be decrypted"))
+        }
+    } else {
+        if e.retried { return ok(copy message) }
+        var taken = false
+        for k of e.echKeys {
+            if !taken &&
+                k.config.len() > 8 &&
+                (k.config[4] to int) == id &&
+                kdf == 1 &&
+                aeadId >= 1 &&
+                aeadId <= 3 && enc.len() == 32 {
+                if x25519.shared(k.secret, enc) is some(dh) {
+                    var context = hpkeSchedule(
+                        aeadId,
+                        dh,
+                        enc,
+                        x25519.publicKey(k.secret),
+                        echInfo(k.config),
+                    )
+                    if context.open!(payload, aad) is some(plain) {
+                        encoded = copy plain
+                        e.echOpen = [copy context]
+                        taken = true
+                    }
+                }
+            }
+        }
+        if !taken {
+            /// Not ours to read (an old key, or a stand-in): the handshake goes on in the open.
+            e.echRefused = e.echKeys.len() > 0
+            return ok(copy message)
+        }
+        e.echTaken = true
+    }
+    innerHello(body, encoded)
+}
+
+/// Puts the hidden hello together again: the session id of the outer one, and the extensions it was told to
+/// take from there.
+fn innerHello(outer: [byte], encoded: [byte]) -> [byte] ! tls_error {
+    var o = readerOf(outer)
+    o.take!(34)?
+    const session = o.vec!(1)?
+    o.vec!(2)?
+    o.vec!(1)?
+    const outside = readExtensions(o.vec!(2)?)?
+    var r = readerOf(encoded)
+    const start = r.take!(34)?
+    const own = r.vec!(1)?
+    if own.len() != 0 { return err(illegal("the inner hello has a session id of its own")) }
+    const suites = r.vec!(2)?
+    const compression = r.vec!(1)?
+    var list = readerOf(r.vec!(2)?)
+    while r.left() > 0 {
+        if r.number!(1)? != 0 { return err(illegal("the padding of the inner hello is not zero")) }
+    }
+    var ext: [byte] = []
+    var next = 0
+    var versions: [int] = []
+    var marked = false
+    while list.left() > 0 {
+        const kind = list.number!(2)?
+        const data = list.vec!(2)?
+        if kind == 0xfd00 {
+            var named = readerOf(data)
+            var wanted = readerOf(named.vec!(1)?)
+            named.done()?
+            if wanted.left() == 0 { return err(decodeError()) }
+            while wanted.left() > 0 {
+                const want = wanted.number!(2)?
+                /// In the outer hello's order, so that one pass finds them and none is taken twice.
+                while next < outside.kinds.len() && outside.kinds[next] != want { next += 1 }
+                if want == 0xfe0d || want == 0xfd00 || next >= outside.kinds.len() {
+                    return err(illegal("the inner hello asks for an extension the outer one does not have"))
+                }
+                if want == 43 { versions = versionsOf(outside.bodies[next])? }
+                extension(ext!, want, outside.bodies[next])
+                next += 1
+            }
+        } else {
+            if kind == 43 { versions = versionsOf(data)? }
+            if kind == 0xfe0d { marked = data == [1] }
+            extension(ext!, kind, data)
+        }
+    }
+    var older = versions.len() == 0
+    for v of versions { older = older || (v < 0x0304 && v & 0x0f0f != 0x0a0a) }
+    if !marked || older { return err(illegal("the inner hello is not one for TLS 1.3 alone")) }
+    var body: [byte] = copy start
+    vector(body!, 1, session)
+    vector(body!, 2, suites)
+    vector(body!, 1, compression)
+    vector(body!, 2, ext)
+    var message: [byte] = [1]
+    vector(message!, 3, body)
+    ok(message)
+}
+
+fn versionsOf(data: [byte]) -> [int] ! tls_error {
+    var r = readerOf(data)
+    const out = numbers(r.vec!(1)?)?
+    r.done()?
+    ok(out)
 }
 
 /// ---- Stapled certificate status ----------------------------------------------------------------
@@ -1721,7 +2257,11 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
     if e.at == stage.open { return handleLate(e!, kind, r!) }
     if e.old { return handleOld(e!, kind, message, r!) }
     if e.isServer {
-        if e.at == stage.hello && kind == 1 { return onClientHello(e!, message, r!) }
+        if e.at == stage.hello && kind == 1 {
+            const real = unwrapHello(e!, message)?
+            var inside = readerOf(cut(real, 4, real.len()))
+            return onClientHello(e!, real, inside!)
+        }
         return onClientFlight(e!, kind, message, r!)
     }
     if e.at == stage.hello && kind == 2 { return onServerHello(e!, message, r!) }
@@ -1925,7 +2465,7 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     for kind of ext.kinds {
         if kind != 43 &&
             kind != 51 &&
-            !(retry && kind == 44) &&
+            !(retry && (kind == 44 || (kind == 0xfe0d && e.ech.len() > 0))) &&
             !(!retry && kind == 41 && e.offer.len() > 0) {
             return err(fault(tls_kind.protocol, 110, "the server hello has an extension that was not asked for"))
         }
@@ -1951,6 +2491,28 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         } else if cookie.len() == 0 {
             return err(illegal("the server asked again for nothing new"))
         }
+        if e.ech.len() > 0 {
+            const at = ext.find(0xfe0d)
+            if at >= 0 {
+                if ext.bodies[at].len() != 8 { return err(decodeError()) }
+                const where = extensionAt(message, 0xfe0d)
+
+                var hashed: [byte] = [254]
+                vector(hashed!, 3, digest(hashSize(suite), e.ech[0].inner))
+                e.ech[0].accepted = ext.bodies[at] == echConfirmation(
+                    suite,
+                    e.ech[0].random,
+                    hashed,
+                    message,
+                    where,
+                    "hrr ech accept confirmation",
+                )
+            }
+            var hashed: [byte] = [254]
+            vector(hashed!, 3, digest(hashSize(suite), e.ech[0].inner))
+            append(hashed!, message)
+            e.ech[0].inner = hashed
+        }
         replaceFirstHello(e!)
         append(e.transcript!, message)
         if e.offer.len() > 0 && hashSize(e.offer[0].suite) != hashSize(suite) { e.offer = [] }
@@ -1971,6 +2533,29 @@ fn acceptServerHello(
 ) -> void ! tls_error {
     if e.retried && suite != e.suite { return err(illegal("the server changed its suite")) }
     e.suite = suite
+    if e.ech.len() > 0 {
+        const expected = echConfirmation(
+            suite,
+            e.ech[0].random,
+            e.ech[0].inner,
+            message,
+            30,
+            "ech accept confirmation",
+        )
+        const confirmed = cut(message, 30, 38) == expected
+        if e.retried && e.ech[0].accepted && !confirmed {
+            return err(illegal("the server took the encrypted hello and then did not"))
+        }
+        if e.retried && !e.ech[0].accepted && confirmed {
+            return err(illegal("the server refused the encrypted hello and then took it"))
+        }
+        e.ech[0].accepted = confirmed
+        if confirmed {
+            /// From here on the hidden hello is the one that was sent.
+            e.transcript = copy e.ech[0].inner
+            e.helloRandom = copy e.ech[0].random
+        }
+    }
     if k < 0 { return err(illegal("the server sent no key share")) }
     const chosen = ext.find(41)
     if chosen >= 0 {
@@ -2025,7 +2610,18 @@ fn onEncryptedExtensions(inout e: engine, inout r: reader) -> void ! tls_error {
         if kind == 16 {
             chosenProtocol(e!, ext.bodies[i])?
         } else if kind == 0 {
-            nameAck(e, ext.bodies[i])?
+            /// Refused, the name that was answered is the public one.
+            if !(e.ech.len() > 0 && !e.ech[0].accepted) { nameAck(e, ext.bodies[i])? }
+        } else if kind == 0xfe0d && e.ech.len() > 0 && !e.ech[0].accepted {
+            var list = readerOf(ext.bodies[i])
+            var configs = readerOf(list.vec!(2)?)
+            list.done()?
+            if configs.left() == 0 { return err(decodeError()) }
+            while configs.left() > 0 {
+                configs.number!(2)?
+                configs.vec!(2)?
+            }
+            e.ech[0].retry = copy ext.bodies[i]
         } else if kind == 42 && e.resumedSession && e.earlyKeys.on {
             if ext.bodies[i].len() != 0 { return err(decodeError()) }
             if e.suite != e.offer[0].suite ||
@@ -2117,7 +2713,10 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
         }
     } else {
         if chain.len() == 0 { return err(fault(tls_kind.certificate, 50, "the server sent no certificate")) }
-        switch x509.verify(chain, e.roots, e.name, e.now, x509.usage.server) {
+        /// Refused, the server has to be the one the public name stands for.
+        const refusedEch = e.ech.len() > 0 && !e.ech[0].accepted
+        const expected = refusedEch ? "#(e.ech[0].publicName)" : "#(e.name)"
+        switch x509.verify(chain, e.roots, expected, e.now, x509.usage.server) {
             case ok(_): {}
             case err(problem): return err(refused(problem))
         }
@@ -2163,7 +2762,8 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     }
     if e.certificateAsked {
         const scheme = chooseScheme(e.id.kind, e.requestSchemes)
-        if scheme == 0 {
+        /// A server that did not read the hidden hello is shown no certificate.
+        if scheme == 0 || (e.ech.len() > 0 && !e.ech[0].accepted) {
             sendCertificate(e!, context, [], [])
         } else {
             const chain = copy e.id.chain
@@ -2185,6 +2785,17 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
         digest(size, e.transcript),
     )
     e.writeKeys = keysFrom(e.suite, clientData)
+    /// Refused: the handshake was finished only to learn, from someone proven to be the public name, what to use
+    /// instead. The connection is not for use.
+    if e.ech.len() > 0 && !e.ech[0].accepted {
+        var problem = fault(
+            tls_kind.echRequired,
+            121,
+            "the server did not take the encrypted client hello",
+        )
+        problem.retryConfigs = copy e.ech[0].retry
+        return err(problem)
+    }
     finishHandshake(e!)
 }
 
@@ -2301,7 +2912,12 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         var chosen: [byte] = []
         put(chosen!, want, 2)
         extension(retryExt!, 51, chosen)
-        sendServerHello(e!, retryRandom(), retryExt)
+        if e.echTaken {
+            extension(retryExt!, 0xfe0d, zeros(8))
+            confirmRetry(e!, retryExt)
+        } else {
+            sendServerHello(e!, retryRandom(), retryExt)
+        }
         if e.sessionId.len() > 0 { append(e.output!, [20, 3, 3, 0, 1, 1]) }
     } else {
         const at = ext.find(41)
@@ -2347,7 +2963,21 @@ fn answerClientHello(
     vector(share!, 2, mine)
     extension(helloExt!, 51, share)
     if e.resumedSession { extension(helloExt!, 41, [0, 0]) }
-    sendServerHello(e!, e.random.bytes!(32), helloExt)
+    var random = e.random.bytes!(32)
+    if e.echTaken {
+        for i of 24..32 { random[i] = 0 }
+        const answer = serverHello(e, random, helloExt)
+        const proof = echConfirmation(
+            e.suite,
+            e.helloRandom,
+            e.transcript,
+            answer,
+            30,
+            "ech accept confirmation",
+        )
+        for i of 0..8 { random[24 + i] = proof[i] }
+    }
+    sendServerHello(e!, random, helloExt)
     if e.sessionId.len() > 0 && !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
 
     startHandshakeKeys(e!, shared)
@@ -2365,6 +2995,7 @@ fn answerClientHello(
     var encrypted: [byte] = []
     if e.alpnChosen.len() > 0 { extension(encrypted!, 16, protocolList(e.alpnChosen)) }
     if e.earlyTaken { extension(encrypted!, 42, []) }
+    if e.echRefused { extension(encrypted!, 0xfe0d, echConfigList(e.echKeys)) }
     var body: [byte] = []
     vector(body!, 2, encrypted)
     sendHandshake(e!, 8, body)
@@ -2483,14 +3114,41 @@ fn has0(data: [byte]) -> bool {
     false
 }
 
-fn sendServerHello(inout e: engine, random: [byte], ext: [byte]) {
+/// A retry request that says the hidden hello was read, in the last eight bytes of its extensions.
+fn confirmRetry(inout e: engine, ext: [byte]) {
+    const random = retryRandom()
+    var answer = serverHello(e, random, ext)
+    const at = answer.len() - 8
+    /// The first hello stands in the transcript as its hash already.
+    const proof = echConfirmation(
+        e.suite,
+        e.helloRandom,
+        e.transcript,
+        answer,
+        at,
+        "hrr ech accept confirmation",
+    )
+    var filled: [byte] = copy ext
+    for i of 0..8 { filled[filled.len() - 8 + i] = proof[i] }
+    sendServerHello(e!, random, filled)
+}
+
+fn serverHello(e: engine, random: [byte], ext: [byte]) -> [byte] {
     var body: [byte] = [3, 3]
     append(body!, random)
     vector(body!, 1, e.sessionId)
     put(body!, e.suite, 2)
     body.push!(0)
     vector(body!, 2, ext)
-    sendHandshake(e!, 2, body)
+    var message: [byte] = [2]
+    vector(message!, 3, body)
+    message
+}
+
+fn sendServerHello(inout e: engine, random: [byte], ext: [byte]) {
+    const message = serverHello(e, random, ext)
+    append(e.transcript!, message)
+    sendRecords(e!, 22, message)
 }
 
 /// The client is done with the early keys.
@@ -2909,6 +3567,9 @@ impl stream {
 
     //~ As `engine.session`.
     fn session(self) -> session? = self.state.session()
+
+    //~ As `engine.echAccepted`.
+    fn echAccepted(self) -> bool = self.state.echAccepted()
 
     //~ As `engine.earlyDataAccepted`.
     fn earlyDataAccepted(self) -> bool = self.state.earlyDataAccepted()

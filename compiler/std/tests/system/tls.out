@@ -52,6 +52,14 @@ forged proof: server: the proof for the ticket is wrong [51]
 0-rtt ticket older than the memory: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
 0-rtt small limit: true, resumed false, taken false 0 bytes, logged false, 3 bytes after
 0-rtt more than the ticket allows: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
+ech taken: true, taken true true, name in clear false
+ech taken, wrong hidden name: client: secret.test: the certificate is for another name (CN=pelago.test) [42], new configurations false, name in clear false
+ech old key: client: the server did not take the encrypted client hello [121], new configurations true, name in clear false
+ech with the new ones: client: secret.test: the certificate is for another name (CN=pelago.test) [42], new configurations false, name in clear false
+ech no keys at the server: client: the server did not take the encrypted client hello [121], new configurations false, name in clear false
+ech changed on the way: client: the server hello is wrong [47], new configurations false, name in clear false
+ech public name without a certificate: client: public.test: the certificate is for another name (CN=pelago.test) [42], new configurations false, name in clear false
+ech junk list: client: no usable configuration for Encrypted Client Hello [-1]
 asked pelago.test 772: true 
 asked other.test 772: true 
 asked third.test 772: false client: third.test: the certificate is for another name (CN=pelago.test) [42]

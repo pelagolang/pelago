@@ -597,6 +597,76 @@ fn zeroRttAll() -> int ! error {{
     ok(0)
 }}
 
+/// One connection with an encrypted client hello. `keys` are the server's, `tamper` changes a byte of the first
+/// flight.
+fn hidden(label: str, list: [byte], keys: [tls.ech_key], certName: str, tamper: int) -> [byte] ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: ["h2"], ech: copy list }}
+    var made: [tls.engine] = []
+    switch tls.engine.client(certName, config!!, entropy(3), at) {{
+        case ok(one): made.push!(copy one)
+        case err(e): {{
+            print("#label: client: #(describe(e))")
+            return ok([])
+        }}
+    }}
+    var c = copy made[0]
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var server = tls.server_config {{ identity: id, alpn: ["h2"] }}
+    server.echKeys = copy keys
+    var s = tls.engine.server(server!!, entropy(4), at)?
+    var shown = false
+    for i of 0..4 {{
+        var sent = c.takeOutgoing!()
+        if i == 0 {{
+            /// Whether the name asked for is anywhere in what goes over the wire.
+            const needle = certName.bytes().toList()
+            for k of 0..sent.len() {{
+                var same = k + needle.len() <= sent.len()
+                for j of 0..needle.len() {{ same = same && sent[k + j] == needle[j] }}
+                shown = shown || same
+            }}
+            if tamper > 0 {{ sent[tamper] = sent[tamper] ^ 1 }}
+        }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok([])
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e)), new configurations #(e.retryConfigs.len() > 0), name in clear #shown")
+                return ok(copy e.retryConfigs)
+            }}
+        }}
+    }}
+    print("#label: #(s.established() && c.established()), taken #(c.echAccepted()) #(s.echAccepted()), name in clear #shown")
+    ok([])
+}}
+
+fn encrypted() -> int ! error {{
+    /// The leaf is for `pelago.test` alone. It is the hidden name where the offer is taken, and the public one
+    /// where it is refused.
+    const key = tls.echKey(7, "public.test", entropy(21))?
+    const list = tls.echConfigList([copy key])
+    const open = tls.echKey(7, "pelago.test", entropy(21))?
+    const old = tls.echKey(7, "pelago.test", entropy(22))?
+    hidden("ech taken", list, [copy key], "pelago.test", 0)?
+    hidden("ech taken, wrong hidden name", list, [copy key], "secret.test", 0)?
+    const given = hidden("ech old key", tls.echConfigList([copy old]), [copy open], "secret.test", 0)?
+    hidden("ech with the new ones", given, [copy open], "secret.test", 0)?
+    hidden("ech no keys at the server", tls.echConfigList([copy old]), [], "secret.test", 0)?
+    hidden("ech changed on the way", list, [copy key], "secret.test", 60)?
+    hidden("ech public name without a certificate", list, [], "secret.test", 0)?
+    hidden("ech junk list", [0, 4, 9, 9, 0, 0], [copy key], "secret.test", 0)?
+    ok(0)
+}}
+
 fn secrets(highest: int) -> int ! error {{
     var roots = x509.roots.empty()
     roots.addPem!(caPem)?
@@ -650,6 +720,7 @@ fn main() -> void ! error {{
     mutual("untrusted client certificate", true, otherPem, 772)?
     resumption()?
     zeroRttAll()?
+    encrypted()?
     for version of [772, 771] {{
         byName("pelago.test", version)?
         byName("other.test", version)?
