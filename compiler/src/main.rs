@@ -62,6 +62,7 @@ fn real_main() {
         }
         Some("grammar") => print!("{}", pelago::editors::textmate_grammar()),
         Some("tokens") => print_punct(),
+        Some("explain") => explain(args.next().as_deref()),
         Some("std") => match args.next().as_deref() {
             Some("--json") => println!("{}", pelago::package::std_tree_json()),
             _ => print!("{}", pelago::package::std_tree_text()),
@@ -224,6 +225,24 @@ fn real_main() {
     }
 }
 
+/// `pelago explain E0201`: the page of one code. Without a code, the list of them.
+fn explain(code: Option<&str>) {
+    use pelago::codes::Code;
+    let Some(code) = code else {
+        for c in Code::ALL {
+            println!("{c}  {}", c.title());
+        }
+        return;
+    };
+    match Code::parse(code) {
+        Some(c) => print!("{}", c.page()),
+        None => {
+            eprintln!("there is no error code `{code}`; `pelago explain` lists them");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn usage() {
     eprintln!("usage: pelago <command>");
     eprintln!();
@@ -231,6 +250,9 @@ fn usage() {
     eprintln!("  --version [--verbose]  print the version (commit and date on non-stable builds)");
     eprintln!(
         "  self update [--channel stable|beta|rc|nightly]  install the newest release of a channel"
+    );
+    eprintln!(
+        "  explain [code]  what an error code means, with an example; without a code, every code"
     );
     eprintln!("  keywords   list every keyword, hard ones first");
     eprintln!("  tokens     list operators and punctuation");
@@ -449,11 +471,18 @@ fn parse_file(path: &str, keep_docs: bool) {
     let index = LineIndex::new(&src);
     for error in &lex_errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.kind.message());
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.kind.code(),
+            error.kind.message()
+        );
     }
     for error in &out.errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.message);
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.code, error.message
+        );
     }
     if !lex_errors.is_empty() || !out.errors.is_empty() {
         std::process::exit(1);
@@ -515,7 +544,11 @@ fn lex_file(path: &str) {
     }
     for error in &out.errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.kind.message());
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.kind.code(),
+            error.kind.message()
+        );
     }
     if !out.errors.is_empty() {
         std::process::exit(1);

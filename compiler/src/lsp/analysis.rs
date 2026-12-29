@@ -77,7 +77,7 @@ pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysi
     let typed = check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start, d.span.end));
+    diags.sort_by_key(|d| (d.module(), d.span().start, d.span().end));
     diags.dedup();
     let module_of = |package: PackageId, f: &SourceFile| {
         program
@@ -1177,7 +1177,7 @@ impl Analysis {
     /// misspelt name.
     pub fn suggestion_fixes(&self, m: ModuleId) -> Vec<Fix> {
         let mut out = Vec::new();
-        for d in self.diags.iter().filter(|d| d.module == m) {
+        for d in self.diags.iter().filter(|d| d.module() == m) {
             let Some(rest) = d.message.split("; did you mean `").nth(1) else {
                 continue;
             };
@@ -1186,8 +1186,8 @@ impl Analysis {
             };
             out.push(Fix {
                 title: format!("Change to `{want}`"),
-                trigger: d.span,
-                edit: d.span,
+                trigger: d.span(),
+                edit: d.span(),
                 new_text: want.to_string(),
             });
         }

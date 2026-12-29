@@ -223,22 +223,24 @@ impl Session {
         let mut diags = typed.diagnostics.clone();
         diags.extend(crate::values::check(&program, &resolved, &typed));
         let mut problems = String::new();
-        for d in diags.iter().filter(|d| !d.warning) {
-            let module = program.module(d.module);
+        for d in diags.iter().filter(|d| d.is_error()) {
+            let module = program.module(d.module());
             let index = crate::span::LineIndex::new(&module.src);
-            let (line, col) = index.line_col(&module.src, d.span.start);
+            let (line, col) = index.line_col(&module.src, d.span().start);
             problems.push_str(&format!(
-                "{}:{line}:{col}: error: {}\n",
-                module.path, d.message
+                "{}:{line}:{col}: {}: {}\n",
+                module.path,
+                d.head(),
+                d.message
             ));
         }
         if !problems.is_empty() {
             return Err(problems);
         }
         let lowered = crate::lower::lower_debug(&program, &resolved, &typed);
-        for d in lowered.diagnostics.iter().filter(|d| !d.warning) {
-            let module = program.module(d.module);
-            problems.push_str(&format!("{}: error: {}\n", module.path, d.message));
+        for d in lowered.diagnostics.iter().filter(|d| d.is_error()) {
+            let module = program.module(d.module());
+            problems.push_str(&format!("{}: {}: {}\n", module.path, d.head(), d.message));
         }
         if !problems.is_empty() {
             return Err(problems);

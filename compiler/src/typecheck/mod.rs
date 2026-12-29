@@ -29,6 +29,7 @@ mod stmt;
 mod tests;
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::package::{Diagnostic, Module, ModuleId, PackageId, Program};
 use crate::resolve::{Def, DefId, DefKind, Resolved};
 use crate::span::Span;
@@ -894,14 +895,14 @@ impl<'p> Checker<'p> {
                 let def = self.def(d);
                 let (name, span, file) = (def.name.clone(), def.span, def.file);
                 if let Some(file) = file {
-                    self.diags.push(Diagnostic {
-                        module: file,
+                    self.diags.push(Diagnostic::error(
+                        Code::InfiniteType,
+                        file,
                         span,
-                        message: format!(
+                        format!(
                             "`{name}` contains itself, so it would be infinitely large; put the inner one in a `box<{name}>`"
                         ),
-                        warning: false,
-                    });
+                    ));
                 }
             }
         }
@@ -957,13 +958,9 @@ impl<'p> Checker<'p> {
 
     // ---- Small helpers --------------------------------------------------------------------
 
-    pub(crate) fn err(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: self.file,
-            span,
-            message: message.into(),
-            warning: false,
-        });
+    pub(crate) fn err(&mut self, code: Code, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(code, self.file, span, message));
     }
 
     /// Remembers that the expression at `span` runs `def` with these type arguments.
@@ -974,13 +971,9 @@ impl<'p> Checker<'p> {
     }
 
     /// Something worth fixing that does not stop compilation.
-    pub(crate) fn warn(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: self.file,
-            span,
-            message: message.into(),
-            warning: true,
-        });
+    pub(crate) fn warn(&mut self, code: Code, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::warning(code, self.file, span, message));
     }
 
     fn def(&self, d: DefId) -> &'p Def {
@@ -1200,7 +1193,11 @@ impl<'p> Checker<'p> {
                         self.c_structs.insert(def);
                     } else {
                         self.file = file;
-                        self.err(a.name.span, "`@c` goes on a `struct`");
+                        self.err(
+                            Code::BadAttributeUse,
+                            a.name.span,
+                            "`@c` goes on a `struct`",
+                        );
                     }
                 }
                 if let Some(a) = item
@@ -1213,7 +1210,11 @@ impl<'p> Checker<'p> {
                         self.c_vectors.insert(def);
                     } else {
                         self.file = file;
-                        self.err(a.name.span, "`@vector` goes on a `struct`");
+                        self.err(
+                            Code::BadAttributeUse,
+                            a.name.span,
+                            "`@vector` goes on a `struct`",
+                        );
                     }
                 }
                 if item
@@ -1430,7 +1431,11 @@ impl<'p> Checker<'p> {
                 let saved = self.file;
                 self.file = file;
                 if !matches!(decl.target.kind, TypeKind::Error) {
-                    self.err(decl.target.span, "this is not an interface");
+                    self.err(
+                        Code::BadOperatorImpl,
+                        decl.target.span,
+                        "this is not an interface",
+                    );
                 }
                 self.file = saved;
             }
@@ -1508,12 +1513,20 @@ impl<'p> Checker<'p> {
             }
             self.file = file;
             if !self.c_structs.contains(&def) {
-                self.err(a.name.span, format!("`@{name}` goes on a `@c struct`"));
+                self.err(
+                    Code::BadAttributeUse,
+                    a.name.span,
+                    format!("`@{name}` goes on a `@c struct`"),
+                );
                 continue;
             }
             if name != "align" {
                 if !a.args.is_empty() {
-                    self.err(a.name.span, format!("`@{name}` takes no argument"));
+                    self.err(
+                        Code::BadAttributeUse,
+                        a.name.span,
+                        format!("`@{name}` takes no argument"),
+                    );
                 }
                 layout.packed |= name == "packed";
                 layout.union |= name == "union";
@@ -1530,7 +1543,11 @@ impl<'p> Checker<'p> {
             };
             match n {
                 Some(n @ (1 | 2 | 4 | 8 | 16)) => layout.align = n,
-                _ => self.err(a.name.span, "`@align` takes 1, 2, 4, 8 or 16"),
+                _ => self.err(
+                    Code::BadAttributeUse,
+                    a.name.span,
+                    "`@align` takes 1, 2, 4, 8 or 16",
+                ),
             }
         }
         if layout != CLayout::default() {
@@ -1560,13 +1577,21 @@ impl<'p> Checker<'p> {
             }
             let Some(bits) = &f.bits else {
                 if unnamed {
-                    self.err(f.name.span, "only a bit field can go without a name");
+                    self.err(
+                        Code::BadCLayout,
+                        f.name.span,
+                        "only a bit field can go without a name",
+                    );
                 }
                 out.push(entry);
                 continue;
             };
             if !self.c_structs.contains(&def) {
-                self.err(bits.span, "bit fields go in a `@c struct`");
+                self.err(
+                    Code::BadCLayout,
+                    bits.span,
+                    "bit fields go in a `@c struct`",
+                );
                 continue;
             }
             let src = &self.program.module(file).src;
@@ -1582,7 +1607,11 @@ impl<'p> Checker<'p> {
                 "uint64" => (8, false, 64),
                 "bool" => (1, false, 1),
                 _ => {
-                    self.err(f.ty.span, "a bit field is a sized integer or a `bool`");
+                    self.err(
+                        Code::BadCLayout,
+                        f.ty.span,
+                        "a bit field is a sized integer or a `bool`",
+                    );
                     continue;
                 }
             };
@@ -1597,16 +1626,22 @@ impl<'p> Checker<'p> {
                     entry.width = Some(w as u8);
                 }
                 Some(0) => self.err(
+                    Code::BadCLayout,
                     bits.span,
                     "only an unnamed bit field, `_`, can have width 0",
                 ),
                 _ => self.err(
+                    Code::BadCLayout,
                     bits.span,
                     format!("the width of a `{ty}` bit field is a number from 1 to {most}"),
                 ),
             }
             if unnamed && f.default.is_some() {
-                self.err(f.name.span, "an unnamed bit field has no value");
+                self.err(
+                    Code::BadCLayout,
+                    f.name.span,
+                    "an unnamed bit field has no value",
+                );
             }
             entry.unit = unit;
             entry.signed = signed;
@@ -1617,7 +1652,11 @@ impl<'p> Checker<'p> {
         }
         let layout = self.c_layouts.entry(def).or_default();
         if layout.union {
-            self.err(self.def(def).span, "a `@union` has no bit fields");
+            self.err(
+                Code::BadCLayout,
+                self.def(def).span,
+                "a `@union` has no bit fields",
+            );
         }
         self.c_layouts.entry(def).or_default().bits = true;
         self.c_bits.insert(def, out);
@@ -1686,19 +1725,28 @@ impl<'p> Checker<'p> {
             self.file = file;
             let span = self.def(d).span;
             if !info.generics.is_empty() {
-                self.err(span, "a `@c struct` has no type parameters");
+                self.err(
+                    Code::BadCLayout,
+                    span,
+                    "a `@c struct` has no type parameters",
+                );
             }
             if self.res.member(d, "deinit").is_some() || self.linear.contains(&d) {
                 self.err(
+                    Code::BadCLayout,
                     span,
                     "a `@c struct` is plain data: no `deinit`, not `linear`",
                 );
             }
             if info.fields.is_empty() {
-                self.err(span, "a `@c struct` needs a field: C has no empty struct");
+                self.err(
+                    Code::BadCLayout,
+                    span,
+                    "a `@c struct` needs a field: C has no empty struct",
+                );
             }
             if self.c_vectors.contains(&d) && !self.c_vector_ok(&info.fields) {
-                self.err(span, "a `@vector struct` is 8 or 16 bytes of one number type: `float32`, `float64` or a sized integer");
+                self.err(Code::BadCLayout, span, "a `@vector struct` is 8 or 16 bytes of one number type: `float32`, `float64` or a sized integer");
             }
             if self.c_layouts.get(&d).is_some_and(|l| l.union) {
                 self.check_union(d, info);
@@ -1706,7 +1754,7 @@ impl<'p> Checker<'p> {
             for &(f, t) in &info.fields {
                 if !self.c_field_ok(t) {
                     let span = self.def(f).span;
-                    self.err(
+                    self.err(Code::BadCLayout,
                         span,
                         "C cannot lay this out: use a sized number, `bool`, `char`, `ptr`, a `@c struct` or a fixed array `[T; N]` of these",
                     );
@@ -1722,6 +1770,7 @@ impl<'p> Checker<'p> {
         let span = self.def(def).span;
         if self.res.member(def, "init").is_some() {
             self.err(
+                Code::BadCLayout,
                 span,
                 "a `@union` has no `init`: write `name { field: value }`",
             );
@@ -1729,10 +1778,14 @@ impl<'p> Checker<'p> {
         for &(f, t) in &info.fields {
             let at = self.def(f).span;
             if matches!(self.nodes.get(&f), Some(Node::Field { f, .. }) if f.default.is_some()) {
-                self.err(at, "a `@union` field has no default value");
+                self.err(
+                    Code::BadCLayout,
+                    at,
+                    "a `@union` field has no default value",
+                );
             }
             if self.holds_bool_or_char(t, 0) {
-                self.err(
+                self.err(Code::BadCLayout,
                     at,
                     "a `@union` field cannot hold a `bool` or a `char`: the bytes may have been written through another field",
                 );
@@ -1823,7 +1876,7 @@ impl<'p> Checker<'p> {
                 None | Some(Mode::Let) => {}
                 // C gets the address of a copy; the copy is written back after the call.
                 Some(Mode::Inout) => {}
-                Some(_) => self.err(
+                Some(_) => self.err(Code::BadForeignType,
                     p.name.span,
                     "a foreign parameter is passed by value or, with `inout`, by address: `sink` does not apply",
                 ),
@@ -1836,7 +1889,7 @@ impl<'p> Checker<'p> {
                     });
                 let ret_ok = self.ffi_type_ok(r, true);
                 if !(params_ok && ret_ok) || p.mode == Some(Mode::Inout) {
-                    self.err(
+                    self.err(Code::BadForeignType,
                         at,
                         "a callback takes numbers, `bool`s, `char`s, `ptr`s or `@c struct`s by value and gives one of these or nothing",
                     );
@@ -1847,21 +1900,29 @@ impl<'p> Checker<'p> {
                     && self.odd_layout(sp.ty))
             {
                 if self.odd_layout(sp.ty) {
-                    self.err(at, ODD_BY_VALUE);
+                    self.err(Code::BadForeignType, at, ODD_BY_VALUE);
                 } else {
-                    self.err(at, what);
+                    self.err(Code::BadForeignType, at, what);
                 }
             } else if variadic
                 && p.mode != Some(Mode::Inout)
                 && matches!(self.tt.kind_of(sp.ty), TyKind::Adt(..))
             {
-                self.err(at, "a C variadic function takes no struct by value");
+                self.err(
+                    Code::BadForeignType,
+                    at,
+                    "a C variadic function takes no struct by value",
+                );
             }
         }
         if let Some(t) = &f.ret {
             if !self.ffi_type_ok(ret, true) {
                 let odd = self.odd_layout(ret);
-                self.err(t.span, if odd { ODD_BY_VALUE } else { what });
+                self.err(
+                    Code::BadForeignType,
+                    t.span,
+                    if odd { ODD_BY_VALUE } else { what },
+                );
             }
         }
     }
@@ -1889,7 +1950,7 @@ impl<'p> Checker<'p> {
                         .is_some_and(|s| s.generics.is_empty() && !s.has_self)
             });
             if !ok {
-                self.err(
+                self.err(Code::BadForeignType,
                     a.value.span,
                     "a callback is the name of a top-level function (not a closure, a method, a generic or an `async fn`); to carry data, pass C's `ptr` argument for it",
                 );
@@ -1918,6 +1979,7 @@ impl<'p> Checker<'p> {
             "an `unsafe fn`"
         };
         self.err(
+            Code::UnsafeNeeded,
             span,
             format!(
                 "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
@@ -1936,6 +1998,7 @@ impl<'p> Checker<'p> {
         }
         let name = self.def(def).name.clone();
         self.err(
+            Code::UnsafeNeeded,
             span,
             format!(
                 "`{name}` is a C variable: use it inside `unsafe {{ ... }}`, or in an `unsafe fn`"
@@ -1992,7 +2055,7 @@ impl<'p> Checker<'p> {
             };
             if matches!(c.kind_of(ret), TyKind::Slice(_)) {
                 if let Some(t) = &f.ret {
-                    c.err(
+                    c.err(Code::ViewNotStorable,
                         t.span,
                         "a window cannot be returned: it points into something that is gone when the function ends; return a list (`copy w`)",
                     );
@@ -2000,7 +2063,7 @@ impl<'p> Checker<'p> {
             }
             for (p, sp) in f.params.iter().zip(params.iter()) {
                 if p.mode == Some(Mode::Sink) && matches!(c.kind_of(sp.ty), TyKind::Slice(_)) {
-                    c.err(
+                    c.err(Code::ViewNotStorable,
                         p.name.span,
                         "a window does not own what it covers, so it cannot be taken with `sink`; take a list, or `copy w`",
                     );
@@ -2159,7 +2222,7 @@ impl<'p> Checker<'p> {
                 for p in params {
                     let t = self.lower_type(&p.ty);
                     if p.mode.is_some() || !self.ffi_type_ok(t, false) {
-                        self.err(p.ty.span, C_FN_TYPES);
+                        self.err(Code::BadForeignType, p.ty.span, C_FN_TYPES);
                     }
                     ps.push(t);
                 }
@@ -2167,7 +2230,7 @@ impl<'p> Checker<'p> {
                     Some(r) => {
                         let t = self.lower_type(r);
                         if !self.ffi_type_ok(t, true) {
-                            self.err(r.span, C_FN_TYPES);
+                            self.err(Code::BadForeignType, r.span, C_FN_TYPES);
                         }
                         t
                     }
@@ -2212,7 +2275,7 @@ impl<'p> Checker<'p> {
         match self.const_term(e) {
             Some(t) => t,
             None => {
-                self.err(
+                self.err(Code::BadTypeForm,
                     e.span,
                     "a value argument must be a whole number, a `meta` parameter, or `+ - *` of those",
                 );
@@ -2293,6 +2356,7 @@ impl<'p> Checker<'p> {
                 if lowered.len() != want {
                     let name = d.name.clone();
                     self.err(
+                        Code::BadTypeArguments,
                         t.span,
                         format!(
                             "`{name}` takes {want} type argument{}, but {} {} given",
@@ -2309,7 +2373,7 @@ impl<'p> Checker<'p> {
             }
             DefKind::Interface => {
                 let name = d.name.clone();
-                self.err(t.span, format!("`{name}` is an interface; write `any {name}` for a value of any type that provides it"));
+                self.err(Code::NotAType, t.span, format!("`{name}` is an interface; write `any {name}` for a value of any type that provides it"));
                 self.tt.unknown
             }
             DefKind::TypeAlias => {
@@ -2351,7 +2415,7 @@ impl<'p> Checker<'p> {
         };
         if !ok {
             let s = self.show(elem);
-            self.err(
+            self.err(Code::BadTypeForm,
                 span,
                 format!("`soa<{s}>` needs a struct (one column is kept per field); enums, objects, tuples and generic parameters cannot be stored this way"),
             );
@@ -2365,6 +2429,7 @@ impl<'p> Checker<'p> {
                 true
             } else {
                 c.err(
+                    Code::BadTypeArguments,
                     span,
                     format!(
                         "`{name}` takes {n} type argument{}",
@@ -2410,7 +2475,11 @@ impl<'p> Checker<'p> {
                         ArrayLen::Known(n as u64)
                     }
                     Some(TyKind::Const(_)) => {
-                        self.err(span, "the block size of `soa<T, N>` must be a power of two");
+                        self.err(
+                            Code::BadTypeForm,
+                            span,
+                            "the block size of `soa<T, N>` must be a power of two",
+                        );
                         ArrayLen::Unknown
                     }
                     Some(_) => ArrayLen::Term(lowered[1]),
@@ -2419,7 +2488,7 @@ impl<'p> Checker<'p> {
                 self.tt.mk(TyKind::Soa(lowered[0], len))
             }
             "soa" => {
-                self.err(span, "`soa` takes an element type and an optional block size: `soa<point>`, `soa<point, 8>`");
+                self.err(Code::BadTypeForm, span, "`soa` takes an element type and an optional block size: `soa<point>`, `soa<point, 8>`");
                 self.tt.unknown
             }
             "set" if want(self, 1) => self.tt.mk(TyKind::Set(lowered[0])),
@@ -2525,7 +2594,11 @@ impl<'p> Checker<'p> {
     pub(crate) fn end_unit(&mut self, saved: UnitState) {
         self.tt.default_literals();
         for (_, span) in self.tt.unsolved(self.var_floor) {
-            self.err(span, "cannot work out the type here; add a type annotation");
+            self.err(
+                Code::CannotInferType,
+                span,
+                "cannot work out the type here; add a type annotation",
+            );
         }
         self.flush_bounds();
         self.flush_matches();
@@ -2536,7 +2609,7 @@ impl<'p> Checker<'p> {
             if matches!(self.tt.kind_of(t), TyKind::Param(_)) && (l.negative || l.magnitude > 127) {
                 let saved_file = self.file;
                 self.file = l.file;
-                self.err(
+                self.err(Code::NumberTooLarge,
                     l.span,
                     "in generic code an integer literal must be `0` to `127`, which fits every width",
                 );
@@ -2561,7 +2634,11 @@ impl<'p> Checker<'p> {
                     };
                     let saved_file = self.file;
                     self.file = l.file;
-                    self.err(l.span, format!("{text} does not fit in `{}`", k.name()));
+                    self.err(
+                        Code::NumberTooLarge,
+                        l.span,
+                        format!("{text} does not fit in `{}`", k.name()),
+                    );
                     self.file = saved_file;
                 }
             }
@@ -2597,7 +2674,7 @@ impl<'p> Checker<'p> {
             // The body runs on a stack of its own, so what it takes must move in: a borrow cannot cross.
             for p in &f.params {
                 if p.mode == Some(Mode::Inout) {
-                    self.err(
+                    self.err(Code::BadParameterList,
                         p.name.span,
                         "an `async fn` runs as a task, so it cannot borrow `inout`: take it with `sink` and return what changed",
                     );
@@ -2652,7 +2729,7 @@ impl<'p> Checker<'p> {
                     gen = Some(item);
                     self.generators.insert(def, item);
                 }
-                _ => self.err(
+                _ => self.err(Code::BadGenerator,
                     f.name.span,
                     "a function that uses `yield` is a generator: it must be a plain function that returns `iter<T>`",
                 ),
@@ -2810,6 +2887,7 @@ impl<'p> Checker<'p> {
             let saved = self.file;
             self.file = file;
             self.err(
+                Code::CannotInferType,
                 span,
                 "the type of this depends on itself; add a type annotation",
             );
@@ -2834,7 +2912,7 @@ impl<'p> Checker<'p> {
         };
         if let (true, Some(t)) = (self.foreign_vars.contains(&def), decl.ty.as_ref()) {
             if ty != self.tt.unknown && !self.c_field_ok(ty) {
-                self.err(
+                self.err(Code::BadForeignType,
                     t.span,
                     "a C variable is a number, `bool`, `char`, `ptr`, a C function pointer, a `@c struct` or a fixed array of these",
                 );
