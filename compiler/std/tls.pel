@@ -604,6 +604,8 @@ pub struct client_config {
     pub alpn: [string]
     //~ The certificate to answer with when the server asks who the client is.
     pub identity: identity? = none
+    //~ Keep the connection's secrets for `keyLog`, to decrypt a capture while debugging. Never in production.
+    pub logKeys: bool = false
     //~ A session from an earlier connection to the same name, to resume it without certificates (TLS 1.3 only).
     pub session: session? = none
 }
@@ -633,6 +635,8 @@ pub struct server_config {
     //~ 32 secret random bytes, shared by the connections that may resume each other; empty for no resumption.
     //~ A server that asks for client certificates never resumes.
     pub ticketKey: [byte] = []
+    //~ As `client_config.logKeys`.
+    pub logKeys: bool = false
 }
 
 /// ---- Engine -----------------------------------------------------------------------------------
@@ -734,6 +738,10 @@ pub struct engine {
     quiet: int
     /// The other side asked for new keys; they are sent before the next data.
     updateOwed: bool
+    logKeys: bool
+    logged: [string]
+    /// What `exportKey` draws from: the exporter secret in TLS 1.3, the master secret in 1.2.
+    exporterSecret: [byte]
 
     //~ A client that will check the server's certificate for `name` (a DNS name or an IP address) at time `now`.
     //~ `entropy` is 32 fresh random bytes. The first bytes to send are ready at once.
@@ -761,6 +769,7 @@ pub struct engine {
         e.name = "#name"
         e.roots = copy config.roots
         e.offeredAlpn = copy config.alpn
+        e.logKeys = config.logKeys
         if config.identity is some(mine) { e.id = copy mine }
         if config.session is some(kept) {
             const age = now.unixSeconds() - kept.received
@@ -783,6 +792,7 @@ pub struct engine {
         var e = blankEngine(entropy, now)
         e.isServer = true
         e.id = copy config.identity
+        e.logKeys = config.logKeys
         e.more = copy config.more
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
@@ -885,6 +895,29 @@ pub struct engine {
         copy self.tickets[0]
     }
 
+    //~ The secrets of a connection configured with `logKeys`, one line each in the `SSLKEYLOGFILE` form that
+    //~ Wireshark reads.
+    fn keyLog(self) -> [string] = copy self.logged
+
+    //~ Keying material both sides of this connection, and no one else, can compute (RFC 8446 7.5, RFC 5705), to
+    //~ tie something of the program's own to it. `none` before the handshake ends or for a length over 8160.
+    fn exportKey(self, label: str, context: [byte], length: int) -> [byte]? {
+        if !self.established() || length < 0 || length > 8160 || label.len() > 200 ||
+            context.len() > 65535 { return none }
+        if self.old {
+            var seed = joined(self.helloRandom, self.serverRandom)
+            /// An empty context is left out, as other libraries do, not sent as a length of zero.
+            if context.len() > 0 {
+                put(seed!, context.len(), 2)
+                append(seed!, context)
+            }
+            return prf(hashSize(self.suite), self.exporterSecret, label, seed, length)
+        }
+        const size = hashSize(self.suite)
+        const own = deriveSecret(size, self.exporterSecret, label, digest(size, []))
+        expandLabel(size, own, "exporter", digest(size, context), length)
+    }
+
     //~ Whether this connection resumed an earlier one.
     fn resumed(self) -> bool = self.resumedSession
 
@@ -961,6 +994,9 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         failure: decodeError(),
         quiet: 0,
         updateOwed: false,
+        logKeys: false,
+        logged: [],
+        exporterSecret: [],
     }
 
 /// ---- Sending ----------------------------------------------------------------------------------
@@ -1287,6 +1323,15 @@ fn openTicket(inout e: engine, ticket: [byte], hello: [byte], proof: [byte]) -> 
     }
 }
 
+/// One line of the key log, when it is kept.
+fn logSecret(inout e: engine, label: str, value: [byte]) {
+    if e.logKeys {
+        const random = hash.hex(e.helloRandom)
+        const text = hash.hex(value)
+        e.logged.push!("#label #random #text")
+    }
+}
+
 fn sendFinished(inout e: engine, trafficSecret: [byte]) {
     const size = hashSize(e.suite)
     const key = expandLabel(size, trafficSecret, "finished", [], size)
@@ -1568,6 +1613,10 @@ fn startHandshakeKeys(inout e: engine, shared: [byte]) {
     const th = digest(size, e.transcript)
     e.clientSecret = deriveSecret(size, handshake, "c hs traffic", th)
     e.serverSecret = deriveSecret(size, handshake, "s hs traffic", th)
+    const clientKept = copy e.clientSecret
+    logSecret(e!, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", clientKept)
+    const serverKept = copy e.serverSecret
+    logSecret(e!, "SERVER_HANDSHAKE_TRAFFIC_SECRET", serverKept)
     e.masterSecret = nextSecret(size, handshake, zeros(size))
 }
 
@@ -1889,6 +1938,11 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     const th = digest(size, e.transcript)
     const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
     const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
+    e.exporterSecret = deriveSecret(size, e.masterSecret, "exp master", th)
+    logSecret(e!, "CLIENT_TRAFFIC_SECRET_0", clientData)
+    logSecret(e!, "SERVER_TRAFFIC_SECRET_0", serverData)
+    const exporterKept = copy e.exporterSecret
+    logSecret(e!, "EXPORTER_SECRET", exporterKept)
     e.readKeys = keysFrom(e.suite, serverData)
     const context = copy e.requestContext
     if e.certificateAsked {
@@ -2094,6 +2148,11 @@ fn answerClientHello(
     const th = digest(size, e.transcript)
     const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
     const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
+    e.exporterSecret = deriveSecret(size, e.masterSecret, "exp master", th)
+    logSecret(e!, "CLIENT_TRAFFIC_SECRET_0", clientData)
+    logSecret(e!, "SERVER_TRAFFIC_SECRET_0", serverData)
+    const exporterKept = copy e.exporterSecret
+    logSecret(e!, "EXPORTER_SECRET", exporterKept)
     e.writeKeys = keysFrom(e.suite, serverData)
     e.nextRead = keysFrom(e.suite, clientData)
     e.at = e.clientRoots.len() > 0 ? stage.certificate : stage.finished
@@ -2263,6 +2322,9 @@ fn oldKeys(e: engine, server: bool) -> keys {
 fn oldMaster(inout e: engine, shared: [byte]) {
     const size = hashSize(e.suite)
     e.masterSecret = prf(size, shared, "extended master secret", digest(size, e.transcript), 48)
+    e.exporterSecret = copy e.masterSecret
+    const kept = copy e.masterSecret
+    logSecret(e!, "CLIENT_RANDOM", kept)
 }
 
 fn oldFinished(e: engine, label: str) -> [byte] =
@@ -2611,6 +2673,16 @@ impl stream {
 
     //~ As `engine.session`.
     fn session(self) -> session? = self.state.session()
+
+    //~ As `engine.keyLog`.
+    fn keyLog(self) -> [string] = self.state.keyLog()
+
+    //~ As `engine.exportKey`.
+    fn exportKey(self, label: str, context: [byte], length: int) -> [byte]? = self.state.exportKey(
+        label,
+        context,
+        length,
+    )
 
     //~ As `engine.resumed`.
     fn resumed(self) -> bool = self.state.resumed()

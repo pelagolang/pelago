@@ -517,6 +517,34 @@ fn noSigning(highest: int) -> int ! error {{
     ok(0)
 }}
 
+/// Both sides draw the same exported key and log the same secrets.
+fn secrets(highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: [], logKeys: true }}
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [], logKeys: true }}, entropy(4), at)?
+    const early = c.exportKey("label", [], 32) != none
+    for i of 0..4 {{
+        s.received!(c.takeOutgoing!())?
+        c.received!(s.takeOutgoing!())?
+    }}
+    const mine = c.exportKey("label", [1, 2], 40)
+    const theirs = s.exportKey("label", [1, 2], 40)
+    var same = c.keyLog().len() == s.keyLog().len()
+    for line of c.keyLog() {{
+        var found = false
+        for other of s.keyLog() {{ if line == other {{ found = true }} }}
+        same = same && found
+    }}
+    print(
+        "secrets #highest: early #early, exporter #(mine != none && mine == theirs), context matters #(mine != c.exportKey("label", [], 40)), #(c.keyLog().len()) log lines, same #same",
+    )
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -550,6 +578,8 @@ fn main() -> void ! error {{
 {staples}
     noSigning(772)?
     noSigning(771)?
+    secrets(772)?
+    secrets(771)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
