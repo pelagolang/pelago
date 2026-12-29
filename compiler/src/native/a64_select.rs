@@ -32,6 +32,7 @@ fn size(t: IrTy) -> u8 {
     match t {
         IrTy::Int(b) => (b / 8).max(1),
         IrTy::Bool => 1,
+        IrTy::F32 => 4,
         _ => 8,
     }
 }
