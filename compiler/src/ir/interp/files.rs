@@ -1,6 +1,6 @@
 //! The parts of `std.fs` that natively are system calls of their own: the interpreter does them for the
 //! program. The operations of `rtOsFs` are 27 (times and permissions), 28 (set the permission bits),
-//! 29 (hard link) and 30 (lock and unlock an open file).
+//! 29 (hard link), 30 (lock and unlock an open file) and 31 (delete a folder and what is in it).
 
 use super::{os_errno, Machine, OS_ACCES, OS_BAD, OS_NOENT};
 use std::time::SystemTime;
@@ -84,6 +84,8 @@ impl Machine<'_> {
                 let link = self.path_at(aux as usize)?;
                 std::fs::hard_link(path, link).map_or_else(|e| failed(&e), |()| 0)
             }
+            // Rust's version walks through open directories and follows no link, as the native one does.
+            31 => std::fs::remove_dir_all(path).map_or_else(|e| failed(&e), |()| 0),
             _ => OS_BAD,
         })
     }
