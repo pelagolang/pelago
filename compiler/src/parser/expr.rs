@@ -21,6 +21,7 @@
 
 use super::Parser;
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::Keyword;
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
@@ -1237,6 +1238,7 @@ impl Parser<'_> {
             if self.at_kw(Keyword::If) {
                 if clauses.is_empty() {
                     self.error(
+                        Code::BadPatternForm,
                         self.tok().span,
                         "a builder starts with `x of xs`; `if` filters what comes before it",
                     );
@@ -1471,7 +1473,11 @@ impl Parser<'_> {
             Keyword::Await => {
                 self.bump();
                 if !self.in_async {
-                    self.error(t.span, "`await` can only be used inside an `async fn`");
+                    self.error(
+                        Code::AsyncOutsideAsync,
+                        t.span,
+                        "`await` can only be used inside an `async fn`",
+                    );
                 }
                 let mut inner = self.parse_unary();
                 // `await f()?` is `(await f())?`: the `?` applies to what the future gives.
@@ -1509,6 +1515,7 @@ impl Parser<'_> {
             }
             Keyword::Async => {
                 self.error(
+                    Code::AsyncOutsideAsync,
                     t.span,
                     "async blocks and closures are not supported; write an `async fn`",
                 );

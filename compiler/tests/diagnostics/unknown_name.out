@@ -1,0 +1,7 @@
+error[E0201]: cannot find value `cont` here; did you mean `count`?
+ --> unknown_name.pel:3:11
+  |
+3 |     print(cont)
+  |           ^^^^
+  |
+help: Change to `count`

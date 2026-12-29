@@ -45,6 +45,7 @@ mod ty;
 mod wide;
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::ir::{
     BinOp, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target, Term,
     Value,
@@ -69,6 +70,8 @@ pub struct Lowered {
     pub module: Module,
     /// Functions that could not be lowered yet, and why.
     pub diagnostics: Vec<Diagnostic>,
+    /// The module of each file number of `module.files`, in the same order.
+    pub files: Vec<ModuleId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -195,29 +198,35 @@ pub(crate) struct Lowerer<'a> {
     pub meta_limits: Vec<(ModuleId, Span, u64)>,
     /// The number each source file has in `Module::files` (locations name files by it), and each file's lines.
     pub file_nums: HashMap<ModuleId, u32>,
+    /// Locations say where in their line they are, for the notes of a broken promise.
+    pub columns: bool,
     pub line_idx: HashMap<ModuleId, crate::span::LineIndex>,
     /// Keep the source variables of each function (`Func::vars`).
     pub debug: bool,
 }
 
 pub fn lower(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_with(program, res, typed, false)
+    lower_with(program, res, typed, false, false)
 }
 
 /// Like `lower`; with `language_heap` the library's `heap_alloc`, `heap_free` and `heap_realloc` are lowered too, for
 /// `opt::expand_heap` to call.
+/// The `core` function a concurrent library runs when it is loaded.
+pub const LIBRARY_START: &str = "rtLibraryStart";
+
 pub fn lower_with(
     program: &Program,
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
 ) -> Lowered {
-    lower_inner(program, res, typed, language_heap, false)
+    lower_inner(program, res, typed, language_heap, concurrent, false)
 }
 
 /// Like `lower`, and every function lists its source variables (`Func::vars`) for a debugger.
 pub fn lower_debug(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_inner(program, res, typed, false, true)
+    lower_inner(program, res, typed, false, false, true)
 }
 
 fn lower_inner(
@@ -225,6 +234,7 @@ fn lower_inner(
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
     debug: bool,
 ) -> Lowered {
     let types = typed.types.clone();
@@ -234,7 +244,10 @@ fn lower_inner(
         res,
         typed,
         types,
-        module: Module::default(),
+        module: Module {
+            concurrent,
+            ..Module::default()
+        },
         diags: Vec::new(),
         main_takes_args: false,
         main_result: None,
@@ -266,6 +279,7 @@ fn lower_inner(
         meta_limits: Vec::new(),
         file_nums: HashMap::new(),
         line_idx: HashMap::new(),
+        columns: crate::promises::promised(program),
         debug,
     };
     lw.index();
@@ -292,6 +306,13 @@ fn lower_inner(
     lw.run_jobs();
     lw.exports();
     lw.run_jobs();
+    if concurrent {
+        // Run when the library is loaded (see `native::gen`).
+        if let Some(def) = lw.core_fn(LIBRARY_START) {
+            lw.request_fn(def, &HashMap::new());
+            lw.run_jobs();
+        }
+    }
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
             "heap_threads_on",
@@ -315,7 +336,10 @@ fn lower_inner(
         lw.run_jobs();
     }
     lw.add_entry();
+    let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
+    files.sort_by_key(|(n, _)| *n);
     Lowered {
+        files: files.into_iter().map(|(_, m)| m).collect(),
         module: lw.module,
         diagnostics: lw.diags,
     }
@@ -1052,12 +1076,13 @@ impl<'a> Lowerer<'a> {
                 self.write_ok_value(sig.ret, tmp, st);
             }
         }
-        // A body that ends in a `void ! E` value writes it straight into the place of the result, as
-        // an expression body does. A generator's list is already in place.
+        // A body that is itself a `void ! E` value writes it straight into the place of the result. One of
+        // plain `void` (an `if` or `switch` whose calls pass their errors on) leaves success to be written
+        // here. A generator's list is already in place.
         self.body_placed = generated.is_some()
             || (sig.ret_pass == RetPass::Sret
                 && match &decl.body {
-                    FnBody::Expr(_) => true,
+                    FnBody::Expr(e) => self.is_result(e),
                     FnBody::Block(b) => b.tail.as_ref().is_some_and(|t| self.is_result(t)),
                     FnBody::None => false,
                 });
@@ -1203,21 +1228,24 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-/// The diagnostic for a function that could not be lowered. A message that starts with `error: ` is a
-/// mistake in the program (it stops the build); any other is a feature not built yet (a note).
+/// A message that says the program is wrong, not that the compiler is incomplete (see `fail_diag`).
+pub(crate) fn mistake(code: Code, message: impl std::fmt::Display) -> String {
+    format!("error[{code}]: {message}")
+}
+
+/// The diagnostic for a function that could not be lowered. A message made by `mistake` stops the
+/// build; any other is a feature not built yet (a note).
 pub(crate) fn fail_diag(module: ModuleId, span: Span, msg: &str, name: &str) -> Diagnostic {
-    match msg.strip_prefix("error: ") {
-        Some(rest) => Diagnostic {
+    let mistake = msg.strip_prefix("error[").and_then(|rest| {
+        let (code, rest) = rest.split_once("]: ")?;
+        Some((Code::parse(code)?, rest))
+    });
+    match mistake {
+        Some((code, rest)) => Diagnostic::error(code, module, span, rest),
+        None => Diagnostic::unbuilt(
             module,
             span,
-            message: rest.to_string(),
-            warning: false,
-        },
-        None => Diagnostic {
-            module,
-            span,
-            message: format!("not lowered yet: {msg} (in `{name}`)"),
-            warning: true,
-        },
+            format!("not lowered yet: {msg} (in `{name}`)"),
+        ),
     }
 }

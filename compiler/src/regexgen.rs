@@ -16,6 +16,7 @@
 //! The generated code stands alone: it needs no import.
 
 use crate::ast::*;
+use crate::codes::Code as ErrorCode;
 use crate::regexdfa::{self, Automata, Code, Dfa, Fixed};
 use crate::regexunicode::{self as uni, Set};
 use crate::span::Span;
@@ -24,9 +25,11 @@ use std::fmt::Write;
 #[derive(Default)]
 pub struct Expansion {
     pub text: String,
-    pub errors: Vec<(Span, String)>,
+    pub errors: Vec<(ErrorCode, Span, String)>,
     /// Things to tell the author that are not errors: a pattern that fell to the budgeted search.
-    pub warnings: Vec<(Span, String)>,
+    pub warnings: Vec<(ErrorCode, Span, String)>,
+    /// Which attribute wrote which part of `text`.
+    pub blocks: Vec<crate::derive::Block>,
 }
 
 // Instruction codes (the same numbers as `std/regex.pel`).
@@ -1484,19 +1487,40 @@ pub fn expand(src: &str, file: &File) -> Expansion {
                 continue;
             }
             let ItemKind::Struct(decl) = &item.kind else {
-                out.errors
-                    .push((item.span, "`@regex` goes on a struct".to_string()));
+                out.errors.push((
+                    ErrorCode::BadRegexStruct,
+                    item.span,
+                    "`@regex` goes on a struct".to_string(),
+                ));
                 continue;
             };
             let mut warning = None;
             match one(src, attr, decl, &mut warning) {
                 Ok(text) => {
+                    out.blocks.push(crate::derive::Block {
+                        start: out.text.len(),
+                        attr: attr.span,
+                        by: "@regex".to_string(),
+                    });
                     out.text.push_str(&text);
                     if let Some(w) = warning {
-                        out.warnings.push((attr.span, w));
+                        out.warnings.push((ErrorCode::RegexBudget, attr.span, w));
                     }
                 }
-                Err(message) => out.errors.push((attr.span, message)),
+                Err(message) => {
+                    // What is wrong is either the pattern or the struct that reads it.
+                    let pattern_ok = attr
+                        .args
+                        .first()
+                        .and_then(|a| literal(src, a))
+                        .is_some_and(|p| compile(&p).is_ok());
+                    let code = if pattern_ok {
+                        ErrorCode::BadRegexStruct
+                    } else {
+                        ErrorCode::BadRegex
+                    };
+                    out.errors.push((code, attr.span, message));
+                }
             }
         }
     }
@@ -2515,7 +2539,7 @@ mod tests {
             "@regex(\"{four}\")\nstruct f {{ a: string, b: string, c: string, d: string }}"
         ));
         assert!(
-            e.errors.iter().any(|(_, m)| m.contains("read 4 groups")),
+            e.errors.iter().any(|(_, _, m)| m.contains("read 4 groups")),
             "{:?}",
             e.errors
         );
@@ -2571,7 +2595,7 @@ mod tests {
     fn error_of(src: &str) -> String {
         let e = expansion(src);
         assert_eq!(e.errors.len(), 1, "{:?}", e.errors);
-        e.errors[0].1.clone()
+        e.errors[0].2.clone()
     }
 
     #[test]

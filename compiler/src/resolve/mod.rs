@@ -26,6 +26,7 @@ mod body;
 mod tests;
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::{PRELUDE_FUNCTIONS, PRELUDE_TYPES};
 use crate::package::{Diagnostic, ModuleId, PackageId, Program};
 use crate::span::Span;
@@ -458,21 +459,25 @@ impl<'p> Resolver<'p> {
         }
     }
 
-    fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: self.cur_file,
-            span,
-            message: message.into(),
-            warning: false,
-        });
+    fn error(&mut self, code: Code, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(code, self.cur_file, span, message));
     }
 
-    fn error_in(&mut self, file: ModuleId, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: file,
-            span,
-            message: message.into(),
-            warning: false,
+    fn error_in(&mut self, code: Code, file: ModuleId, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(code, file, span, message));
+    }
+
+    /// Shows the first definition under the error just reported about a second one.
+    fn first_defined(&mut self, first: DefId) {
+        let def = &self.defs[first.0 as usize];
+        let (Some(file), span) = (def.file, def.span) else {
+            return;
+        };
+        let from = self.diags.len().saturating_sub(1);
+        Diagnostic::amend(&mut self.diags, from, |d| {
+            d.label(file, span, "first defined here")
         });
     }
 
@@ -593,7 +598,7 @@ impl<'p> Resolver<'p> {
                         .join(".");
                     let name = self.scopes[idx].name.clone();
                     if written != name {
-                        self.error_in(
+                        self.error_in(Code::ModuleNameMismatch,
                             file,
                             path.span,
                             format!("this file is the module `{name}`, but the `mod` line says `{written}`"),
@@ -639,7 +644,7 @@ impl<'p> Resolver<'p> {
         match crate::meta::eval_cond(&i.cond, src, &self.program.target) {
             Ok(b) => b,
             Err((span, msg)) => {
-                self.error_in(file, span, msg);
+                self.error_in(Code::MetaCondition, file, span, msg);
                 true
             }
         }
@@ -887,9 +892,14 @@ impl<'p> Resolver<'p> {
     }
 
     fn add_member(&mut self, owner: DefId, name: &str, def: DefId, span: Span) {
-        if self.members.contains_key(&(owner, name.to_string())) {
+        if let Some(&first) = self.members.get(&(owner, name.to_string())) {
             let owner_name = self.defs[owner.0 as usize].name.clone();
-            self.error(span, format!("`{name}` is defined twice in `{owner_name}`"));
+            self.error(
+                Code::DuplicateDefinition,
+                span,
+                format!("`{name}` is defined twice in `{owner_name}`"),
+            );
+            self.first_defined(first);
             return;
         }
         self.members.insert((owner, name.to_string()), def);
@@ -900,12 +910,15 @@ impl<'p> Resolver<'p> {
         let file = self.scopes[scope].file;
         if let Some(existing) = self.scopes[scope].names.get(name) {
             if existing.origin == Origin::Local {
+                let first = existing.def;
                 if self.in_meta == 0 {
                     self.error_in(
+                        Code::DuplicateDefinition,
                         file,
                         span,
                         format!("`{name}` is defined twice in this module"),
                     );
+                    self.first_defined(first);
                 }
                 return;
             }
@@ -1015,6 +1028,7 @@ impl<'p> Resolver<'p> {
                 let Target::Scope(m) = target else {
                     if report {
                         self.error_in(
+                            Code::BadImport,
                             file,
                             imp.path.span,
                             "this path names a single item; `{ ... } =` needs a module",
@@ -1035,12 +1049,15 @@ impl<'p> Resolver<'p> {
                         None if report => {
                             let mut msg =
                                 format!("`{want}` is not exported by `{}`", self.scope_path(m));
-                            if let Some(s) =
-                                self.suggest(want, exports.iter().map(|(n, _)| n.as_str()))
-                            {
+                            let near = self.suggest(want, exports.iter().map(|(n, _)| n.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
-                            self.error_in(file, n.name.span, msg);
+                            let from = self.diags.len();
+                            self.error_in(Code::BadImport, file, n.name.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                         }
                         None => {}
                     }
@@ -1115,7 +1132,7 @@ impl<'p> Resolver<'p> {
         }
         let fail = |r: &mut Resolver<'p>, span: Span, msg: String| -> Result<Target, ()> {
             if report {
-                r.error_in(file, span, msg);
+                r.error_in(Code::BadImport, file, span, msg);
             }
             Err(())
         };
@@ -1160,10 +1177,16 @@ impl<'p> Resolver<'p> {
                     .map(|s| s.as_str())
                     .collect();
                 let mut msg = format!("there is no module or package `{want}`");
-                if let Some(s) = self.suggest(want, names.into_iter()) {
+                let near = self.suggest(want, names.into_iter());
+                if let Some(s) = &near {
                     msg.push_str(&format!("; did you mean `{s}`?"));
                 }
-                return fail(self, segs[0].span, msg);
+                let from = self.diags.len();
+                let failed = fail(self, segs[0].span, msg);
+                if let Some(s) = near {
+                    Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                }
+                return failed;
             }
         } else {
             // The directory of the importing file is its parent module.
@@ -1200,10 +1223,16 @@ impl<'p> Resolver<'p> {
                         .map(|s| s.as_str())
                         .collect();
                     let mut msg = format!("there is no module `{want}` there");
-                    if let Some(s) = self.suggest(want, names.into_iter()) {
+                    let near = self.suggest(want, names.into_iter());
+                    if let Some(s) = &near {
                         msg.push_str(&format!("; did you mean `{s}`?"));
                     }
-                    return fail(self, segs[0].span, msg);
+                    let from = self.diags.len();
+                    let failed = fail(self, segs[0].span, msg);
+                    if let Some(s) = near {
+                        Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                    }
+                    return failed;
                 }
             }
             first = 1;
@@ -1226,10 +1255,16 @@ impl<'p> Resolver<'p> {
                 }
             }
             let mut msg = format!("`{}` has no module or item `{want}`", self.scope_path(cur));
-            if let Some(s) = self.suggest(want, exports.iter().map(|(n, _)| n.as_str())) {
+            let near = self.suggest(want, exports.iter().map(|(n, _)| n.as_str()));
+            if let Some(s) = &near {
                 msg.push_str(&format!("; did you mean `{s}`?"));
             }
-            return fail(self, seg.span, msg);
+            let from = self.diags.len();
+            let failed = fail(self, seg.span, msg);
+            if let Some(s) = near {
+                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+            }
+            return failed;
         }
         Ok(Target::Scope(cur))
     }

@@ -474,12 +474,58 @@ fn slots_read_as_zero_unless_overwritten() {
         f.terminate(b, Term::Return(Some(sum)));
         funcs.push(m.add(f));
     }
-    // main: dirty the stack, then print the two sums as digits.
+    // padded(): a float32 and a bool in 8 bytes, as a C struct lays them out. The three bytes of
+    // padding must read as zero: a float32 store writes only four.
+    let mut padded = Func::new("padded", &[], IrTy::I64);
+    let b = padded.entry();
+    let s = padded.emit(b, Op::Slot(8, 4), Some(IrTy::Ptr)).unwrap();
+    let x = padded
+        .emit(b, Op::Const(IrTy::F32, Const::Float(1.5)), Some(IrTy::F32))
+        .unwrap();
+    padded.emit(b, Op::Store(s, x), None);
+    let four = padded
+        .emit(b, Op::Const(IrTy::I64, Const::Int(4)), Some(IrTy::I64))
+        .unwrap();
+    let p = padded
+        .emit(b, Op::PtrAdd(s, four), Some(IrTy::Ptr))
+        .unwrap();
+    let yes = padded
+        .emit(
+            b,
+            Op::Const(IrTy::Bool, Const::Bool(true)),
+            Some(IrTy::Bool),
+        )
+        .unwrap();
+    padded.emit(b, Op::Store(p, yes), None);
+    let all = padded
+        .emit(b, Op::Load(IrTy::I64, s), Some(IrTy::I64))
+        .unwrap();
+    let want = padded
+        .emit(
+            b,
+            Op::Const(IrTy::I64, Const::Int(0x1_3fc0_0000)),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    let same = padded
+        .emit(b, Op::Cmp(CmpOp::Eq, all, want), Some(IrTy::Bool))
+        .unwrap();
+    let r = padded
+        .emit(
+            b,
+            Op::Cast(CastKind::ZExt, same, IrTy::I64),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    padded.terminate(b, Term::Return(Some(r)));
+    funcs.push(m.add(padded));
+    // main: dirty the stack, then print the results as digits.
     let mut main = Func::new("main", &[], IrTy::Void);
     let b = main.entry();
-    main.emit(b, Op::Call(dirty, vec![]), None);
-    let out = main.emit(b, Op::Slot(2, 1), Some(IrTy::Ptr)).unwrap();
+    let out = main.emit(b, Op::Slot(3, 1), Some(IrTy::Ptr)).unwrap();
     for (i, fid) in funcs.iter().enumerate() {
+        // Before each: the one before left its own small numbers where the next slot goes.
+        main.emit(b, Op::Call(dirty, vec![]), None);
         let r = main
             .emit(b, Op::Call(*fid, vec![]), Some(IrTy::I64))
             .unwrap();
@@ -502,13 +548,13 @@ fn slots_read_as_zero_unless_overwritten() {
         let p = main.emit(b, Op::PtrAdd(out, off), Some(IrTy::Ptr)).unwrap();
         main.emit(b, Op::Store(p, c8), None);
     }
-    let two = main
-        .emit(b, Op::Const(IrTy::I64, Const::Int(2)), Some(IrTy::I64))
+    let three = main
+        .emit(b, Op::Const(IrTy::I64, Const::Int(3)), Some(IrTy::I64))
         .unwrap();
-    main.emit(b, Op::Print(out, two), None);
+    main.emit(b, Op::Print(out, three), None);
     main.terminate(b, Term::Return(None));
     m.add(main);
-    // part() = 1 + 2 = 3 (the middle words are zero); full() = 1 + 2 + 3 + 4 = 10, as the digit '0' + 10 = ':'.
+    // part() = 1 + 2 = 3 (the middle words are zero); full() = 1 + 2 + 3 + 4 = 10, as the digit '0' + 10 = ':'; padded() = 1.
     {
         let opts = gen::Options {
             leak_check: false,
@@ -522,12 +568,136 @@ fn slots_read_as_zero_unless_overwritten() {
         };
         let image = gen::compile(&m, "main", &opts).unwrap();
         let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
-        assert_eq!((r.out.as_str(), r.err.as_str(), r.code), ("3:", "", 0));
+        assert_eq!((r.out.as_str(), r.err.as_str(), r.code), ("3:1", "", 0));
     }
     if let Some(r) = super::exec::build_and_run_a64(&m, false) {
         assert_eq!(
             (r.out.as_str(), r.err.as_str(), r.code),
-            ("3:", "", 0),
+            ("3:1", "", 0),
+            "AArch64"
+        );
+    }
+}
+
+/// A promoted slot that is read before any write gives a zero of its own type, and both backends
+/// can make it: integers, floats, pointers and the two-lane vector.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn promoted_zeros_of_every_type_run() {
+    use super::gen;
+    use crate::ir::*;
+    let types = [
+        IrTy::I8,
+        IrTy::Int(16),
+        IrTy::I32,
+        IrTy::I64,
+        IrTy::F32,
+        IrTy::F64,
+        IrTy::Bool,
+        IrTy::Ptr,
+        IrTy::V2I64,
+    ];
+    let mut m = Module::default();
+    let mut zeros = Vec::new();
+    for (n, ty) in types.into_iter().enumerate() {
+        // Reads an unwritten slot and returns 1 when all 16 bytes it lands in are zero.
+        let mut f = Func::new(&format!("zero{n}"), &[], IrTy::I64);
+        let b = f.entry();
+        let s = f
+            .emit(b, Op::Slot(ty.size(), ty.size()), Some(IrTy::Ptr))
+            .unwrap();
+        let out = f.emit(b, Op::Slot(16, 16), Some(IrTy::Ptr)).unwrap();
+        let eight = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(8)), Some(IrTy::I64))
+            .unwrap();
+        let high = f.emit(b, Op::PtrAdd(out, eight), Some(IrTy::Ptr)).unwrap();
+        let v = f.emit(b, Op::Load(ty, s), Some(ty)).unwrap();
+        f.emit(b, Op::Store(out, v), None);
+        let low = f
+            .emit(b, Op::Load(IrTy::I64, out), Some(IrTy::I64))
+            .unwrap();
+        let high = f
+            .emit(b, Op::Load(IrTy::I64, high), Some(IrTy::I64))
+            .unwrap();
+        let both = f
+            .emit(b, Op::Bin(BinOp::Or, low, high), Some(IrTy::I64))
+            .unwrap();
+        let none = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))
+            .unwrap();
+        let same = f
+            .emit(b, Op::Cmp(CmpOp::Eq, both, none), Some(IrTy::Bool))
+            .unwrap();
+        let one = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(1)), Some(IrTy::I64))
+            .unwrap();
+        let r = f
+            .emit(b, Op::Select(same, one, none), Some(IrTy::I64))
+            .unwrap();
+        f.terminate(b, Term::Return(Some(r)));
+        assert!(crate::ir::opt::promote_only(&mut f), "{ty:?}");
+        let errors = verify_func(&f);
+        assert!(errors.is_empty(), "{ty:?}: {errors:?}");
+        zeros.push(m.add(f));
+    }
+    // main: one digit per type.
+    let mut main = Func::new("main", &[], IrTy::Void);
+    let b = main.entry();
+    let count = zeros.len();
+    let out = main
+        .emit(b, Op::Slot(count as u32, 1), Some(IrTy::Ptr))
+        .unwrap();
+    for (i, fid) in zeros.into_iter().enumerate() {
+        let r = main
+            .emit(b, Op::Call(fid, vec![]), Some(IrTy::I64))
+            .unwrap();
+        let d = main
+            .emit(b, Op::Const(IrTy::I64, Const::Int(48)), Some(IrTy::I64))
+            .unwrap();
+        let c = main
+            .emit(b, Op::Bin(BinOp::Add, r, d), Some(IrTy::I64))
+            .unwrap();
+        let c = main
+            .emit(b, Op::Cast(CastKind::Trunc, c, IrTy::I8), Some(IrTy::I8))
+            .unwrap();
+        let off = main
+            .emit(
+                b,
+                Op::Const(IrTy::I64, Const::Int(i as i128)),
+                Some(IrTy::I64),
+            )
+            .unwrap();
+        let p = main.emit(b, Op::PtrAdd(out, off), Some(IrTy::Ptr)).unwrap();
+        main.emit(b, Op::Store(p, c), None);
+    }
+    let len = main
+        .emit(
+            b,
+            Op::Const(IrTy::I64, Const::Int(count as i128)),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    main.emit(b, Op::Print(out, len), None);
+    main.terminate(b, Term::Return(None));
+    m.add(main);
+    let want = "1".repeat(count);
+    let opts = gen::Options {
+        leak_check: false,
+        target: super::Os::Linux,
+        symbols: false,
+        base: None,
+        lib_path: Vec::new(),
+        beside: false,
+        lib: None,
+        static_lib: false,
+    };
+    let image = gen::compile(&m, "main", &opts).unwrap();
+    let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
+    assert_eq!((r.out.as_str(), r.err.as_str(), r.code), (&*want, "", 0));
+    if let Some(r) = super::exec::build_and_run_a64(&m, false) {
+        assert_eq!(
+            (r.out.as_str(), r.err.as_str(), r.code),
+            (&*want, "", 0),
             "AArch64"
         );
     }

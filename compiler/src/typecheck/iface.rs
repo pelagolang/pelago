@@ -13,6 +13,7 @@
 //!   builds on it.
 
 use super::*;
+use crate::codes::Code;
 use crate::package::Module;
 use crate::token::Punct;
 
@@ -57,7 +58,7 @@ impl<'p> Checker<'p> {
                             {
                                 let saved = self.file;
                                 self.file = file;
-                                self.err(
+                                self.err(Code::BadOperatorImpl,
                                     b.span,
                                     "a bound on an operator interface takes no type arguments yet: `T: mul` means the same type on both sides",
                                 );
@@ -457,6 +458,7 @@ impl<'p> Checker<'p> {
                 self.file = file;
                 let (t, p) = (self.show(ty), self.def(param).name.clone());
                 self.err(
+                    Code::LinearRestriction,
                     span,
                     format!(
                         "`{t}` is `linear`, so it cannot be used for `{p}`; declare `{p}: linear`"
@@ -482,11 +484,20 @@ impl<'p> Checker<'p> {
             );
             let hint = self.provide_hint(p.ty, p.iface);
             self.err(
+                Code::UnmetBound,
                 p.span,
                 format!(
                     "`{ty}` does not provide `{ifn}`, which the type parameter `{pn}` needs{hint}"
                 ),
             );
+            let chosen = self.chosen_at.get(&(p.file, p.span.start));
+            if let Some(&(g, t, by)) = chosen.and_then(|c| c.iter().find(|c| c.0 == p.param)) {
+                let text = self.chosen_text(g, t);
+                let from = self.diags.len().saturating_sub(1);
+                Diagnostic::amend(&mut self.diags, from, |d| {
+                    d.note_at(p.file, by, text.clone())
+                });
+            }
             self.file = saved;
         }
     }
@@ -595,7 +606,7 @@ impl<'p> Checker<'p> {
         for (file, span) in std::mem::take(&mut self.pending_inouts) {
             if self.bit_exprs.contains(&(file, span.start, span.end)) {
                 self.file = file;
-                self.err(span, "a bit field has no address, so it cannot be passed by `inout`; copy it to a variable and assign it back");
+                self.err(Code::BadBitField, span, "a bit field has no address, so it cannot be passed by `inout`; copy it to a variable and assign it back");
             }
         }
         let pending = std::mem::take(&mut self.pending_sinks);
@@ -628,6 +639,7 @@ impl<'p> Checker<'p> {
                 let saved = self.file;
                 self.file = file;
                 self.err(
+                    Code::MissingCallMark,
                     span,
                     format!("{what} takes the value away; write `sink ...` at the call"),
                 );
@@ -826,7 +838,7 @@ impl<'p> Checker<'p> {
 
     fn check_main(&mut self, f: &'p FnDecl) {
         if !f.generics.params.is_empty() {
-            self.err(f.name.span, "`main` cannot be generic");
+            self.err(Code::BadMain, f.name.span, "`main` cannot be generic");
         }
         match f.params.len() {
             0 => {}
@@ -835,11 +847,16 @@ impl<'p> Checker<'p> {
                     let ty = self.lower_type(t);
                     let want = self.tt.list(self.tt.string);
                     if !self.tt.is_unknown(ty) && !self.tt.unify(ty, want) {
-                        self.err(t.span, "`main` takes no parameters or `args: [string]`");
+                        self.err(
+                            Code::BadMain,
+                            t.span,
+                            "`main` takes no parameters or `args: [string]`",
+                        );
                     }
                 }
             }
             _ => self.err(
+                Code::BadMain,
                 f.name.span,
                 "`main` takes no parameters or `args: [string]`",
             ),
@@ -853,6 +870,7 @@ impl<'p> Checker<'p> {
             };
             if !ok {
                 self.err(
+                    Code::BadMain,
                     r.span,
                     "`main` returns nothing, or `void ! error` so that `?` works at the top level",
                 );
@@ -876,7 +894,7 @@ impl<'p> Checker<'p> {
                         let _ = (scope, owner);
                         let saved = self.file;
                         self.file = file;
-                        self.err(
+                        self.err(Code::ViewNotStorable,
                             f.ty.span,
                             "a field cannot hold a view such as `str` or a function value; use `string`, or `box<fn ...>` for a function",
                         );
@@ -889,7 +907,7 @@ impl<'p> Checker<'p> {
                         if holds_view(&self.tt, t) {
                             let saved = self.file;
                             self.file = file;
-                            self.err(
+                            self.err(Code::ViewNotStorable,
                                 v.fields[i].ty.span,
                                 "a case cannot hold a view such as `str` or a function value; use `string`, or `box<fn ...>` for a function",
                             );
@@ -902,7 +920,7 @@ impl<'p> Checker<'p> {
                     if let (Some(r), TyKind::Fn(..)) = (&f.ret, self.kind_of(sig.ret)) {
                         let saved = self.file;
                         self.file = file;
-                        self.err(
+                        self.err(Code::ViewNotStorable,
                             r.span,
                             "a function cannot return a function value, which would outlive what it uses; return `box<fn ...>`",
                         );
@@ -923,6 +941,7 @@ impl<'p> Checker<'p> {
                     self.file = file;
                     if is_linear && self.res.member(d, "deinit").is_some() {
                         self.err(
+                            Code::LinearRestriction,
                             span,
                             "a `linear` type cannot have `deinit`: it is never dropped implicitly",
                         );
@@ -932,7 +951,7 @@ impl<'p> Checker<'p> {
                         let fields = self.field_types_of(d, &args);
                         if fields.into_iter().any(|t| linear_in(&self.tt, &set, t)) {
                             let n = self.def(d).name.clone();
-                            self.err(
+                            self.err(Code::LinearRestriction,
                                 span,
                                 format!("`{n}` holds a `linear` value, so it must be declared `linear` too"),
                             );
@@ -1010,6 +1029,7 @@ impl<'p> Checker<'p> {
         };
         let name = self.def(f).name.clone();
         self.err(
+            Code::BadOperatorImpl,
             span,
             format!("`{name}` is built into the number types; no other type can be `{name}`"),
         );
@@ -1044,7 +1064,7 @@ impl<'p> Checker<'p> {
             Some(i) => {
                 if !local(self, i) && !head_local && !args_local {
                     let (i, t) = (self.def(i).name.clone(), self.show(self_ty));
-                    self.err(
+                    self.err(Code::ForeignImpl,
                         decl.target.span,
                         format!("cannot write `impl {i} for {t}`: neither `{i}`, `{t}` nor a type argument of `{i}` is defined in this package"),
                     );
@@ -1054,6 +1074,7 @@ impl<'p> Checker<'p> {
                 if !head_local {
                     let t = self.show(self_ty);
                     self.err(
+                        Code::ForeignImpl,
                         decl.target.span,
                         format!(
                             "cannot add methods to `{t}` here: it is not defined in this package"
@@ -1076,6 +1097,7 @@ impl<'p> Checker<'p> {
             if s != iface && !self.provides(self_ty, s) {
                 let sn = self.def(s).name.clone();
                 self.err(
+                    Code::MissingInterfaceMethod,
                     span,
                     format!("`{inn}` builds on `{sn}`, so `{tn}` must provide `{sn}` too"),
                 );
@@ -1090,6 +1112,7 @@ impl<'p> Checker<'p> {
                 return; // the written type arguments are not known here
             }
             self.err(
+                Code::BadTypeArguments,
                 span,
                 format!(
                     "`{inn}` takes {} type argument{}, but {} {} given",
@@ -1113,13 +1136,16 @@ impl<'p> Checker<'p> {
             };
             let name = self.def(m).name.clone();
             let promised = matches!(f.body, FnBody::None);
+            let from = self.diags.len();
             let found = self.find_own_method(self_ty, &name, span);
             let Some(found) = found else {
                 if promised {
                     self.err(
+                        Code::MissingInterfaceMethod,
                         span,
                         format!("`{tn}` does not implement `{name}`, which `{inn}` promises"),
                     );
+                    self.declared_at(from, m, &name, |_| true);
                 }
                 continue;
             };
@@ -1141,7 +1167,7 @@ impl<'p> Checker<'p> {
             if !ok {
                 let w = self.sig_text(&want, &imap);
                 let g = self.sig_text(&found.sig, &found.map);
-                self.err(
+                self.err(Code::InterfaceMismatch,
                     span,
                     format!("`{name}` of `{tn}` does not match `{inn}`: it promises `{w}`, but the type has `{g}`"),
                 );
@@ -1188,6 +1214,7 @@ impl<'p> Checker<'p> {
         let tn = self.show(self_ty);
         if args.len() > 2 {
             self.err(
+                Code::BadOperatorImpl,
                 span,
                 format!(
                     "`{inn}` takes at most two type arguments: the right-hand type and the result"
@@ -1197,6 +1224,7 @@ impl<'p> Checker<'p> {
         }
         let Some(&m) = self.impls[idx].methods.get(&inn) else {
             self.err(
+                Code::MissingInterfaceMethod,
                 span,
                 format!("`{tn}` does not implement `{inn}`, which `{inn}` promises"),
             );
@@ -1205,6 +1233,7 @@ impl<'p> Checker<'p> {
         let Some(sig) = self.fn_sig(m) else { return };
         if !sig.has_self || sig.params.len() != 1 {
             self.err(
+                Code::BadOperatorImpl,
                 span,
                 format!("`{inn}` of `{tn}` must take `self` and one more value"),
             );
@@ -1218,7 +1247,7 @@ impl<'p> Checker<'p> {
         if !ok {
             let (r, o) = (self.show(want_rhs), self.show(want_out));
             let (g, gr) = (self.show(sig.params[0].ty), self.show(sig.ret));
-            self.err(
+            self.err(Code::InterfaceMismatch,
                 span,
                 format!("`{inn}` of `{tn}` does not match `impl {inn}<{r}, {o}>`: it takes `{g}` and gives `{gr}`"),
             );
@@ -1284,6 +1313,7 @@ impl<'p> Checker<'p> {
         let Some(name) = Self::operator_iface(op) else {
             self.check_expr(rhs, Exp::Any);
             self.err(
+                Code::OperatorNotSupported,
                 e.span,
                 format!("`{}` cannot be used on `{tn}`", op.as_str()),
             );
@@ -1310,6 +1340,7 @@ impl<'p> Checker<'p> {
                 }
                 let (rs, tn2) = (self.show(rt), self.show(lt));
                 self.err(
+                    Code::OperatorNotSupported,
                     e.span,
                     format!(
                         "`{}` on `{tn2}` does not take `{rs}` on the right; it takes {}",
@@ -1330,7 +1361,7 @@ impl<'p> Checker<'p> {
             Some(_) => self.tt.unknown,
             None => {
                 self.check_expr(rhs, Exp::Any);
-                self.err(
+                self.err(Code::OperatorNotSupported,
                     e.span,
                     format!(
                         "`{}` does not work on `{tn}`: it does not provide `{name}`; write `impl {name} for {tn}`",

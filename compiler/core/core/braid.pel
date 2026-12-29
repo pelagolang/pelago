@@ -64,7 +64,8 @@ impl<T> strand<T> {
 
 //~ A view of one strand that can change the slots: `set`, and `for inout x of s`. It is made only from a braid that is
 //~ borrowed `inout` (`b.firstStrandMut!()`), so a `const` braid cannot be changed through it. Like `strand` it is a
-//~ temporary: use it in the same function, do not return it, and do not use the braid itself while it is alive.
+//~ temporary: use it in the same function and do not return it. Reading the braid while the view is still needed is
+//~ a compile error.
 pub struct strand_mut<T> {
     addr: ptr
     stride: int

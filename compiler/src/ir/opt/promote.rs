@@ -1,7 +1,8 @@
 //! Promote slots to values (mem2reg, after Braun et al., "Simple and Efficient Construction of SSA
 //! Form"). A slot whose address is only ever the address of a `Load` or `Store` of one type becomes
-//! an SSA value; block parameters carry it across control flow. A read before any write gives zero,
-//! which is what a fresh slot holds in the interpreter.
+//! an SSA value; block parameters carry it across control flow. A slot is zeroed each time its
+//! `Slot` instruction runs, so that instruction counts as a store of zero where it stands: in a
+//! loop (an inlined callee's slot) a read before any write must not see the previous turn's value.
 
 use super::fx::{HashMap, HashSet};
 use crate::ir::*;
@@ -127,10 +128,8 @@ impl<'f> Promoter<'f> {
         // The last store in each block.
         for bi in 0..self.f.blocks.len() {
             for &i in &self.f.blocks[bi].insts.clone() {
-                if let Op::Store(a, v) = self.f.insts[i].op {
-                    if self.slots.contains_key(&a) {
-                        self.last.insert((a, bi), v);
-                    }
+                if let Some((s, v)) = self.written(i) {
+                    self.last.insert((s, bi), v);
                 }
             }
         }
@@ -139,6 +138,11 @@ impl<'f> Promoter<'f> {
         for bi in 0..self.f.blocks.len() {
             let mut cur: HashMap<Value, Value> = HashMap::default();
             for &i in &self.f.blocks[bi].insts.clone() {
+                if let Some((s, v)) = self.written(i) {
+                    cur.insert(s, v);
+                    dead.insert(i);
+                    continue;
+                }
                 let (op, result) = (self.f.insts[i].op.clone(), self.f.insts[i].result);
                 match op {
                     Op::Load(_, a) if self.slots.contains_key(&a) => {
@@ -149,13 +153,6 @@ impl<'f> Promoter<'f> {
                         if let Some(r) = result {
                             self.replace.insert(r, v);
                         }
-                        dead.insert(i);
-                    }
-                    Op::Store(a, v) if self.slots.contains_key(&a) => {
-                        cur.insert(a, v);
-                        dead.insert(i);
-                    }
-                    Op::Slot(..) if result.is_some_and(|r| self.slots.contains_key(&r)) => {
                         dead.insert(i);
                     }
                     _ => {}
@@ -185,44 +182,58 @@ impl<'f> Promoter<'f> {
         self.remove_trivial();
     }
 
+    /// The promoted slot that instruction `i` writes, and the value: a store's operand, or zero for
+    /// the `Slot` itself.
+    fn written(&mut self, i: usize) -> Option<(Value, Value)> {
+        match self.f.insts[i].op {
+            Op::Store(a, v) if self.slots.contains_key(&a) => Some((a, v)),
+            Op::Slot(..) => {
+                let s = self.f.insts[i].result?;
+                let ty = *self.slots.get(&s)?;
+                Some((s, self.zero_of(ty)))
+            }
+            _ => None,
+        }
+    }
+
     fn zero_of(&mut self, ty: IrTy) -> Value {
         if let Some(v) = self.zero.get(&ty) {
             return *v;
         }
         let sp = crate::span::Span::new(0, 0);
         let mut made: Vec<usize> = Vec::new();
-        let v = if ty == IrTy::Ptr {
-            // A null pointer is an integer zero turned into a pointer.
-            let c = self.f.new_value(IrTy::I64);
-            self.f.insts.push(Inst {
-                result: Some(c),
-                op: Op::Const(IrTy::I64, Const::Int(0)),
-                span: sp,
-            });
-            made.push(self.f.insts.len() - 1);
-            let p = self.f.new_value(IrTy::Ptr);
-            self.f.insts.push(Inst {
-                result: Some(p),
-                op: Op::Cast(CastKind::IntToPtr, c, IrTy::Ptr),
-                span: sp,
-            });
-            made.push(self.f.insts.len() - 1);
-            p
-        } else {
-            let c = match ty {
-                IrTy::Bool => Const::Bool(false),
-                IrTy::F32 | IrTy::F64 => Const::Float(0.0),
-                _ => Const::Int(0),
+        // A constant that is not of the type itself is made as an integer zero and turned into it:
+        // a null pointer by a cast, a vector by filling both lanes.
+        let (first, then) = match ty {
+            IrTy::Ptr | IrTy::V2I64 => (IrTy::I64, true),
+            _ => (ty, false),
+        };
+        let c = match first {
+            IrTy::Bool => Const::Bool(false),
+            IrTy::F32 | IrTy::F64 => Const::Float(0.0),
+            _ => Const::Int(0),
+        };
+        let mut v = self.f.new_value(first);
+        self.f.insts.push(Inst {
+            result: Some(v),
+            op: Op::Const(first, c),
+            span: sp,
+        });
+        made.push(self.f.insts.len() - 1);
+        if then {
+            let op = if ty == IrTy::Ptr {
+                Op::Cast(CastKind::IntToPtr, v, IrTy::Ptr)
+            } else {
+                Op::VUn(VUn::Splat, v)
             };
-            let v = self.f.new_value(ty);
+            v = self.f.new_value(ty);
             self.f.insts.push(Inst {
                 result: Some(v),
-                op: Op::Const(ty, c),
+                op,
                 span: sp,
             });
             made.push(self.f.insts.len() - 1);
-            v
-        };
+        }
         for (k, id) in made.into_iter().enumerate() {
             self.f.blocks[0].insts.insert(k, id);
         }

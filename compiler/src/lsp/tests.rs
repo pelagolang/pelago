@@ -193,6 +193,15 @@ fn syntax_errors_are_reported() {
 }
 
 #[test]
+fn a_diagnostic_links_to_the_page_of_its_code() {
+    let mut s = started();
+    let out = open(&mut s, URI, "fn main() {\n    const x: int = \"no\"\n}\n");
+    let sent: String = out.iter().map(Json::dump).collect();
+    assert!(sent.contains("E0301"), "{sent}");
+    assert!(sent.contains("/docs/reference/errors/E0301"), "{sent}");
+}
+
+#[test]
 fn hover_definition_references() {
     let mut s = started();
     open(&mut s, URI, SRC);
@@ -1562,4 +1571,66 @@ fn hover_shows_the_width_of_a_bit_field() {
         .and_then(Json::str)
         .unwrap();
     assert!(v.contains("(field) x: uint32 : 4"), "{v}");
+}
+
+#[test]
+fn errors_point_at_their_causes_and_offer_repairs() {
+    let mut s = started();
+    let src = "enum light { red, green }\n\
+               fn add(a: int, b: int) -> int = a + b\n\
+               fn go(l: light) {\n    switch l {\n        case .red: print(\"stop\")\n    }\n}\n\
+               fn main() {\n    add(1)\n    var xs = [1]\n    var ys = xs\n    print(\"#(xs.len()) #(ys.len())\")\n}\n";
+    let sent = open(&mut s, URI, src);
+    let shown = sent
+        .iter()
+        .find_map(|m| m.get("params")?.get("diagnostics")?.arr())
+        .unwrap();
+    let related: Vec<(i64, String)> = shown
+        .iter()
+        .filter_map(|d| d.get("relatedInformation")?.arr())
+        .flatten()
+        .map(|r| {
+            let range = r.get("location").unwrap().get("range").unwrap();
+            let line = range.get("start").unwrap().get("line").unwrap();
+            let words = r.get("message").and_then(Json::str).unwrap();
+            (line.int().unwrap(), words.to_string())
+        })
+        .collect();
+    for want in [(1, "`add` is declared here"), (10, "`xs` is moved here")] {
+        assert!(
+            related.contains(&(want.0, want.1.to_string())),
+            "{related:?}"
+        );
+    }
+    let fixes = code_actions(&mut s, URI, 0, 0, 0);
+    assert!(fixes.is_empty(), "{fixes:?}");
+    let case = code_actions(&mut s, URI, 3, 11, 11);
+    assert_eq!(case[0].0, "Add the case `.green`");
+    assert_eq!(case[0].2, "        case .green: panic(\"not handled\")\n");
+    let copy = code_actions(&mut s, URI, 11, 13, 13);
+    assert_eq!(copy[0].2, "copy ");
+}
+
+#[test]
+fn broken_promises_show_on_open_and_save_but_not_while_typing() {
+    let src =
+        "@checkfree\nfn get(a: [int], i: int) -> int = a[i]\nfn main() { print(get([1], 0)) }\n";
+    let mut s = Server::new();
+    let shown = |out: Vec<Json>| out.iter().map(Json::dump).collect::<String>();
+    assert!(shown(open(&mut s, URI, src)).contains("E0602"));
+    let change = obj(vec![("text", text(format!("{src}/// more\n")))]);
+    let change = note(
+        "textDocument/didChange",
+        obj(vec![
+            ("textDocument", doc(URI)),
+            ("contentChanges", Json::Arr(vec![change])),
+        ]),
+    );
+    assert!(!shown(s.handle(&change)).contains("E0602"));
+    let save = note(
+        "textDocument/didSave",
+        obj(vec![("textDocument", doc(URI))]),
+    );
+    let out = shown(s.handle(&save));
+    assert!(out.contains("E0602"), "{out}");
 }

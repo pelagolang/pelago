@@ -191,10 +191,14 @@ impl<'a> Lowerer<'a> {
         if odd.bits {
             return self.bit_struct(t).1;
         }
+        let least = self.field_aligns(t);
         if odd == Default::default() {
-            return self.fields_layout(&fields);
+            let mut l = self.fields_layout(&fields);
+            l.align = least.iter().copied().fold(l.align, u32::max);
+            l.size = align_up(l.size, l.align);
+            return l;
         }
-        let (mut size, mut align) = (0, odd.align.max(1));
+        let (mut size, mut align) = (0, least.iter().copied().fold(odd.align.max(1), u32::max));
         for f in &fields {
             let l = self.layout(f.ty);
             size = size.max(f.off + l.size);
@@ -216,6 +220,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// What `@align` on the fields asks, in their order; empty when none does.
+    fn field_aligns(&mut self, t: Ty) -> Vec<u32> {
+        match self.kind(t) {
+            TyKind::Adt(d, _) => self.typed.field_aligns.get(&d).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn fields_layout(&mut self, fields: &[Field]) -> Layout {
         let mut size = 0;
         let mut align = 1;
@@ -232,11 +244,15 @@ impl<'a> Lowerer<'a> {
 
     /// Offsets for a list of field types laid out in order, starting at `start`.
     pub(crate) fn place_fields(&mut self, start: u32, tys: &[Ty]) -> Vec<Field> {
+        self.place_aligned(start, tys, &[])
+    }
+
+    fn place_aligned(&mut self, start: u32, tys: &[Ty], least: &[u32]) -> Vec<Field> {
         let mut off = start;
         let mut out = Vec::new();
-        for &ty in tys {
+        for (i, &ty) in tys.iter().enumerate() {
             let l = self.layout(ty);
-            off = align_up(off, l.align);
+            off = align_up(off, l.align.max(least.get(i).copied().unwrap_or(0)));
             out.push(Field {
                 off,
                 ty,
@@ -314,6 +330,7 @@ impl<'a> Lowerer<'a> {
             _ => Vec::new(),
         };
         let layout = self.c_layout(t);
+        let least = self.field_aligns(t);
         let fields = if layout.bits {
             self.bit_struct(t).0
         } else if layout.union {
@@ -327,7 +344,9 @@ impl<'a> Lowerer<'a> {
         } else if layout.packed {
             let mut off = 0;
             tys.iter()
-                .map(|&ty| {
+                .enumerate()
+                .map(|(i, &ty)| {
+                    off = align_up(off, least.get(i).copied().unwrap_or(0).max(1));
                     let f = Field {
                         off,
                         ty,
@@ -338,7 +357,7 @@ impl<'a> Lowerer<'a> {
                 })
                 .collect()
         } else {
-            self.place_fields(0, &tys)
+            self.place_aligned(0, &tys, &least)
         };
         self.fields_cache.insert(t, fields.clone());
         fields

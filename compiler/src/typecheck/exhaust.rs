@@ -9,6 +9,7 @@
 //! An arm with a guard may fail, so it does not count.
 
 use super::*;
+use crate::codes::Code;
 
 /// What a variant-like pattern resolved to, recorded while the pattern was typed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,6 +38,8 @@ pub(crate) struct PendingMatch<'p> {
     pub has_default: bool,
     /// Every arm in order, to find the ones that can never match.
     pub arms: Vec<ArmInfo<'p>>,
+    /// Where a `switch` ends, after its `}`.
+    pub end: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -90,6 +93,10 @@ impl<'p> Checker<'p> {
     /// A pattern that must always match (`const (a, b) = pair`, `for (k, v) of m`).
     pub(crate) fn check_irrefutable(&mut self, p: &'p Pattern, ty: Ty) {
         self.check_pattern(p, ty);
+        // A pattern that visibly can fail was reported with the syntax.
+        if crate::check::refutable(p) {
+            return;
+        }
         self.pending_matches.push(PendingMatch {
             file: self.file,
             span: p.span,
@@ -98,6 +105,35 @@ impl<'p> Checker<'p> {
             pats: vec![p],
             has_default: false,
             arms: Vec::new(),
+            end: None,
+        });
+    }
+
+    /// Offers the case that `switch` misses, on its own line before the closing brace.
+    fn offer_case(&mut self, from: usize, missing: &str, end: u32) {
+        let src = &self.program.module(self.file).src;
+        let brace = end.saturating_sub(1) as usize;
+        if missing == "_" || src.as_bytes().get(brace) != Some(&b'}') {
+            return;
+        }
+        let line = src[..brace].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &src[line..brace];
+        if line == 0 || !indent.bytes().all(|b| b == b' ' || b == b'\t') {
+            return;
+        }
+        let newline = if src[..line].ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let edit = Edit {
+            module: self.file,
+            span: Span::new(line as u32, line as u32),
+            text: format!("{indent}    case {missing}: panic(\"not handled\"){newline}"),
+        };
+        let title = format!("Add the case `{missing}`");
+        Diagnostic::amend(&mut self.diags, from, |d| {
+            d.fix(title.clone(), vec![edit.clone()])
         });
     }
 
@@ -131,7 +167,11 @@ impl<'p> Checker<'p> {
                         "this pattern does not always match (it misses `{w}`); use `switch`, `if ... is` or `guard`"
                     ),
                 };
-                self.err(m.span, msg);
+                let from = self.diags.len();
+                self.err(Code::MissingCases, m.span, msg);
+                if let Some(end) = m.end {
+                    self.offer_case(from, &w, end);
+                }
             }
             if matches!(m.kind, MatchKind::Switch) {
                 self.unreachable_arms(&m, ty);
@@ -155,6 +195,7 @@ impl<'p> Checker<'p> {
             for (row, span) in &rows {
                 if !self.useful(&prev, row, &[ty], 0) {
                     self.warn(
+                        Code::UnreachableCase,
                         *span,
                         "this case can never match: the cases above already cover it",
                     );

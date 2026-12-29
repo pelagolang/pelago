@@ -12,6 +12,7 @@
 //! closures, `obj`, `any`, tasks, raw pointers.
 
 use super::*;
+use crate::codes::Code;
 use crate::ir::Val;
 
 /// A value read back from the interpreter's memory.
@@ -46,12 +47,8 @@ const DEFAULT_LIMIT: u64 = 10_000_000;
 
 impl<'a> Lowerer<'a> {
     fn meta_error(&mut self, span: Span, msg: String) -> Res {
-        self.diags.push(Diagnostic {
-            module: self.f.file,
-            span,
-            message: msg,
-            warning: false,
-        });
+        self.diags
+            .push(Diagnostic::error(Code::MetaError, self.f.file, span, msg));
         self.unsupported(span, "an error in compile-time code")
     }
 
@@ -189,12 +186,12 @@ impl<'a> Lowerer<'a> {
             &lines[..]
         };
         for line in shown {
-            self.diags.push(Diagnostic {
-                module: self.f.file,
-                span: e.span,
-                message: line.to_string(),
-                warning: true,
-            });
+            self.diags.push(Diagnostic::warning(
+                Code::MetaNote,
+                self.f.file,
+                e.span,
+                *line,
+            ));
         }
         if let Err(msg) = &cap.outcome.result {
             let what = if panicked {
@@ -605,12 +602,11 @@ impl<'a> Lowerer<'a> {
         }
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
         if let Some((span, msg)) = st.fail {
-            self.diags.push(Diagnostic {
-                module: job.file,
+            self.diags.push(Diagnostic::unbuilt(
+                job.file,
                 span,
-                message: format!("not lowered yet: {msg} (in compile-time code)"),
-                warning: true,
-            });
+                format!("not lowered yet: {msg} (in compile-time code)"),
+            ));
         } else {
             let mut func = st.func;
             func.compact();

@@ -74,7 +74,7 @@ fn requests_are_answered_in_order() {
     assert_eq!(field(&answers[0], "stdout"), "hello\n");
     assert_eq!(status(&answers[0]), Some(0));
     assert_eq!(status(&answers[1]), Some(1));
-    assert!(field(&answers[1], "stderr").contains("wrong:2:"));
+    assert!(field(&answers[1], "stderr").contains("wrong.pel:2:"));
     assert_eq!(field(&answers[2], "stdout"), "hello\n");
     assert!(field(&answers[3], "error").contains("must start with"));
     assert_eq!(answers[4].get("id"), Some(&Json::Null));

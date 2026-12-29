@@ -392,6 +392,145 @@ fn main() {
 }
 "##;
 
+/// A read whose time passes leaves the connection usable, and `abort` in one half wakes a read in the other.
+const GIVEN_UP: &str = r##"
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.time
+
+fn listen_(sink from: tcp.read_half) -> int {
+    var r = from
+    var buf: [byte; 8] = [0; 8]
+    switch r.read!(buf[..]!) {
+        case ok(n): return n
+        case err(_): return -1
+    }
+}
+
+fn run() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    var client = tcp.connect(at)?
+    var peer = server.accept!()?
+    var buf: [byte; 8] = [0; 8]
+    client.deadline!(time.deadline(time.millis(20))?)
+    switch client.read!(buf[..]!) {
+        case ok(_): print("data")
+        case err(e): print("#(e)".len() > 0)
+    }
+    client.deadline!(time.deadline(time.seconds(30))?)
+    io.writeAll!(peer!, "late".bytes().toList())?
+    var four: [byte; 4] = [0; 4]
+    io.readExact(inout client, four[..]!)?
+    print(four[0])
+    var (from, into) = client.split!!()
+    const task = spawn([sink from] () ~> listen_(from!!))
+    time.sleep(time.millis(20))
+    into.abort!()
+    print(task.join!!())
+}
+
+fn main() {
+    switch run() {
+        case ok(_): print("done")
+        case err(e): print(e)
+    }
+}
+"##;
+
+#[test]
+fn a_wait_given_up() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = GIVEN_UP.replace("fn main() {\n", &format!("fn main() {{\n{workers}"));
+        let (text, errors) = run("net-given-up", &program);
+        assert!(text.ends_with("true\n108\n0\ndone\n"), "{text}{errors}");
+    }
+}
+
+/// Two waits are cancelled together, round after round. The one told to lead may be giving up at that moment, and
+/// the next round's waits must still be watched.
+const CANCELLED_TOGETHER: &str = r#"
+import std.io
+import std.net.ip
+import std.net.tcp
+
+fn taker(sink server: tcp.listener) -> bool {
+    var l = server
+    return l.accept!().isOk()
+}
+
+fn reader(sink from: tcp.stream) -> bool {
+    var r = from
+    var buf: [byte; 4] = [0; 4]
+    return r.read!(buf[..]!).isOk()
+}
+
+fn round(i: int) -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    var a = tcp.connect(at)?
+    var b = server.accept!()?
+    var c = tcp.connect(at)?
+    var d = server.accept!()?
+    scope s {
+        const one = s.spawn([sink server] () ~> taker(server!!))
+        const two = s.spawn([sink b] () ~> reader(b!!))
+        for _ of 0..(i % 7) { yield_now() }
+        one.cancel()
+        two.cancel()
+        const _ = one.join!!()
+        const _ = two.join!!()
+    }
+}
+
+fn main() {
+    print(workers(4))
+    for i of 0..50 {
+        switch round(i) {
+            case ok(_): {}
+            case err(e): print(e)
+        }
+    }
+    print("done")
+}
+"#;
+
+#[test]
+fn a_lead_handed_to_a_cancelled_wait_goes_on() {
+    let dir = std::env::temp_dir().join(format!("pelago-net-lead-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), CANCELLED_TOGETHER).unwrap();
+    let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg("prog.pel")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // It hung about once in twenty runs.
+    for run in 0..100 {
+        let mut child = Command::new(&exe)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() >= 30 {
+                child.kill().unwrap();
+                panic!("run {run} hung");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 /// Connections one after another, each with a wait on both ends.
 const MANY_CONNECTIONS: &str = r#"
 import std.io
@@ -471,6 +610,39 @@ fn many_waiting_sockets() {
         );
         let (text, errors) = run("net-waiters", &program);
         assert!(text.ends_with("500\n200\n"), "{text}{errors}");
+    }
+}
+
+/// The workers are still waiting for work when the program ends, and ending must be clean every time.
+#[test]
+fn ending_with_workers_is_clean() {
+    // Each run costs a process start; Windows is where the exit is in question.
+    if !cfg!(windows) {
+        return;
+    }
+    let program = MANY_WAITERS.replace(
+        "fn main() -> void ! io_error {\n",
+        "fn main() -> void ! io_error {\n    print(workers(4))\n",
+    );
+    let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), program).unwrap();
+    let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg("prog.pel")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for run in 0..300 {
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "run {run}: {}", out.status);
     }
 }
 

@@ -8,6 +8,7 @@
 //! A type needs `import std.json` in the module that derives it.
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::span::Span;
 use std::fmt::Write;
 
@@ -15,7 +16,17 @@ use std::fmt::Write;
 #[derive(Default)]
 pub struct Expansion {
     pub text: String,
-    pub errors: Vec<(Span, String)>,
+    pub errors: Vec<(Code, Span, String)>,
+    /// Which attribute wrote which part of `text`.
+    pub blocks: Vec<Block>,
+}
+
+/// A part of the appended text: where it starts, the attribute's place and what to call it.
+#[derive(Clone)]
+pub struct Block {
+    pub start: usize,
+    pub attr: Span,
+    pub by: String,
 }
 
 const ERR: &str = "json.json_error";
@@ -38,6 +49,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         errors: Vec::new(),
         tparams: Vec::new(),
     };
+    let mut blocks = Vec::new();
     for stmt in &file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
             continue;
@@ -45,6 +57,13 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         for (word, to) in [("fromJson", false), ("toJson", true)] {
             if !derives(src, &item.attrs, word) {
                 continue;
+            }
+            if let Some(attr) = item.attrs.iter().find(|a| a.name.text(src) == "derive") {
+                blocks.push(Block {
+                    start: g.out.len(),
+                    attr: attr.span,
+                    by: format!("@derive({word})"),
+                });
             }
             match &item.kind {
                 ItemKind::Struct(d) if to && g.enter(&d.generics, item.span, "toJson") => {
@@ -61,6 +80,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
                 }
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {}
                 _ => g.errors.push((
+                    Code::CannotDerive,
                     item.span,
                     format!("`{word}` can be derived for a struct or an enum"),
                 )),
@@ -71,6 +91,7 @@ pub fn expand(src: &str, file: &File) -> Expansion {
     Expansion {
         text: g.out,
         errors: g.errors,
+        blocks,
     }
 }
 
@@ -86,7 +107,7 @@ fn derives(src: &str, attrs: &[Attr], word: &str) -> bool {
 struct Gen<'a> {
     src: &'a str,
     out: String,
-    errors: Vec<(Span, String)>,
+    errors: Vec<(Code, Span, String)>,
     /// The type parameters of the generic type being expanded (empty for an ordinary type).
     tparams: Vec<String>,
 }
@@ -167,6 +188,7 @@ impl<'a> Gen<'a> {
         for p in &g.params {
             if p.is_meta {
                 self.fail(
+                    Code::CannotDerive,
                     span,
                     &format!("`{word}` cannot be derived for a type with a `meta` parameter"),
                 );
@@ -210,8 +232,8 @@ impl<'a> Gen<'a> {
         self.tparams.iter().map(|p| format!(", enc_{p}")).collect()
     }
 
-    fn fail(&mut self, at: Span, message: &str) {
-        self.errors.push((at, message.to_string()));
+    fn fail(&mut self, code: Code, at: Span, message: &str) {
+        self.errors.push((code, at, message.to_string()));
     }
 
     /// The decoder for a type: the name of a function taking `(json.value, inout [int])`. Leaf and
@@ -323,7 +345,7 @@ impl<'a> Gen<'a> {
             TypeKind::Path { .. } if self.map_parts(ty).is_some() => {
                 let (kt, value) = self.map_parts(ty)?;
                 let Some(kind) = self.key_kind(kt) else {
-                    self.fail(kt.span, &format!("`fromJson` cannot read a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
+                    self.fail(Code::CannotDerive, kt.span, &format!("`fromJson` cannot read a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
                     return None;
                 };
                 let inner = self.decoder(value, &format!("{base}_value"))?;
@@ -365,6 +387,7 @@ impl<'a> Gen<'a> {
                 for (i, a) in args.iter().enumerate() {
                     let GenericArg::Type(t) = a else {
                         self.fail(
+                            Code::CannotDerive,
                             ty.span,
                             "`fromJson` reads a generic type only with type arguments",
                         );
@@ -431,6 +454,7 @@ impl<'a> Gen<'a> {
                 let n = self.text(n.span).trim().to_string();
                 let Ok(count) = n.replace('_', "").parse::<usize>() else {
                     self.fail(
+                        Code::CannotDerive,
                         ty.span,
                         "`fromJson` needs the length of a braid to be a plain number",
                     );
@@ -509,7 +533,7 @@ impl<'a> Gen<'a> {
                 Some(base.to_string())
             }
             _ => {
-                self.fail(
+                self.fail(Code::CannotDerive,
                     ty.span,
                     &format!(
                         "`fromJson` cannot read a field of type `{ret}` (numbers, `bool`, `string`, lists, options and types that derive `fromJson` are supported)"
@@ -624,7 +648,7 @@ impl<'a> Gen<'a> {
             TypeKind::Path { .. } if self.map_parts(ty).is_some() => {
                 let (kt, value) = self.map_parts(ty)?;
                 if self.key_kind(kt).is_none() {
-                    self.fail(kt.span, &format!("`toJson` cannot write a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
+                    self.fail(Code::CannotDerive, kt.span, &format!("`toJson` cannot write a map keyed by `{}`: use `string`, a whole number, `bool` or an enum", self.text(kt.span)));
                     return None;
                 }
                 let inner = self.encoder(value, &format!("{base}_value"))?;
@@ -662,6 +686,7 @@ impl<'a> Gen<'a> {
                 for (i, a) in args.iter().enumerate() {
                     let GenericArg::Type(t) = a else {
                         self.fail(
+                            Code::CannotDerive,
                             ty.span,
                             "`toJson` writes a generic type only with type arguments",
                         );
@@ -694,6 +719,7 @@ impl<'a> Gen<'a> {
                 let n = self.text(n.span).trim().replace('_', "");
                 let Ok(count) = n.parse::<usize>() else {
                     self.fail(
+                        Code::CannotDerive,
                         ty.span,
                         "`toJson` needs the length of a braid to be a plain number",
                     );
@@ -711,7 +737,7 @@ impl<'a> Gen<'a> {
                 Some(base.to_string())
             }
             _ => {
-                self.fail(
+                self.fail(Code::CannotDerive,
                     ty.span,
                     &format!(
                         "`toJson` cannot write a field of type `{ret}` (numbers, `bool`, `string`, lists, arrays, tuples, braids, options and types that derive `toJson` are supported)"
@@ -870,7 +896,7 @@ pub fn {name}EncodePretty{gp}(x: {tn}{genc}, indent: int = 2) -> string = {name}
                     "        case .{vname}(x): json.value.fields([\"{key}\"], [{enc}(x)])"
                 );
             } else {
-                self.fail(
+                self.fail(Code::CannotDerive,
                     v.span,
                     "`toJson` writes a case with several unnamed values only when they are named; give them labels",
                 );
@@ -996,7 +1022,7 @@ pub fn {name}Decode{gp}(text: str{gdx}) -> {tn} ! {ERR} {{
                     "\nfn {helper}{gp}(v: json.value, inout at: [int]{gdx}) -> {tn} ! {ERR} {{\n    const x = {dec}(v, inout at)?\n    ok({tn}.{vname}(x))\n}}\n"
                 );
             } else {
-                self.fail(
+                self.fail(Code::CannotDerive,
                     v.span,
                     "`fromJson` reads a case with several unnamed values only when they are named; give them labels",
                 );
@@ -1066,7 +1092,7 @@ mod tests {
         let src = "@derive(fromJson)\nstruct p { m: map<float, int> }";
         let e = expansion(src);
         assert_eq!(e.errors.len(), 1);
-        let (span, message) = &e.errors[0];
+        let (_, span, message) = &e.errors[0];
         assert_eq!(&src[span.start as usize..span.end as usize], "float");
         assert!(message.contains("cannot read a map keyed by"));
     }

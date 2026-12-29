@@ -116,6 +116,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
+    if let Some(what) = opts
+        .lib
+        .as_ref()
+        .and(linked)
+        .and_then(|l| l.position_dependent())
+    {
+        return Err(format!(
+            "{what}: a shared library moves in memory, and this C code holds a fixed address: compile it with `-fPIC`"
+        ));
+    }
     let library = opts.lib.is_some();
     if library {
         super::check_library(m)?;
@@ -128,7 +138,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
     let main_label = main_fn.map(|i| g.funcs[i]);
-    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    // A library never runs `main`; a concurrent one has something else to run when it is loaded.
+    if library && m.concurrent {
+        let start = m
+            .funcs
+            .iter()
+            .position(|f| f.name == crate::lower::LIBRARY_START);
+        main_label = g.funcs[start.ok_or("the library has no start function")?];
+    }
     let mut uses = super::Uses::of_for(m, opts.target);
     uses.library = library;
     let rt = rt::emit_for(
@@ -162,21 +180,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     let mut syms = Vec::new();
     for (i, f) in m.funcs.iter().enumerate() {
-        // A function starts 16 bytes before a cache line: where the hot code of a function falls
-        // in its lines (and so what a call and return cost) must not depend on how big the runtime
-        // in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
-        // of the four (the worst of them is 25 percent slower on `fib`).
-        // A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
-        // A tiny one with no loop and no call has no hot spot to place: it only has to stay in one line.
         let mf = mfuncs[i].take().expect("every function is prepared");
-        if !(f.name.ends_with("Slow") || f.name.ends_with("_slow")) {
-            if is_tiny_leaf(&mf) {
-                g.a.align(32, 31);
-            } else {
-                g.a.align(64, 63);
-                g.a.nops(48);
-            }
-        }
+        align_function(&mut g.a, &f.name, &mf);
         let start = g.a.here();
         // On Windows C's convention is not the one our functions use: a callback gets an entry that
         // moves the arguments over, and the body follows it.
@@ -226,22 +231,6 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         };
         return super::static_library(m, program, inputs, opts.target, super::Arch::X86_64);
     }
-    if let Some(name) = &opts.lib {
-        if opts.target == Os::Windows {
-            let dll = pe::Dll {
-                name: name.clone(),
-                exports: exported,
-            };
-            let imports = super::windows_imports(m);
-            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
-        }
-        let dynamic = super::library_imports(m, &opts.lib_path);
-        let shared = elf::Shared {
-            name: name.clone(),
-            exports: exported,
-        };
-        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
-    }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;
         for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
@@ -250,11 +239,14 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             }
         }
         g.a.rebases = p.rebases();
+        g.a.fixed = p.needs_fixed_address();
     }
-    let write = |g: &Gen| match opts.target {
+    // Position independent, unless a linked object holds an address that cannot be adjusted.
+    let default_base = if g.a.fixed { elf::BASE } else { 0 };
+    let program = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
@@ -267,7 +259,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Linux => elf::write(
             &g.a,
-            opts.base.unwrap_or(elf::BASE),
+            opts.base.unwrap_or(default_base),
             &g.ro,
             &g.data,
             bss,
@@ -275,6 +267,25 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Windows => pe::write(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
+    };
+    let write = |g: &Gen| {
+        let Some(name) = &opts.lib else {
+            return program(g);
+        };
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported.clone(),
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, bss, &imports, &dll);
+        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported.clone(),
+        };
+        elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared)
     };
     let image = write(&g)?;
     let Some(p) = place else {
@@ -291,6 +302,25 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         &mut g.data,
     )?;
     write(&g)
+}
+
+/// Where a function starts, before its code is emitted.
+///
+/// A function starts 16 bytes before a cache line: where the hot code of a function falls
+/// in its lines (and so what a call and return cost) must not depend on how big the runtime
+/// in front of it is. Measured on `fib` and `tak`, a start 48 bytes into a line is the best
+/// of the four (the worst of them is 25 percent slower on `fib`).
+/// A function the source marks cold by its name (`...Slow`, `..._slow`) is not padded: nothing hot is in it.
+/// A tiny one with no loop and no call has no hot spot to place: it only has to stay in one line.
+pub(super) fn align_function(a: &mut Asm, name: &str, mf: &super::mir::MFunc) {
+    if !(name.ends_with("Slow") || name.ends_with("_slow")) {
+        if is_tiny_leaf(mf) {
+            a.align(32, 31);
+        } else {
+            a.align(64, 63);
+            a.nops(48);
+        }
+    }
 }
 
 /// Whether `f` is a few instructions with no call and no jump backwards.
@@ -317,6 +347,8 @@ pub(super) struct Gen<'m> {
     pub(super) slots: Option<u32>,
     /// Registers the allocator may use (`None`: all, unless `PELAGO_REG_LIMIT` says otherwise).
     pub(super) limit: Option<usize>,
+    /// Ignores the variables that print what is compiled.
+    pub(super) quiet: bool,
     /// The table entry of each function of `m` (empty: its own number), and the counter the code adds to.
     pub(super) slot_map: Vec<u32>,
     pub(super) counter: Option<u32>,
@@ -357,6 +389,7 @@ impl<'m> Gen<'m> {
             rt: None,
             slots: None,
             limit: None,
+            quiet: false,
             slot_map: Vec::new(),
             counter: None,
             stop_div0: d,
@@ -516,7 +549,7 @@ impl<'m> Gen<'m> {
         if cfg!(debug_assertions) {
             super::mir::verify(&mf, &target)?;
         }
-        let dump = std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
+        let dump = !self.quiet && std::env::var("PELAGO_MIR_DUMP").is_ok_and(|v| v == "1");
         if dump {
             eprintln!("{}", mf.print(&target));
         }

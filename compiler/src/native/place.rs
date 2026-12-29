@@ -49,6 +49,11 @@ impl<'l> Placed<'l> {
             .collect()
     }
 
+    /// Whether an address in the linked parts cannot be adjusted when the program moves.
+    pub fn needs_fixed_address(&self) -> bool {
+        self.l.position_dependent().is_some()
+    }
+
     /// Offsets in the data blob of the absolute addresses, for the systems that move a program (where the data
     /// starts on a page, so nothing has to shift).
     pub fn rebases(&self) -> Vec<u32> {

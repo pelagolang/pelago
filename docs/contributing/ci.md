@@ -3,7 +3,7 @@
 A pull request runs only the fast set on Linux x86-64: `check` (fmt, clippy, tests, release tool tests) and the
 title lint. This keeps the queue short.
 
-The slow jobs (`windows`, `arm`, `windows-arm`, `macos`) run on every push to `main`, so a cross-platform
+The slow jobs (`windows`, `arm`, `windows-arm`) run on every push to `main`, so a cross-platform
 regression is caught right after the merge. They also run on a pull request that carries the **`full-ci`** label.
 
 ## Asking for the full CI
@@ -23,5 +23,15 @@ after a merge, fix it or revert the same day.
 
 ## macOS
 
-The hosted macOS runners have long queues, so the `macos` job does not run on PRs or on `main`. Start it by hand
-(Actions, ci, Run workflow) or give a PR the **`macos-ci`** label. The nightly release build still builds the macOS binaries.
+No pull request starts a Mac by itself, and there is no label for it. Pull requests that need macOS are tested together:
+
+```
+tools/ci/mac_batch.sh 12 34 56
+```
+
+This merges them onto `main`, pushes the result to `claude/ci/mac-batch` and starts the `mac` workflow once. It runs on
+GitHub's Mac, and on a paid Blacksmith Mac only if GitHub supplies none. If it fails, find the pull request at fault and
+run the batch again. A hung test file is killed after a few minutes and the
+other files still run. The workflow can also be started by hand (Actions, mac, Run workflow).
+
+The nightly release build still builds the macOS binaries, on GitHub's Mac only. A tagged release may use Blacksmith.

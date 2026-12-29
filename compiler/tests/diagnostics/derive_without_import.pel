@@ -1,0 +1,6 @@
+@derive(fromJson)
+struct point {
+    x: int
+}
+
+fn main() {}

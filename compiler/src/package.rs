@@ -6,8 +6,11 @@
 //! inside it. A parent without a front file is an empty module made up for the occasion.
 
 use crate::ast::{File, ItemKind, StmtKind};
+use crate::codes::Code;
+use crate::lexer::tokenize;
 use crate::parser::{parse_and_check_with, ParseOptions};
 use crate::span::Span;
+use crate::token::{Punct, TokenKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -304,14 +307,182 @@ pub struct ModuleId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PackageId(pub u32);
 
-/// A problem found while loading, parsing or checking, tied to a module.
+/// How much a diagnostic matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    /// Stops compilation.
+    Error,
+    /// Something worth fixing that does not stop compilation.
+    Warning,
+    /// A feature that is not built yet. It has no code.
+    Note,
+}
+
+/// A place in the source, and what to say there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Diagnostic {
+pub struct Label {
     pub module: ModuleId,
     pub span: Span,
+    /// Empty when the message says it all.
+    pub text: String,
+}
+
+/// Why something is so, or what to do about it; with a place when there is one to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub text: String,
+    pub label: Option<Label>,
+}
+
+/// One replacement of a fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub module: ModuleId,
+    pub span: Span,
+    pub text: String,
+}
+
+/// A change that would repair the problem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    pub title: String,
+    pub edits: Vec<Edit>,
+}
+
+/// A problem found while loading, parsing or checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    /// Every error and warning has one; only a [`Severity::Note`] does not.
+    pub code: Option<Code>,
+    /// Where it is.
+    pub primary: Label,
+    /// One sentence, readable without the rest.
     pub message: String,
-    /// A warning does not stop compilation.
-    pub warning: bool,
+    /// Other places in the same story.
+    pub secondary: Vec<Label>,
+    pub notes: Vec<Note>,
+    pub fix: Option<Fix>,
+}
+
+impl Diagnostic {
+    fn new(
+        severity: Severity,
+        code: Option<Code>,
+        module: ModuleId,
+        span: Span,
+        message: String,
+    ) -> Self {
+        Diagnostic {
+            severity,
+            code,
+            primary: Label {
+                module,
+                span,
+                text: String::new(),
+            },
+            message,
+            secondary: Vec::new(),
+            notes: Vec::new(),
+            fix: None,
+        }
+    }
+
+    pub fn error(code: Code, module: ModuleId, span: Span, message: impl Into<String>) -> Self {
+        Self::new(Severity::Error, Some(code), module, span, message.into())
+    }
+
+    pub fn warning(code: Code, module: ModuleId, span: Span, message: impl Into<String>) -> Self {
+        Self::new(Severity::Warning, Some(code), module, span, message.into())
+    }
+
+    /// Something the compiler cannot build yet.
+    pub fn unbuilt(module: ModuleId, span: Span, message: impl Into<String>) -> Self {
+        Self::new(Severity::Note, None, module, span, message.into())
+    }
+
+    /// Adds a second place.
+    pub fn label(mut self, module: ModuleId, span: Span, text: impl Into<String>) -> Self {
+        self.secondary.push(Label {
+            module,
+            span,
+            text: text.into(),
+        });
+        self
+    }
+
+    /// Adds a note without a place.
+    pub fn note(mut self, text: impl Into<String>) -> Self {
+        self.notes.push(Note {
+            text: text.into(),
+            label: None,
+        });
+        self
+    }
+
+    /// Adds a note that shows a place.
+    pub fn note_at(mut self, module: ModuleId, span: Span, text: impl Into<String>) -> Self {
+        self.notes.push(Note {
+            text: text.into(),
+            label: Some(Label {
+                module,
+                span,
+                text: String::new(),
+            }),
+        });
+        self
+    }
+
+    /// Offers a repair.
+    pub fn fix(mut self, title: impl Into<String>, edits: Vec<Edit>) -> Self {
+        self.fix = Some(Fix {
+            title: title.into(),
+            edits,
+        });
+        self
+    }
+
+    /// Offers to replace what is underlined with the name that was probably meant.
+    pub fn did_you_mean(self, name: &str) -> Self {
+        let edit = Edit {
+            module: self.module(),
+            span: self.span(),
+            text: name.to_string(),
+        };
+        self.fix(format!("Change to `{name}`"), vec![edit])
+    }
+
+    /// Rewrites the diagnostics reported since there were `from` of them, to say more about them.
+    pub fn amend(list: &mut Vec<Diagnostic>, from: usize, f: impl Fn(Diagnostic) -> Diagnostic) {
+        let late = list.split_off(from.min(list.len()));
+        list.extend(late.into_iter().map(f));
+    }
+
+    pub fn module(&self) -> ModuleId {
+        self.primary.module
+    }
+
+    pub fn span(&self) -> Span {
+        self.primary.span
+    }
+
+    /// Whether it stops compilation.
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+
+    /// `error[E0201]`, `warning[W0401]` or `note`.
+    pub fn head(&self) -> String {
+        let kind = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+        };
+        match self.code {
+            Some(c) => format!("{kind}[{c}]"),
+            None => kind.to_string(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -326,6 +497,10 @@ pub struct Module {
     pub children: Vec<ModuleId>,
     pub src: String,
     pub file: File,
+    /// The parts of `src` that attributes wrote, after the text of the file.
+    pub generated: Vec<crate::derive::Block>,
+    /// Where it was read from; `None` for `core`, `std` and sources given as text.
+    pub disk: Option<std::path::PathBuf>,
     /// Made up because only a directory exists, not a front file.
     pub synthetic: bool,
 }
@@ -367,8 +542,9 @@ pub struct Program {
 struct Parsed {
     /// The text, with whatever derives and patterns appended to it.
     src: String,
+    generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
-    problems: Vec<(Span, String, bool)>,
+    problems: Vec<(Code, Span, String, bool)>,
 }
 
 /// Text below this many bytes is parsed on the calling thread.
@@ -416,14 +592,41 @@ fn parse_all(sources: Vec<String>) -> Vec<Parsed> {
         .collect()
 }
 
+/// For a syntax error that asks for a closing bracket, the bracket that is still open there.
+fn unclosed_opener(src: &str, at: Span, message: &str) -> Option<(Span, &'static str)> {
+    let wanted = message.split(", found ").next()?;
+    let (open, close, shown) = [
+        (Punct::LParen, Punct::RParen, "("),
+        (Punct::LBracket, Punct::RBracket, "["),
+        (Punct::LBrace, Punct::RBrace, "{"),
+    ]
+    .into_iter()
+    .find(|(_, close, _)| {
+        wanted.starts_with("expected ") && wanted.contains(&format!("`{}`", close.as_str()))
+    })?;
+    let mut depth = 0u32;
+    let tokens = tokenize(src).tokens;
+    for t in tokens.iter().rev().filter(|t| t.span.end <= at.start) {
+        match t.kind {
+            TokenKind::Punct(p) if p == close => depth += 1,
+            TokenKind::Punct(p) if p == open => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Some((t.span, shown)),
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_one(src: String) -> Parsed {
     let mut problems = Vec::new();
     let (out, lex) = parse_and_check_with(&src, ParseOptions::compile());
     for e in lex {
-        problems.push((e.span, e.kind.message().to_string(), false));
+        problems.push((e.kind.code(), e.span, e.kind.message().to_string(), false));
     }
     for e in out.errors {
-        problems.push((e.span, e.message, false));
+        problems.push((e.code, e.span, e.message, false));
     }
     let mut src = src;
     let mut file = out.file;
@@ -432,16 +635,24 @@ fn parse_one(src: String) -> Parsed {
     // `@regex("...")` appends the compiled pattern and its functions the same way.
     let patterns = crate::regexgen::expand(&src, &file);
     derived.errors.extend(patterns.errors);
-    for (span, message) in patterns.warnings {
-        problems.push((span, message, true));
+    for (code, span, message) in patterns.warnings {
+        problems.push((code, span, message, true));
     }
+    let mut generated = derived.blocks;
+    generated.extend(patterns.blocks.into_iter().map(|mut b| {
+        b.start += derived.text.len();
+        b
+    }));
     derived.text.push_str(&patterns.text);
-    for (span, message) in derived.errors {
-        problems.push((span, message, false));
+    for (code, span, message) in derived.errors {
+        problems.push((code, span, message, false));
     }
     if !derived.text.is_empty() {
         let original = src.len() as u32;
         src.push('\n');
+        for b in &mut generated {
+            b.start += src.len();
+        }
         src.push_str(&derived.text);
         let (again, _) = parse_and_check_with(&src, ParseOptions::compile());
         for e in again
@@ -449,12 +660,13 @@ fn parse_one(src: String) -> Parsed {
             .into_iter()
             .filter(|e| e.span.start >= original)
         {
-            problems.push((e.span, e.message, false));
+            problems.push((e.code, e.span, e.message, false));
         }
         file = again.file;
     }
     Parsed {
         src,
+        generated,
         file,
         problems,
     }
@@ -580,6 +792,8 @@ impl Program {
             children: Vec::new(),
             src: src.unwrap_or("").to_string(),
             file: empty,
+            disk: None,
+            generated: Vec::new(),
             synthetic: src.is_none(),
         });
         by_path.insert(path.to_string(), id);
@@ -604,19 +818,22 @@ impl Program {
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
+            m.generated = parsed.generated;
             m.file = parsed.file;
-            self.diagnostics
-                .extend(
-                    parsed
-                        .problems
-                        .into_iter()
-                        .map(|(span, message, warning)| Diagnostic {
-                            module: id,
-                            span,
-                            message,
-                            warning,
-                        }),
-                );
+            let src = &m.src;
+            self.diagnostics.extend(parsed.problems.into_iter().map(
+                |(code, span, message, warning)| {
+                    if warning {
+                        return Diagnostic::warning(code, id, span, message);
+                    }
+                    let opened = unclosed_opener(src, span, &message);
+                    let d = Diagnostic::error(code, id, span, message);
+                    match opened {
+                        Some((at, text)) => d.label(id, at, format!("`{text}` is opened here")),
+                        None => d,
+                    }
+                },
+            ));
         }
     }
 
@@ -676,6 +893,17 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
+        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
+            let on_disk = if root.is_dir() {
+                let mut path = root.to_path_buf();
+                path.extend(m.path.split('.'));
+                path.set_extension("pel");
+                path
+            } else {
+                root.to_path_buf()
+            };
+            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
+        }
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }

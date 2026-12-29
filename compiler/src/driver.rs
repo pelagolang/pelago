@@ -21,7 +21,11 @@ pub fn hand_off(args: &[&str]) -> Option<i32> {
     if !carries_mark(&pelagoc) {
         return None;
     }
-    let status = Command::new(pelagoc).args(args).status().ok()?;
+    let status = Command::new(pelagoc)
+        .args(crate::diag::option_args())
+        .args(args)
+        .status()
+        .ok()?;
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return Some(128 + signal);

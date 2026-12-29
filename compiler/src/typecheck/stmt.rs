@@ -1,6 +1,7 @@
 //! Blocks, statements and control flow.
 
 use super::*;
+use crate::codes::Code;
 
 impl<'p> Checker<'p> {
     /// Registers declarations found inside a block so they can be used before they appear.
@@ -58,7 +59,11 @@ impl<'p> Checker<'p> {
                 StmtKind::Item(i) => {
                     if let ItemKind::Decl(d) = &i.kind {
                         if i.mods.is_ext && i.mods.ext_abi.is_some() {
-                            self.err(i.span, "a C variable is declared at module level");
+                            self.err(
+                                Code::BadForeignDecl,
+                                i.span,
+                                "a C variable is declared at module level",
+                            );
                         }
                         self.local_decl(d);
                     }
@@ -82,7 +87,9 @@ impl<'p> Checker<'p> {
         let declared = d.ty.as_ref().map(|t| self.lower_type(t));
         let ty = match (&d.init, declared) {
             (Some(init), Some(t)) => {
+                let from = self.diags.len();
                 self.check_coerce(init, t);
+                self.expected_from(from, init.span, d.ty.as_ref().map(|t| t.span));
                 t
             }
             (Some(init), None) => self.check_expr(init, Exp::Any),
@@ -116,7 +123,11 @@ impl<'p> Checker<'p> {
                         self.tt.kind_of(t),
                         TyKind::Void | TyKind::Unknown | TyKind::Var(_)
                     ) {
-                        self.err(i.cond.span, "an `if` without `else` has no value here");
+                        self.err(
+                            Code::MissingResultValue,
+                            i.cond.span,
+                            "an `if` without `else` has no value here",
+                        );
                     }
                 }
                 self.tt.void
@@ -160,6 +171,7 @@ impl<'p> Checker<'p> {
             pats: counted,
             has_default,
             arms,
+            end: Some(e.span.end),
         });
         if branches.is_empty() {
             return self.tt.void;
@@ -252,7 +264,7 @@ impl<'p> Checker<'p> {
                         )
                     })
                 {
-                    self.err(
+                    self.err(Code::BadBraid,
                         iter.span,
                         "a `strand` is a read-only view; use `firstStrandMut!()` (or `secondStrandMut!()`) to change the slots",
                     );
@@ -357,7 +369,7 @@ impl<'p> Checker<'p> {
         let ty = match value {
             Some(v) => {
                 if kind == LoopKind::Plain {
-                    self.err(e.span, "only `loop` and labeled blocks can end with a value; `while` and `for` cannot");
+                    self.err(Code::MissingResultValue, e.span, "only `loop` and labeled blocks can end with a value; `while` and `for` cannot");
                     self.check_expr(v, Exp::Any);
                     self.tt.void
                 } else {
@@ -385,9 +397,12 @@ impl<'p> Checker<'p> {
 
     pub(crate) fn return_expr(&mut self, e: &'p Expr, v: &'p Option<Box<Expr>>) -> Ty {
         let ret = self.fn_ctx.last().map(|c| c.ret).unwrap_or(self.tt.void);
+        let ret_at = self.fn_ctx.last().and_then(|c| c.ret_at);
         match v {
             Some(x) => {
+                let from = self.diags.len();
                 self.check_coerce(x, ret);
+                self.expected_from(from, x.span, ret_at);
             }
             None => {
                 if !matches!(
@@ -396,6 +411,7 @@ impl<'p> Checker<'p> {
                 ) {
                     let s = self.show(ret);
                     self.err(
+                        Code::MissingResultValue,
                         e.span,
                         format!("this function returns `{s}`, so `return` needs a value"),
                     );
@@ -413,12 +429,12 @@ impl<'p> Checker<'p> {
             (Some(item), Some(x)) => {
                 self.check_coerce(x, item);
             }
-            (Some(_), None) => self.err(e.span, "`yield` needs a value"),
+            (Some(_), None) => self.err(Code::MissingResultValue, e.span, "`yield` needs a value"),
             (None, v) => {
                 if let Some(x) = v {
                     self.check_expr(x, Exp::Any);
                 }
-                self.err(
+                self.err(Code::BadGenerator,
                     e.span,
                     "`yield` belongs directly in a function that returns `iter<T>`, not in a closure or elsewhere",
                 );
@@ -429,7 +445,11 @@ impl<'p> Checker<'p> {
 
     pub(crate) fn become_expr(&mut self, e: &'p Expr, call: &'p Expr) -> Ty {
         if self.fn_ctx.last().is_some_and(|c| c.gen.is_some()) {
-            self.err(e.span, "a generator cannot end with `become`");
+            self.err(
+                Code::BadGenerator,
+                e.span,
+                "a generator cannot end with `become`",
+            );
         }
         let ret = self.fn_ctx.last().map(|c| c.ret).unwrap_or(self.tt.void);
         let t = self.check_expr(call, Exp::Is(ret));
@@ -478,6 +498,7 @@ impl<'p> Checker<'p> {
                 if let (Some(w), Some(g)) = (written, given) {
                     if w != g {
                         self.err(
+                            Code::ClosureMismatch,
                             p.pattern.span,
                             format!(
                                 "this parameter is written `{}`, but the function type wants `{}`",
@@ -487,13 +508,15 @@ impl<'p> Checker<'p> {
                         );
                     }
                 }
-                let mode = written.or(given);
+                // After a mismatch the expected mode wins, so it is reported once.
+                let mode = given.or(written);
                 params.push(ParamTy { mode, ty });
                 self.check_pattern(&p.pattern, ty);
             }
             if let Some((ps, _)) = &want {
                 if ps.len() != c.params.len() {
                     self.err(
+                        Code::ClosureMismatch,
                         e.span,
                         format!(
                             "this closure takes {} parameter{}, but {} {} expected",
@@ -514,7 +537,12 @@ impl<'p> Checker<'p> {
             },
         };
         let saved_loops = std::mem::take(&mut self.loops);
-        self.fn_ctx.push(FnCtx { ret, gen: None });
+        let ret_at = c.ret.as_ref().map(|t| t.span);
+        self.fn_ctx.push(FnCtx {
+            ret,
+            gen: None,
+            ret_at,
+        });
         let body_exp = if matches!(self.tt.kind_of(ret), TyKind::Void) {
             Exp::Discard
         } else {

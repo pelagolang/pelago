@@ -36,6 +36,7 @@ use super::rt::{
 use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
 
+use super::rt::OUT_ERROR;
 pub use super::rt::STATE_SIZE;
 use super::rt::{DOM_BASE, DOM_SIZE, DOM_SLOT, SLOT_FAULT, SLOT_PARENT};
 
@@ -87,6 +88,8 @@ enum Sys {
     /// macOS: `__ulock_wake` (`Futex` is `__ulock_wait` there, `ThreadExit` `bsdthread_terminate`).
     UlockWake,
     Getrandom,
+    /// Waiting for a descriptor: `ppoll` on Linux, `poll` on macOS.
+    Poll,
     Faccessat,
     Unlinkat,
     Mkdirat,
@@ -140,6 +143,7 @@ fn number(os: Os, call: Sys) -> i64 {
         Sys::UlockWake => (0, 516),
         // `getrandom` on Linux, `getentropy` on macOS (the buffer and at most 256 bytes).
         Sys::Getrandom => (278, 500),
+        Sys::Poll => (73, 230),
         // The file-system calls: the `*at` forms on Linux, the plain forms on macOS (Windows has its own routines).
         // macOS has no `*at` forms in use here: the plain `access`, `unlink`, `mkdir`, `rename`, `stat64`, and
         // `getdirentries64`, `rmdir`, and `select` (a sleep with a timeout and no descriptors).
@@ -178,7 +182,8 @@ pub struct Runtime {
     /// threads can be in those routines at once; elsewhere the routines themselves.
     pub os_alloc: Label,
     pub os_free: Label,
-    /// `rtWrite(fd = x0, ptr = x1, len = x2)`: writes everything or gives up on an error.
+    /// `rtWrite(fd = x0, ptr = x1, len = x2)`: writes everything, waiting while the descriptor would block, or
+    /// gives up on an error, which it keeps at `OUT_ERROR` when the descriptor is standard output.
     pub write_fd: Label,
     /// `rtPrint(ptr = x0, len = x1)`: appends to the output buffer.
     pub print: Label,
@@ -766,7 +771,8 @@ pub fn emit_for(
     a.mov_from_sp(X9);
     a.and_ri(X9, X9, !15);
     a.mov_to_sp(X9);
-    if uses.print {
+    // A concurrent library has no buffer to share: each `print` writes, under the lock.
+    if uses.print && !uses.concurrent {
         // The output buffer; without one, `print` writes straight through.
         mmap(a, os, PRINT_BUF, 0x22);
         let ok = a.new_label();
@@ -895,6 +901,13 @@ pub fn emit_for(
     }
     a.bind(nosig);
     if uses.library {
+        if uses.concurrent {
+            // As on x86-64: locked from now on, then what the library sets up in Pelago.
+            state(a, X9, 176);
+            a.mov_ri(X10, 1);
+            a.str(X10, X9, 0, 8);
+            a.bl(main);
+        }
         for (k, (r, s)) in saved.into_iter().enumerate() {
             a.ldp(r, s, SP, 16 + 16 * k as i32);
         }
@@ -953,6 +966,14 @@ pub fn emit_for(
     a.mov_rr(X19, X0);
     if uses.print {
         a.bl(flush);
+        // Output was lost: the program may not report success.
+        let kept = a.new_label();
+        a.cbnz(X19, kept);
+        state(a, X9, OUT_ERROR);
+        a.ldr(X9, X9, 0, 8);
+        a.cbz(X9, kept);
+        a.mov_ri(X19, 1);
+        a.bind(kept);
     }
     if win && (uses.print || uses.os) {
         let none = a.new_label();
@@ -1122,6 +1143,7 @@ pub fn emit_for(
         a.sub_ri(SP, SP, 16);
         a.mov_rr(X20, X1);
         a.mov_rr(X21, X2);
+        a.mov_rr(X22, X0);
         a.cmp_ri(X0, 1);
         a.b_cond(Cond::Eq, std_out);
         a.mov_ri(X0, -12); // standard error
@@ -1139,13 +1161,22 @@ pub fn emit_for(
         a.mov_from_sp(X3);
         a.mov_ri(X4, 0); // no overlapped I/O
         win_call(a, IMP_WRITE_FILE);
+        let failed = a.new_label();
         a.uxt(X0, X0, 32); // a BOOL
-        a.cbz(X0, wdone);
+        a.cbz(X0, failed);
         a.ldr(X9, SP, 0, 4);
-        a.cbz(X9, wdone);
+        a.cbz(X9, failed);
         a.add_rr(X20, X20, X9);
         a.sub_rr(X21, X21, X9);
         a.b(wloop);
+        a.bind(failed);
+        if uses.print {
+            a.cmp_ri(X22, 1);
+            a.b_cond(Cond::Ne, wdone);
+            state(a, X9, OUT_ERROR);
+            a.mov_ri(X10, -3);
+            a.str(X10, X9, 0, 8);
+        }
         a.bind(wdone);
         a.add_ri(SP, SP, 16);
         leave(a);
@@ -1161,11 +1192,43 @@ pub fn emit_for(
         a.mov_rr(X1, X10);
         a.adds_ri(XZR, X0, 4); // interrupted (-4): try again
         a.b_cond(Cond::Eq, wloop);
+        let (failed, block) = (a.new_label(), a.new_label());
+        // The descriptor would block (EAGAIN: 11 on Linux, 35 on macOS).
+        a.adds_ri(XZR, X0, if os == Os::MacOs { 35 } else { 11 });
+        a.b_cond(Cond::Eq, block);
         a.cmp_ri(X0, 0);
-        a.b_cond(Cond::Le, wdone);
+        a.b_cond(Cond::Le, failed);
         a.add_rr(X1, X1, X0);
         a.sub_rr(X2, X2, X0);
         a.b(wloop);
+        // Wait for `{fd, POLLOUT}` (`ppoll` on Linux, `poll` on macOS), then write again.
+        a.bind(block);
+        a.stp_pre(X1, X2, SP, -32);
+        a.mov_ri(X10, 4 << 32);
+        a.orr_rr(X10, X10, X9);
+        a.str(X10, SP, 16, 8);
+        a.str(X9, SP, 24, 8);
+        a.mov_from_sp(X0);
+        a.add_ri(X0, X0, 16);
+        a.mov_ri(X1, 1);
+        a.mov_ri(X2, if os == Os::MacOs { -1 } else { 0 });
+        a.mov_ri(X3, 0);
+        sys(a, os, Sys::Poll);
+        a.ldr(X9, SP, 24, 8);
+        a.ldp_post(X1, X2, SP, 32);
+        a.b(wloop);
+        a.bind(failed);
+        if uses.print {
+            // Keep the first error of standard output (nothing written counts as an I/O error, -5).
+            let store = a.new_label();
+            a.cmp_ri(X9, 1);
+            a.b_cond(Cond::Ne, wdone);
+            a.cbnz(X0, store);
+            a.mov_ri(X0, -5);
+            a.bind(store);
+            state(a, X10, OUT_ERROR);
+            a.str(X0, X10, 0, 8);
+        }
         a.bind(wdone);
         a.ret();
     }
@@ -1364,6 +1427,20 @@ pub fn emit_for(
         } else {
             // siginfo: the faulting address is at +16 (Linux) or +24 (macOS).
             a.ldr(X9, X1, if mac { 24 } else { 16 }, 8);
+            // A task's stack and a thread's are not the one below: an address near the stack pointer of
+            // the faulting code (in the `ucontext` in `x2`) is the end of whichever stack it ran on.
+            if mac {
+                // `uc_mcontext` points at the registers; `sp` follows `x0` to `x28`, `fp` and `lr`.
+                a.ldr(X11, X2, 48, 8);
+                a.ldr(X11, X11, 264, 8);
+            } else {
+                a.ldr(X11, X2, 432, 8);
+            }
+            a.sub_rr(X11, X9, X11);
+            a.add_ri(X11, X11, SLACK as u32);
+            a.mov_ri(X12, 2 * SLACK);
+            a.cmp_rr(X11, X12);
+            a.b_cond(Cond::Lo, overflow);
         }
         state(a, X10, 144);
         a.ldr(X11, X10, 0, 8);
@@ -3244,6 +3321,21 @@ fn emit_os(
             a.ldp(X2, LR, SP, 16);
             a.ldp_post(X0, X1, SP, 32);
         }
+        // An empty write to standard output, which is how `flush` asks, returns the error of the output
+        // that was lost, if any was.
+        let fine = a.new_label();
+        a.cbnz(X2, fine);
+        a.cmp_ri(X0, 1);
+        a.b_cond(Cond::Ne, fine);
+        state(a, X9, OUT_ERROR);
+        a.ldr(X9, X9, 0, 8);
+        a.cbz(X9, fine);
+        a.mov_rr(X0, X9);
+        if win {
+            leave(a);
+        }
+        a.ret();
+        a.bind(fine);
     }
     if win {
         win_std_io(a, IMP_WRITE_FILE, false);
@@ -3412,6 +3504,9 @@ fn emit_os(
         a.bind(rd);
         a.mov_ri(X2, 0);
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.mov_ri(X9, if mac { 0x100_0000 } else { 0x80000 });
+        a.orr_rr(X2, X2, X9);
         if mac {
             a.mov_rr(X0, X4);
             a.mov_rr(X1, X2);

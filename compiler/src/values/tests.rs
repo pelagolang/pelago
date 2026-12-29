@@ -444,8 +444,8 @@ fn unreachable_arms_are_warnings() {
     assert!(typed
         .diagnostics
         .iter()
-        .any(|d| d.warning && d.message.contains("can never match")));
-    assert!(typed.diagnostics.iter().all(|d| d.warning));
+        .any(|d| !d.is_error() && d.message.contains("can never match")));
+    assert!(typed.diagnostics.iter().all(|d| !d.is_error()));
 }
 
 #[test]
@@ -556,8 +556,12 @@ fn a_kept_str_view_stops_being_usable_when_its_text_changes() {
     clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n print(w)\n s = \"x\"\n w = s[0..1]\n print(w) }");
     clean("fn t() { var s = \"a\" + \"b\"\n var o = \"c\"\n const w = s[0..1]\n o = \"d\"\n print(w, o) }");
     clean("struct p { a: string\n b: string }\nfn t() { var x = p { a: \"a\", b: \"b\" }\n const w = x.a[0..1]\n x.b = \"z\"\n print(w) }");
-    // Copying out a `string` keeps the text.
-    clean("fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }");
+    // `copy` of a `str` is another `str` on the same text; `to string` makes a text of its own.
+    flagged(
+        "fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }",
+        stale,
+    );
+    clean("fn t() { var s = \"a\" + \"b\"\n const w = s[0..1] to string\n s = \"x\"\n print(w) }");
 }
 
 #[test]
@@ -823,4 +827,195 @@ fn a_call_cannot_change_a_module_var_that_is_in_use() {
     clean(&format!(
         "{g}fn f(a: [string]) {{ g.clear!() }}\nfn t() {{ f(copy g) }}"
     ));
+}
+
+const MK: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+
+#[test]
+fn views_follow_the_value_that_holds_them() {
+    let flag = |body: &str, needle: &str| flagged(&format!("{MK}{body}"), needle);
+    flag("fn t() -> str { const s = mk()\n s }", "points into `s`");
+    flag(
+        "fn t() { var v: str = \"\"\n { const s = mk()\n v = s }\n print(v) }",
+        "points into `s`",
+    );
+    for body in [
+        "var v: str = s\n s = mk()\n print(v)",
+        "const v = same(s)\n s = mk()\n print(v)",
+        "var l: [str] = []\n l.push!(s[0..])\n s = mk()\n print(l)",
+        "const p = (s[0..], 1)\n s = mk()\n print(p.0)",
+        "const v = s[0..]\n const f = [inout s] () ~> { s = mk() }\n f()\n print(v)",
+    ] {
+        flag(
+            &format!("fn same(x: str) -> str = x\nfn t() {{ var s = mk()\n {body} }}"),
+            "points into `s`",
+        );
+    }
+    flag("fn t() { const v: str = mk()\n print(v) }", "temporary");
+    flag(
+        "fn same(x: str) -> str = x\nfn t() { const v = same(mk())\n print(v) }",
+        "temporary",
+    );
+}
+
+#[test]
+fn views_that_stay_in_reach_are_fine() {
+    for body in [
+        "var s = mk()\n const v = s[0..]\n print(v)\n s = mk()\n print(s)",
+        "const s = mk()\n var l: [str] = []\n l.push!(s[0..])\n print(l)",
+        "var xs = [mk()]\n const f = () ~> print(xs)\n xs = [mk()]\n f()",
+    ] {
+        clean(&format!("{MK}fn t() {{ {body} }}"));
+    }
+}
+
+#[test]
+fn borrowed_by_something_still_running() {
+    const GEN: &str = "fn gen(xs: [int]) -> iter<int> { for x of xs { yield x } }\n";
+    flagged(
+        &format!("{GEN}fn t() {{ var xs = [1]\n for x of gen(xs) {{ xs.push!(x) }} }}"),
+        "while a `for` loop goes over it",
+    );
+    flagged(
+        &format!("{GEN}fn t() {{ var xs = [1]\n const g = gen(xs)\n xs = [2]\n for x of g {{ print(x) }} }}"),
+        "points into `xs`",
+    );
+    flagged(
+        "fn walk(inout xs: [int], f: fn()) { f() }\nfn t() { var xs = [1]\n walk(xs!, [inout xs] () ~> { xs.push!(1) }) }",
+        "changed by the closure",
+    );
+    flagged(
+        "fn t() { var xs = [1]\n scope s { s.spawn(() ~> print(xs))\n xs.push!(1) } }",
+        "still used by a task",
+    );
+    clean(
+        "fn t() { var xs = [1]\n scope s { s.spawn(() ~> print(xs))\n print(xs) }\n xs.push!(1) }",
+    );
+    flagged(
+        "fn t() { const xs = [1]\n const f = () ~> print(xs)\n spawn(f) }",
+        "may point at variables",
+    );
+    flagged("fn t(f: fn()) { spawn(f) }", "may point at variables");
+    clean("fn t() { const xs = [1]\n spawn([sink xs] () ~> print(xs)) }");
+}
+
+#[test]
+fn views_are_followed_through_calls_copies_and_closures() {
+    const PRE: &str =
+        "fn mk() -> string = \"a\" + \"b\"\nfn keep(inout out: [str], x: str) { out.push!(x) }\n";
+    for body in [
+        "const a = [s[0..]]\n var h: [[str]] = []\n h.push!(copy a)",
+        "var h: [str] = []\n keep(h!, s)",
+        "const f = () ~> s[0..]\n const h = f()",
+        "var h: [str] = []\n const f = [inout h] (x: str) ~> h.push!(x)\n f(s)",
+        "const h: str? = s",
+        "const h: str ! int = ok(s)",
+        "const h = loop { break s[0..] }",
+    ] {
+        flagged(
+            &format!("{PRE}fn t() {{ var s = mk()\n {body}\n s = mk()\n print(h) }}"),
+            "points into `s`",
+        );
+    }
+    flagged(
+        &format!("{PRE}fn t() {{ const f = () ~> {{ const s = mk()\n s[0..] }}\n print(f()) }}"),
+        "points into `s`",
+    );
+    flagged(
+        &format!("{PRE}fn t(inout o: [str]) {{ const s = mk()\n keep(o!, s) }}"),
+        "points into `s`",
+    );
+}
+
+#[test]
+fn a_view_and_a_change_of_its_owner_do_not_share_a_call() {
+    const PRE: &str = "fn f(w: str, inout xs: [string]) { print(w) }\nfn g(w: str, sink xs: [string]) { print(w) }\nfn h(w: str, c: fn()) { c()\n print(w) }\nstruct p { a: [string] }\n";
+    for call in [
+        "f(xs[0][0..1], xs!)",
+        "const w = xs[0][0..1]\n f(w, xs!)",
+        "g(xs[0][0..1], sink xs)",
+        "h(xs[0][0..1], [inout xs] () ~> { xs.clear!() })",
+        "var q = p { a: [\"x\"] }\n f(q.a[0][0..1], q.a!)",
+    ] {
+        let e = errors(&format!(
+            "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n {call} }}"
+        ));
+        assert!(
+            e.iter()
+                .any(|m| m.contains("by this call") || m.contains("moved")),
+            "{call}: {e:?}"
+        );
+    }
+    clean(&format!(
+        "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n var ys = [\"c\"]\n f(xs[0][0..1], ys!)\n print(xs) }}"
+    ));
+}
+
+#[test]
+fn a_braid_is_not_used_while_a_strand_changes_it() {
+    let braid = "var b: (int, int; 4) = (1, 2, 3, 4)\n const s = b.firstStrandMut!()\n";
+    let used = "cannot be used while `s` is still needed";
+    flagged(
+        &format!("fn t() {{ {braid} print(b)\n s.set(0, 5) }}"),
+        used,
+    );
+    flagged(
+        &format!("fn t() {{ {braid} const x = b[1]\n s.set(0, x) }}"),
+        used,
+    );
+    // Writing a slot in place reads nothing; the strand sees the new value.
+    clean(&format!("fn t() {{ {braid} b[1] = 9\n s.set(0, 5) }}"));
+    flagged(
+        &format!("fn t() {{ {braid} for i in 0..2 {{ s.set(i, 0)\n print(b) }} }}"),
+        used,
+    );
+    clean(&format!("fn t() {{ {braid} s.set(0, 5)\n print(b) }}"));
+    // Two strands at once are fine: each reads and writes its slots by copy.
+    clean(&format!(
+        "fn t() {{ {braid} const u = b.secondStrandMut!()\n s.set(0, 5)\n u.set(0, 6)\n s.set(1, 7) }}"
+    ));
+    flagged(
+        "fn t() { var b: (int, int; 4) = (1, 2, 3, 4)\n for inout x of b.firstStrandMut!() { x += b[1] } }",
+        "inside a `for` loop over its `strand_mut`",
+    );
+    let take = "fn f(x: (int, int; 4), s: strand_mut<int>) {}\n";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    flagged(
+        &format!(
+            "{take}fn t() {{ var b: (int, int; 4) = (1, 2, 3, 4)\n f(b, b.firstStrandMut!()) }}"
+        ),
+        both,
+    );
+    flagged(&format!("{take}fn t() {{ {braid} f(b, s) }}"), both);
+    clean(&format!(
+        "{take}fn t() {{ {braid} var c: (int, int; 4) = (1, 2, 3, 4)\n f(c, s) }}"
+    ));
+}
+
+#[test]
+fn a_view_of_a_slot_cannot_outlive_a_write_through_the_strand() {
+    let head = "fn f(v: str, s: strand_mut<string>) {}\n\
+        fn t() { var b: (int, string; 3) = (1, \"a\" + \"b\", 2)\n const s = b.secondStrandMut!()\n ";
+    let used = "is still needed";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    // A view taken from the braid ends the strand, also through a closure that holds it.
+    for held in [
+        "const v: str = b[1][0..1]\n s.set(0, v.toString())",
+        "const h = () ~> s.set(0, \"z\")\n const v: str = b[1][0..1]\n h()",
+        "const h = () ~> s.set(0, \"z\")\n const p = (h, 1)\n const v: str = b[1][0..1]\n p.0()",
+    ] {
+        flagged(&format!("{head}{held} }}"), used);
+    }
+    for call in [
+        "f(b[1][0..1], s)",
+        "f(b[1][0..1], b.secondStrandMut!())",
+        "const v: str = b[1][0..1]\n f(v, b.secondStrandMut!())",
+    ] {
+        flagged(&format!("{head}{call} }}"), both);
+    }
+    // Writing the slot in place ends the view, as for any other value.
+    flagged(
+        &format!("{head}const v: str = b[1][0..1]\n b[1] = \"z\"\n print(v) }}"),
+        "`v` points into `b`",
+    );
 }
