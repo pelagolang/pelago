@@ -26,6 +26,7 @@
 //! | 248 | Windows: the console's output code page as it was at start, put back at exit (0: no console) |
 //! | 256 | Windows: the block typed console input is converted in (0 until the first read) |
 //! | 264, 268 | Windows: how many UTF-8 bytes that block holds and how many were handed out (4 bytes each) |
+//! | 272 | the error of the first failed write to standard output (negative; 0 while none has failed) |
 //! | 208, 216, 224 | Windows: `WaitOnAddress`, `WakeByAddressSingle`, `WakeByAddressAll`, looked up at the first wait (0 not yet, -1 not found) |
 
 use super::elf::Blob;
@@ -33,7 +34,9 @@ use super::x86::*;
 use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
 
-pub const STATE_SIZE: usize = 272;
+pub const STATE_SIZE: usize = 288;
+/// The error of the first write to standard output that failed (negative), 0 while none has.
+pub(super) const OUT_ERROR: u32 = 272;
 /// Windows and macOS: a table of the chunks the allocator has left (its offset in the state, then the entry count),
 /// read by `core/trim.pel`. A program that never asks for the state does not keep it.
 pub(super) const CHUNK_TABLE: u32 = 192;
@@ -159,6 +162,8 @@ const GUARD_LINUX: i64 = 1 << 20;
 const GUARD_WIN: i64 = 64 * 1024;
 /// Faults this far below the base count as stack overflow too (a frame can step over a guard).
 const SLACK: i32 = 1 << 20;
+/// Where the stack pointer of the interrupted code is in the `ucontext` a Linux signal handler gets.
+const UCONTEXT_SP: i32 = 160;
 /// Size of the stack the Linux signal handler runs on.
 const ALT_STACK: i64 = 32 * 1024;
 
@@ -568,7 +573,8 @@ pub struct Runtime {
     /// threads can be in those routines at once; elsewhere the routines themselves.
     pub os_alloc: Label,
     pub os_free: Label,
-    /// `rtWrite(fd = rdi, ptr = rsi, len = rdx)`: writes everything or gives up on an error.
+    /// `rtWrite(fd = rdi, ptr = rsi, len = rdx)`: writes everything, waiting while the descriptor would block, or
+    /// gives up on an error, which it keeps at [`OUT_ERROR`] when the descriptor is standard output.
     pub write_fd: Label,
     /// `rtPrint(ptr = rsi, len = rdx)`: appends to the output buffer; clobbers the argument registers.
     pub print: Label,
@@ -611,6 +617,22 @@ pub struct Runtime {
 
 fn state(a: &mut Asm, r: Reg, off: u32) {
     a.lea_sect(r, Sect::Data, off);
+}
+
+/// In the write system routine (`rdi` the descriptor, `rdx` the count): an empty write to standard output, which
+/// is how `flush` asks, returns the error of the output that was lost, if any was.
+fn report_lost_output(a: &mut Asm) {
+    let fine = a.new_label();
+    a.test_rr(RDX, RDX, 8);
+    a.jcc(Cc::Ne, fine);
+    a.alu_ri(Alu::Cmp, RDI, 1, 8);
+    a.jcc(Cc::Ne, fine);
+    state(a, RAX, OUT_ERROR);
+    a.load(RAX, mem(RAX, 0), 8);
+    a.test_rr(RAX, RAX, 8);
+    a.jcc(Cc::E, fine);
+    a.ret();
+    a.bind(fine);
 }
 
 /// Emits `_start` (at offset 0 of the code) and the routines. `main` is called with no arguments;
@@ -984,6 +1006,16 @@ pub fn emit_for(
         a.push(RDI);
         a.call(flush);
         a.pop(RDI);
+        // Output was lost: the program may not report success.
+        let kept = a.new_label();
+        a.test_rr(RDI, RDI, 4);
+        a.jcc(Cc::Ne, kept);
+        state(a, RAX, OUT_ERROR);
+        a.load(RAX, mem(RAX, 0), 8);
+        a.test_rr(RAX, RAX, 8);
+        a.jcc(Cc::E, kept);
+        a.mov_ri(RDI, 1);
+        a.bind(kept);
     }
     if win && (uses.print || uses.os) {
         let none = a.new_label();
@@ -1168,14 +1200,22 @@ pub fn emit_for(
         win_call(a, IMP_WRITE_FILE, |a| {
             a.store_imm(mem(RSP, 32), 0, 8); // no overlapped I/O
         });
+        let failed = a.new_label();
         a.test_rr(RAX, RAX, 4);
-        a.jcc(Cc::E, wdone);
+        a.jcc(Cc::E, failed);
         a.load(RAX, mem(RSP, 0), 4);
         a.test_rr(RAX, RAX, 4);
-        a.jcc(Cc::E, wdone);
+        a.jcc(Cc::E, failed);
         a.alu_rr(Alu::Add, R12, RAX, 8);
         a.alu_rr(Alu::Sub, R13, RAX, 8);
         a.jmp(wloop);
+        a.bind(failed);
+        if uses.print {
+            a.alu_ri(Alu::Cmp, RDI, 1, 8);
+            a.jcc(Cc::Ne, wdone);
+            state(a, RAX, OUT_ERROR);
+            a.store_imm(mem(RAX, 0), -3, 8);
+        }
         a.bind(wdone);
         a.alu_ri(Alu::Add, RSP, 16, 8);
         a.pop(R13);
@@ -1191,11 +1231,45 @@ pub fn emit_for(
         a.syscall();
         a.alu_ri(Alu::Cmp, RAX, -4, 8); // interrupted: try again
         a.jcc(Cc::E, wloop);
+        let (failed, block) = (a.new_label(), a.new_label());
+        a.alu_ri(Alu::Cmp, RAX, -11, 8); // the descriptor would block (EAGAIN)
+        a.jcc(Cc::E, block);
         a.test_rr(RAX, RAX, 8);
-        a.jcc(Cc::Le, wdone);
+        a.jcc(Cc::Le, failed);
         a.alu_rr(Alu::Add, RSI, RAX, 8);
         a.alu_rr(Alu::Sub, RDX, RAX, 8);
         a.jmp(wloop);
+        // poll(&{fd, POLLOUT}, 1, -1), then write again.
+        a.bind(block);
+        a.push(RDI);
+        a.push(RSI);
+        a.push(RDX);
+        a.mov_ri(RAX, 4 << 32);
+        a.alu_rr(Alu::Or, RAX, RDI, 8);
+        a.push(RAX);
+        a.mov_rr(RDI, RSP, 8);
+        a.mov_ri(RSI, 1);
+        a.mov_ri(RDX, -1);
+        a.mov_ri(RAX, 7);
+        a.syscall();
+        a.pop(RAX);
+        a.pop(RDX);
+        a.pop(RSI);
+        a.pop(RDI);
+        a.jmp(wloop);
+        a.bind(failed);
+        if uses.print {
+            // Keep the first error of standard output (nothing written counts as an I/O error, -5).
+            let store = a.new_label();
+            a.alu_ri(Alu::Cmp, RDI, 1, 8);
+            a.jcc(Cc::Ne, wdone);
+            a.test_rr(RAX, RAX, 8);
+            a.jcc(Cc::Ne, store);
+            a.mov_ri(RAX, -5);
+            a.bind(store);
+            state(a, R11, OUT_ERROR);
+            a.store(mem(R11, 0), RAX, 8);
+        }
         a.bind(wdone);
         a.ret();
     }
@@ -1337,6 +1411,14 @@ pub fn emit_for(
             a.load(RAX, mem(RAX, 0x28), 8);
         } else {
             a.load(RAX, mem(RSI, 16), 8);
+            // A task's stack and a thread's are not the one below: an address near the stack pointer of the
+            // faulting code (`ucontext` in `rdx`) is the end of whichever stack it was running on.
+            a.load(R8, mem(RDX, UCONTEXT_SP), 8);
+            a.mov_rr(RCX, RAX, 8);
+            a.alu_rr(Alu::Sub, RCX, R8, 8);
+            a.alu_ri(Alu::Add, RCX, SLACK, 8);
+            a.alu_ri(Alu::Cmp, RCX, 2 * SLACK, 8);
+            a.jcc(Cc::B, overflow);
             a.bind(check);
         }
         state(a, R8, 144);
@@ -2626,6 +2708,7 @@ fn emit_os(
             a.pop(RDX);
             a.pop(RSI);
             a.pop(RDI);
+            report_lost_output(a);
         }
         let retry = a.new_label();
         a.bind(retry);
@@ -2672,6 +2755,8 @@ fn emit_os(
         a.bind(ro);
         a.mov_ri(RSI, 0); // O_RDONLY
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.alu_ri(Alu::Or, RSI, 0x80000, 8);
         a.mov_ri(RDX, 0o666);
         a.mov_ri(RAX, 2);
         a.syscall();
@@ -3144,6 +3229,7 @@ fn emit_os(
             a.pop(RDX);
             a.pop(RSI);
             a.pop(RDI);
+            report_lost_output(a);
         }
         let console = a.new_label();
         for (slot, import) in [(5, IMP_WRITE_FILE), (6, IMP_READ_FILE)] {

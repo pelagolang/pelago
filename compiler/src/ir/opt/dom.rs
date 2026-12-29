@@ -13,6 +13,10 @@ pub struct Dom {
     pos: Vec<u32>,
     /// Immediate dominator of each block (`NONE` for the entry and for unreachable blocks).
     idom: Vec<u32>,
+    /// The dominator tree numbered in pre-order, and the size of each block's subtree: the blocks
+    /// `a` dominates are those numbered `num[a] .. num[a] + size[a]`.
+    num: Vec<u32>,
+    size: Vec<u32>,
 }
 
 impl Dom {
@@ -71,7 +75,38 @@ impl Dom {
         if let Some(e) = rpo.first() {
             idom[e.0 as usize] = NONE;
         }
-        Dom { rpo, pos, idom }
+        // A dominator comes before what it dominates in `rpo`, so sizes add up backwards and
+        // numbers are handed out forwards, each child taking the next range inside its parent's.
+        let mut size = vec![1u32; n];
+        for b in rpo.iter().skip(1).rev() {
+            let d = idom[b.0 as usize] as usize;
+            size[d] += size[b.0 as usize];
+        }
+        let mut num = vec![0u32; n];
+        let mut free = vec![1u32; n];
+        for b in rpo.iter().skip(1) {
+            let (b, d) = (b.0 as usize, idom[b.0 as usize] as usize);
+            num[b] = free[d];
+            free[d] += size[b];
+            free[b] = num[b] + 1;
+        }
+        Dom {
+            rpo,
+            pos,
+            idom,
+            num,
+            size,
+        }
+    }
+
+    /// The blocks `b` dominates, as a range of numbers (empty for an unreachable block).
+    pub fn range(&self, b: BlockId) -> std::ops::Range<u32> {
+        let n = self.num[b.0 as usize];
+        if self.reachable(b) {
+            n..n + self.size[b.0 as usize]
+        } else {
+            n..n
+        }
     }
 
     pub fn reachable(&self, b: BlockId) -> bool {
@@ -88,19 +123,7 @@ impl Dom {
 
     /// Does `a` dominate `b`? (A block dominates itself.)
     pub fn dominates(&self, a: BlockId, b: BlockId) -> bool {
-        if !self.reachable(a) || !self.reachable(b) {
-            return false;
-        }
-        let mut x = b;
-        loop {
-            if x == a {
-                return true;
-            }
-            match self.idom(x) {
-                Some(d) => x = d,
-                None => return false,
-            }
-        }
+        self.reachable(b) && self.range(a).contains(&self.num[b.0 as usize])
     }
 }
 

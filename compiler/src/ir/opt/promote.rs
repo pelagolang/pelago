@@ -1,7 +1,8 @@
 //! Promote slots to values (mem2reg, after Braun et al., "Simple and Efficient Construction of SSA
 //! Form"). A slot whose address is only ever the address of a `Load` or `Store` of one type becomes
-//! an SSA value; block parameters carry it across control flow. A read before any write gives zero,
-//! which is what a fresh slot holds in the interpreter.
+//! an SSA value; block parameters carry it across control flow. A slot is zeroed each time its
+//! `Slot` instruction runs, so that instruction counts as a store of zero where it stands: in a
+//! loop (an inlined callee's slot) a read before any write must not see the previous turn's value.
 
 use super::fx::{HashMap, HashSet};
 use crate::ir::*;
@@ -127,10 +128,8 @@ impl<'f> Promoter<'f> {
         // The last store in each block.
         for bi in 0..self.f.blocks.len() {
             for &i in &self.f.blocks[bi].insts.clone() {
-                if let Op::Store(a, v) = self.f.insts[i].op {
-                    if self.slots.contains_key(&a) {
-                        self.last.insert((a, bi), v);
-                    }
+                if let Some((s, v)) = self.written(i) {
+                    self.last.insert((s, bi), v);
                 }
             }
         }
@@ -139,6 +138,11 @@ impl<'f> Promoter<'f> {
         for bi in 0..self.f.blocks.len() {
             let mut cur: HashMap<Value, Value> = HashMap::default();
             for &i in &self.f.blocks[bi].insts.clone() {
+                if let Some((s, v)) = self.written(i) {
+                    cur.insert(s, v);
+                    dead.insert(i);
+                    continue;
+                }
                 let (op, result) = (self.f.insts[i].op.clone(), self.f.insts[i].result);
                 match op {
                     Op::Load(_, a) if self.slots.contains_key(&a) => {
@@ -149,13 +153,6 @@ impl<'f> Promoter<'f> {
                         if let Some(r) = result {
                             self.replace.insert(r, v);
                         }
-                        dead.insert(i);
-                    }
-                    Op::Store(a, v) if self.slots.contains_key(&a) => {
-                        cur.insert(a, v);
-                        dead.insert(i);
-                    }
-                    Op::Slot(..) if result.is_some_and(|r| self.slots.contains_key(&r)) => {
                         dead.insert(i);
                     }
                     _ => {}
@@ -183,6 +180,20 @@ impl<'f> Promoter<'f> {
         }
         self.f.replace_uses(&self.replace);
         self.remove_trivial();
+    }
+
+    /// The promoted slot that instruction `i` writes, and the value: a store's operand, or zero for
+    /// the `Slot` itself.
+    fn written(&mut self, i: usize) -> Option<(Value, Value)> {
+        match self.f.insts[i].op {
+            Op::Store(a, v) if self.slots.contains_key(&a) => Some((a, v)),
+            Op::Slot(..) => {
+                let s = self.f.insts[i].result?;
+                let ty = *self.slots.get(&s)?;
+                Some((s, self.zero_of(ty)))
+            }
+            _ => None,
+        }
     }
 
     fn zero_of(&mut self, ty: IrTy) -> Value {

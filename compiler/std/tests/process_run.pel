@@ -1,15 +1,19 @@
 /// Other programs: captured output, exit codes, pipes, the environment, errors, stopping one.
+import std.fs
 import std.process
 
 meta if target.os != windows {
     fn shell(line: str) -> process.command = process.command("sh").arg("-c").arg("#line")
     fn showA() -> str = "echo $A"
+    /// Which descriptors from 3 to 9 the started program has.
+    fn showOpen() -> str = "for n in 3 4 5 6 7 8 9; do test -e /dev/fd/$n && printf '%s ' $n; done; echo end"
     fn sleeper() -> process.command = process.command("sleep").arg("5")
 }
 
 meta if target.os == windows {
     fn shell(line: str) -> process.command = process.command("cmd").arg("/c").arg("#line")
     fn showA() -> str = "echo %A%"
+    fn showOpen() -> str = "echo end"
     fn sleeper() -> process.command = process.command("ping").arg("-n").arg("6").arg("127.0.0.1").stdout(process.stream.discard)
 }
 
@@ -45,6 +49,21 @@ fn main() -> void ! io_error {
     print(both.trim(), merged.stderr.len())
 
     print(process.command("no-such-program-at-all").run() is err(_))
+
+    /// A file this program has open is not passed on.
+    const before = shell(showOpen()).output()?
+    const hold = fs.tempFile("pelago-held", "")?
+    const reading = fs.open(hold.path)?
+    const writing = fs.append(hold.path)?
+    const after = shell(showOpen()).output()?
+    const had = before.text()?
+    const has = after.text()?
+    print(had == has)
+
+    /// Text with a zero byte cannot be passed on, and nothing is started with a part of it.
+    print(shell("exit 0").arg("a\0b").run() is err(_))
+    print(shell("exit 0").env("A", "b\0c").run() is err(_))
+    print(shell("exit 0").dir("a\0b").run() is err(_))
 
     var long = sleeper().start()?
     long.kill!()?

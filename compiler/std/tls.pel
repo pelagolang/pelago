@@ -1083,8 +1083,8 @@ fn readRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void 
                 while end > 0 && plain[end - 1] == 0 { end -= 1 }
                 if end == 0 { return err(unexpected()) }
                 content = plain[end - 1] to int
-                if end -
-                    1 > 16384 { return err(fault(tls_kind.protocol, 22, "a record is too long")) }
+                /// The limit counts the type byte and the padding too (RFC 8446 5.4).
+                if plain.len() > 16385 { return err(fault(tls_kind.protocol, 22, "a record is too long")) }
                 payload = cut(plain, 0, end - 1)
             } else {
                 return err(fault(tls_kind.protocol, 20, "a record could not be decrypted"))
@@ -1104,6 +1104,7 @@ fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_err
         if payload.len() == 0 { quietRecord(e!)? } else { e.quiet = 0 }
         append(e.data!, payload)
     } else if content == 21 {
+        if payload.len() == 0 { return err(unexpected()) }
         if payload.len() != 2 { return err(decodeError()) }
         const description = payload[1] to int
         if description == 0 {
@@ -1201,6 +1202,7 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
 
 fn checkFinished(e: engine, trafficSecret: [byte], value: [byte]) -> void ! tls_error {
     const size = hashSize(e.suite)
+    if value.len() != size { return err(decodeError()) }
     const key = expandLabel(size, trafficSecret, "finished", [], size)
     if !hash.equalConstTime(hmac(size, key, digest(size, e.transcript)), value) {
         return err(fault(tls_kind.protocol, 51, "the Finished message does not match the handshake"))
@@ -1282,13 +1284,15 @@ struct extensions {
 fn readExtensions(data: [byte]) -> extensions ! tls_error {
     var r = readerOf(data)
     var out = extensions { kinds: [], bodies: [] }
+    /// One bit per extension number, so that a long list costs no more than it is long.
+    var seen = [0; 1024].toList()
     while r.left() > 0 {
         const kind = r.number!(2)?
         const body = r.vec!(2)?
-        if out.find(kind) >= 0 { return err(illegal("an extension appears twice")) }
+        if seen[kind >> 6] & (1 << (kind & 63)) != 0 { return err(illegal("an extension appears twice")) }
+        seen[kind >> 6] = seen[kind >> 6] | (1 << (kind & 63))
         out.kinds.push!(kind)
         out.bodies.push!(copy body)
-        if out.kinds.len() > 64 { return err(decodeError()) }
     }
     ok(out)
 }
@@ -1513,7 +1517,8 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     e.sessionId = r.vec!(1)?
     const suites = numbers(r.vec!(2)?)?
     const compression = r.vec!(1)?
-    const ext = readExtensions(r.vec!(2)?)?
+    /// A TLS 1.2 client may send no extensions at all.
+    const ext = readExtensions(r.left() > 0 ? r.vec!(2)? : [])?
     r.done()?
     if e.sessionId.len() > 32 { return err(decodeError()) }
 
@@ -1696,8 +1701,11 @@ fn readNames(inout e: engine, ext: extensions) -> void ! tls_error {
         var wanted: [[byte]] = []
         while names.left() > 0 {
             const p = names.vec!(1)?
+            /// Neither the list nor a name in it may be empty (RFC 7301).
+            if p.len() == 0 { return err(decodeError()) }
             wanted.push!(copy p)
         }
+        if wanted.len() == 0 { return err(decodeError()) }
         for mine of e.offeredAlpn {
             for w of wanted {
                 if e.alpnChosen.len() == 0 &&
@@ -1822,6 +1830,7 @@ fn acceptOldHello(
 fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> void ! tls_error {
     if e.at == stage.finished && kind == 20 {
         const label = e.isServer ? "client finished" : "server finished"
+        if r.data.len() != 12 { return err(decodeError()) }
         if !hash.equalConstTime(oldFinished(e, label), r.data) {
             return err(fault(tls_kind.protocol, 51, "the Finished message does not match the handshake"))
         }
