@@ -33,6 +33,7 @@ pub mod native;
 pub mod package;
 pub mod parser;
 pub mod profile;
+pub mod promises;
 mod regexdfa;
 pub mod regexgen;
 pub mod regexunicode;
