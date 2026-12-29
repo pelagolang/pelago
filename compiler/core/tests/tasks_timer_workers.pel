@@ -1,0 +1,34 @@
+/// A deadline set while the other workers sleep is kept, though the worker that parked the task goes off to run one
+/// that never waits.
+import std.time
+
+fn spin(millis: int) -> int {
+    const until = rtNow() + millis * 1000000
+    while rtNow() < until {}
+    millis
+}
+
+/// How long a sleep of 100 ms took.
+fn sleeper() -> int {
+    const start = rtNow()
+    time.sleep(time.millis(100))
+    (rtNow() - start) / 1000000
+}
+
+fn main() {
+    /// With one thread a task that never waits delays every other: there is nothing to check.
+    if workers(4) < 4 {
+        print(true)
+        return
+    }
+    var late = 0
+    for _ of 0..4 {
+        time.sleep(time.millis(20))
+        const s = spawn(() ~> sleeper())
+        const a = spawn(() ~> spin(1500))
+        const b = spawn(() ~> spin(1500))
+        if s.join!!() > 1000 { late += 1 }
+        const _ = a.join!!() + b.join!!()
+    }
+    print(late == 0)
+}
