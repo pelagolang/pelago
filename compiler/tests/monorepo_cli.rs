@@ -34,7 +34,10 @@ fn several_projects_are_checked_at_once_and_each_is_named() {
     assert!(!ok, "{out}");
     assert!(out.contains("checked good: ok"), "{out}");
     assert!(out.contains("checked bad: failed"), "{out}");
-    assert!(out.contains("bad: main:2:"), "{out}");
+    assert!(
+        out.replace('\\', "/").contains("--> bad/main.pel:2:"),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

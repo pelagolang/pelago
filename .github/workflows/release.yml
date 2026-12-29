@@ -34,6 +34,7 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
       ref: ${{ github.sha }}
+      mac_fallback: true
 
   publish:
     needs: [plan, build]
