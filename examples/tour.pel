@@ -99,7 +99,7 @@ fn dot(a: [int], b: [int]) -> int {
 }
 
 /// A promise the compiler checks: nothing `twice` calls can allocate or free.
-@noalloc fn twice(x: int) -> int = square(x) * 2
+@noalloc @nowait @pure fn twice(x: int) -> int = square(x) * 2
 @assume(noalloc) unsafe ext "C" fn labs(x: int) -> int
 
 meta fn build_table() -> [int; 256] { table }

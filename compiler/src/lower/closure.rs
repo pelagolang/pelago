@@ -208,6 +208,7 @@ format!(
         self.store_at(env, 8, zero);
         if owning {
             let id = self.env_drop_fn(&caps);
+            self.glue_in_table(crate::ir::glue_slot::ENV_DROP, id);
             match self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), e.span) {
                 Some(a) => self.store_at(env, 0, a),
                 None => return Res::Never,

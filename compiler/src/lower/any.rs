@@ -48,6 +48,10 @@ impl<'a> Lowerer<'a> {
         ms.iter().position(|x| *x == m).map(|i| FIRST_METHOD + i)
     }
 
+    pub(crate) fn glue_in_table(&mut self, key: (u32, u32), f: FuncId) {
+        self.module.methods.entry(key).or_default().insert(f);
+    }
+
     /// What names a method table slot in `Module::methods`: the interface, or the root of the `obj`
     /// hierarchy, and the slot.
     pub(crate) fn method_key(&mut self, m: DefId, slot: usize) -> Option<(u32, u32)> {
@@ -140,6 +144,7 @@ impl<'a> Lowerer<'a> {
         let one = self.konst(IrTy::Bool, Const::Bool(true), sp);
         self.emit(Op::Store(flag, one), None, sp);
         if let Some(f) = self.glue_fn(GlueKind::BoxDrop, t) {
+            self.glue_in_table(crate::ir::glue_slot::ANY_DROP, f);
             if let Some(a) = self.emit(Op::FuncAddr(f), Some(IrTy::Ptr), sp) {
                 self.store_at(vt, 0, a);
             }
@@ -158,6 +163,11 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if let Some(f) = self.glue_fn(kind, t) {
+                let key = match kind {
+                    GlueKind::Eq => crate::ir::glue_slot::ANY_EQ,
+                    _ => crate::ir::glue_slot::ANY_HASH,
+                };
+                self.glue_in_table(key, f);
                 if let Some(a) = self.emit(Op::FuncAddr(f), Some(IrTy::Ptr), sp) {
                     self.store_at(vt, (slot * 8) as u32, a);
                 }
@@ -341,6 +351,7 @@ impl<'a> Lowerer<'a> {
         ) else {
             return false;
         };
+        self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::ANY_EQ));
         let next = self.new_block(&[]);
         self.branch(r, next, fail);
         self.start(next);
@@ -352,11 +363,13 @@ impl<'a> Lowerer<'a> {
         let data = self.load_at(a, 0, IrTy::Ptr);
         let vt = self.load_at(a, 8, IrTy::Ptr);
         let f = self.load_at(vt, (HASH_SLOT * 8) as u32, IrTy::Ptr);
-        self.emit(
+        let hash = self.emit(
             Op::CallPtr(vec![IrTy::Ptr], IrTy::I64, f, vec![data]),
             Some(IrTy::I64),
             Span::new(0, 0),
-        )
+        );
+        self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::ANY_HASH));
+        hash
     }
 
     /// Prints an `any` whose interface has `show`.
@@ -381,6 +394,9 @@ impl<'a> Lowerer<'a> {
             None,
             sp,
         );
+        if let Some(key) = self.method_key(m, slot) {
+            self.mark_dyn(crate::ir::DynCall::Any(key));
+        }
         let d = self.load_at(tmp, 0, IrTy::Ptr);
         let n = self.load_at(tmp, 8, IrTy::I64);
         self.call_core("rtStrPush", vec![out, d, n]);
@@ -415,6 +431,7 @@ impl<'a> Lowerer<'a> {
                         None,
                         sp,
                     );
+                    s.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::ENV_DROP));
                 });
             }
         });
