@@ -2761,6 +2761,7 @@ impl<'a> Walker<'a> {
                 if let Some(d) = short {
                     let (n, r) = (self.name_of(d), self.name_of(root));
                     self.report(
+                        Code::EscapingBorrow,
                         a.value.span,
                         "escape",
                         format!("this call may keep in `{r}` what points into `{n}`, which is gone before `{r}` is; give it a value that lives as long as `{r}`"),
@@ -2821,6 +2822,7 @@ impl<'a> Walker<'a> {
             if let Some(a) = views.iter().find(|a| changed.contains(&a.place.root)) {
                 let n = self.name_of(a.place.root);
                 self.report(
+                    Code::ExclusiveAccess,
                     e.span,
                     "exclusive",
                     format!("`{n}` is used by this call and changed by the closure it is given; pass `copy {n}`"),
