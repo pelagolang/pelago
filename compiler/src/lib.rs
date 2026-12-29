@@ -6,6 +6,7 @@
 pub mod api;
 pub mod ast;
 pub mod ast_print;
+mod braidgen;
 pub mod capabilities;
 pub mod check;
 pub mod cli;
