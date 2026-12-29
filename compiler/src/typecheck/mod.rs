@@ -553,6 +553,9 @@ pub(crate) struct Checker<'p> {
     meta_depth: u32,
     /// The interfaces each generic parameter must provide, as written.
     param_bounds: HashMap<DefId, Vec<&'p Type>>,
+    /// Operator bounds with type arguments, as written and once lowered.
+    written_op_bounds: HashMap<DefId, Vec<(DefId, &'p [GenericArg])>>,
+    lowered_op_bounds: HashMap<DefId, Vec<(DefId, Ty, Ty)>>,
     /// `@derive(...)` names of types.
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
@@ -672,6 +675,8 @@ impl<'p> Checker<'p> {
             generators: HashMap::new(),
             meta_depth: 0,
             param_bounds: HashMap::new(),
+            written_op_bounds: HashMap::new(),
+            lowered_op_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
             chosen_at: HashMap::new(),
