@@ -1,0 +1,55 @@
+/// `sortBy` at every length around the merge widths: sorted, stable, and nothing lost or doubled
+/// among items that own memory.
+struct Item {
+    pub key: int,
+    pub at: int,
+    /// Owned memory, to catch an item lost or doubled.
+    pub tags: list<int>,
+}
+
+fn check(n: int) -> bool {
+    var xs: list<Item> = []
+    var total = 0
+    for i of 0..n {
+        const key = (i * 7919 + 13) % 11
+        var tags: list<int> = []
+        tags.push!(i)
+        xs.push!(Item { key: key, at: i, tags: tags })
+        total += key * 1000 + i
+    }
+    var calls = 0
+    xs.sortBy!([inout calls] (a, b) ~> {
+        calls += 1
+        a.key - b.key
+    })
+    var seen = 0
+    for i of 0..xs.len() {
+        if xs[i].tags.len() != 1 || xs[i].tags[0] != xs[i].at { return false }
+        seen += xs[i].key * 1000 + xs[i].at
+        if i > 0 {
+            if xs[i - 1].key > xs[i].key { return false }
+            if xs[i - 1].key == xs[i].key && xs[i - 1].at >= xs[i].at { return false }
+        }
+    }
+    /// A merge sort asks at most `n` times in each of its passes.
+    var passes = 0
+    var width = 1
+    while width < n {
+        passes += 1
+        width *= 2
+    }
+    xs.len() == n && seen == total && calls <= n * passes
+}
+
+fn main() {
+    var good = 0
+    for n of 0..70 {
+        if check(n) { good += 1 }
+    }
+    print("#good of 70")
+    print(check(5000))
+
+    var words = ["pear", "fig", "banana", "kiwi", "apple", "date"]
+    words[1..5].sortBy!((a, b) ~> a.len() - b.len())
+    print("#(words[0]) #(words[1]) #(words[2]) #(words[3]) #(words[4]) #(words[5])")
+}

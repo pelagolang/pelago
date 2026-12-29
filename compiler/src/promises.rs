@@ -36,7 +36,7 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
         mut module,
         diagnostics,
         files,
-    } = crate::lower::lower_with(program, res, typed, language_heap);
+    } = crate::lower::lower_with(program, res, typed, language_heap, false);
     if diagnostics.iter().any(Diagnostic::is_error) {
         return diagnostics
             .into_iter()
@@ -61,6 +61,9 @@ pub fn prune(module: &mut Module) {
     let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
     let mut roots: Vec<&str> = exported.iter().map(String::as_str).collect();
     roots.push("main");
+    if module.concurrent {
+        roots.push(crate::lower::LIBRARY_START);
+    }
     opt::prune(module, &roots);
 }
 
