@@ -935,3 +935,31 @@ fn a_braid_is_not_used_while_a_strand_changes_it() {
         "{take}fn t() {{ {braid} var c: (int, int; 4) = (1, 2, 3, 4)\n f(c, s) }}"
     ));
 }
+
+#[test]
+fn a_view_of_a_slot_cannot_outlive_a_write_through_the_strand() {
+    let head = "fn f(v: str, s: strand_mut<string>) {}\n\
+        fn t() { var b: (int, string; 3) = (1, \"a\" + \"b\", 2)\n const s = b.secondStrandMut!()\n ";
+    let used = "is still needed";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    // A view taken from the braid ends the strand, also through a closure that holds it.
+    for held in [
+        "const v: str = b[1][0..1]\n s.set(0, v.toString())",
+        "const h = () ~> s.set(0, \"z\")\n const v: str = b[1][0..1]\n h()",
+        "const h = () ~> s.set(0, \"z\")\n const p = (h, 1)\n const v: str = b[1][0..1]\n p.0()",
+    ] {
+        flagged(&format!("{head}{held} }}"), used);
+    }
+    for call in [
+        "f(b[1][0..1], s)",
+        "f(b[1][0..1], b.secondStrandMut!())",
+        "const v: str = b[1][0..1]\n f(v, b.secondStrandMut!())",
+    ] {
+        flagged(&format!("{head}{call} }}"), both);
+    }
+    // Writing the slot in place ends the view, as for any other value.
+    flagged(
+        &format!("{head}const v: str = b[1][0..1]\n b[1] = \"z\"\n print(v) }}"),
+        "`v` points into `b`",
+    );
+}
