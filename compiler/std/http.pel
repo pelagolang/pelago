@@ -1,4 +1,4 @@
-/// HTTP/1.1 (RFC 9110 and 9112), client and server, over cleartext TCP.
+/// HTTP/1.1 (RFC 9110 and 9112), client and server, over TCP or TLS (`std.tls`).
 ///
 /// Messages are read strictly: lines end in CR LF, a message with both `content-length` and
 /// `transfer-encoding`, or two lengths, is refused, and the only transfer coding is `chunked`.
@@ -8,14 +8,17 @@ import std.net.dns
 import std.net.ip
 import std.net.tcp
 import std.time
+import std.tls
 import std.url
+import std.x509
 
 /// ---- Errors -----------------------------------------------------------------------------------
 
 pub enum http_kind {
     badUrl
     unsupportedScheme
-    tlsUnavailable
+    //~ A TLS handshake failed: most often a certificate that is not trusted or is for another name.
+    badCertificate
     connect
     timeout
     closed
@@ -204,14 +207,70 @@ pub fn reason(status: int) -> str {
 
 /// ---- The wire ---------------------------------------------------------------------------------
 
+/// The stream under a connection: exactly one of the two lists holds it.
+struct conn {
+    plain: [tcp.stream]
+    secure: [tls.stream]
+
+    fn overTcp(sink s: tcp.stream) -> conn {
+        var c = conn { plain: [], secure: [] }
+        c.plain.push!(sink s)
+        c
+    }
+
+    fn overTls(sink s: tls.stream) -> conn {
+        var c = conn { plain: [], secure: [] }
+        c.secure.push!(sink s)
+        c
+    }
+}
+
+impl conn {
+    fn read(inout self, buf!: [byte..]) -> int ! io_error =
+        self.secure.len() > 0 ? self.secure[0].read!(buf[..]!) : self.plain[0].read!(buf[..]!)
+
+    fn writeAll(inout self, data: [byte..]) -> void ! io_error {
+        if self.secure.len() > 0 {
+            io.writeAll(self.secure[0]!, data)
+        } else {
+            io.writeAll(self.plain[0]!, data)
+        }
+    }
+
+    fn deadline(inout self, at: time.instant?) {
+        if self.secure.len() > 0 { self.secure[0].deadline!(at) } else { self.plain[0].deadline!(at) }
+    }
+
+    fn readable(inout self) -> void ! io_error {
+        if self.secure.len() > 0 {
+            self.secure[0].readable!()
+        } else {
+            self.plain[0].readable!()
+        }
+    }
+
+    fn isIdle(inout self) -> bool =
+        self.secure.len() > 0 ? self.secure[0].isIdle!() : self.plain[0].isIdle()
+
+    /// Tells the other side of a TLS connection that nothing was cut off.
+    fn goodbye(inout self) {
+        if self.secure.len() > 0 {
+            switch self.secure[0].finish!() {
+                case ok(_): {}
+                case err(_): {}
+            }
+        }
+    }
+}
+
 /// A connection with what has been read from it and not yet used.
 struct wire {
-    s: tcp.stream
+    s: conn
     buf: [byte]
     start: int
     end: int
 
-    init(sink s: tcp.stream) {
+    init(sink s: conn) {
         self.s = s
         self.buf = []
         self.start = 0
@@ -303,7 +362,7 @@ impl wire {
     }
 
     fn send(inout self, data: [byte]) -> void ! http_error {
-        switch io.writeAll(inout self.s, data[..]) {
+        switch self.s.writeAll!(data[..]) {
             case ok(_):
             case err(e): return err(fromIo(e, "writing"))
         }
@@ -628,8 +687,11 @@ pub struct server {
     l: tcp.listener
     options: server_options
     stopping: atomic
+    //~ The certificate chain and key in PEM, for TLS; empty for cleartext.
+    pem: [(string, string)]
 
     init(sink l: tcp.listener, options: server_options) {
+        self.pem = []
         self.l = l
         self.options = copy options
         self.stopping = atomic(0)
@@ -644,6 +706,26 @@ pub fn listenWith(at: ip.endpoint, options: server_options) -> server ! http_err
         case ok(l): ok(server(sink l, options))
         case err(e): err(fromIo(e, "listening"))
     }
+}
+
+//~ As `listen`, speaking TLS with this certificate chain (leaf first) and its key, both PEM.
+pub fn listenTls(at: ip.endpoint, certificates: str, key: str) -> server ! http_error =
+    listenTlsWith(at, certificates, key, serverDefaults())
+
+pub fn listenTlsWith(
+    at: ip.endpoint,
+    certificates: str,
+    key: str,
+    options: server_options,
+) -> server ! http_error {
+    /// Read once now, so that a bad certificate is refused here and not at the first connection.
+    switch tls.identity.fromPem(certificates, key) {
+        case ok(_): {}
+        case err(e): return err(fault(http_kind.badCertificate, "#e"))
+    }
+    var out = listenWith(at, options)?
+    out.pem.push!(("#certificates", "#key"))
+    ok(out)
 }
 
 fn refuse(inout w: wire, status: int) {
@@ -772,7 +854,7 @@ fn nextRequest(inout x: exchange, options: server_options, stopping: atomic) -> 
 }
 
 fn serveConnection(
-    sink s: tcp.stream,
+    sink s: conn,
     options: server_options,
     stopping: atomic, handler: fn(exchange!) -> void ! error,
 ) {
@@ -795,6 +877,16 @@ fn serveConnection(
         close: false,
         old: false,
     }
+    serveRequests(inout x, options, stopping, handler)
+    x.w.s.goodbye!()
+}
+
+fn serveRequests(
+    inout x: exchange,
+    options: server_options,
+    stopping: atomic,
+    handler: fn(exchange!) -> void ! error,
+) {
     while nextRequest(inout x, options, stopping) {
         if stopping.load() != 0 { x.close = true }
         switch handler(x!) {
@@ -812,6 +904,27 @@ fn serveConnection(
     }
 }
 
+/// Makes the connection's stream, with the TLS handshake when the server has a certificate. Empty when that
+/// fails: there is nobody to tell.
+fn accepted(sink peer: tcp.stream, pem: [(string, string)], options: server_options) -> [conn] {
+    var out: [conn] = []
+    if pem.len() == 0 {
+        out.push!(conn.overTcp(sink peer))
+        return out
+    }
+    const (certificates, key) = copy pem[0]
+    const identity = switch tls.identity.fromPem(certificates, key) {
+        case ok(i): i
+        case err(_): return out
+    }
+    peer.deadline!(soon(options.headTimeout))
+    switch tls.serve(sink peer, tls.server_config { identity: identity, alpn: [] }) {
+        case ok(s): out.push!(conn.overTls(sink s))
+        case err(_): {}
+    }
+    out
+}
+
 /// The task for one connection (in a function of its own, so that each owns its stream).
 fn start(
     inout s: scope_handle,
@@ -820,13 +933,19 @@ fn start(
     stopping: atomic,
     live: atomic,
     handler: fn(exchange!) -> void ! error,
+    pem: [(string, string)],
 ) {
+    const own = copy pem
     const mine = copy options
     const flag = copy stopping
     const count = copy live
     count.add(1)
-    s.spawn([sink peer, sink mine, sink flag, sink count] () ~> {
-        serveConnection(peer!!, mine, flag, handler)
+    s.spawn([sink peer, sink own, sink mine, sink flag, sink count] () ~> {
+        var made = accepted(peer!!, own, mine)
+        switch made.pop!() {
+            case some(c): serveConnection(c!!, mine, flag, handler)
+            case none:
+        }
         count.add(-1)
     })
 }
@@ -896,7 +1015,7 @@ impl server {
                         break
                 }
                 taken += 1
-                start(inout s, peer, options, self.stopping, live, handler)
+                start(inout s, peer, options, self.stopping, live, handler, self.pem)
             }
         }
         switch failure {
@@ -954,6 +1073,8 @@ struct pool {
 pub struct client {
     options: client_options
     pool: lock<pool>
+    //~ Whom `https` trusts; empty until the first `https` request reads what the computer trusts.
+    trust: lock<[x509.roots]>
 }
 
 pub fn newClient() -> client = clientWith(clientDefaults())
@@ -961,6 +1082,18 @@ pub fn newClient() -> client = clientWith(clientDefaults())
 pub fn clientWith(options: client_options) -> client = client {
     options: copy options,
     pool: lock(pool { keys: [], idle: [], hosts: [], live: [] }),
+    trust: lock([]),
+}
+
+//~ As `clientWith`, trusting these roots for `https` and not the computer's.
+pub fn clientTrusting(options: client_options, sink roots: x509.roots) -> client {
+    const c = clientWith(options)
+    var one: [x509.roots] = []
+    one.push!(sink roots)
+    c.trust.with([inout one] (held!) ~> {
+        if one.pop!() is some(r) { held.push!(sink r) }
+    })
+    c
 }
 
 fn count(inout p: pool, host: str, by: int) -> int {
@@ -996,7 +1129,7 @@ impl client {
                     if p.keys[i] == host {
                         const key = p.keys.remove!(i)
                         var w = p.idle.remove!(i)
-                        if w.s.isIdle() {
+                        if w.s.isIdle!() {
                             found.push!(sink w)
                         } else {
                             const n = count(inout p, host, -1)
@@ -1015,7 +1148,13 @@ impl client {
             }
             if open {
                 switch dns.connectBy(at.host, at.portOrDefault().wrapToUint16(), deadline) {
-                    case ok(s): return ok((wire(sink s), false))
+                    case ok(s):
+                        switch self.secured(s!!, at, deadline) {
+                            case ok(c): return ok((wire(c!!), false))
+                            case err(e):
+                                self.release(host)
+                                return err(copy e)
+                        }
                     case err(e):
                         self.release(host)
                         const kind = e.kind == io_kind.timedOut ? http_kind.timeout : http_kind.connect
@@ -1033,6 +1172,31 @@ impl client {
             time.sleep(time.millis(2))
         }
         err(fault(http_kind.connect, "unreachable"))
+    }
+
+    /// The connection's stream: as it is for `http`, inside TLS for `https`.
+    fn secured(self, sink s: tcp.stream, at: url.url, deadline: time.instant) -> conn ! http_error {
+        if at.scheme != "https" { return ok(conn.overTcp(sink s)) }
+        var roots: [x509.roots] = []
+        var failed = ""
+        self.trust.with([inout roots, inout failed] (held!) ~> {
+            if held.len() == 0 {
+                switch x509.roots.system() {
+                    case ok(r): held.push!(sink r)
+                    case err(e): failed = "#e"
+                }
+            }
+            if held.len() > 0 { roots.push!(copy held[0]) }
+        })
+        const trusted = switch roots.pop!() {
+            case some(r): r
+            case none: return err(fault(http_kind.badCertificate, "reading what to trust: #failed"))
+        }
+        s.deadline!(deadline)
+        switch tls.clientWith(sink s, at.host, tls.client_config { roots: trusted, alpn: [] }) {
+            case ok(t): ok(conn.overTls(sink t))
+            case err(e): err(fault(http_kind.badCertificate, "TLS with #(at.host): #e"))
+        }
     }
 
     fn release(self, host: str) {
@@ -1127,7 +1291,6 @@ impl client {
             case ok(u): u
             case err(e): return err(fault(http_kind.badUrl, "#e"))
         }
-        if at.scheme == "https" { return err(fault(http_kind.tlsUnavailable, "https needs TLS, which is not built")) }
         if !isToken(method) { return err(fault(http_kind.badHeader, "the method is not allowed")) }
         var head = "#method #(at.target()) HTTP/1.1\r\nhost: #(at.authority())\r\n"
         if fields.get("user-agent").isNone() { head.pushStr!("user-agent: #(self.options.userAgent)\r\n") }
@@ -1136,7 +1299,7 @@ impl client {
             head.pushStr!("content-length: #(body.len())\r\n")
         }
         head.pushStr!("\r\n")
-        const host = "#(at.host):#(at.portOrDefault())"
+        const host = "#(at.scheme)://#(at.host):#(at.portOrDefault())"
         const message = joined(head, body)
         const idempotent = method == "GET" ||
             method == "HEAD" ||

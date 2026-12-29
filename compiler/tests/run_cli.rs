@@ -67,6 +67,25 @@ fn modes_agree_on_a_stop() {
     }
 }
 
+#[test]
+fn abort_ends_the_program_as_a_crash() {
+    let src = "import std.os\n\nfn main() {\n    defer print(\"deferred\")\n    print(\"hi\")\n    os.abort()\n}\n";
+    for flags in [&[][..], &["--interp"], &["--spawn"], &["--native"]] {
+        let (out, _, code) = run(flags, src);
+        assert_eq!(out.trim_end(), "hi", "{flags:?}");
+        if cfg!(windows) {
+            assert_eq!(code, 3, "{flags:?}");
+        } else {
+            // Killed by the signal: `run` then reports a failure, and the interpreter the status a shell shows.
+            // On macOS `run` interprets unless `--native` asks for a build.
+            let interpreted = flags.contains(&"--interp")
+                || (cfg!(target_os = "macos") && !flags.contains(&"--native"));
+            let expected = if interpreted { 134 } else { 1 };
+            assert_eq!(code, expected, "{flags:?}");
+        }
+    }
+}
+
 /// Like `run`, with program arguments (after `--`) and text on standard input.
 fn run_with(
     flags: &[&str],
@@ -494,11 +513,20 @@ fn main() -> void ! error {{
         #[rustfmt::skip]
         run("sudo", &["-n", "security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
     };
-    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
-    #[rustfmt::skip]
-    run("sudo", &["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]);
-
     judge("refused");
+    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
+    // Some runners (Blacksmith's) refuse it, and there only the refusal above can be checked.
+    #[rustfmt::skip]
+    let allowed = within_a_minute(std::process::Command::new("sudo")
+        .args(["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]));
+    if !allowed.status.success() {
+        eprintln!(
+            "keychain test: SKIPPED the trusted and denied roots, this machine does not let trust settings change: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let added = Added(&ca);
     trust("trustRoot");
     judge("accepted");

@@ -110,6 +110,25 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
+        Some("capabilities") => {
+            let rest: Vec<String> = args.collect();
+            let (dir, json) = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [dir] => (dir, false),
+                [dir, "--json"] | ["--json", dir] => (dir, true),
+                _ => {
+                    eprintln!("usage: pelago capabilities <package directory> [--json]");
+                    std::process::exit(2);
+                }
+            };
+            match pelago::capabilities::of_package(std::path::Path::new(dir)) {
+                Ok(found) if json => println!("{}", pelago::capabilities::json(&found)),
+                Ok(found) => print!("{}", pelago::capabilities::text(&found)),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("check") => {
             let paths: Vec<String> = args.collect();
             if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
@@ -193,6 +212,7 @@ fn real_main() {
                     eprintln!("       pelago run --interp <path>      run in the IR interpreter (`--opt`, `--stats`)");
                     eprintln!("       pelago build --lib <path>        a shared library of the `@export` functions (Linux, Windows, macOS)");
                     eprintln!("       pelago build --lib=static <path> a static library of them, for a C build to link");
+                    eprintln!("       pelago build --lib --concurrent <path>  the same, for callers on several threads at once");
                     eprintln!("       pelago build [--no-opt] [--leak-check] [--heap=pelago|asm] [--symbols] [--target=linux|windows] [-o out] <path>");
                     eprintln!(
                         "       --heap=pelago is experimental on Linux, where the default is asm"
