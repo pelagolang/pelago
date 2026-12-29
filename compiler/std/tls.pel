@@ -1467,6 +1467,7 @@ fn refused(problem: x509.x509_error) -> tls_error {
     var alert = 42
     if problem.kind == x509.x509_kind.expired { alert = 45 }
     if problem.kind == x509.x509_kind.unknownIssuer { alert = 48 }
+    if problem.kind == x509.x509_kind.revoked { alert = 44 }
     fault(tls_kind.certificate, alert, problem.message)
 }
 
