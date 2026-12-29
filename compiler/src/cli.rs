@@ -714,13 +714,16 @@ fn native_build(
     } else {
         base.parent().unwrap_or(base)
     };
-    let mut with_static = module.clone();
-    let linking =
-        crate::link::locate(&mut with_static, os, &lib_path(flags), base).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
-    let module = &with_static;
+    // Only a program that names libraries is changed, and a copy of the module holds all its static data.
+    let mut with_static = std::borrow::Cow::Borrowed(module);
+    let linking = module.foreign.iter().any(|f| f.lib.is_some())
+        && crate::link::locate(with_static.to_mut(), os, &lib_path(flags), base).unwrap_or_else(
+            |e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            },
+        );
+    let module: &crate::ir::Module = &with_static;
     // The cache key does not cover the linked files, so such a build is not kept.
     let cached = cached.filter(|_| !linking);
     let mut opts = crate::native::gen::Options {
