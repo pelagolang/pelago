@@ -213,7 +213,7 @@ impl Lowerer<'_> {
             let name = self.res.def(d).name.clone();
             let fields = self.typed.adts.get(&d)?.fields.clone();
             let mut body = String::new();
-            let least = self.typed.c_field_aligns.get(&d).cloned();
+            let least = self.typed.field_aligns.get(&d).cloned();
             for (i, (f, ft)) in fields.into_iter().enumerate() {
                 let aligned = match least.as_ref().and_then(|l| l.get(i)) {
                     Some(&n) if n > 0 => format!(" __attribute__((aligned({n})))"),

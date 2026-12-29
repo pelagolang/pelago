@@ -134,12 +134,7 @@ impl Lowerer<'_> {
         let (members, at_least, packed): (Vec<BitMember>, u32, bool) =
             (members.clone(), odd.align, odd.packed);
         let tys: Vec<Ty> = info.fields.iter().map(|&(_, t)| t).collect();
-        let least = self
-            .typed
-            .c_field_aligns
-            .get(&d)
-            .cloned()
-            .unwrap_or_default();
+        let least = self.typed.field_aligns.get(&d).cloned().unwrap_or_default();
         let target = &self.program.target;
         let rules = Rules {
             microsoft: target.os == "windows",

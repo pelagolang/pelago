@@ -223,12 +223,7 @@ impl<'a> Lowerer<'a> {
     /// What `@align` on the fields asks, in their order; empty when none does.
     fn field_aligns(&mut self, t: Ty) -> Vec<u32> {
         match self.kind(t) {
-            TyKind::Adt(d, _) => self
-                .typed
-                .c_field_aligns
-                .get(&d)
-                .cloned()
-                .unwrap_or_default(),
+            TyKind::Adt(d, _) => self.typed.field_aligns.get(&d).cloned().unwrap_or_default(),
             _ => Vec::new(),
         }
     }
