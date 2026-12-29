@@ -677,8 +677,8 @@ impl<'a> Lowerer<'a> {
                 if let Some(p) = self.local_place(def) {
                     return Some(p);
                 }
-                if self.globals.contains_key(&def) && self.stored_once(def) {
-                    return self.global_place(def);
+                if self.is_global_var(def) && self.stored_once(def) {
+                    return self.global_place(def, e.span);
                 }
                 None
             }
@@ -703,7 +703,7 @@ impl<'a> Lowerer<'a> {
                 let inner = self.peel_box(bt);
                 let fs = self.struct_fields(inner);
                 let f = fs.get(i)?;
-                Some(self.addr(p, f.off))
+                Some(self.field_at(p, f))
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -896,9 +896,12 @@ impl<'a> Lowerer<'a> {
             .fields
             .iter()
             .position(|(fd, _)| self.res.def(*fd).name == fname)?;
-        let fs = self.struct_fields(inner);
-        let f = fs.get(idx)?;
-        Some(self.addr(p, f.off))
+        let f = *self.struct_fields(inner).get(idx)?;
+        let at = self.field_at(p, &f);
+        if let Some(bits) = f.bits {
+            self.f.last_bit = Some((at, p, bits));
+        }
+        Some(at)
     }
 
     fn index_place(&mut self, e: &'a Expr, base: &'a Expr, index: &'a Expr) -> Option<Value> {
@@ -951,7 +954,7 @@ impl<'a> Lowerer<'a> {
                     let i: usize = text.parse().ok()?;
                     let fs = self.struct_fields(bt);
                     let f = fs.get(i)?;
-                    return Some(self.addr(p, f.off));
+                    return Some(self.field_at(p, f));
                 }
                 let i = self.scalar(index)?;
                 let n = self.array_len(len);
@@ -1421,12 +1424,38 @@ impl<'a> Lowerer<'a> {
             self.soa_set(h, i, tmp, elem);
             return Res::Unit;
         }
+        self.f.last_bit = None;
         let Some(p) = self.place(lhs) else {
             if self.failed() {
                 return Res::Never;
             }
             return self.unsupported(e.span, "assigning to this kind of place");
         };
+        // A bit field is changed in the temporary that `place` made, then put back.
+        match self.f.last_bit.take() {
+            Some((tmp, base, bits)) if tmp == p => {
+                let done = self.assign_at(e, op, lhs, rhs, lt, p);
+                if !matches!(done, Res::Never) {
+                    if let Repr::Scalar(s) = self.repr(lt) {
+                        let v = self.load_at(p, 0, s);
+                        self.write_bits(base, bits, v, lt);
+                    }
+                }
+                done
+            }
+            _ => self.assign_at(e, op, lhs, rhs, lt, p),
+        }
+    }
+
+    fn assign_at(
+        &mut self,
+        e: &'a Expr,
+        op: Punct,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+        lt: Ty,
+        p: Value,
+    ) -> Res {
         if op == Punct::Eq {
             if let Some(r) = self.append_chain(p, lhs, rhs, lt) {
                 return r;
@@ -1687,6 +1716,9 @@ impl<'a> Lowerer<'a> {
         if fi == ti {
             return Res::Val(v);
         }
+        if let (IrTy::Int(bits), true, false) = (fi, ti.is_float(), signed) {
+            return self.unsigned_to_float(v, bits, ti, e.span);
+        }
         let kind = match (fi, ti) {
             (IrTy::Int(a), IrTy::Int(b)) if b > a => {
                 if signed {
@@ -1707,6 +1739,35 @@ impl<'a> Lowerer<'a> {
             _ => return self.unsupported(e.span, "this conversion"),
         };
         self.wrap(Op::Cast(kind, v, ti), ti, e.span)
+    }
+
+    /// The IR only converts signed integers, so an unsigned one is widened first. A 64-bit one with
+    /// its top bit set is halved (keeping the low bit, so that it rounds the same way) and doubled.
+    fn unsigned_to_float(&mut self, v: Value, bits: u8, to: IrTy, span: Span) -> Res {
+        let wide = IrTy::I64;
+        let itof = CastKind::IntToFloat;
+        if bits < 64 {
+            let Some(w) = self.emit(Op::Cast(CastKind::ZExt, v, wide), Some(wide), span) else {
+                return Res::Never;
+            };
+            return self.wrap(Op::Cast(itof, w, to), to, span);
+        }
+        let zero = self.konst(wide, Const::Int(0), span);
+        let one = self.konst(wide, Const::Int(1), span);
+        let parts = (|| {
+            let high = self.emit(Op::Cmp(CmpOp::Lt, v, zero), Some(IrTy::Bool), span)?;
+            let half = self.emit(Op::Bin(BinOp::UShr, v, one), Some(wide), span)?;
+            let low = self.emit(Op::Bin(BinOp::And, v, one), Some(wide), span)?;
+            let half = self.emit(Op::Bin(BinOp::Or, half, low), Some(wide), span)?;
+            let small = self.emit(Op::Cast(itof, v, to), Some(to), span)?;
+            let halved = self.emit(Op::Cast(itof, half, to), Some(to), span)?;
+            let big = self.emit(Op::Bin(BinOp::Add, halved, halved), Some(to), span)?;
+            Some((high, big, small))
+        })();
+        let Some((high, big, small)) = parts else {
+            return Res::Never;
+        };
+        self.select(high, big, small, to, span)
     }
 
     /// `cond ? a : b` on two ready values.

@@ -384,7 +384,28 @@ impl<'a> Lowerer<'a> {
         let fields = self.struct_fields(t);
         let mut out = Vec::new();
         for f in fields {
-            out.push(self.read_cv(img, at + f.off as usize, f.ty)?);
+            out.push(match f.bits {
+                Some(b) => {
+                    // The bits, shifted down into a byte image of their own and sign-extended.
+                    let mut v = 0u128;
+                    let first = (b.pos / 8) as usize;
+                    let last = ((b.pos + u32::from(b.width) - 1) / 8) as usize;
+                    for (i, byte) in img.get(at + first..=at + last)?.iter().enumerate() {
+                        v |= u128::from(*byte) << (i * 8);
+                    }
+                    let mut v = (v >> (b.pos % 8)) as u64;
+                    if b.width < 64 {
+                        let up = 64 - u32::from(b.width);
+                        v = if b.signed {
+                            (((v << up) as i64) >> up) as u64
+                        } else {
+                            (v << up) >> up
+                        };
+                    }
+                    self.read_cv(&v.to_le_bytes(), 0, f.ty)?
+                }
+                None => self.read_cv(img, at + f.off as usize, f.ty)?,
+            });
         }
         Some(Cv::Fields(out))
     }
@@ -478,8 +499,17 @@ impl<'a> Lowerer<'a> {
             (Cv::Fields(items), _) => {
                 let fields = self.struct_fields(t);
                 for (f, it) in fields.iter().zip(items) {
-                    let p = self.addr(dst, f.off);
+                    let Some(bits) = f.bits else {
+                        let p = self.addr(dst, f.off);
+                        self.emit_cv(it, p, f.ty, span);
+                        continue;
+                    };
+                    let p = self.slot_for(f.ty);
                     self.emit_cv(it, p, f.ty, span);
+                    if let Repr::Scalar(s) = self.repr(f.ty) {
+                        let v = self.load_at(p, 0, s);
+                        self.write_bits(dst, bits, v, f.ty);
+                    }
                 }
             }
             (Cv::Boxed(inner), TyKind::Box(e)) => {

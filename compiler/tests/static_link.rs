@@ -242,3 +242,36 @@ fn a_damaged_input_is_an_error_and_never_a_panic() {
         let _ = pelago::link::ar::members(&lib);
     }
 }
+
+/// Variables of a linked object: set ones, zeroed ones and tentative ones, seen alike from both sides.
+#[test]
+fn a_linked_objects_variables_are_shared() {
+    let dir = scratch("vars");
+    let c = "int set = 7; int zeroed; int common_one; static int here = 5; int *at = &here;\n\
+             long total(void) { return set + 10 * zeroed + 100 * common_one + 1000 * *at; }\n";
+    if !cc(&dir, "vars", c, &["-fcommon"]) {
+        return;
+    }
+    let src = r#"
+@link("vars.o") ext "C" var set: int32
+@link("vars.o") ext "C" var zeroed: int32
+@link("vars.o") ext "C" var common_one: int32
+@link("vars.o") ext "C" var at: ptr
+@link("vars.o") ext "C" fn total() -> int64
+
+fn main() {
+    unsafe {
+        print(set, zeroed, common_one, total())
+        set += 1
+        zeroed = 2
+        common_one = 3
+        print(set, total())
+    }
+}
+"#;
+    for flags in [&[][..], &["--no-opt"]] {
+        let (ok, out, err) = run(&dir, src, flags);
+        assert!(ok, "{flags:?}: {err}");
+        assert_eq!(out, "7 0 0 5007\n8 5328\n", "{flags:?}");
+    }
+}

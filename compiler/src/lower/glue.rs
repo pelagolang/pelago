@@ -315,7 +315,7 @@ impl<'a> Lowerer<'a> {
     fn drop_fields(&mut self, p: Value, ty: Ty) {
         for f in self.struct_fields(ty) {
             if self.needs_drop(f.ty) {
-                let q = self.addr(p, f.off);
+                let q = self.field_at(p, &f);
                 self.drop_at(q, f.ty);
             }
         }
@@ -349,7 +349,7 @@ impl<'a> Lowerer<'a> {
             self.branch(c, yes, no);
             self.start(yes);
             for f in owned {
-                let q = self.addr(p, f.off);
+                let q = self.field_at(p, &f);
                 self.drop_at(q, f.ty);
             }
             self.jump(done, vec![]);
@@ -503,8 +503,8 @@ impl<'a> Lowerer<'a> {
         self.copy_bytes(dst, src, l.size);
         for f in self.struct_fields(ty) {
             if self.needs_drop(f.ty) {
-                let s = self.addr(src, f.off);
-                let d = self.addr(dst, f.off);
+                let s = self.field_at(src, &f);
+                let d = self.field_at(dst, &f);
                 self.clone_into(s, d, f.ty);
             }
         }
@@ -540,8 +540,8 @@ impl<'a> Lowerer<'a> {
             self.branch(c, yes, no);
             self.start(yes);
             for f in owned {
-                let s = self.addr(src, f.off);
-                let d = self.addr(dst, f.off);
+                let s = self.field_at(src, &f);
+                let d = self.field_at(dst, &f);
                 self.clone_into(s, d, f.ty);
             }
             self.jump(done, vec![]);
@@ -621,8 +621,8 @@ impl<'a> Lowerer<'a> {
             self.copy_bytes(dst, src, size);
             for f in self.struct_fields(ty) {
                 if self.needs_drop(f.ty) {
-                    let s = self.addr(src, f.off);
-                    let t = self.addr(dst, f.off);
+                    let s = self.field_at(src, &f);
+                    let t = self.field_at(dst, &f);
                     self.clone_into(s, t, f.ty);
                 }
             }

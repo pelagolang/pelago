@@ -346,6 +346,8 @@ pub struct Package {
     /// Installed code the program uses, as opposed to the program's own (the project, and the other
     /// members of its repository).
     pub dependency: bool,
+    /// One of several projects checked together: its name is no import path for the others.
+    pub project: bool,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -499,6 +501,7 @@ impl Program {
             imports: BTreeMap::new(),
             majors: BTreeMap::new(),
             dependency: false,
+            project: false,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.

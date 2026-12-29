@@ -351,6 +351,10 @@ impl W<'_> {
                 self.num(u64::from(*n));
                 self.vals(args);
             }
+            Op::ForeignAddr(n) => {
+                tag(self, 32);
+                self.num(u64::from(*n));
+            }
         }
     }
 }
@@ -599,6 +603,7 @@ impl<'a> R<'a> {
                 Op::Os(k, a, b, c)
             }
             30 => Op::CallForeign(self.u32()?, self.vals()?),
+            32 => Op::ForeignAddr(self.u32()?),
             _ => return None,
         })
     }

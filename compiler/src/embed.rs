@@ -29,6 +29,7 @@ pub const SUPPORTED: bool = cfg!(any(
         windows,
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
+    all(target_os = "macos", target_arch = "aarch64"),
 ));
 
 /// Whether an embedded program may use arguments, files and its exit status: as for `build`, not on macOS.
@@ -199,6 +200,11 @@ unsafe fn enter(entry: usize) -> ! {
 /// that read them are refused), and it writes the count in the word before them.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe fn enter(entry: usize) -> ! {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // Rust ignores SIGPIPE (13); a built program leaves it as the system has it.
+    signal(13, 0);
     let mut block = [0u64; 3];
     let start: extern "C" fn(u64, *mut u64) -> ! = std::mem::transmute(entry);
     start(0, block.as_mut_ptr().add(1))

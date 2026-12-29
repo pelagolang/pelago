@@ -73,7 +73,7 @@ pub fn write(m: &Module) -> Result<Vec<u8>, String> {
         .funcs
         .iter()
         .flat_map(|f| &f.insts)
-        .any(|i| matches!(i.op, Op::CallForeign(..)));
+        .any(|i| matches!(i.op, Op::CallForeign(..) | Op::ForeignAddr(_)));
     if foreign || !m.exports.is_empty() {
         return Err("it uses foreign functions or `@export`".to_string());
     }
