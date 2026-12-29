@@ -128,11 +128,13 @@ impl<'a> Lowerer<'a> {
         self.emit(Op::Store(flag, one), None, sp);
         // 0 and 1: drop and copy.
         if let Some(f) = self.glue_fn(GlueKind::ObjDrop, t) {
+            self.glue_in_table(crate::ir::glue_slot::OBJ_DROP, f);
             if let Some(a) = self.emit(Op::FuncAddr(f), Some(IrTy::Ptr), sp) {
                 self.store_at(vt, 0, a);
             }
         }
         if let Some(f) = self.glue_fn(GlueKind::ObjClone, t) {
+            self.glue_in_table(crate::ir::glue_slot::OBJ_CLONE, f);
             if let Some(a) = self.emit(Op::FuncAddr(f), Some(IrTy::Ptr), sp) {
                 self.store_at(vt, 8, a);
             }
