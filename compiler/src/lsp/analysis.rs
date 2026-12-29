@@ -1205,22 +1205,24 @@ pub struct Fix {
 }
 
 impl Analysis {
-    /// `did you mean `x`?` suggestions the checker already made, as replacements of the
-    /// misspelt name.
+    /// The repairs the compiler offers for what it reported in `m`, as edits of that file.
     pub fn suggestion_fixes(&self, m: ModuleId) -> Vec<Fix> {
         let mut out = Vec::new();
         for d in self.diags.iter().filter(|d| d.module() == m) {
-            let Some(rest) = d.message.split("; did you mean `").nth(1) else {
+            let Some(fix) = &d.fix else {
                 continue;
             };
-            let Some(want) = rest.split('`').next().filter(|w| !w.is_empty()) else {
+            let [edit] = fix.edits.as_slice() else {
                 continue;
             };
+            if edit.module != m {
+                continue;
+            }
             out.push(Fix {
-                title: format!("Change to `{want}`"),
+                title: fix.title.clone(),
                 trigger: d.span(),
-                edit: d.span(),
-                new_text: want.to_string(),
+                edit: edit.span,
+                new_text: edit.text.clone(),
             });
         }
         out

@@ -1128,6 +1128,7 @@ impl<'p> Checker<'p> {
             };
             let name = self.def(m).name.clone();
             let promised = matches!(f.body, FnBody::None);
+            let from = self.diags.len();
             let found = self.find_own_method(self_ty, &name, span);
             let Some(found) = found else {
                 if promised {
@@ -1136,6 +1137,7 @@ impl<'p> Checker<'p> {
                         span,
                         format!("`{tn}` does not implement `{name}`, which `{inn}` promises"),
                     );
+                    self.declared_at(from, m, &name, |_| true);
                 }
                 continue;
             };

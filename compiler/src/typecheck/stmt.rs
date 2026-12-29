@@ -87,7 +87,9 @@ impl<'p> Checker<'p> {
         let declared = d.ty.as_ref().map(|t| self.lower_type(t));
         let ty = match (&d.init, declared) {
             (Some(init), Some(t)) => {
+                let from = self.diags.len();
                 self.check_coerce(init, t);
+                self.expected_from(from, init.span, d.ty.as_ref().map(|t| t.span));
                 t
             }
             (Some(init), None) => self.check_expr(init, Exp::Any),
@@ -169,6 +171,7 @@ impl<'p> Checker<'p> {
             pats: counted,
             has_default,
             arms,
+            end: Some(e.span.end),
         });
         if branches.is_empty() {
             return self.tt.void;
@@ -394,9 +397,12 @@ impl<'p> Checker<'p> {
 
     pub(crate) fn return_expr(&mut self, e: &'p Expr, v: &'p Option<Box<Expr>>) -> Ty {
         let ret = self.fn_ctx.last().map(|c| c.ret).unwrap_or(self.tt.void);
+        let ret_at = self.fn_ctx.last().and_then(|c| c.ret_at);
         match v {
             Some(x) => {
+                let from = self.diags.len();
                 self.check_coerce(x, ret);
+                self.expected_from(from, x.span, ret_at);
                 if self.closure_depth == 0 {
                     self.check_static_result(x, ret);
                 }
@@ -534,7 +540,12 @@ impl<'p> Checker<'p> {
             },
         };
         let saved_loops = std::mem::take(&mut self.loops);
-        self.fn_ctx.push(FnCtx { ret, gen: None });
+        let ret_at = c.ret.as_ref().map(|t| t.span);
+        self.fn_ctx.push(FnCtx {
+            ret,
+            gen: None,
+            ret_at,
+        });
         let body_exp = if matches!(self.tt.kind_of(ret), TyKind::Void) {
             Exp::Discard
         } else {

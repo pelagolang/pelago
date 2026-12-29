@@ -151,3 +151,41 @@ API void version_step(struct version_length *p) { p->version += 1; p->length += 
 API void mixed_step(struct mixed_bits *p) { p->a += 1; p->b += 2; p->c -= 1000; p->d = !p->d; p->e += 1; p->f += 1; p->g -= 1; p->h += 1; }
 API void tight_step(struct tight_bits *p) { p->a ^= 7; p->b += 1; p->c += 1; p->d = -p->d; }
 #include "rare.c"
+
+/* `aligned` on a member raises its alignment. */
+#define AT(n) __attribute__((aligned(n)))
+struct at_eight { uint8_t x; AT(8) uint32_t y; };
+struct at_four { uint8_t a; AT(4) uint8_t b; uint16_t c; };
+struct at_floats { float f; AT(8) float g; };
+struct __attribute__((packed)) at_packed { uint8_t a; AT(4) uint32_t b; uint16_t c; };
+/* Microsoft's compiler gives a bit field no alignment of its own (MinGW's GCC does). */
+#ifdef _WIN32
+struct at_bits { uint8_t a : 3; uint8_t b : 4; uint8_t c; };
+#else
+struct at_bits { uint8_t a : 3; AT(4) uint8_t b : 4; uint8_t c; };
+#endif
+union at_union { uint8_t a; AT(8) uint32_t b; };
+struct at_sixteen { uint8_t a; AT(16) uint64_t b; };
+
+API int32_t at_info(int32_t which) {
+#define INFO(t) (int32_t)(sizeof(t) * 100 + __alignof__(t))
+    switch (which) {
+    case 0: return INFO(struct at_eight);
+    case 1: return INFO(struct at_four);
+    case 2: return INFO(struct at_floats);
+    case 3: return INFO(struct at_packed);
+    case 4: return INFO(struct at_bits);
+    case 5: return INFO(union at_union);
+    default: return INFO(struct at_sixteen);
+    }
+}
+API struct at_eight at_next(struct at_eight v) { v.x += 1; v.y += 1; return v; }
+API int64_t at_stacked(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, struct at_eight v) {
+    return a + b + c + d + e + f + g + v.x * 1000 + (int64_t)v.y * 100000;
+}
+API int32_t at_small(struct at_four v) { return v.a + v.b * 100 + v.c * 10000; }
+API float at_two(struct at_floats v) { return v.f + v.g * 10; }
+API void at_packed_step(struct at_packed *p) { p->a += 1; p->b += 1; p->c += 1; }
+API void at_bits_step(struct at_bits *p) { p->a += 1; p->b += 1; p->c += 1; }
+API void at_union_step(union at_union *p) { p->b += 1; }
+API void at_sixteen_step(struct at_sixteen *p) { p->a += 1; p->b += 1; }

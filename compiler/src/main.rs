@@ -110,6 +110,25 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
+        Some("capabilities") => {
+            let rest: Vec<String> = args.collect();
+            let (dir, json) = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [dir] => (dir, false),
+                [dir, "--json"] | ["--json", dir] => (dir, true),
+                _ => {
+                    eprintln!("usage: pelago capabilities <package directory> [--json]");
+                    std::process::exit(2);
+                }
+            };
+            match pelago::capabilities::of_package(std::path::Path::new(dir)) {
+                Ok(found) if json => println!("{}", pelago::capabilities::json(&found)),
+                Ok(found) => print!("{}", pelago::capabilities::text(&found)),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("check") => {
             let mut paths: Vec<String> = args.collect();
             let outside = paths.iter().any(|p| p == "--allow-embed-outside");
