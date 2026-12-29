@@ -1392,6 +1392,20 @@ pub fn emit_for(
         } else {
             // siginfo: the faulting address is at +16 (Linux) or +24 (macOS).
             a.ldr(X9, X1, if mac { 24 } else { 16 }, 8);
+            // A task's stack and a thread's are not the one below: an address near the stack pointer of
+            // the faulting code (in the `ucontext` in `x2`) is the end of whichever stack it ran on.
+            if mac {
+                // `uc_mcontext` points at the registers; `sp` follows `x0` to `x28`, `fp` and `lr`.
+                a.ldr(X11, X2, 48, 8);
+                a.ldr(X11, X11, 264, 8);
+            } else {
+                a.ldr(X11, X2, 432, 8);
+            }
+            a.sub_rr(X11, X9, X11);
+            a.add_ri(X11, X11, SLACK as u32);
+            a.mov_ri(X12, 2 * SLACK);
+            a.cmp_rr(X11, X12);
+            a.b_cond(Cond::Lo, overflow);
         }
         state(a, X10, 144);
         a.ldr(X11, X10, 0, 8);
@@ -3455,6 +3469,9 @@ fn emit_os(
         a.bind(rd);
         a.mov_ri(X2, 0);
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.mov_ri(X9, if mac { 0x100_0000 } else { 0x80000 });
+        a.orr_rr(X2, X2, X9);
         if mac {
             a.mov_rr(X0, X4);
             a.mov_rr(X1, X2);

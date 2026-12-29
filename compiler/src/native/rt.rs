@@ -162,6 +162,8 @@ const GUARD_LINUX: i64 = 1 << 20;
 const GUARD_WIN: i64 = 64 * 1024;
 /// Faults this far below the base count as stack overflow too (a frame can step over a guard).
 const SLACK: i32 = 1 << 20;
+/// Where the stack pointer of the interrupted code is in the `ucontext` a Linux signal handler gets.
+const UCONTEXT_SP: i32 = 160;
 /// Size of the stack the Linux signal handler runs on.
 const ALT_STACK: i64 = 32 * 1024;
 
@@ -1409,6 +1411,14 @@ pub fn emit_for(
             a.load(RAX, mem(RAX, 0x28), 8);
         } else {
             a.load(RAX, mem(RSI, 16), 8);
+            // A task's stack and a thread's are not the one below: an address near the stack pointer of the
+            // faulting code (`ucontext` in `rdx`) is the end of whichever stack it was running on.
+            a.load(R8, mem(RDX, UCONTEXT_SP), 8);
+            a.mov_rr(RCX, RAX, 8);
+            a.alu_rr(Alu::Sub, RCX, R8, 8);
+            a.alu_ri(Alu::Add, RCX, SLACK, 8);
+            a.alu_ri(Alu::Cmp, RCX, 2 * SLACK, 8);
+            a.jcc(Cc::B, overflow);
             a.bind(check);
         }
         state(a, R8, 144);
@@ -2745,6 +2755,8 @@ fn emit_os(
         a.bind(ro);
         a.mov_ri(RSI, 0); // O_RDONLY
         a.bind(go);
+        // `O_CLOEXEC`: a program started from this one does not get the file.
+        a.alu_ri(Alu::Or, RSI, 0x80000, 8);
         a.mov_ri(RDX, 0o666);
         a.mov_ri(RAX, 2);
         a.syscall();

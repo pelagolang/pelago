@@ -283,7 +283,35 @@ fn environment(c: command) -> [string] {
     out
 }
 
+/// Which part of the command holds a zero byte: the systems end a text there, so it cannot be passed on whole.
+fn zeroByteIn(c: command) -> string? {
+    if hasZero(c.program) { return "the program's name" }
+    for a in c.args {
+        if hasZero(a) { return "an argument" }
+    }
+    for n in c.names {
+        if hasZero(n) { return "the name of a variable" }
+    }
+    for v in c.values {
+        if hasZero(v) { return "the value of a variable" }
+    }
+    if hasZero(c.folder) { return "the folder" }
+    none
+}
+
+fn hasZero(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byteAt(i) == 0 { return true }
+    }
+    false
+}
+
 fn launch(c: command, capture: bool) -> child ! io_error {
+    const bad = zeroByteIn(c)
+    if !(bad is none) {
+        const part = bad ?? ""
+        return err(io_error { kind: io_kind.invalid, code: 0, message: "starting #(c.program): #part holds a zero byte" })
+    }
     var input = modeOf(c.input)
     var out = modeOf(c.outputs)
     var errors = modeOf(c.errors)
@@ -373,6 +401,7 @@ meta if target.os == linux && target.arch == x86_64 {
     const callKill = 62
     const callChdir = 80
     const callOpen = 2
+    const callFcntl = 72
     const callAccess = 21
     const callSeek = 8
     const openAt = false
@@ -391,6 +420,7 @@ meta if target.os == linux && target.arch == aarch64 {
     const callKill = 129
     const callChdir = 49
     const callOpen = 56
+    const callFcntl = 25
     const callAccess = 48
     const callSeek = 62
     const openAt = true
@@ -408,6 +438,7 @@ meta if target.os == macos {
     const callKill = 37
     const callChdir = 12
     const callOpen = 5
+    const callFcntl = 92
     const callAccess = 33
     const callSeek = 199
     const openAt = false
@@ -437,10 +468,12 @@ meta if target.os != windows {
     /// `open` (mode 0 reads and writes, 1 creates a file for both, failing when it is there).
     fn openPath(path: str, flags: int) -> int {
         const p = block(path)
+        /// Another thread may start a program at any moment, so no descriptor is ever open without the flag.
+        const all = flags | closeOnExec()
         const r = if openAt {
-            system(callOpen, -100, rtAddrInt(p), flags, 384)
+            system(callOpen, -100, rtAddrInt(p), all, 384)
         } else {
-            system(callOpen, rtAddrInt(p), flags, 384, 0)
+            system(callOpen, rtAddrInt(p), all, 384, 0)
         }
         rtFree(p)
         r
@@ -617,7 +650,12 @@ meta if target.os != windows {
         for i in 0..3 {
             var from = w.theirs[i]
             if modes[i] == toOutput { from = 1 }
-            if from >= 0 { moves.push!(call(callDup, from, i, 0, 0)) }
+            if from == i {
+                /// Already in place: duplicating would do nothing, so only the close-on-exec flag is cleared.
+                moves.push!(call(callFcntl, from, 2, 0, 0))
+            } else if from >= 0 {
+                moves.push!(call(callDup, from, i, 0, 0))
+            }
         }
         /// The program starts with no signal blocked or ignored, whatever `std.signal` did here.
         var scraps: [ptr] = []
@@ -697,6 +735,7 @@ meta if target.os == linux {
         scraps.push!(empty)
     }
     fn newFile() -> int = 194
+    fn closeOnExec() -> int = 524288
     fn makePair(raw: ptr) -> int = system(
         if openAt { 59 } else { 293 },
         rtAddrInt(raw),
@@ -719,6 +758,7 @@ meta if target.os == macos {
         scraps.push!(action)
     }
     fn newFile() -> int = 2562
+    fn closeOnExec() -> int = 16777216
     /// The kernel gives `pipe`'s descriptors in registers, which `rtSyscall` cannot reach; a socket pair does
     /// the same through memory. Both are closed on `exec` (`fcntl`, `F_SETFD`).
     fn makePair(raw: ptr) -> int {
@@ -778,6 +818,25 @@ meta if target.os == windows {
     ext "C" fn GetStdHandle(which: int) -> int
     @link("kernel32")
     ext "C" fn GetLastError() -> int32
+    @link("kernel32")
+    ext "C" fn InitializeProcThreadAttributeList(
+        list: ptr,
+        count: int,
+        flags: int,
+        size: ptr,
+    ) -> int32
+    @link("kernel32")
+    ext "C" fn UpdateProcThreadAttribute(
+        list: ptr,
+        flags: int,
+        attribute: int,
+        value: ptr,
+        size: int,
+        previous: ptr,
+        returned: ptr,
+    ) -> int32
+    @link("kernel32")
+    ext "C" fn DeleteProcThreadAttributeList(list: ptr)
 
     /// UTF-8 text as UTF-16 units, without a zero.
     fn units(text: str, inout out: [int]) {
@@ -1003,10 +1062,62 @@ meta if target.os == windows {
                 w.theirs[i] = w.theirs[1]
             } else {
                 const h = unsafe { GetStdHandle(-10 - i) }
-                unsafe { SetHandleInformation(h, 1, 1) }
-                w.theirs[i] = h
+                /// A program without this stream has no handle for it, and none is passed on.
+                if h != 0 &&
+                    h != -1 &&
+                    unsafe { SetHandleInformation(h, 1, 1) } != 0 { w.theirs[i] = h }
             }
         }
+        0
+    }
+
+    /// The list that limits what the started program inherits to its three streams: without it, it would get
+    /// every inheritable handle of this program, the pipes of other programs being started among them.
+    struct handleList {
+        list: ptr
+        values: ptr
+    }
+
+    /// Makes the list, or gives a null `list` when there is nothing to pass on. 0, or an error.
+    fn onlyThese(streams: [int], inout out: handleList) -> int {
+        var these: [int] = []
+        for h in streams {
+            if h == -1 { continue }
+            var seen = false
+            for other in these {
+                if other == h { seen = true }
+            }
+            /// A handle named twice is refused.
+            if !seen { these.push!(h) }
+        }
+        if these.len() == 0 { return 0 }
+        const size = zeros(8)
+        unsafe { InitializeProcThreadAttributeList(rtIntAddr(0), 1, 0, size) }
+        const list = rtAlloc(rtLoadInt(size))
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, size) } == 0 {
+            const code = lastError()
+            rtFree(size)
+            rtFree(list)
+            return code
+        }
+        rtFree(size)
+        const values = rtAlloc(8 * these.len())
+        for i in 0..these.len() { rtStoreInt(rtOffset(values, 8 * i), these[i]) }
+        out.list = list
+        out.values = values
+        /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+        const set = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                131074,
+                values,
+                8 * these.len(),
+                rtIntAddr(0),
+                rtIntAddr(0),
+            )
+        }
+        if set == 0 { return lastError() }
         0
     }
 
@@ -1035,14 +1146,19 @@ meta if target.os == windows {
         if vars.len() == 0 { block16.push!(0) }
         var w = wiring { theirs: [-1, -1, -1], ours: [-1, -1, -1], opened: [] }
         var code = wire(modes, text, inout w)
+        var only = handleList { list: rtIntAddr(0), values: rtIntAddr(0) }
+        if code >= 0 { code = onlyThese(w.theirs, inout only) }
         if code >= 0 {
             const app = wide(program)
             const command = wideBlock(line)
             const environment = wideBlock(block16)
             const start = if folder.len() > 0 { wide(folder) } else { rtIntAddr(0) }
-            /// `STARTUPINFOW` (104 bytes) with the three handles, and `PROCESS_INFORMATION` (24).
-            const startup = zeros(104)
-            rtStoreInt(startup, 104)
+            /// `STARTUPINFOEXW` (112 bytes: `STARTUPINFOW` with the three handles, then the list) and
+            /// `PROCESS_INFORMATION` (24).
+            const limited = rtAddrInt(only.list) != 0
+            const startup = zeros(112)
+            rtStoreInt(startup, if limited { 112 } else { 104 })
+            rtStoreInt(rtOffset(startup, 104), rtAddrInt(only.list))
             rtStoreByte(rtOffset(startup, 61), 1)
             for i in 0..3 { rtStoreInt(rtOffset(startup, 80 + 8 * i), w.theirs[i]) }
             const started = zeros(24)
@@ -1054,8 +1170,9 @@ meta if target.os == windows {
                     command,
                     rtIntAddr(0),
                     rtIntAddr(0),
-                    1,
-                    1024,
+                    if limited { 1 } else { 0 },
+                    /// `CREATE_UNICODE_ENVIRONMENT`, and `EXTENDED_STARTUPINFO_PRESENT` with a list.
+                    if limited { 525312 } else { 1024 },
                     environment,
                     start,
                     startup,
@@ -1074,6 +1191,11 @@ meta if target.os == windows {
             if folder.len() > 0 { rtFree(start) }
             rtFree(startup)
             rtFree(started)
+        }
+        if rtAddrInt(only.list) != 0 {
+            unsafe { DeleteProcThreadAttributeList(only.list) }
+            rtFree(only.list)
+            rtFree(only.values)
         }
         for h in w.opened { closeHandle(h) }
         if code < 0 {
