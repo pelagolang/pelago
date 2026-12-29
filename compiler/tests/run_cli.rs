@@ -77,7 +77,10 @@ fn abort_ends_the_program_as_a_crash() {
             assert_eq!(code, 3, "{flags:?}");
         } else {
             // Killed by the signal: `run` then reports a failure, and the interpreter the status a shell shows.
-            let expected = if flags.contains(&"--interp") { 134 } else { 1 };
+            // On macOS `run` interprets unless `--native` asks for a build.
+            let interpreted = flags.contains(&"--interp")
+                || (cfg!(target_os = "macos") && !flags.contains(&"--native"));
+            let expected = if interpreted { 134 } else { 1 };
             assert_eq!(code, expected, "{flags:?}");
         }
     }
