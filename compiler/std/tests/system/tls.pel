@@ -70,6 +70,9 @@ const caPem = "-----BEGIN CERTIFICATE-----\nMIHlMIGYoAMCAQICAQcwBQYDK2VwMBIxEDAO
 const leafPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLcGVsYWdvLnRl\nc3QwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDATAFBgMrZXADQQCJupwZEDtOO0Hc5jipJuf3jyFpS6yte1po\nmif8KofIPLYRf/j7yVgQjHQhk6hISydPy8AO8QmGt7HKhofF6MYP\n-----END CERTIFICATE-----\n"
 const otherPem = "-----BEGIN CERTIFICATE-----\nMIHnMIGaoAMCAQICAQkwBQYDK2VwMBMxETAPBgNVBAMMCG90aGVyIGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIb3RoZXIgY2Ew\nKjAFBgMrZXADIQD9FyQ4WqDHW2T7eM1gL6HZkf3r92sTxY7XAurINen2GKMTMBEw\nDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBuxJiViuVsedFWJAS2JwlmZR7TFzLM\nXXlBP40ZXHRb2SAwCw4B9lHgOaMfn2pRC++eUpFJD1IjbEL87iIleBYI\n-----END CERTIFICATE-----\n"
 const keyPem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n-----END PRIVATE KEY-----\n"
+const clientPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLdGVzdCBjbGll\nbnQwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDAjAFBgMrZXADQQCRFvNpAtpiuYxrPSRiOoJMwnLGPtuh4JZE\nOvfCB/OZ5g0dk6hHYZsl727b5E1TqTOEsTbJr+Wpa10t4S6oZeMN\n-----END CERTIFICATE-----\n"
+const secondPem = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFTETMBEGA1UEAwwKb3RoZXIudGVz\ndDAqMAUGAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUozww\nOjAMBgNVHRMBAf8EAjAAMBUGA1UdEQQOMAyCCm90aGVyLnRlc3QwEwYDVR0lBAww\nCgYIKwYBBQUHAwEwBQYDK2VwA0EAcmX/i7dGO8KMA/xs/V0oAeDMlmxh6VZ63gPn\nrssP6wmNWPY916+gVaC3xv29WPTYk/XDVCZrXcp31pIbrYceDQ==\n-----END CERTIFICATE-----\n"
+const sealedPem = "-----BEGIN CERTIFICATE-----\nMIIBIzCB1qADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLcGVsYWdvLnRl\nc3QwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKNN\nMEswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDATAOBgNVHQ8BAf8EBAMCBSAwBQYDK2VwA0EAGRa6FFtEB7C1\ntQcps7EvuSqfHBTDnN7XAqygSVMtzTpdpDIdVTfAse+SfESVyG9FVFNJxzOcB06o\ncA+s+gB/CQ==\n-----END CERTIFICATE-----\n"
 
 fn entropy(n: int) -> [byte] {
     var out: [byte] = []
@@ -235,6 +238,220 @@ fn garbage(label: str, bytes: str) -> void ! error {
     }
 }
 
+/// A server that asks who the client is. The client shows the server's own certificate, which the server here
+/// trusts for both uses, or nothing.
+fn mutual(label: str, show: bool, trust: str, highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var wanted = x509.roots.empty()
+    wanted.addPem!(trust)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config { roots: copy roots, alpn: [] }
+    if show { config.identity = tls.identity.fromPem(clientPem, keyPem)? }
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config { identity: id, alpn: [], clientRoots: copy wanted },
+        entropy(4),
+        at,
+    )?
+    for i of 0..4 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: server: #(describe(e))")
+                return ok(0)
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }
+        }
+    }
+    const who = s.peerCertificate()
+    print("#label: #(s.established() && c.established()), client certificate #(who != none)")
+    ok(0)
+}
+
+/// One connection, offering `kept`; returns the session the server gave for the next one.
+fn again(
+    label: str,
+    kept: tls.session?,
+    key: [byte],
+    at: int,
+    highest: int,
+    ask: bool,
+    forge: bool,
+) -> tls.session? ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var wanted: x509.roots? = none
+    if ask { wanted = copy roots }
+    const now = time.fromUnix(at)
+    var config = tls.client_config { roots: copy roots, alpn: [] }
+    config.identity = tls.identity.fromPem(clientPem, keyPem)?
+    config.session = copy kept
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), now)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config { identity: id, alpn: [], clientRoots: copy wanted, ticketKey: copy key },
+        entropy(at % 251),
+        now,
+    )?
+    for i of 0..4 {
+        var sent = c.takeOutgoing!()
+        /// The proof for the ticket is the last thing in the client's hello.
+        if forge && i == 0 {
+            const last = sent.len() - 1
+            sent[last] = sent[last] ^ 1
+        }
+        switch s.received!(sent) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: server: #(describe(e))")
+                return ok(none)
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: client: #(describe(e))")
+                return ok(none)
+            }
+        }
+    }
+    c.write!([1, 2, 3])?
+    s.received!(c.takeOutgoing!())?
+    var got = [0; 8].toList()
+    const n = s.read!(got[..]!)
+    print(
+        "#label: #(s.established() && c.established()), resumed #(c.resumed()) #(s.resumed()), server seen #(c.peerCertificate() != none), #n bytes, ticket #(c.session() != none)",
+    )
+    ok(c.session())
+}
+
+fn resumption() -> int ! error {
+    const key = entropy(9)
+    const at = 1800000000
+    const first = again("first", none, key, at, 772, false, false)?
+    const second = again("resumed", copy first, key, at + 60, 772, false, false)?
+    again("resumed again", copy second, key, at + 120, 772, false, false)?
+    again("other ticket key", copy first, entropy(10), at + 60, 772, false, false)?
+    again("a day later", copy first, key, at + 90000, 772, false, false)?
+    again("renewed ticket, a day after the first", copy second, key, at + 86410, 772, false, false)?
+    again("capped at 1.2", copy first, key, at + 60, 771, false, false)?
+    again("no ticket key", copy first, [], at + 60, 772, false, false)?
+    again("certificate wanted", copy first, key, at + 60, 772, true, false)?
+    again("forged proof", copy first, key, at + 60, 772, false, true)?
+    ok(0)
+}
+
+/// A server with certificates for two names, asked for one.
+fn byName(asked: string, highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(
+        highest,
+        asked,
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    const first = tls.identity.fromPem(leafPem, keyPem)?
+    const other = tls.identity.fromPem(secondPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config { identity: first, more: [other], alpn: [] },
+        entropy(4),
+        at,
+    )?
+    var said = ""
+    for i of 0..4 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "server: #(describe(e))" }
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "client: #(describe(e))" }
+            }
+        }
+    }
+    print("asked #asked #highest: #(c.established()) #said")
+    ok(0)
+}
+
+/// A server that staples an OCSP response to its certificate.
+fn stapled(label: str, response: str, highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(
+        highest,
+        "pelago.test",
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    var id = tls.identity.fromPem(leafPem, keyPem)?
+    id.staple!(hash.fromHex(response) ?? [])
+    var s = tls.engine.server(tls.server_config { identity: id, alpn: [] }, entropy(4), at)?
+    var said = ""
+    for i of 0..4 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "server: #(describe(e))" }
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "client: #(describe(e))" }
+            }
+        }
+    }
+    print("stapled #label #highest: #(c.established()) #said")
+    ok(0)
+}
+
+/// A certificate whose key usage does not let it sign, as every handshake needs it to.
+fn noSigning(highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(
+        highest,
+        "pelago.test",
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    const id = tls.identity.fromPem(sealedPem, keyPem)?
+    var s = tls.engine.server(tls.server_config { identity: id, alpn: [] }, entropy(4), at)?
+    var said = ""
+    for i of 0..3 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(_): {}
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = describe(e) }
+            }
+        }
+    }
+    print("key may not sign #highest: #(c.established()) #said")
+    ok(0)
+}
+
 fn main() -> void ! error {
     schedule()
     const now = 1800000000
@@ -272,6 +489,91 @@ fn main() -> void ! error {
         -1,
         771,
     )?
+    mutual("client certificate", true, caPem, 772)?
+    mutual("client certificate 1.2", true, caPem, 771)?
+    mutual("no client certificate", false, caPem, 772)?
+    mutual("no client certificate 1.2", false, caPem, 771)?
+    mutual("untrusted client certificate", true, otherPem, 772)?
+    resumption()?
+    for version of [772, 771] {
+        byName("pelago.test", version)?
+        byName("other.test", version)?
+        byName("third.test", version)?
+    }
+    stapled(
+        "good",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b65700341006a2007da305e83ed76fe563dbe9e39924db72618b3f5837493f62c56f92a5a4ed66f64a606afd8ca663b620617d353cecf15988b4b4f88a2ba81e9039539a60d",
+        772,
+    )?
+    stapled(
+        "good",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b65700341006a2007da305e83ed76fe563dbe9e39924db72618b3f5837493f62c56f92a5a4ed66f64a606afd8ca663b620617d353cecf15988b4b4f88a2ba81e9039539a60d",
+        771,
+    )?
+    stapled(
+        "revoked",
+        "308201290a0100a08201223082011e06092b06010505073001010482010f3082010b3081bea21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a30819230818f3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e020108a111180f32303237303131353036303030305a180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b6570034100e3257b11b7274900611a60758c12eb4648bd56bcb0a0fda69c3053618ee7843553363c72755bca3356dd36cea50c6641cf9af3ba50459550c797feb9270b5f0e",
+        772,
+    )?
+    stapled(
+        "revoked",
+        "308201290a0100a08201223082011e06092b06010505073001010482010f3082010b3081bea21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a30819230818f3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e020108a111180f32303237303131353036303030305a180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b6570034100e3257b11b7274900611a60758c12eb4648bd56bcb0a0fda69c3053618ee7843553363c72755bca3356dd36cea50c6641cf9af3ba50459550c797feb9270b5f0e",
+        771,
+    )?
+    stapled(
+        "unknown",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088200180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b6570034100b345a5ab4553a7f6aaa12099667a19912a7ef8934e61d9a5bbb1eea5b0b85f096dc2ab4b4bb2b8ad8a132d77c15255843ba70b26c3dd249295267cff10e4d101",
+        772,
+    )?
+    stapled(
+        "unknown",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088200180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b6570034100b345a5ab4553a7f6aaa12099667a19912a7ef8934e61d9a5bbb1eea5b0b85f096dc2ab4b4bb2b8ad8a132d77c15255843ba70b26c3dd249295267cff10e4d101",
+        771,
+    )?
+    stapled(
+        "stale",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353033303030305aa011180f32303237303131353035303030305a300506032b657003410091e898bf163853aa8c7dde87a316e006122211c9c3e851c1e4396cf9f666a6cd299b9d4fafb64837180327975bc6027ae5083f33ddbcd904bfafa4643ff05500",
+        772,
+    )?
+    stapled(
+        "stale",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604149ad19e0f16eef714cb90c6f195dbce66e94580f9180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353033303030305aa011180f32303237303131353035303030305a300506032b657003410091e898bf163853aa8c7dde87a316e006122211c9c3e851c1e4396cf9f666a6cd299b9d4fafb64837180327975bc6027ae5083f33ddbcd904bfafa4643ff05500",
+        771,
+    )?
+    stapled(
+        "forged",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02",
+        772,
+    )?
+    stapled(
+        "forged",
+        "308201150a0100a082010e3082010a06092b06010505073001010481fc3081f93081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02",
+        771,
+    )?
+    stapled(
+        "delegated",
+        "3082020b0a0100a08202043082020006092b0601050507300101048201f1308201ed3081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02a081f13081ee3081eb30819ea003020102020109300506032b657030123110300e06035504030c0774657374206361301e170d3235303130313030303030305a170d3335303130313030303030305a30143112301006035504030c09726573706f6e646572302a300506032b6570032100ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1a317301530130603551d25040c300a06082b06010505070309300506032b65700341003d5fd14cfba9a0fd198b46c801ba81e51d7c841e89f5c7b887e562220d28fb0072095a6fefdb6483b9d56852bedfad46ca0675dabeb92d7e8e07b1dd13aea90a",
+        772,
+    )?
+    stapled(
+        "delegated",
+        "3082020b0a0100a08202043082020006092b0601050507300101048201f1308201ed3081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02a081f13081ee3081eb30819ea003020102020109300506032b657030123110300e06035504030c0774657374206361301e170d3235303130313030303030305a170d3335303130313030303030305a30143112301006035504030c09726573706f6e646572302a300506032b6570032100ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1a317301530130603551d25040c300a06082b06010505070309300506032b65700341003d5fd14cfba9a0fd198b46c801ba81e51d7c841e89f5c7b887e562220d28fb0072095a6fefdb6483b9d56852bedfad46ca0675dabeb92d7e8e07b1dd13aea90a",
+        771,
+    )?
+    stapled(
+        "not a responder",
+        "3082020b0a0100a08202043082020006092b0601050507300101048201f1308201ed3081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02a081f13081ee3081eb30819ea003020102020109300506032b657030123110300e06035504030c0774657374206361301e170d3235303130313030303030305a170d3335303130313030303030305a30143112301006035504030c09726573706f6e646572302a300506032b6570032100ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1a317301530130603551d25040c300a06082b06010505070301300506032b65700341004c7629ea6b249b59e02dcf0f35f599aa618ad0395c385532893f507351a4a2b28e2fc483fd4f0ea90a97a3fe84def8441d234af611beba028b3ca6843a5c210b",
+        772,
+    )?
+    stapled(
+        "not a responder",
+        "3082020b0a0100a08202043082020006092b0601050507300101048201f1308201ed3081aca21604143d85343d95cd362930872e199b2c324de404b56a180f32303236313232393035343334365a308180307e3056300d060960864801650304020105000420de13d509c5d7763335c6682e1e8843882913903329cf886f2a340c95fc70b2a0042034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e0201088000180f32303237303131353037303030305aa011180f32303237303131353039303030305a300506032b657003410049b50e6beee01e74aa24ac0d2feca322ba71156275ec1fedecc96a15d34ae89fc2ab86c3f285a63e0d6299450a5eb6fedee78e8cb666a879753ad355b43b2a02a081f13081ee3081eb30819ea003020102020109300506032b657030123110300e06035504030c0774657374206361301e170d3235303130313030303030305a170d3335303130313030303030305a30143112301006035504030c09726573706f6e646572302a300506032b6570032100ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1a317301530130603551d25040c300a06082b06010505070301300506032b65700341004c7629ea6b249b59e02dcf0f35f599aa618ad0395c385532893f507351a4a2b28e2fc483fd4f0ea90a97a3fe84def8441d234af611beba028b3ca6843a5c210b",
+        771,
+    )?
+    stapled("junk", "3003020100", 772)?
+    stapled("junk", "3003020100", 771)?
+    noSigning(772)?
+    noSigning(771)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?

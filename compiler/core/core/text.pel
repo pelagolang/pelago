@@ -1,6 +1,6 @@
 /// Text building and showing: `str`/`string` helpers and `show` for scalars.
 
-/// ---- Text: strings are a pointer, a length and a capacity (0 means borrowed or static) ---------
+/// ---- Text: strings are a pointer, a length and a capacity (0 means not owned or static) ---------
 
 pub fn rtBytesEq(a: ptr, b: ptr, n: int) -> bool {
     var i = 0

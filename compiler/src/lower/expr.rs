@@ -294,7 +294,7 @@ impl<'a> Lowerer<'a> {
     /// The address of `e`'s value for a use that only reads it (a lookup key). A value that stays where
     /// it is (a variable, a field, an element) is not moved out of it: nothing here may drop it, or it
     /// would be dropped twice. Anything else is a temporary, which the current scope owns.
-    pub(crate) fn borrowed(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
+    pub(crate) fn unowned(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
         let want = self.conc(want);
         if is_place(e) && self.ty_of(e).map(|t| self.conc(t)) == Some(want) {
             if matches!(self.repr(want), Repr::Scalar(_)) {
@@ -1007,7 +1007,7 @@ impl<'a> Lowerer<'a> {
                         _ => return None,
                     },
                 };
-                let ks = self.borrowed(index, k)?;
+                let ks = self.unowned(index, k)?;
                 self.call_core_g("rtMapAt", &[k, v], vec![hdr, ks])
             }
             _ => {
@@ -1085,6 +1085,15 @@ impl<'a> Lowerer<'a> {
                 return self.rvalue_expr(e);
             }
         }
+        if self
+            .ty_of(lhs)
+            .is_some_and(|t| matches!(self.kind(t), TyKind::Ptr))
+        {
+            let Some(a) = self.scalar(lhs) else {
+                return Res::Never;
+            };
+            return self.ptr_arith(e.span, op, a, rhs);
+        }
         let Some(ty) = self.scalar_ty_of(e) else {
             return self.unsupported(e.span, "this operand type");
         };
@@ -1092,16 +1101,44 @@ impl<'a> Lowerer<'a> {
         let Some(a) = self.scalar(lhs) else {
             return Res::Never;
         };
+        let b = if matches!(op, Punct::Shl | Punct::Shr) {
+            self.shift_count(rhs, ty)
+        } else {
+            self.scalar(rhs)
+        };
+        let Some(b) = b else {
+            return Res::Never;
+        };
+        self.arith(e.span, op, ty, signed, a, b)
+    }
+
+    /// `p + n`, `p - n` (bytes) and `p - q` (the bytes between). Addresses wrap, as in `ffi.offset`.
+    fn ptr_arith(&mut self, span: Span, op: Punct, p: Value, rhs: &'a Expr) -> Res {
+        let other_is_ptr = self
+            .ty_of(rhs)
+            .is_some_and(|t| matches!(self.kind(t), TyKind::Ptr));
         let Some(b) = self.scalar(rhs) else {
             return Res::Never;
         };
-        let b = if matches!(op, Punct::Shl | Punct::Shr) {
-            let rs = self.signed_of(rhs);
-            self.resize(b, ty, rs, e.span)
-        } else {
-            b
-        };
-        self.arith(e.span, op, ty, signed, a, b)
+        if other_is_ptr {
+            let int = IrTy::I64;
+            let (Some(a), Some(b)) = (
+                self.emit(Op::Cast(CastKind::PtrToInt, p, int), Some(int), span),
+                self.emit(Op::Cast(CastKind::PtrToInt, b, int), Some(int), span),
+            ) else {
+                return Res::Never;
+            };
+            return self.arith(span, Punct::MinusPercent, int, true, a, b);
+        }
+        let mut n = b;
+        if op == Punct::Minus {
+            let zero = self.konst(IrTy::I64, Const::Int(0), span);
+            match self.arith(span, Punct::MinusPercent, IrTy::I64, true, zero, n) {
+                Res::Val(v) => n = v,
+                other => return other,
+            }
+        }
+        self.wrap(Op::PtrAdd(p, n), IrTy::Ptr, span)
     }
 
     /// Operators on memory types: joining text.
@@ -1244,10 +1281,12 @@ impl<'a> Lowerer<'a> {
                 self.wrap(Op::Bin(o, a, b), ty, span)
             }
             Punct::Shl | Punct::Shr => {
-                let limit = self.konst(ty, Const::Int(bits), span);
+                // The count may still be wider than the value (`shift_count`): test it before cutting it down.
+                let limit = self.konst(self.vty(b), Const::Int(bits), span);
                 if let Some(t) = self.emit(Op::Cmp(CmpOp::UGe, b, limit), Some(IrTy::Bool), span) {
                     self.stop_if(t, "shifted by the width or more");
                 }
+                let b = self.resize(b, ty, false, span);
                 let o = match (op, signed) {
                     (Punct::Shl, _) => BinOp::Shl,
                     (_, true) => BinOp::Shr,
@@ -1529,18 +1568,29 @@ impl<'a> Lowerer<'a> {
             Punct::StarPercentEq => Punct::StarPercent,
             _ => return self.unsupported(e.span, "this assignment operator"),
         };
+        if matches!(self.kind(lt), TyKind::Ptr) {
+            let Some(cur) = self.emit(Op::Load(ty, p), Some(ty), e.span) else {
+                return Res::Never;
+            };
+            return match self.ptr_arith(e.span, base, cur, rhs) {
+                Res::Val(v) => {
+                    self.emit(Op::Store(p, v), None, e.span);
+                    Res::Unit
+                }
+                other => other,
+            };
+        }
         let signed = self.is_signed(lt);
-        let Some(rv) = self.scalar(rhs) else {
+        let rv = if matches!(base, Punct::Shl | Punct::Shr) {
+            self.shift_count(rhs, ty)
+        } else {
+            self.scalar(rhs)
+        };
+        let Some(rv) = rv else {
             return Res::Never;
         };
         let Some(cur) = self.emit(Op::Load(ty, p), Some(ty), e.span) else {
             return Res::Never;
-        };
-        let rv = if matches!(base, Punct::Shl | Punct::Shr) {
-            let rs = self.signed_of(rhs);
-            self.resize(rv, ty, rs, e.span)
-        } else {
-            rv
         };
         match self.arith(e.span, base, ty, signed, cur, rv) {
             Res::Val(v) => {
@@ -1701,6 +1751,9 @@ impl<'a> Lowerer<'a> {
             let Some(ti) = self.scalar_of(to) else {
                 return self.unsupported(e.span, "this conversion");
             };
+            if ti.is_int() {
+                return self.wide_to_int(e, value, from, to, ti);
+            }
             if ti.is_float() {
                 return self.wide_to_float(e, value, from, ti);
             }
@@ -1713,6 +1766,11 @@ impl<'a> Lowerer<'a> {
         let Some(v) = self.scalar(value) else {
             return Res::Never;
         };
+        if matches!(self.kind(from), TyKind::Int(_)) && ti.is_int() {
+            // Only a generic instance can get here with a value that may not fit.
+            let to_signed = self.is_signed(to);
+            self.check_fits(v, signed, to_signed, ti, e.span);
+        }
         if fi == ti {
             return Res::Val(v);
         }

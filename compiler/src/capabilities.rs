@@ -26,7 +26,7 @@ const MODULES: &[(&str, &[&str])] = &[
     ("net.sys", &["net"]),
     ("net.tcp", &["net"]),
     ("net.udp", &["net"]),
-    ("http", &["net", "clock"]),
+    ("http", &["net", "files", "clock", "random"]),
     ("tls", &["net", "files", "clock", "random"]),
     ("x509", &["files"]),
     ("password", &["random"]),
@@ -295,6 +295,8 @@ mod tests {
             ("zone", "time"),
             ("timefmt", "time"),
             ("x509", "env"),
+            // On macOS only, to ask the system's `security` tool about a chain: a fixed program, not the user's.
+            ("x509", "process"),
             ("x509", "time"),
             ("net.sys", "time"),
             ("net.dns", "fs"),

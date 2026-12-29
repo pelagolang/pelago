@@ -1,0 +1,21 @@
+/// `p + n` and `p - n` move an address by bytes, `p - q` is the bytes between two addresses.
+
+import std.ffi
+
+fn main() {
+    const block = ffi.buffer(32)
+    const p = block.ptr()
+    unsafe {
+        var q = p + 8
+        ffi.write<int>(q, 0, 41)
+        print(ffi.read<int>(p + 8, 0) + 1)
+        print(q - p)
+        q -= 3
+        print(q - p)
+        q += 11
+        print(q - p)
+        print((q + -4) - p)
+        print(p - q)
+        print(ffi.offset(p, 16) - q)
+    }
+}

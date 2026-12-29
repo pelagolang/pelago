@@ -192,6 +192,20 @@ fn number_bounds_take_literals_and_only_numbers_have_them() {
 }
 
 #[test]
+fn generic_integers_have_the_bit_operators_and_convert() {
+    clean("fn f<T: integer, U: integer>(x: T, n: U) -> T { var r = ~x & (x | 3) ^ (x << n) >> 1\n r |= x +% x -% x *% x\n r <<= n\n return r }");
+    clean("fn f<T: integer, U: integer>(x: T) -> U = x to U\nfn g<T: integer>(x: T) -> int = x to int\nfn h<T: integer>(x: int) -> T = x to T\nfn i<T: integer>(x: T) -> float = x to float\nfn j<T: integer>() -> T = 100 to T");
+    flagged("fn f<T: floating>(x: T) -> T = x | x", "`|`");
+    flagged(
+        "fn f<T: floating>(x: T) -> int = x to int",
+        "cannot convert",
+    );
+    flagged("fn f<T: mul>(x: T) -> int = x to int", "cannot convert");
+    flagged("fn f<T: integer>(x: float) -> T = x to T", "cannot convert");
+    flagged("fn f<T: integer>(x: T) -> T = x & 200", "`0` to `127`");
+}
+
+#[test]
 fn arithmetic_and_comparison() {
     assert_eq!(probe("const probe = 1 + 2 * 3"), "int");
     assert_eq!(probe("const probe = 1.5 * 2.0"), "float");
@@ -1494,12 +1508,9 @@ fn await_needs_a_future() {
 }
 
 #[test]
-fn an_async_fn_cannot_borrow_inout() {
+fn an_async_fn_cannot_take_inout() {
     let e = run("async fn f(inout n: int) -> int { n }").errors();
-    assert!(
-        e.iter().any(|m| m.contains("cannot borrow `inout`")),
-        "{e:?}"
-    );
+    assert!(e.iter().any(|m| m.contains("cannot take `inout`")), "{e:?}");
     clean("async fn f(sink n: int) -> int { n }\nasync fn g(n: int) -> int { n }");
 }
 
@@ -1632,7 +1643,7 @@ fn wide_literals_must_fit() {
 }
 
 #[test]
-fn window_types_borrow_part_of_a_list() {
+fn window_types_view_part_of_a_list() {
     clean("fn f(w: [int..]) -> int = w[0]\nfn t() { var xs = [1, 2]\n f(xs)\n f(xs[0..1]) }");
     clean("fn f(w: slice<int>) -> int = w.len()\nfn t() { var a: [int; 2] = [1, 2]\n f(a) }");
     clean("fn f(w: [int..]) -> [int] = copy w");
@@ -1974,4 +1985,22 @@ fn c_unions() {
         "@union\nstruct u { a: int32 }",
         "`@union` goes on a `@c struct`",
     );
+}
+
+#[test]
+fn pointer_arithmetic_needs_unsafe() {
+    let moved = "fn f(p: ptr) -> ptr = unsafe { p + 8 - 1 }\n";
+    clean(&format!(
+        "{moved}fn g(p: ptr) -> int = unsafe {{ f(p) - p }}"
+    ));
+    clean("unsafe fn f(p: ptr) { var q = p\n q += 1\n q -= 1 }");
+    flagged(
+        "fn f(p: ptr) { const q = p + 1 }",
+        "nothing checks pointer arithmetic",
+    );
+    flagged(
+        "unsafe fn f(p: ptr) { var q = p\n q -= p }",
+        "by a number of bytes",
+    );
+    flagged("unsafe fn f(p: ptr) { const q = p * 2 }", "cannot use `*`");
 }

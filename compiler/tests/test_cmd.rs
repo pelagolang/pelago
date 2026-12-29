@@ -114,3 +114,35 @@ fn a_tests_file_without_blocks_is_one_test_through_its_main() {
     let (out, _) = pelago(&["--filter", "good"], &dir);
     assert!(out.contains("1 test") && !out.contains("bad"), "{out}");
 }
+
+#[test]
+fn both_engines_report_a_stop_the_same_way() {
+    let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-engines", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(
+        dir.join("tests/stops.pel"),
+        "import std.os\n\ntest \"passes\" {\n    print(\"quiet\")\n}\ntest \"asserts\" {\n    print(\"before\")\n    assert(1 == 2)\n}\ntest \"exits\" {\n    os.exit(3)\n}\n",
+    )
+    .unwrap();
+    let (interp, code) = pelago(&["--interp", "--json"], &dir);
+    assert_eq!(code, 1, "{interp}");
+    assert!(
+        interp.contains("\"message\":\"assertion failed at "),
+        "{interp}"
+    );
+    assert!(interp.contains("\"output\":\"before\\n\""), "{interp}");
+    assert!(
+        interp.contains("\"message\":\"exited with status 3\""),
+        "{interp}"
+    );
+    // The default is native where `run` is, and `--compare` passes only what both see alike.
+    for engine in [&[][..], &["--compare"][..]] {
+        let args: Vec<&str> = engine.iter().copied().chain(["--json"]).collect();
+        let (out, code) = pelago(&args, &dir);
+        assert_eq!((out.as_str(), code), (interp.as_str(), 1), "{engine:?}");
+    }
+    let (_, code) = pelago(&["--native", "--interp"], &dir);
+    assert_eq!(code, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,24 @@
+error[E0604]: `add` is `@noalloc` but grows a heap block
+   --> noalloc.pel:2:4
+    |
+  2 | fn add(inout xs: [int]) {
+    |    ^^^
+    |
+note: this calls `[int].push`
+   --> noalloc.pel:3:5
+    |
+  3 |     xs.push!(1)
+    |     ^^^^^^^^^^^
+    |
+note: this calls `rtGrow`
+   --> <core>/lists.pel:585:9
+    |
+585 |         rtGrow(h, size, next)
+    |         ^^^^^^^^^^^^^^^^^^^^^
+    |
+note: this grows a heap block
+   --> <core>/lists.pel:25:23
+    |
+ 25 |         rtStorePtr(h, rtRealloc(old, ncap * size))
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
