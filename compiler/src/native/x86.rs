@@ -247,6 +247,8 @@ pub struct Asm {
     pub seen: std::cell::Cell<SectAddrs>,
     /// Offsets in the data blob of words that hold absolute addresses, for an image that the system moves.
     pub rebases: Vec<u32>,
+    /// A linked object holds an address the system cannot adjust: the image must load at its usual address.
+    pub fixed: bool,
 }
 
 /// Where the place `p` is after the moves of [`Asm::shorten`].

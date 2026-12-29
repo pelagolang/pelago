@@ -2,6 +2,7 @@
 
 use super::Parser;
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::{foreign_keyword_hint, Keyword};
 use crate::span::Span;
 use crate::token::{Punct, TokenKind};
@@ -162,6 +163,7 @@ impl Parser<'_> {
                         TokenKind::Ident | TokenKind::Punct(Punct::LBrace)
                     ) {
                         self.error(
+                            Code::ForeignKeyword,
                             t.span,
                             format!("`{}` is not a keyword here: {hint}", self.text(t)),
                         );
@@ -211,6 +213,7 @@ impl Parser<'_> {
             .any(|l| l.text(self.src) == label.text(self.src))
         {
             self.error(
+                Code::DuplicateLabel,
                 label.span,
                 "this label is already used by an enclosing loop",
             );
@@ -304,6 +307,7 @@ impl Parser<'_> {
         } else if self.eat_kw(Keyword::In) {
             if pats.len() > 1 {
                 self.error(
+                    Code::BadForHeader,
                     pats[1].span,
                     "`for ... in` takes one name; use `of` for `i, x of items`",
                 );

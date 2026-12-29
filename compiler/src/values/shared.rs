@@ -12,6 +12,7 @@
 //! The program is its own packages: the project and the other members of its repository. The library's
 //! own modules are not held to this: the scheduler guards its variables itself.
 
+use crate::codes::Code;
 use std::collections::HashSet;
 
 use crate::ast::{CallMark, Expr, ExprKind, Mode};
@@ -56,12 +57,7 @@ fn variables(
     let dependency = |m: ModuleId| program.package(package(m)).dependency;
     let mut diags = Vec::new();
     for &(m, span) in starts.iter().filter(|(m, _)| dependency(*m)) {
-        diags.push(Diagnostic {
-            module: m,
-            span,
-            message: "only the program itself may call `workers`: a dependency cannot give its caller threads".into(),
-            warning: false,
-        });
+        diags.push(Diagnostic::error(Code::WorkersInDependency, m, span, "only the program itself may call `workers`: a dependency cannot give its caller threads"));
     }
     // The packages that run in the same program as a call of `workers`: the caller, what it imports,
     // and what imports it. Projects checked together and unrelated are left alone.
@@ -100,12 +96,12 @@ fn variables(
         } else {
             continue;
         };
-        diags.push(Diagnostic {
-            module: m,
-            span: def.span,
+        diags.push(Diagnostic::error(
+            Code::ModuleVarShared,
+            m,
+            def.span,
             message,
-            warning: false,
-        });
+        ));
     }
     diags
 }
@@ -155,14 +151,14 @@ impl Writes<'_> {
             || (def.kind == DefKind::Var && self.typed.may_own(t));
         if stored && def.module.is_some() {
             let n = &def.name;
-            self.moved.push(Diagnostic {
-                module: self.file,
-                span: e.span,
-                message: format!(
+            self.moved.push(Diagnostic::error(
+                Code::ModuleValueMoved,
+                self.file,
+                e.span,
+                format!(
                     "`{n}` belongs to the whole module and cannot be given away: pass `copy {n}`"
                 ),
-                warning: false,
-            });
+            ));
         }
     }
 }

@@ -349,6 +349,17 @@ fn x509_chains_are_judged_as_expected() {
 }
 
 #[test]
+fn x509_refuses_what_x509_limbo_says_to() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
+    let src = std::fs::read_to_string(dir.join("x509_limbo.pel")).unwrap();
+    let expected = std::fs::read_to_string(dir.join("x509_limbo.out")).unwrap();
+    let (out, err, code) = run_with(&["--native", "--leak-check"], &src, &[], "");
+    assert_eq!(out, expected, "{err}");
+    assert!(!err.contains("leaked"), "{err}");
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn tls_matches_the_published_trace_and_refuses_broken_handshakes() {
     // Public-key work is beyond the interpreter's step limit, so this runs as machine code.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
@@ -834,6 +845,29 @@ fn main() {
     );
     assert_ne!(code, 0);
     assert!(err.contains("stack overflow"), "{err}");
+}
+
+/// Running off a task's stack stops with the same words as running off `main`'s, on whichever thread it runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_task_that_runs_out_of_stack_says_so() {
+    for start in ["", "const _ = workers(4)"] {
+        let src = format!(
+            "fn deep(n: int) -> int {{ deep(n + 1) * n }}
+fn main() {{
+    {start}
+    const t = spawn(() ~> deep(1))
+    /// `main` stays busy, so that with several workers another thread runs the task.
+    const until = rtNow() + 500000000
+    while rtNow() < until {{}}
+    print(t.join!!())
+}}
+"
+        );
+        let (_, err, code) = run(&["--native"], &src);
+        assert_ne!(code, 0);
+        assert!(err.contains("stack overflow"), "{start}: {err}");
+    }
 }
 
 /// Files: write, append, read whole and in pieces, and every failure as a value (the same in all modes).
@@ -1399,6 +1433,82 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
     }
 }
 
+/// `build --jit`: the executable compiles its program when it starts and behaves as a built one does.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+))]
+#[test]
+fn a_jit_executable_behaves_as_a_built_one() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "import std.env\nimport std.os\n\nfn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main(args: [string]) {\n    print(\"#(args[1])\")\n    print(\"#(env.get(\"GREETING\"))\")\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n    os.exit(3)\n}\n",
+    )
+    .unwrap();
+    let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let build = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    build(&["-o", exe("aot").to_str().unwrap(), "p.pel"]);
+    build(&["--jit", "-o", exe("jit").to_str().unwrap(), "p.pel"]);
+    let ran = |name: &str, noisy: bool| {
+        let mut c = std::process::Command::new(exe(name));
+        c.arg("two words").env("GREETING", "hey");
+        // The compiler's debugging variables are not the program's to obey.
+        if noisy {
+            c.env("PELAGO_MIR_DUMP", "1").env("PELAGO_REG_LIMIT", "1");
+        }
+        let o = c.output().unwrap();
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            o.status.code(),
+        )
+    };
+    let built = ran("aot", false);
+    assert_eq!(built.1, Some(3));
+    assert_eq!(ran("jit", false), built);
+    assert_eq!(ran("jit", true), built);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// macOS: the engine runs a program that does not use arguments or files.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_jit_executable_runs_on_macos() {
+    let dir = std::env::temp_dir().join(format!("pelago-jit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.pel"),
+        "fn work(n: int) -> int {\n    var s = 0\n    for i in 0..n { s += i % 7 }\n    s\n}\n\nfn main() {\n    var t = 0\n    for i in 0..3000 { t += work(i) }\n    print(t)\n}\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "--jit", "-o", "p", "p.pel"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let o = std::process::Command::new(dir.join("p")).output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "13483502\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unsigned_integers_convert_to_floats_with_their_value() {
     let src = r#"fn f8(a: uint8) -> float64 = a to float64
@@ -1524,4 +1634,113 @@ fn a_value_left_unfinished_drops_its_parts() {
         assert!(!err.contains("leaked"), "{flags:?}: {err}");
         assert_eq!(code, 0, "{flags:?}");
     }
+}
+
+/// Output is written, or the program can tell that it was not: a full device fails `flush` and the exit status,
+/// and a descriptor that would block is waited for.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn output_that_cannot_be_written_is_not_lost_silently() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("pelago-run-cli-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |name: &str, src: &str| {
+        let file = dir.join(format!("{name}.pel"));
+        std::fs::write(&file, src).unwrap();
+        let exe = dir.join(name);
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        exe
+    };
+    let full = || {
+        Stdio::from(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    };
+
+    let many = build(
+        "many",
+        "fn main() {\n    for i of 0..200000 { print(\"line #i\") }\n}\n",
+    );
+    let status = Command::new(&many).stdout(full()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    let flush = build(
+        "flush",
+        "use std.io\nuse std.os\n\nfn main() {\n    print(\"hello\")\n    var out = io.stdout()\n    \
+         switch out.flush!() {\n        case ok(_): os.exit(0)\n        case err(_): os.exit(7)\n    }\n}\n",
+    );
+    let status = Command::new(&flush).stdout(full()).status().unwrap();
+    assert_eq!(status.code(), Some(7));
+
+    // A socket that is non-blocking and not read at first answers "would block".
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut command = Command::new(&many);
+    command.stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)));
+    let mut child = command.spawn().unwrap();
+    drop(command); // the parent's copy of the writing end, so that the reader sees the end
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut out = String::new();
+    reader.read_to_string(&mut out).unwrap();
+    assert_eq!(out.lines().count(), 200000);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn an_outcome_is_reported_when_child_signals_are_ignored() {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-run-cli-chld-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.pel");
+    std::fs::write(&file, "fn main() {\n    print(\"hello\")\n}\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pelago"));
+    command
+        .args(["run", "--outcome"])
+        .arg(&file)
+        .stdout(std::process::Stdio::piped());
+    // SAFETY: `signal` is safe to call between fork and exec. 17 is SIGCHLD, 1 is SIG_IGN.
+    unsafe {
+        command.pre_exec(|| {
+            signal(17, 1);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed().as_secs() > 60 {
+            let _ = child.kill();
+            panic!("the run never returned");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hello"),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

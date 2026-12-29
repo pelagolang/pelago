@@ -14,7 +14,7 @@ fn lowered(src: &str) -> Lowered {
     let errs: Vec<&str> = typed
         .diagnostics
         .iter()
-        .filter(|d| !d.warning)
+        .filter(|d| d.is_error())
         .map(|d| d.message.as_str())
         .collect();
     assert!(errs.is_empty(), "the source does not check: {errs:?}");
@@ -254,7 +254,7 @@ fn floats() {
 fn what_is_not_lowered_yet_is_reported_and_stops() {
     let l = lowered("fn f() -> int { const x = 1 >> 0\n 5 }\nfn g() -> int = 1");
     assert_eq!(run(&l.module, "g", &[]), Ok(Val::int(1)));
-    assert!(l.diagnostics.is_empty() || l.diagnostics.iter().all(|d| d.warning));
+    assert!(l.diagnostics.is_empty() || l.diagnostics.iter().all(|d| !d.is_error()));
 }
 
 #[test]
@@ -558,7 +558,15 @@ fn tier1_must_agree(m: &crate::ir::Module, src: &str, want: &str) {
     // Tier 1 alone, and with all of tier 2 and every loop's optimised variant in use from the start.
     for (tiered, what) in [(false, "tier 1"), (true, "tier 2 and OSR")] {
         let base = load::reserve().unwrap();
-        let mut jit = match Jit::start(m, base, JitOptions { limit: 0, tiered }) {
+        let mut jit = match Jit::start(
+            m,
+            base,
+            JitOptions {
+                limit: 0,
+                tiered,
+                process: false,
+            },
+        ) {
             Ok(j) => j,
             Err(e) => panic!("the {what} build failed: {e}\n{src}"),
         };
@@ -1219,7 +1227,7 @@ fn example_programs_run() {
         let res = resolve(&program);
         let typed = check(&program, &res);
         assert!(
-            typed.diagnostics.iter().all(|d| d.warning),
+            typed.diagnostics.iter().all(|d| !d.is_error()),
             "{name} does not check"
         );
         let l = lower(&program, &res, &typed);
@@ -1545,7 +1553,7 @@ fn lowered_diags(src: &str) -> Vec<(String, bool)> {
     let l = lower(&program, &res, &typed);
     l.diagnostics
         .iter()
-        .map(|d| (d.message.clone(), d.warning))
+        .map(|d| (d.message.clone(), !d.is_error()))
         .collect()
 }
 
@@ -3152,12 +3160,21 @@ fn native_runaway_recursion_stops_cleanly() {
     let programs = [
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n print(d(1)) }",
         "fn big(n: int) -> int {\n var a = [0; 200000]\n a[n % 200000] = n\n if n > 100000000 { return a[1] }\n a[0] + big(n + 1) * 2\n}\nfn main() { print(\"before\")\n print(big(1)) }",
+        // A task's stack is not `main`'s, on the thread it starts on or another.
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
+        // `main` is busy, so another thread runs the task.
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n const until = rtNow() + 500000000\n while rtNow() < until {}\n print(t.join!!()) }",
     ];
     for src in programs {
         // Not optimised, so the recursion stays a recursion.
         let l = lowered(src);
         for os in [Os::Linux, Os::Windows] {
             if !exec::can_run(os) {
+                continue;
+            }
+            // Windows cannot yet run its handler on a task's stack once that is used up.
+            if os == Os::Windows && src.contains("spawn") {
                 continue;
             }
             let opts = gen::Options {
@@ -3177,6 +3194,15 @@ fn native_runaway_recursion_stops_cleanly() {
                 ("before", "stopped: stack overflow", 1),
                 "{os:?} in {src}"
             );
+        }
+        // Windows, on ARM64 too, cannot yet run its handler on a task's stack once that is used up.
+        if src.contains("spawn") && cfg!(windows) {
+            continue;
+        }
+        // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
+        // whose number differs between architectures.
+        if src.contains("workers") && !cfg!(target_arch = "aarch64") {
+            continue;
         }
         if let Some(r) = exec::build_and_run_a64(&l.module, false) {
             assert_eq!(
@@ -3590,12 +3616,12 @@ fn spawn_refuses_a_closure_that_borrows_the_frame() {
     program.add_package("app", &[("main", bad)]);
     let res = resolve(&program);
     let typed = check(&program, &res);
-    assert!(typed.diagnostics.iter().all(|d| d.warning), "checks");
+    assert!(typed.diagnostics.iter().all(|d| !d.is_error()), "checks");
     let l = lower(&program, &res, &typed);
     let errs: Vec<&str> = l
         .diagnostics
         .iter()
-        .filter(|d| !d.warning)
+        .filter(|d| d.is_error())
         .map(|d| d.message.as_str())
         .collect();
     assert_eq!(errs.len(), 1, "{errs:?}");

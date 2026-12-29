@@ -1,6 +1,7 @@
 //! Calls, methods, constructors, fields and struct literals.
 
 use super::*;
+use crate::codes::Code;
 
 /// A method found for a receiver.
 pub(crate) struct Method {
@@ -164,7 +165,11 @@ impl<'p> Checker<'p> {
                 if let Some(owner_scope) = d.module {
                     if !self.res.visible(d.vis, owner_scope, self.scope) {
                         let tn = self.def(def).name.clone();
-                        self.err(span, format!("the field `{name}` of `{tn}` is private"));
+                        self.err(
+                            Code::PrivateMember,
+                            span,
+                            format!("the field `{name}` of `{tn}` is private"),
+                        );
                     }
                 }
                 self.note_member(span, f);
@@ -244,7 +249,7 @@ impl<'p> Checker<'p> {
         }
         let range = matches!(&inner.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }));
         if range || matches!(self.kind_of(found), TyKind::Slice(_)) {
-            self.err(
+            self.err(Code::MissingCallMark,
                 arg.span,
                 "a window only borrows part of a list, so it cannot go to a parameter that may change the list's length; declare the parameter as `[T..]`, or pass the whole list",
             );
@@ -275,7 +280,7 @@ impl<'p> Checker<'p> {
                 // Whether it names a bit field is known once the argument has been checked.
                 self.pending_inouts.push((self.file, a.value.span));
                 if !place {
-                    self.err(a.value.span, format!("{what} is changed in place, so it must be a variable, not a temporary value"));
+                    self.err(Code::NotAPlace, a.value.span, format!("{what} is changed in place, so it must be a variable, not a temporary value"));
                 }
             }
             (Some(Mode::Sink), Some(Mode::Sink)) => {
@@ -283,6 +288,7 @@ impl<'p> Checker<'p> {
                     .insert((self.file, a.value.span.start, a.value.span.end));
             }
             (Some(Mode::Inout), _) => self.err(
+                Code::MissingCallMark,
                 a.value.span,
                 format!("{what} is changed in place; write `inout ...` at the call"),
             ),
@@ -294,6 +300,7 @@ impl<'p> Checker<'p> {
                 }
             }
             (_, Some(m)) => self.err(
+                Code::ExtraCallMark,
                 a.value.span,
                 format!("{what} only reads; remove `{}`", m.as_str()),
             ),
@@ -331,6 +338,7 @@ impl<'p> Checker<'p> {
                 let known = crate::typeconst::names(&tyname);
                 if !known.is_empty() {
                     self.err(
+                        Code::UnknownMember,
                         name.span,
                         format!(
                             "`{tyname}` has no constant `{field}`; it has {}",
@@ -354,6 +362,7 @@ impl<'p> Checker<'p> {
                 _ => {
                     let s = self.show(bt);
                     self.err(
+                        Code::NotAnOption,
                         base.span,
                         format!("`?.` needs an option on the left, but this is `{s}`"),
                     );
@@ -376,6 +385,7 @@ impl<'p> Checker<'p> {
                 None => {
                     if self.lookup_method(recv, n, name.span).is_some() {
                         self.err(
+                            Code::MethodNotCalled,
                             name.span,
                             format!("`{n}` is a method; call it with parentheses: `{n}(...)`"),
                         );
@@ -391,7 +401,7 @@ impl<'p> Checker<'p> {
                         if let Some(s) = self.closest(n, cands.iter().map(|s| s.as_str())) {
                             msg.push_str(&format!("; did you mean `{s}`?"));
                         }
-                        self.err(name.span, msg);
+                        self.err(Code::UnknownMethod, name.span, msg);
                     }
                     self.tt.unknown
                 }
@@ -403,7 +413,11 @@ impl<'p> Checker<'p> {
                         Some(ft) => self.tt.list(ft),
                         None => {
                             let tn = self.def(def).name.clone();
-                            self.err(name.span, format!("`{tn}` has no field `{n}`"));
+                            self.err(
+                                Code::UnknownField,
+                                name.span,
+                                format!("`{tn}` has no field `{n}`"),
+                            );
                             self.tt.unknown
                         }
                     },
@@ -414,12 +428,17 @@ impl<'p> Checker<'p> {
             _ => {
                 if self.lookup_method(recv, n, name.span).is_some() {
                     self.err(
+                        Code::MethodNotCalled,
                         name.span,
                         format!("`{n}` is a method; call it with parentheses: `{n}(...)`"),
                     );
                 } else {
                     let s = self.show(recv);
-                    self.err(name.span, format!("`{s}` has no field or method `{n}`"));
+                    self.err(
+                        Code::UnknownMethod,
+                        name.span,
+                        format!("`{s}` has no field or method `{n}`"),
+                    );
                 }
                 self.tt.unknown
             }
@@ -472,6 +491,7 @@ impl<'p> Checker<'p> {
         if self.obj_items.get(&def).is_some_and(|i| i.mods.is_abstract) {
             let name = self.def(def).name.clone();
             self.err(
+                Code::AbstractInstance,
                 e.span,
                 format!("`{name}` is `abstract`: create one of its derived objs instead"),
             );
@@ -505,7 +525,7 @@ impl<'p> Checker<'p> {
             if let Some(owner_scope) = d.module {
                 if !self.res.visible(d.vis, owner_scope, self.scope) {
                     let tn = self.def(def).name.clone();
-                    self.err(e.span, format!("`{tn}` has private fields, so it cannot be built with `{{ }}` here; use its `init`"));
+                    self.err(Code::PrivateMember, e.span, format!("`{tn}` has private fields, so it cannot be built with `{{ }}` here; use its `init`"));
                     break;
                 }
             }
@@ -551,7 +571,7 @@ impl<'p> Checker<'p> {
                             if let Some(s) = self.closest(fname, cands.iter().map(|s| s.as_str())) {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
-                            self.err(fi.name.span, msg);
+                            self.err(Code::UnknownField, fi.name.span, msg);
                         }
                     }
                 }
@@ -566,6 +586,7 @@ impl<'p> Checker<'p> {
             if given.len() != 1 || spread {
                 let tn = self.def(def).name.clone();
                 self.err(
+                    Code::CannotConstruct,
                     e.span,
                     format!("`{tn}` is a `@union`: give exactly one of its fields"),
                 );
@@ -579,7 +600,11 @@ impl<'p> Checker<'p> {
                 .collect();
             if !missing.is_empty() {
                 let tn = self.def(def).name.clone();
-                self.err(e.span, format!("`{tn}` needs {}", missing.join(", ")));
+                self.err(
+                    Code::MissingField,
+                    e.span,
+                    format!("`{tn}` needs {}", missing.join(", ")),
+                );
             }
         }
         st
@@ -615,7 +640,7 @@ impl<'p> Checker<'p> {
                             {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
-                            self.err(l.span, msg);
+                            self.err(Code::BadArgumentName, l.span, msg);
                             None
                         }
                     }
@@ -634,6 +659,7 @@ impl<'p> Checker<'p> {
             let Some(i) = idx else {
                 if a.label.is_none() {
                     self.err(
+                        Code::WrongArgumentCount,
                         a.value.span,
                         format!(
                             "`{name}` takes {} argument{}, but more were given",
@@ -657,6 +683,7 @@ impl<'p> Checker<'p> {
                         if !matches!(arr, TyKind::Array(..) | TyKind::Unknown) {
                             let s = self.show(t);
                             self.err(
+                                Code::NotAList,
                                 a.value.span,
                                 format!("`...` here needs a list, but this is `{s}`"),
                             );
@@ -669,12 +696,14 @@ impl<'p> Checker<'p> {
             } else {
                 if a.spread {
                     self.err(
+                        Code::NotAList,
                         a.value.span,
                         format!("`{}` is not variadic, so `...` does not apply", p.name),
                     );
                 }
                 if filled[i] {
                     self.err(
+                        Code::BadArgumentName,
                         a.value.span,
                         format!("the argument `{}` is given twice", p.name),
                     );
@@ -692,7 +721,11 @@ impl<'p> Checker<'p> {
             .map(|(_, p)| format!("`{}`", p.name))
             .collect();
         if !missing.is_empty() {
-            self.err(call, format!("`{name}` is missing {}", missing.join(", ")));
+            self.err(
+                Code::WrongArgumentCount,
+                call,
+                format!("`{name}` is missing {}", missing.join(", ")),
+            );
         }
     }
 
@@ -701,13 +734,14 @@ impl<'p> Checker<'p> {
         match self.kind_of(ft) {
             TyKind::CFn(ps, ret) => {
                 if self.unsafe_depth == 0 {
-                    self.err(
+                    self.err(Code::UnsafeNeeded,
                         e.span,
                         "calling a C function pointer needs `unsafe { ... }`: nothing checks what is there",
                     );
                 }
                 if ps.len() != args.len() {
                     self.err(
+                        Code::WrongArgumentCount,
                         e.span,
                         format!(
                             "this function takes {} argument(s), but {} given",
@@ -719,6 +753,7 @@ impl<'p> Checker<'p> {
                 for (i, a) in args.iter().enumerate() {
                     if a.label.is_some() || a.spread {
                         self.err(
+                            Code::BadArgumentName,
                             a.value.span,
                             "arguments of a function pointer are given one by one, without names",
                         );
@@ -741,15 +776,20 @@ impl<'p> Checker<'p> {
                     _ => CallMark::None,
                 };
                 if once && mark != CallMark::Consumes {
-                    self.err(
+                    self.err(Code::MissingCallMark,
                         e.span,
                         "this function can be called only once, and the call consumes it; write `f!!(...)`",
                     );
                 } else if !once && mark == CallMark::Consumes {
-                    self.err(e.span, "this function only reads; remove the `!!`");
+                    self.err(
+                        Code::ExtraCallMark,
+                        e.span,
+                        "this function only reads; remove the `!!`",
+                    );
                 }
                 if ps.len() != args.len() {
                     self.err(
+                        Code::WrongArgumentCount,
                         e.span,
                         format!(
                             "this function takes {} argument{}, but {} {} given",
@@ -763,6 +803,7 @@ impl<'p> Checker<'p> {
                 for (i, a) in args.iter().enumerate() {
                     if a.label.is_some() {
                         self.err(
+                            Code::BadArgumentName,
                             a.value.span,
                             "arguments of a function value cannot be named",
                         );
@@ -787,7 +828,7 @@ impl<'p> Checker<'p> {
             }
             _ => {
                 let s = self.show(ft);
-                self.err(e.span, format!("`{s}` cannot be called"));
+                self.err(Code::NotCallable, e.span, format!("`{s}` cannot be called"));
                 for a in args {
                     self.check_expr(&a.value, Exp::Any);
                 }
@@ -876,6 +917,7 @@ impl<'p> Checker<'p> {
                 if sig.has_self {
                     let n = d.name.clone();
                     self.err(
+                        Code::MethodNotCalled,
                         e.span,
                         format!("`{n}` is a method; call it on a value: `value.{n}(...)`"),
                     );
@@ -910,7 +952,7 @@ impl<'p> Checker<'p> {
             }
             _ => {
                 let n = d.name.clone();
-                self.err(e.span, format!("`{n}` cannot be called"));
+                self.err(Code::NotCallable, e.span, format!("`{n}` cannot be called"));
                 for a in args {
                     self.check_expr(&a.value, Exp::Any);
                 }
@@ -924,6 +966,7 @@ impl<'p> Checker<'p> {
         let name = self.def(def).name.clone();
         if self.meta_fns.contains(&def) && self.meta_depth == 0 {
             self.err(
+                Code::NotAtCompileTime,
                 e.span,
                 format!("`{name}` is a `meta fn`; it can only be called inside `meta`"),
             );
@@ -934,6 +977,7 @@ impl<'p> Checker<'p> {
         let core = self.is_core_def(def);
         if core && name == "print" {
             self.err(
+                Code::NotAtCompileTime,
                 e.span,
                 "`print` is not available at compile time; use `metaNote(\"...\")`",
             );
@@ -944,6 +988,7 @@ impl<'p> Checker<'p> {
         );
         if outside && !core {
             self.err(
+                Code::NotAtCompileTime,
                 e.span,
                 format!(
                     "`{name}` is defined outside the language, so it cannot run at compile time"
@@ -963,6 +1008,7 @@ impl<'p> Checker<'p> {
                 let lowered = self.lower_generic_args(gargs);
                 if lowered.len() != generics.len() {
                     self.err(
+                        Code::BadTypeArguments,
                         span,
                         format!(
                             "this function takes {} type argument{}",
@@ -994,6 +1040,7 @@ impl<'p> Checker<'p> {
             .filter(|m| self.def(*m).kind == DefKind::Fn)
         else {
             self.err(
+                Code::CannotConstruct,
                 e.span,
                 format!("`{tn}` has no `init`; build it with `{tn} {{ ... }}`"),
             );
@@ -1012,6 +1059,7 @@ impl<'p> Checker<'p> {
                 if lowered.len() != gens.len() {
                     let s = if gens.len() == 1 { "" } else { "s" };
                     self.err(
+                        Code::BadTypeArguments,
                         e.span,
                         format!("`{tn}` takes {} type argument{s}", gens.len()),
                     );
@@ -1085,7 +1133,7 @@ impl<'p> Checker<'p> {
             _ => t,
         });
         let Some(want) = want else {
-            self.err(e.span, "cannot tell which enum this case belongs to; write `type.case(...)` or give a type");
+            self.err(Code::CannotInferEnum, e.span, "cannot tell which enum this case belongs to; write `type.case(...)` or give a type");
             for a in args {
                 self.check_expr(&a.value, Exp::Any);
             }
@@ -1104,7 +1152,11 @@ impl<'p> Checker<'p> {
                 }
                 None => {
                     let tn = self.def(def).name.clone();
-                    self.err(name.span, format!("`{tn}` has no case `{n}`"));
+                    self.err(
+                        Code::UnknownCase,
+                        name.span,
+                        format!("`{tn}` has no case `{n}`"),
+                    );
                     for a in args {
                         self.check_expr(&a.value, Exp::Any);
                     }
@@ -1118,6 +1170,7 @@ impl<'p> Checker<'p> {
                 if !self.tt.is_unknown(want) {
                     let s = self.show(want);
                     self.err(
+                        Code::TypeMismatch,
                         e.span,
                         format!("`.{n}(...)` needs an enum, but `{s}` is expected here"),
                     );
@@ -1130,7 +1183,11 @@ impl<'p> Checker<'p> {
     /// `ok(x)` and `err(e)`.
     fn result_ctor(&mut self, e: &'p Expr, name: &str, args: &'p [Arg], exp: Exp) -> Ty {
         if args.len() != 1 {
-            self.err(e.span, format!("`{name}` takes one value"));
+            self.err(
+                Code::WrongArgumentCount,
+                e.span,
+                format!("`{name}` takes one value"),
+            );
             for a in args {
                 self.check_expr(&a.value, Exp::Any);
             }
@@ -1153,6 +1210,7 @@ impl<'p> Checker<'p> {
         } else if !self.tt.is_unknown(t) && !self.tt.is_unknown(target) {
             let (a, b) = (self.show(t), self.show(target));
             self.err(
+                Code::TypeMismatch,
                 arg.span,
                 format!("`{name}` carries `{a}`, but `{b}` is expected"),
             );
@@ -1279,13 +1337,14 @@ impl<'p> Checker<'p> {
             if let Some(c) = self.closest(n, cands.iter().map(|s| s.as_str())) {
                 msg.push_str(&format!("; did you mean `{c}`?"));
             }
-            self.err(name.span, msg);
+            self.err(Code::UnknownMethod, name.span, msg);
             return self.tt.unknown;
         };
         self.check_unsafe_call(e.span, m.def);
         self.note_member(name.span, m.def);
         if m.sig.self_mode == Some(Mode::Inout) && self.is_bit_field(base) {
             self.err(
+                Code::BadBitField,
                 base.span,
                 "a bit field has no address, so no method can change it in place",
             );
@@ -1293,6 +1352,7 @@ impl<'p> Checker<'p> {
         if !m.sig.has_self {
             let s = self.show(recv);
             self.err(
+                Code::MethodNotCalled,
                 name.span,
                 format!("`{n}` has no `self`; call it on the type: `{s}.{n}(...)`"),
             );
@@ -1314,7 +1374,7 @@ impl<'p> Checker<'p> {
                 (CallMark::None, CallMark::Changes) => format!("`{n}` only reads; remove the `!`"),
                 (CallMark::None, _) => format!("`{n}` only reads; remove the `!!`"),
             };
-            self.err(name.span, msg);
+            self.err(Code::MissingCallMark, name.span, msg);
         }
         let mut map = m.map.clone();
         let own = self.fresh_map(&m.sig.generics, e.span);
@@ -1345,15 +1405,15 @@ impl<'p> Checker<'p> {
             return;
         }
         match name {
-            "tail" if n % 2 == 0 => self.err(
+            "tail" if n % 2 == 0 => self.err(Code::BadBraid,
                 e.span,
                 format!("a braid of {n} slots has no tail: every slot belongs to a pair; `tail()` needs an odd length"),
             ),
-            "swap" if n % 2 == 1 => self.err(
+            "swap" if n % 2 == 1 => self.err(Code::BadBraid,
                 e.span,
                 format!("`swap` needs an even length, but this braid has {n} slots; the last slot would have no partner"),
             ),
-            "asPairs" if n % 2 == 1 => self.err(
+            "asPairs" if n % 2 == 1 => self.err(Code::BadBraid,
                 e.span,
                 format!("`asPairs` needs an even length, but this braid has {n} slots; the last slot would have no partner (use `split` or `tail`)"),
             ),
@@ -1363,7 +1423,7 @@ impl<'p> Checker<'p> {
                     let a = self.tt.zonk(ts[0]);
                     if rs.first().map(|c| self.tt.zonk(*c)) != Some(a) {
                         let s = self.show(a);
-                        self.err(
+                        self.err(Code::BadBraid,
                             e.span,
                             format!("this braid has {n} slots, so its last slot is kept as it is and must stay `{s}`; `mapPairs` has to return a `{s}` first"),
                         );
@@ -1378,7 +1438,7 @@ impl<'p> Checker<'p> {
                             .replace('_', "");
                         if let Ok(p) = text.parse::<u64>() {
                             if p >= n / 2 {
-                                self.err(
+                                self.err(Code::OutOfRange,
                                     p_span(&args[0]),
                                     format!("pair {p} is out of range: this braid has {} pairs", n / 2),
                                 );

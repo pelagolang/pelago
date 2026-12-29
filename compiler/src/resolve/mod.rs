@@ -26,6 +26,7 @@ mod body;
 mod tests;
 
 use crate::ast::*;
+use crate::codes::Code;
 use crate::keyword::{PRELUDE_FUNCTIONS, PRELUDE_TYPES};
 use crate::package::{Diagnostic, ModuleId, PackageId, Program};
 use crate::span::Span;
@@ -458,22 +459,14 @@ impl<'p> Resolver<'p> {
         }
     }
 
-    fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: self.cur_file,
-            span,
-            message: message.into(),
-            warning: false,
-        });
+    fn error(&mut self, code: Code, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(code, self.cur_file, span, message));
     }
 
-    fn error_in(&mut self, file: ModuleId, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic {
-            module: file,
-            span,
-            message: message.into(),
-            warning: false,
-        });
+    fn error_in(&mut self, code: Code, file: ModuleId, span: Span, message: impl Into<String>) {
+        self.diags
+            .push(Diagnostic::error(code, file, span, message));
     }
 
     fn text(&self, file: ModuleId, id: &Ident) -> &'p str {
@@ -593,7 +586,7 @@ impl<'p> Resolver<'p> {
                         .join(".");
                     let name = self.scopes[idx].name.clone();
                     if written != name {
-                        self.error_in(
+                        self.error_in(Code::ModuleNameMismatch,
                             file,
                             path.span,
                             format!("this file is the module `{name}`, but the `mod` line says `{written}`"),
@@ -639,7 +632,7 @@ impl<'p> Resolver<'p> {
         match crate::meta::eval_cond(&i.cond, src, &self.program.target) {
             Ok(b) => b,
             Err((span, msg)) => {
-                self.error_in(file, span, msg);
+                self.error_in(Code::MetaCondition, file, span, msg);
                 true
             }
         }
@@ -889,7 +882,11 @@ impl<'p> Resolver<'p> {
     fn add_member(&mut self, owner: DefId, name: &str, def: DefId, span: Span) {
         if self.members.contains_key(&(owner, name.to_string())) {
             let owner_name = self.defs[owner.0 as usize].name.clone();
-            self.error(span, format!("`{name}` is defined twice in `{owner_name}`"));
+            self.error(
+                Code::DuplicateDefinition,
+                span,
+                format!("`{name}` is defined twice in `{owner_name}`"),
+            );
             return;
         }
         self.members.insert((owner, name.to_string()), def);
@@ -902,6 +899,7 @@ impl<'p> Resolver<'p> {
             if existing.origin == Origin::Local {
                 if self.in_meta == 0 {
                     self.error_in(
+                        Code::DuplicateDefinition,
                         file,
                         span,
                         format!("`{name}` is defined twice in this module"),
@@ -1015,6 +1013,7 @@ impl<'p> Resolver<'p> {
                 let Target::Scope(m) = target else {
                     if report {
                         self.error_in(
+                            Code::BadImport,
                             file,
                             imp.path.span,
                             "this path names a single item; `{ ... } =` needs a module",
@@ -1040,7 +1039,7 @@ impl<'p> Resolver<'p> {
                             {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
-                            self.error_in(file, n.name.span, msg);
+                            self.error_in(Code::BadImport, file, n.name.span, msg);
                         }
                         None => {}
                     }
@@ -1115,7 +1114,7 @@ impl<'p> Resolver<'p> {
         }
         let fail = |r: &mut Resolver<'p>, span: Span, msg: String| -> Result<Target, ()> {
             if report {
-                r.error_in(file, span, msg);
+                r.error_in(Code::BadImport, file, span, msg);
             }
             Err(())
         };

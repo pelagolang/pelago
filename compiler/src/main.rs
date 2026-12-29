@@ -449,11 +449,18 @@ fn parse_file(path: &str, keep_docs: bool) {
     let index = LineIndex::new(&src);
     for error in &lex_errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.kind.message());
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.kind.code(),
+            error.kind.message()
+        );
     }
     for error in &out.errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.message);
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.code, error.message
+        );
     }
     if !lex_errors.is_empty() || !out.errors.is_empty() {
         std::process::exit(1);
@@ -515,7 +522,11 @@ fn lex_file(path: &str) {
     }
     for error in &out.errors {
         let (line, col) = index.line_col(&src, error.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", error.kind.message());
+        eprintln!(
+            "{path}:{line}:{col}: error[{}]: {}",
+            error.kind.code(),
+            error.kind.message()
+        );
     }
     if !out.errors.is_empty() {
         std::process::exit(1);
