@@ -12,12 +12,12 @@
 //! The new name must be declared beside the old one and be visible where the use is.
 
 use crate::ast::*;
+use crate::lexer::tokenize;
 use crate::package::{Edit, Fix, ModuleId, Program};
 use crate::resolve::{DefId, Resolved};
 use crate::span::Span;
 use crate::token::TokenKind;
 use crate::visit::{self, Visitor};
-use crate::lexer::tokenize;
 
 /// What the old declaration forwards to.
 enum Body<'p> {
@@ -299,10 +299,7 @@ fn import_list(program: &Program, module: ModuleId, at: Span) -> Option<Option<F
             Span::new(at.start, next.name.span.start)
         } else if i > 0 {
             let before = names[i - 1].alias.unwrap_or(names[i - 1].name).span.end;
-            Span::new(
-                before,
-                names[i].alias.unwrap_or(names[i].name).span.end,
-            )
+            Span::new(before, names[i].alias.unwrap_or(names[i].name).span.end)
         } else {
             return Some(None);
         };
@@ -337,20 +334,16 @@ pub(super) fn fix(
     let body = body_at(&owner_module.file, &owner_module.src, old.span)?;
     // What the forwarding declaration names, which must be visible from the use.
     let target_of = |id: &Ident| -> Option<DefId> {
-        let t = res
-            .uses
-            .get(&(owner, id.span.start))
-            .copied()
-            .or_else(|| {
-                res.defs
-                    .iter()
-                    .position(|d| {
-                        d.parent == old.parent
-                            && d.file == Some(owner)
-                            && d.name == id.text(&owner_module.src)
-                    })
-                    .map(|i| DefId(i as u32))
-            })?;
+        let t = res.uses.get(&(owner, id.span.start)).copied().or_else(|| {
+            res.defs
+                .iter()
+                .position(|d| {
+                    d.parent == old.parent
+                        && d.file == Some(owner)
+                        && d.name == id.text(&owner_module.src)
+                })
+                .map(|i| DefId(i as u32))
+        })?;
         let d = res.def(t);
         let public = matches!(d.vis, Vis::Pub | Vis::Export)
             || d.file == Some(module)
@@ -358,8 +351,7 @@ pub(super) fn fix(
         (d.file == Some(owner) && public && t != def).then_some(t)
     };
     let mut edits;
-    let title;
-    match body {
+    let title = match body {
         Body::Alias(name) => {
             let target = target_of(&name)?;
             let new = res.def(target).name.clone();
@@ -373,7 +365,7 @@ pub(super) fn fix(
                 span: at,
                 text: new.clone(),
             });
-            title = format!("Use `{new}`");
+            format!("Use `{new}`")
         }
         Body::Call {
             params,
@@ -447,9 +439,9 @@ pub(super) fn fix(
                 span: Span::new(at.start, parens.end),
                 text: text.clone(),
             });
-            title = format!("Write `{text}`");
+            format!("Write `{text}`")
         }
-    }
+    };
     Some(Fix { title, edits })
 }
 

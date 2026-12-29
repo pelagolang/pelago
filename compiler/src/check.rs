@@ -888,7 +888,10 @@ impl Visitor for Checker<'_> {
         self.owner = child_owner;
         let saved_loops = self.loops;
         self.loops = 0;
+        let body = u32::from(matches!(i.kind, ItemKind::Fn(_) | ItemKind::Test { .. }));
+        self.in_body += body;
         visit::walk_item(self, i);
+        self.in_body -= body;
         self.loops = saved_loops;
         self.owner = outer;
         self.in_ext = saved_ext;

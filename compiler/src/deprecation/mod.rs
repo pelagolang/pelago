@@ -9,9 +9,11 @@ mod fix;
 
 use crate::ast::*;
 use crate::codes::Code;
+use crate::lexer::tokenize;
 use crate::package::{Diagnostic, Edit, Fix, ModuleId, PackageId, Program};
 use crate::resolve::{DefId, Resolved};
 use crate::span::Span;
+use crate::token::TokenKind;
 use crate::typecheck::Typed;
 use crate::visit::{self, Visitor};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +23,20 @@ use std::collections::{HashMap, HashSet};
 pub struct Deprecation {
     pub message: Option<String>,
     pub since: Option<String>,
+}
+
+impl Deprecation {
+    /// For hover and completion.
+    pub fn sentence(&self) -> String {
+        let mut out = "**Deprecated**".to_string();
+        if let Some(v) = &self.since {
+            out.push_str(&format!(" since {v}"));
+        }
+        if let Some(why) = &self.message {
+            out.push_str(&format!(": {why}"));
+        }
+        out
+    }
 }
 
 /// The attribute among `attrs`, if it is there.
@@ -214,6 +230,11 @@ fn collect(program: &Program, res: &Resolved) -> Marked {
     out
 }
 
+/// What is deprecated, by definition.
+pub(crate) fn marked(program: &Program, res: &Resolved) -> HashMap<DefId, Deprecation> {
+    collect(program, res).defs
+}
+
 fn yours(program: &Program, package: PackageId) -> bool {
     let p = program.package(package);
     !p.dependency && p.name != "core" && p.name != "std"
@@ -278,15 +299,7 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
     uses.extend(
         res.import_uses
             .iter()
-            .map(|u| {
-                (
-                    u.module,
-                    u.start,
-                    u.def,
-                    res.import_notes.get(u.note),
-                    true,
-                )
-            }),
+            .map(|u| (u.module, u.start, u.def, res.import_notes.get(u.note), true)),
     );
     uses.sort_by_key(|u| (u.0 .0, u.1));
     uses.dedup_by_key(|u| (u.0, u.1));
@@ -312,7 +325,10 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
         if own && (in_tests || inside(marked.tests.get(&module))) {
             continue;
         }
-        if m.generated.first().is_some_and(|b| start as usize >= b.start) {
+        if m.generated
+            .first()
+            .is_some_and(|b| start as usize >= b.start)
+        {
             continue;
         }
         let allow = &program.package(m.package).allow_deprecated;
@@ -377,42 +393,60 @@ fn rename_import(
 
 /// `@deprecated` in a doc comment alone does nothing, which is worth saying.
 fn comments(program: &Program) -> Vec<Diagnostic> {
-    struct Find<'a> {
+    /// Where each declaration starts, and whether it carries the attribute.
+    struct Starts<'a> {
         src: &'a str,
-        module: ModuleId,
-        out: Vec<Diagnostic>,
+        items: Vec<(u32, bool)>,
     }
-    impl Visitor for Find<'_> {
+    impl Visitor for Starts<'_> {
         fn visit_item(&mut self, i: &Item) {
-            if read(&i.attrs, self.src).is_none() {
-                for doc in &i.docs {
-                    let written = text_of(self.src, *doc).lines().any(|l| {
-                        l.trim_start_matches(|c: char| c.is_whitespace() || "/~*".contains(c))
-                            .starts_with("@deprecated")
-                    });
-                    if written {
-                        self.out.push(Diagnostic::warning(
-                            Code::DeprecatedComment,
-                            self.module,
-                            *doc,
-                            "a comment deprecates nothing: write the `@deprecated` attribute",
-                        ));
-                    }
-                }
-            }
+            let marked = read(&i.attrs, self.src).is_some();
+            self.items.push((i.span.start, marked));
             visit::walk_item(self, i);
         }
     }
     let mut out = Vec::new();
     for m in &program.modules {
-        if yours(program, m.package) && m.src.contains("@deprecated") {
-            let mut f = Find {
-                src: &m.src,
-                module: m.id,
-                out: Vec::new(),
-            };
-            f.visit_file(&m.file);
-            out.append(&mut f.out);
+        if !yours(program, m.package) || !m.src.contains("@deprecated") {
+            continue;
+        }
+        // The compiler's parse drops doc comments, so they are read from the text again.
+        let written = tokenize(&m.src).tokens;
+        let written: Vec<Span> = written
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::DocLineComment | TokenKind::DocBlockComment
+                ) && text_of(&m.src, t.span).lines().any(|l| {
+                    l.trim_start_matches(|c: char| c.is_whitespace() || "/~*".contains(c))
+                        .starts_with("@deprecated")
+                })
+            })
+            .map(|t| t.span)
+            .collect();
+        if written.is_empty() {
+            continue;
+        }
+        let mut starts = Starts {
+            src: &m.src,
+            items: Vec::new(),
+        };
+        starts.visit_file(&m.file);
+        for doc in written {
+            let next = starts
+                .items
+                .iter()
+                .filter(|(at, _)| *at >= doc.end)
+                .min_by_key(|(at, _)| *at);
+            if next.is_some_and(|(_, marked)| !marked) {
+                out.push(Diagnostic::warning(
+                    Code::DeprecatedComment,
+                    m.id,
+                    doc,
+                    "a comment deprecates nothing: write the `@deprecated` attribute",
+                ));
+            }
         }
     }
     out
@@ -455,6 +489,59 @@ fn settings(program: &Program, res: &Resolved, marked: &Marked, out: &mut Vec<Di
                     message,
                 ));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_name_is_explained_on_the_error() {
+        let mut program = crate::warm::prepare();
+        let pid = program.add_package("p", &[("main", "fn main() { print(toInt(\"1\")) }")]);
+        let _ = pid;
+        let res = crate::resolve::resolve(&program);
+        let typed = crate::typecheck::check(&program, &res);
+        let mut diags = typed.diagnostics.clone();
+        let removed = [Removed {
+            path: "std.text.toInt",
+            version: "0.4.0",
+            instead: "parseInt(s)",
+        }];
+        explain_removed(&program, &mut diags, &removed);
+        assert!(
+            diags.iter().any(|d| d
+                .notes
+                .iter()
+                .any(|n| n.text.contains("was removed in 0.4.0"))),
+            "{diags:?}"
+        );
+    }
+
+    /// Every `@deprecated` in the library says since when, and nothing listed as removed still exists.
+    #[test]
+    fn the_library_keeps_its_own_rules() {
+        let mut program = crate::warm::prepare();
+        program.add_package("p", &[("main", "import std.io\nfn main() { io.stdout() }")]);
+        let res = crate::resolve::resolve(&program);
+        for (def, d) in &collect(&program, &res).defs {
+            let (package, path) = path_of(&program, &res, *def);
+            if package.is_some_and(|p| !yours(&program, p)) {
+                assert!(d.since.is_some(), "{path}: `@deprecated` needs `since:`");
+            }
+        }
+        for def in 0..res.defs.len() {
+            let (package, path) = path_of(&program, &res, DefId(def as u32));
+            let Some(package) = package else {
+                continue;
+            };
+            let full = format!("{}.{path}", program.package(package).name);
+            assert!(
+                REMOVED.iter().all(|r| r.path != full),
+                "{full} is listed as removed and still exists"
+            );
         }
     }
 }

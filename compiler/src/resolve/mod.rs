@@ -1134,12 +1134,17 @@ impl<'p> Resolver<'p> {
     fn mark_import(&mut self, scope: usize, imp: &'p Import, note: usize) {
         let file = self.scopes[scope].file;
         let names: Vec<&str> = match &imp.kind {
-            ImportKind::Module => imp.path.segments.last().into_iter().copied().collect::<Vec<_>>(),
+            ImportKind::Module => imp
+                .path
+                .segments
+                .last()
+                .into_iter()
+                .copied()
+                .collect::<Vec<_>>(),
             ImportKind::Alias(a) => vec![*a],
-            ImportKind::Names { names, .. } => names
-                .iter()
-                .map(|n| n.alias.unwrap_or(n.name))
-                .collect(),
+            ImportKind::Names { names, .. } => {
+                names.iter().map(|n| n.alias.unwrap_or(n.name)).collect()
+            }
         }
         .iter()
         .map(|id| self.text(file, id))

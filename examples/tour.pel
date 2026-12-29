@@ -91,6 +91,10 @@ const index = find(names, "Dennis") ?? -1
 
 @inline_always fn square(x: int) -> int = x * x
 
+/// A name on its way out: uses of it warn, and the body says what to write instead.
+@deprecated("use `square`", since: "0.3.0")
+fn squared(x: int) -> int = square(x)
+
 @checkfree
 fn dot(a: [int], b: [int]) -> int {
     var s = 0

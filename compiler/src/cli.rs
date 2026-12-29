@@ -500,7 +500,12 @@ pub fn ir_or_run(
         // A hit prints only what was stored: the warnings about deprecated names. A program with other
         // warnings or notes is not cached.
         let quiet = diags.iter().all(crate::runcache::replayed) && lowered.diagnostics.is_empty();
-        let cached = cached.map(|e| e.with_warnings(crate::diag::stored(&program, diags.iter().filter(|d| crate::runcache::replayed(d)))));
+        let cached = cached.map(|e| {
+            e.with_warnings(crate::diag::stored(
+                &program,
+                diags.iter().filter(|d| crate::runcache::replayed(d)),
+            ))
+        });
         native_build(
             &module,
             path,
