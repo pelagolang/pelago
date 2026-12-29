@@ -30,6 +30,7 @@ import { sha256, sha512 } = std.sha2
 import std.time
 import std.fs
 import std.env
+import std.process
 import std.net.ip
 
 const oidCommonName: [byte] = [0x55, 0x04, 0x03]
@@ -37,11 +38,14 @@ const oidKeyUsage: [byte] = [0x55, 0x1d, 0x0f]
 const oidAltName: [byte] = [0x55, 0x1d, 0x11]
 const oidBasic: [byte] = [0x55, 0x1d, 0x13]
 const oidNameConstraints: [byte] = [0x55, 0x1d, 0x1e]
+const oidCrlNumber: [byte] = [0x55, 0x1d, 0x14]
 const oidPolicies: [byte] = [0x55, 0x1d, 0x20]
 const oidExtendedUsage: [byte] = [0x55, 0x1d, 0x25]
 const oidAnyUsage: [byte] = [0x55, 0x1d, 0x25, 0x00]
 const oidServerAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 1]
 const oidClientAuth: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 2]
+const oidOcspSigning: [byte] = [0x2b, 6, 1, 5, 5, 7, 3, 9]
+const oidOcspBasic: [byte] = [0x2b, 6, 1, 5, 5, 7, 48, 1, 1]
 const oidEd25519: [byte] = [0x2b, 0x65, 0x70]
 const oidRsa: [byte] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]
 const oidEc: [byte] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]
@@ -77,6 +81,7 @@ pub enum x509_kind {
     badSignature
     unsupported
     badCertificate
+    revoked
 }
 
 pub struct x509_error {
@@ -113,11 +118,24 @@ pub struct address_range {
     pub mask: [byte]
 }
 
+//~ A certificate revocation list: the serial numbers an authority has withdrawn.
+pub struct crl {
+    /// The signed part, the algorithm and the signature, in the fields a certificate keeps them in.
+    signed: certificate
+    pub issuer: [byte]
+    /// Seconds since 1970; the list is good between the two.
+    pub thisUpdate: int
+    pub nextUpdate: int
+    serials: [[byte]]
+}
+
 //~ A parsed certificate. `raw` is its DER.
 pub struct certificate {
     pub raw: [byte]
     /// The signed part, header included.
     pub tbs: [byte]
+    /// The serial number's bytes, which a revocation list names the certificate by.
+    pub serial: [byte]
     /// The issuer's and subject's names as DER: two names are the same when their bytes are.
     pub issuer: [byte]
     pub subject: [byte]
@@ -144,6 +162,8 @@ pub struct certificate {
     pub hasExtendedUsage: bool
     pub serverAuth: bool
     pub clientAuth: bool
+    /// May sign an issuer's OCSP responses; only an explicit key purpose counts.
+    ocspSigning: bool
     pub permittedNames: [string]
     pub excludedNames: [string]
     pub permittedRanges: [address_range]
@@ -151,6 +171,9 @@ pub struct certificate {
     /// A constraint on a kind of name this module cannot check.
     pub otherConstraints: bool
     pub version: int
+
+    //~ Whether the certificate is for the host name or address `name`.
+    fn isFor(self, name: str) -> bool = names(self, name)
 }
 
 fn broken() -> x509_error = fail(x509_kind.malformed, "not a well-formed certificate")
@@ -251,10 +274,10 @@ fn dnsText(data: [byte], p: der.part) -> string ! x509_error {
 }
 
 fn blank() -> certificate = certificate {
-    raw: [], tbs: [], issuer: [], subject: [], commonName: "", notBefore: 0, notAfter: 0,
+    raw: [], tbs: [], serial: [], issuer: [], subject: [], commonName: "", notBefore: 0, notAfter: 0,
     keyKind: key_kind.other, publicKey: [], exponent: [], signatureAlgorithm: [], signatureParameters: [],
     signature: [], dnsNames: [], addresses: [], isCa: false, pathLength: -1, keyUsage: -1,
-    hasExtendedUsage: false, serverAuth: false, clientAuth: false, permittedNames: [], excludedNames: [],
+    hasExtendedUsage: false, serverAuth: false, clientAuth: false, ocspSigning: false, permittedNames: [], excludedNames: [],
     permittedRanges: [], excludedRanges: [], otherConstraints: false, version: 1
 }
 
@@ -385,6 +408,7 @@ fn readExtension(
             const which = der.contents(data, one)
             if which == oidServerAuth || which == oidAnyUsage { c.serverAuth = true }
             if which == oidClientAuth || which == oidAnyUsage { c.clientAuth = true }
+            if which == oidOcspSigning { c.ocspSigning = true }
             at = one.end
         }
     } else if oid == oidAltName {
@@ -395,7 +419,8 @@ fn readExtension(
         while at < all.end {
             const list = next(data, at, all.end)?
             /// An empty list of subtrees is not allowed (RFC 5280 4.2.1.10).
-            if (list.tag != 0xa0 && list.tag != 0xa1) || list.body == list.end { return err(broken()) }
+            if (list.tag != 0xa0 && list.tag != 0xa1) ||
+                list.body == list.end { return err(broken()) }
             readSubtrees(c!, data, list, list.tag == 0xa0)?
             at = list.end
         }
@@ -431,6 +456,7 @@ pub fn parse(raw: [byte]) -> certificate ! x509_error {
         field = next(raw, field.end, tbs.end)?
     }
     if field.tag != der.integer { return err(broken()) }
+    c.serial = der.contents(raw, field)
     const inner = expect(raw, field.end, tbs.end, der.sequence)?
     if der.contents(raw, inner) != der.contents(raw, algorithm) { return err(broken()) }
     const issuer = expect(raw, inner.end, tbs.end, der.sequence)?
@@ -477,6 +503,128 @@ pub fn parse(raw: [byte]) -> certificate ! x509_error {
     ok(c)
 }
 
+/// One entry of a revocation list: its serial number. An extension it calls critical is one this module
+/// does not understand, since none of the defined ones has to be.
+fn readRevoked(raw: [byte], entry: der.part) -> [byte] ! x509_error {
+    const serial = expect(raw, entry.body, entry.end, der.integer)?
+    const date = next(raw, serial.end, entry.end)?
+    readTime(raw, date)?
+    if date.end < entry.end {
+        const list = expect(raw, date.end, entry.end, der.sequence)?
+        if list.end != entry.end { return err(broken()) }
+        var at = list.body
+        while at < list.end {
+            const extension = expect(raw, at, list.end, der.sequence)?
+            const name = expect(raw, extension.body, extension.end, der.objectId)?
+            const value = next(raw, name.end, extension.end)?
+            if value.tag == der.boolean && value.end - value.body == 1 && raw[value.body] != 0 {
+                return err(fail(x509_kind.unsupported, "the revocation list has a critical entry extension"))
+            }
+            at = extension.end
+        }
+    }
+    ok(der.contents(raw, serial))
+}
+
+//~ One revocation list from its DER. Lists that are partial (delta or split by distribution point) are refused.
+pub fn parseCrl(raw: [byte]) -> crl ! x509_error {
+    const outer = expect(raw, 0, raw.len(), der.sequence)?
+    if outer.end != raw.len() { return err(broken()) }
+    const tbs = expect(raw, outer.body, outer.end, der.sequence)?
+    const algorithm = expect(raw, tbs.end, outer.end, der.sequence)?
+    const signature = expect(raw, algorithm.end, outer.end, der.bitString)?
+    if signature.end != outer.end ||
+        signature.end == signature.body ||
+        raw[signature.body] != 0 { return err(broken()) }
+    const oid = expect(raw, algorithm.body, algorithm.end, der.objectId)?
+    var signed = blank()
+    signed.commonName = "the revocation list"
+    signed.tbs = der.slice(raw, tbs.at, tbs.end)
+    signed.signatureAlgorithm = der.contents(raw, oid)
+    signed.signatureParameters = der.slice(raw, oid.end, algorithm.end)
+    signed.signature = der.slice(raw, signature.body + 1, signature.end)
+
+    var field = next(raw, tbs.body, tbs.end)?
+    if field.tag == der.integer { field = next(raw, field.end, tbs.end)? }
+    if field.tag != der.sequence || der.contents(raw, field) != der.contents(
+        raw,
+        algorithm,
+    ) { return err(broken()) }
+    const issuer = expect(raw, field.end, tbs.end, der.sequence)?
+    const from = next(raw, issuer.end, tbs.end)?
+    /// RFC 5280 requires `nextUpdate`; without it a list would never go stale.
+    const until = next(raw, from.end, tbs.end)?
+
+    var serials: [[byte]] = []
+    var numbered = false
+    var at = until.end
+    while at < tbs.end {
+        const extra = next(raw, at, tbs.end)?
+        at = extra.end
+        if extra.tag == der.sequence {
+            var item = extra.body
+            while item < extra.end {
+                const entry = expect(raw, item, extra.end, der.sequence)?
+                serials.push!(readRevoked(raw, entry)?)
+                item = entry.end
+            }
+        } else if extra.tag == 0xa0 {
+            const list = expect(raw, extra.body, extra.end, der.sequence)?
+            var item = list.body
+            while item < list.end {
+                const extension = expect(raw, item, list.end, der.sequence)?
+                const name = expect(raw, extension.body, extension.end, der.objectId)?
+                const value = next(raw, name.end, extension.end)?
+                const critical = value.tag == der.boolean &&
+                    value.end - value.body == 1 &&
+                    raw[value.body] != 0
+                if critical {
+                    return err(fail(x509_kind.unsupported, "the revocation list has a critical extension"))
+                }
+                if der.contents(raw, name) == oidCrlNumber { numbered = true }
+                item = extension.end
+            }
+        } else {
+            return err(broken())
+        }
+    }
+    if !numbered { return err(broken()) }
+    ok(crl {
+        signed: signed, issuer: der.slice(raw, issuer.at, issuer.end), thisUpdate: readTime(
+            raw,
+            from,
+        )?,
+        nextUpdate: readTime(raw, until)?, serials: serials
+    })
+}
+
+/// Fails when `signer`'s lists among `lists` withdraw `c`, or when there are lists under that name and none of
+/// them can be relied on now. With no list under that name, nothing is known and `c` passes.
+fn notRevoked(c: certificate, signer: certificate, lists: [crl], at: int) -> void ! x509_error {
+    var listed = false
+    var usable = false
+    for i of 0..lists.len() {
+        if lists[i].issuer != c.issuer { continue }
+        listed = true
+        switch checkSignature(lists[i].signed, signer) {
+            case ok(_): {}
+            case err(_): { continue }
+        }
+        for serial of lists[i].serials {
+            if serial == c.serial {
+                return err(fail(x509_kind.revoked, "#(c.commonName): the certificate has been revoked"))
+            }
+        }
+        if at >= lists[i].thisUpdate && at <= lists[i].nextUpdate { usable = true }
+    }
+    if listed && signer.keyUsage >= 0 && signer.keyUsage & 64 == 0 {
+        return err(fail(x509_kind.revoked, "#(signer.commonName): may not sign the revocation list given for it"))
+    }
+    if listed && !usable {
+        return err(fail(x509_kind.revoked, "#(c.commonName): the revocation list is out of date or not signed by the issuer"))
+    }
+}
+
 //~ Every `CERTIFICATE` block of a PEM text, in order.
 pub fn parsePem(text: str) -> [certificate] ! x509_error {
     if pem.decode(text) is some(blocks) {
@@ -496,15 +644,18 @@ pub struct roots {
     windows: bool
     //~ How many of `list` came from the system; what follows was added by the program.
     fromSystem: int
+    //~ Revocation lists the program supplied.
+    lists: [crl]
 
     //~ Nothing trusted yet.
-    fn empty() -> roots = roots { list: [], windows: false, fromSystem: 0 }
+    fn empty() -> roots = roots { list: [], windows: false, fromSystem: 0, lists: [], keychain: false }
 
     //~ Just this one, for a private authority or a self-signed test server.
-    fn only(sink c: certificate) -> roots = roots { list: [c], windows: false, fromSystem: 0 }
+    fn only(sink c: certificate) -> roots = roots { list: [c], windows: false, fromSystem: 0, lists: [], keychain: false }
 
     //~ What this computer trusts: `SSL_CERT_FILE` when set, else on Linux and macOS the system's certificate
-    //~ bundle (keychain additions on macOS are not seen). On Windows, `verify` hands the chain to the system's
+    //~ bundle. On macOS a server chain it does not cover is put to `security verify-cert`, which knows the
+    //~ keychain's additions (distrust set there of a bundled root is not seen). On Windows, `verify` hands the chain to the system's
     //~ own checker, which applies its distrust rules; certificates you `add!` are trusted as well.
     fn system() -> roots ! io_error {
         var out = roots.empty()
@@ -523,6 +674,7 @@ pub struct roots {
                 for path of places {
                     if out.list.len() == 0 && fs.exists(path) { out.addBundle!(fs.readText(path)?) }
                 }
+                meta if target.os == macos { out.keychain = true }
             }
         }
         if out.list.len() == 0 {
@@ -533,7 +685,38 @@ pub struct roots {
 
     fn len(self) -> int = self.list.len()
 
+    //~ The certificate that signed `c`, among those sent with it and those trusted.
+    fn issuerOf(self, c: certificate, sent: [certificate]) -> certificate? {
+        for i of 0..sent.len() + self.list.len() {
+            const signer = copy (i < sent.len() ? sent[i] : self.list[i - sent.len()])
+            if signer.subject != c.issuer { continue }
+            switch checkSignature(c, signer) {
+                case ok(_): return copy signer
+                case err(_): {}
+            }
+        }
+        none
+    }
+
     fn add(inout self, sink c: certificate) { self.list.push!(sink c) }
+
+    //~ Adds a revocation list in DER. `verify` then refuses the certificates it withdraws, and refuses its
+    //~ issuer's certificates altogether once it is out of date. Nothing is fetched: getting lists, and fresh
+    //~ ones, is the program's job.
+    fn addCrl(inout self, der: [byte]) -> void ! x509_error {
+        self.lists.push!(parseCrl(der)?)
+    }
+
+    //~ Adds every `X509 CRL` block of a PEM text.
+    fn addCrlPem(inout self, text: str) -> void ! x509_error {
+        if pem.decode(text) is some(blocks) {
+            for b of blocks {
+                if b.label == "X509 CRL" { self.lists.push!(parseCrl(b.data)?) }
+            }
+        } else {
+            return err(fail(x509_kind.malformed, "not a well-formed PEM text"))
+        }
+    }
 
     //~ Adds every certificate of a PEM text, stopping at one that does not parse.
     fn addPem(inout self, text: str) -> void ! x509_error {
@@ -552,6 +735,8 @@ pub struct roots {
             }
         }
     }
+    /// macOS: the system's roots are in use, so a chain they do not cover is put to the system.
+    keychain: bool
 }
 
 /// ---- Windows: the root stores in the registry ------------------------------------------------------------------
@@ -980,6 +1165,7 @@ fn mayIssue(
     at: int,
     what: usage,
     inout budget: int,
+    lists: [crl],
 ) -> void ! x509_error {
     checkDates(signer, at)?
     if (signer.version == 3 && !signer.isCa) ||
@@ -1000,6 +1186,7 @@ fn mayIssue(
         return err(fail(x509_kind.unsupported, "#(signer.commonName): its RSA key is too short"))
     }
     checkSignature(c, signer)?
+    notRevoked(c, signer, lists, at)?
 }
 
 struct search {
@@ -1023,7 +1210,10 @@ fn constrains(inout s: search, signer: certificate) -> bool {
         const i = s.used[k]
         if s.others[i].subject == s.others[i].issuer { continue }
         if !allowed(s.others[i], signer, s.comparisons!) {
-            s.reason = fail(x509_kind.nameMismatch, "#(signer.commonName): its name constraints do not allow a certificate on the path")
+            s.reason = fail(
+                x509_kind.nameMismatch,
+                "#(signer.commonName): its name constraints do not allow a certificate on the path",
+            )
             return false
         }
     }
@@ -1031,13 +1221,13 @@ fn constrains(inout s: search, signer: certificate) -> bool {
 }
 
 /// Extends the path upwards from `c`; true once it reaches a trusted certificate.
-fn climb(inout s: search, c: certificate, below: int) -> bool {
+fn climb(inout s: search, lists: [crl], c: certificate, below: int) -> bool {
     for k of 0..s.trusted.len() {
         if s.trusted[k].subject != c.issuer || s.signatures <= 0 { continue }
         const root = copy s.trusted[k]
         if !constrains(s!, root) { continue }
         s.signatures -= 1
-        switch mayIssue(s.leaf, c, root, below, s.at, s.what, s.comparisons!) {
+        switch mayIssue(s.leaf, c, root, below, s.at, s.what, s.comparisons!, lists) {
             case ok(_): { return true }
             case err(e): { s.reason = fail(e.kind, copy e.message) }
         }
@@ -1053,12 +1243,13 @@ fn climb(inout s: search, c: certificate, below: int) -> bool {
         const signer = copy s.others[i]
         if !constrains(s!, signer) { continue }
         s.signatures -= 1
-        switch mayIssue(s.leaf, c, signer, below, s.at, s.what, s.comparisons!) {
+        switch mayIssue(s.leaf, c, signer, below, s.at, s.what, s.comparisons!, lists) {
             case ok(_): {
                 s.used.push!(i)
                 /// A certificate that an authority issued to itself does not count towards the depth.
                 if climb(
                     s!,
+                    lists,
                     signer,
                     signer.subject == signer.issuer ? below : below + 1,
                 ) { return true }
@@ -1110,7 +1301,13 @@ fn addressBytes(a: ip.address) -> [byte] {
 meta if target.os == windows {
     @link("crypt32")
     @symbol("CertOpenStore")
-    ext "C" fn storeOpen(provider: int, encoding: uint32, crypto: int, flags: uint32, parameter: int) -> int
+    ext "C" fn storeOpen(
+        provider: int,
+        encoding: uint32,
+        crypto: int,
+        flags: uint32,
+        parameter: int,
+    ) -> int
 
     @link("crypt32")
     @symbol("CertCloseStore")
@@ -1118,7 +1315,14 @@ meta if target.os == windows {
 
     @link("crypt32")
     @symbol("CertAddEncodedCertificateToStore")
-    ext "C" fn storeAdd(store: int, encoding: uint32, data: ptr, length: uint32, how: uint32, out: ptr) -> int32
+    ext "C" fn storeAdd(
+        store: int,
+        encoding: uint32,
+        data: ptr,
+        length: uint32,
+        how: uint32,
+        out: ptr,
+    ) -> int32
 
     @link("crypt32")
     @symbol("CertCreateCertificateContext")
@@ -1147,7 +1351,10 @@ meta if target.os == windows {
     /// Asks Windows whether `chain` leads to a root it trusts, for `name` and the use `what`, at `now`.
     /// The structures passed are laid out as 64-bit words.
     fn windowsVerify(chain: [certificate], name: str, now: int, what: usage) -> void ! x509_error {
-        const broke = fail(x509_kind.badCertificate, "Windows could not check the certificate chain")
+        const broke = fail(
+            x509_kind.badCertificate,
+            "Windows could not check the certificate chain",
+        )
         /// X.509 and PKCS #7 encodings; an in-memory store for what the peer sent.
         const encoding: uint32 = 65537
         const store = unsafe { storeOpen(2, 0, 0, 0, 0) }
@@ -1205,7 +1412,10 @@ meta if target.os == windows {
     fn windowsProblem(code: int, subject: str) -> x509_error {
         if code == 0x800b0101 { return fail(x509_kind.expired, "#subject: the certificate has expired or is not yet valid") }
         if code == 0x800b0109 || code == 0x800b010a {
-            return fail(x509_kind.unknownIssuer, "#subject: issued by an authority that is not trusted")
+            return fail(
+                x509_kind.unknownIssuer,
+                "#subject: issued by an authority that is not trusted",
+            )
         }
         if code == 0x800b010f { return fail(x509_kind.nameMismatch, "#subject: the certificate is for another name") }
         if code == 0x800b0110 { return fail(x509_kind.badUsage, "#subject: not allowed for this use") }
@@ -1234,11 +1444,13 @@ pub fn verify(
     if !leaf.isCa && (leaf.keyUsage >= 0 && leaf.keyUsage & 32 != 0) {
         return err(fail(x509_kind.badUsage, "#(leaf.commonName): may sign certificates but is not an authority"))
     }
-    if !leaf.isCa && (leaf.otherConstraints || leaf.permittedNames.len() + leaf.excludedNames.len() +
+    if !leaf.isCa &&
+        (leaf.otherConstraints || leaf.permittedNames.len() + leaf.excludedNames.len() +
         leaf.permittedRanges.len() + leaf.excludedRanges.len() > 0) {
         return err(fail(x509_kind.badCertificate, "#(leaf.commonName): name constraints belong to an authority"))
     }
-    if leaf.keyKind == key_kind.other || (leaf.keyKind == key_kind.rsa && leaf.publicKey.len() < minRsaBytes) {
+    if leaf.keyKind == key_kind.other ||
+        (leaf.keyKind == key_kind.rsa && leaf.publicKey.len() < minRsaBytes) {
         return err(fail(x509_kind.unsupported, "#(leaf.commonName): its key is of an unsupported kind or too short"))
     }
     if !name.isEmpty() && !names(leaf, name) {
@@ -1248,7 +1460,11 @@ pub fn verify(
     meta if target.os == windows {
         if trusted.windows {
             switch windowsVerify(chain, name, now, what) {
-                case ok(_): bySystem = true
+                case ok(_): {
+                    /// Windows does not know the lists the program added.
+                    checkAgainstLists(chain, trusted, now)?
+                    bySystem = true
+                }
                 case err(problem): {
                     /// What the program added is trusted beside the system's set.
                     if trusted.list.len() == trusted.fromSystem { return err(problem) }
@@ -1256,7 +1472,193 @@ pub fn verify(
             }
         }
     }
-    if !bySystem { climbTo(chain, trusted, what, now)? }
+    if !bySystem {
+        switch climbTo(chain, trusted, what, now) {
+            case ok(_): {}
+            case err(problem): {
+                var accepted = false
+                meta if target.os == macos {
+                    accepted = problem.kind == x509_kind.unknownIssuer && trusted.keychain &&
+                        what == usage.server && keychainAccepts(chain, name)
+                }
+                if !accepted { return err(copy problem) }
+                checkAgainstLists(chain, trusted, now)?
+            }
+        }
+    }
+}
+
+/// ---- OCSP -------------------------------------------------------------------------------------
+
+//~ Checks an OCSP response, such as a server staples to its handshake, for `leaf`, which `issuer` issued. It must
+//~ be signed by the issuer or by a responder the issuer certified for that, be current at `at`, and say that
+//~ the certificate is good.
+pub fn checkOcsp(
+    response: [byte],
+    leaf: certificate,
+    issuer: certificate,
+    at: time.moment,
+) -> void ! x509_error {
+    const now = at.unixSeconds()
+    const outer = expect(response, 0, response.len(), der.sequence)?
+    if outer.end != response.len() { return err(badResponse()) }
+    const status = expect(response, outer.body, outer.end, 0x0a)?
+    if der.contents(response, status) != [0] { return err(badResponse()) }
+    const wrapper = expect(response, status.end, outer.end, 0xa0)?
+    const bytes = expect(response, wrapper.body, wrapper.end, der.sequence)?
+    const kind = expect(response, bytes.body, bytes.end, der.objectId)?
+    if der.contents(response, kind) != oidOcspBasic { return err(badResponse()) }
+    const octets = expect(response, kind.end, bytes.end, der.octetString)?
+
+    const basic = expect(response, octets.body, octets.end, der.sequence)?
+    const tbs = expect(response, basic.body, basic.end, der.sequence)?
+    const algorithm = expect(response, tbs.end, basic.end, der.sequence)?
+    const signature = expect(response, algorithm.end, basic.end, der.bitString)?
+    if signature.end == signature.body ||
+        response[signature.body] != 0 { return err(badResponse()) }
+    const oid = expect(response, algorithm.body, algorithm.end, der.objectId)?
+    var signed = blank()
+    signed.commonName = "the OCSP response"
+    signed.tbs = der.slice(response, tbs.at, tbs.end)
+    signed.signatureAlgorithm = der.contents(response, oid)
+    signed.signatureParameters = der.slice(response, oid.end, algorithm.end)
+    signed.signature = der.slice(response, signature.body + 1, signature.end)
+
+    var trusted = false
+    switch checkSignature(signed, issuer) {
+        case ok(_): trusted = true
+        case err(_): {}
+    }
+    if !trusted && signature.end < basic.end {
+        const tagged = expect(response, signature.end, basic.end, 0xa0)?
+        const list = expect(response, tagged.body, tagged.end, der.sequence)?
+        var item = list.body
+        while item < list.end {
+            const sent = next(response, item, list.end)?
+            item = sent.end
+            const responder = parse(der.slice(response, sent.at, sent.end))?
+            if !trusted && certifiedResponder(signed, responder, issuer, now) { trusted = true }
+        }
+    }
+    if !trusted { return err(fail(x509_kind.badSignature, "the OCSP response is not signed by the issuer")) }
+
+    var field = next(response, tbs.body, tbs.end)?
+    if field.tag == 0xa0 { field = next(response, field.end, tbs.end)? }
+    const produced = next(response, field.end, tbs.end)?
+    const responses = expect(response, produced.end, tbs.end, der.sequence)?
+    var item = responses.body
+    var found = false
+    while item < responses.end {
+        const single = expect(response, item, responses.end, der.sequence)?
+        item = single.end
+        const id = expect(response, single.body, single.end, der.sequence)?
+        const hashing = next(response, id.body, id.end)?
+        const nameHash = next(response, hashing.end, id.end)?
+        const keyHash = next(response, nameHash.end, id.end)?
+        const serial = expect(response, keyHash.end, id.end, der.integer)?
+        if der.contents(response, serial) != leaf.serial { continue }
+        const state = next(response, id.end, single.end)?
+        if state.tag == 0xa1 {
+            return err(fail(x509_kind.revoked, "#(leaf.commonName): the certificate has been revoked"))
+        }
+        if state.tag != 0x80 { return err(fail(x509_kind.badCertificate, "the OCSP responder does not know the certificate")) }
+        const from = next(response, state.end, single.end)?
+        const thisUpdate = readTime(response, from)?
+        /// Without a next update, a response is taken for a week.
+        var nextUpdate = thisUpdate + 604800
+        if from.end < single.end {
+            const later = next(response, from.end, single.end)?
+            if later.tag == 0xa0 { nextUpdate = readTime(response, next(response, later.body, later.end)?)? }
+        }
+        /// Five minutes for clocks that differ.
+        if now + 300 < thisUpdate || now > nextUpdate {
+            return err(fail(x509_kind.expired, "the OCSP response is out of date"))
+        }
+        found = true
+    }
+    if !found { return err(badResponse()) }
+}
+
+fn badResponse() -> x509_error = fail(x509_kind.malformed, "not a usable OCSP response")
+
+fn certifiedResponder(
+    signed: certificate,
+    responder: certificate,
+    issuer: certificate,
+    now: int,
+) -> bool {
+    var good = false
+    if responder.ocspSigning && responder.issuer == issuer.subject && now >= responder.notBefore &&
+        now <= responder.notAfter {
+        switch checkSignature(responder, issuer) {
+            case ok(_): {
+                switch checkSignature(signed, responder) {
+                    case ok(_): good = true
+                    case err(_): {}
+                }
+            }
+            case err(_): {}
+        }
+    }
+    good
+}
+
+/// The revocation lists, applied along a chain the system accepted, with issuers found among the
+/// certificates sent and those trusted.
+fn checkAgainstLists(chain: [certificate], trusted: roots, now: int) -> void ! x509_error {
+    for i of 0..(trusted.lists.len() > 0 ? chain.len() : 0) {
+        if chain[i].issuer == chain[i].subject { continue }
+        var found = false
+        for j of 0..chain.len() + trusted.list.len() {
+            const signer = copy (j < chain.len() ? chain[j] : trusted.list[j - chain.len()])
+            if found || signer.subject != chain[i].issuer { continue }
+            switch checkSignature(chain[i], signer) {
+                case ok(_): {
+                    notRevoked(chain[i], signer, trusted.lists, now)?
+                    found = true
+                }
+                case err(_): {}
+            }
+        }
+        for k of 0..trusted.lists.len() {
+            if !found && trusted.lists[k].issuer == chain[i].issuer {
+                return err(fail(x509_kind.revoked, "#(chain[i].commonName): cannot check its revocation list"))
+            }
+        }
+    }
+}
+
+meta if target.os == macos {
+    /// Asks macOS, through its `security` tool, whether it trusts the chain for a server of this name. The
+    /// tool is used rather than the framework, which cannot run on this program's threads. Any trouble
+    /// running it means no.
+    fn keychainAccepts(chain: [certificate], name: str) -> bool {
+        var accepted = false
+        switch askKeychain(chain, name) {
+            case ok(yes): accepted = yes
+            case err(_): {}
+        }
+        accepted
+    }
+
+    fn askKeychain(chain: [certificate], name: str) -> bool ! io_error {
+        /// A private folder, so that nothing can swap the certificates before they are read.
+        const folder = fs.tempDir("pelago-trust")?
+        var args: [string] = ["verify-cert", "-L", "-q", "-p", "ssl"]
+        if !name.isEmpty() {
+            args.push!("-s")
+            args.push!("#name")
+        }
+        for i of 0..chain.len() {
+            const at = "#(folder.path)/#i.pem"
+            fs.writeText(at, pem.encode("CERTIFICATE", chain[i].raw[..]))?
+            args.push!("-c")
+            args.push!(copy at)
+        }
+        const status = process.command("/usr/bin/security").args(args)
+            .stdout(process.stream.discard).stderr(process.stream.discard).run()?
+        ok(status.success())
+    }
 }
 
 /// Our own path building, to the roots in `trusted` that Windows' checker does not already answer for.
@@ -1279,5 +1681,10 @@ fn climbTo(chain: [certificate], trusted: roots, what: usage, now: int) -> void 
             "#(leaf.commonName): issued by an authority that is not trusted",
         )
     }
-    if !direct && !climb(s!, leaf, 0) { return err(fail(s.reason.kind, copy s.reason.message)) }
+    if !direct && !climb(
+        s!,
+        trusted.lists,
+        leaf,
+        0,
+    ) { return err(fail(s.reason.kind, copy s.reason.message)) }
 }
