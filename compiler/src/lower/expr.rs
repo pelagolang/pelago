@@ -1687,6 +1687,9 @@ impl<'a> Lowerer<'a> {
         if fi == ti {
             return Res::Val(v);
         }
+        if let (IrTy::Int(bits), true, false) = (fi, ti.is_float(), signed) {
+            return self.unsigned_to_float(v, bits, ti, e.span);
+        }
         let kind = match (fi, ti) {
             (IrTy::Int(a), IrTy::Int(b)) if b > a => {
                 if signed {
@@ -1707,6 +1710,35 @@ impl<'a> Lowerer<'a> {
             _ => return self.unsupported(e.span, "this conversion"),
         };
         self.wrap(Op::Cast(kind, v, ti), ti, e.span)
+    }
+
+    /// The IR only converts signed integers, so an unsigned one is widened first. A 64-bit one with
+    /// its top bit set is halved (keeping the low bit, so that it rounds the same way) and doubled.
+    fn unsigned_to_float(&mut self, v: Value, bits: u8, to: IrTy, span: Span) -> Res {
+        let wide = IrTy::I64;
+        let itof = CastKind::IntToFloat;
+        if bits < 64 {
+            let Some(w) = self.emit(Op::Cast(CastKind::ZExt, v, wide), Some(wide), span) else {
+                return Res::Never;
+            };
+            return self.wrap(Op::Cast(itof, w, to), to, span);
+        }
+        let zero = self.konst(wide, Const::Int(0), span);
+        let one = self.konst(wide, Const::Int(1), span);
+        let parts = (|| {
+            let high = self.emit(Op::Cmp(CmpOp::Lt, v, zero), Some(IrTy::Bool), span)?;
+            let half = self.emit(Op::Bin(BinOp::UShr, v, one), Some(wide), span)?;
+            let low = self.emit(Op::Bin(BinOp::And, v, one), Some(wide), span)?;
+            let half = self.emit(Op::Bin(BinOp::Or, half, low), Some(wide), span)?;
+            let small = self.emit(Op::Cast(itof, v, to), Some(to), span)?;
+            let halved = self.emit(Op::Cast(itof, half, to), Some(to), span)?;
+            let big = self.emit(Op::Bin(BinOp::Add, halved, halved), Some(to), span)?;
+            Some((high, big, small))
+        })();
+        let Some((high, big, small)) = parts else {
+            return Res::Never;
+        };
+        self.select(high, big, small, to, span)
     }
 
     /// `cond ? a : b` on two ready values.
