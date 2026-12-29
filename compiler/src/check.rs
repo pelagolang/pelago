@@ -15,7 +15,7 @@
 //! * `switch` has at most one `default`, and it comes last; map builders give `key : value`;
 //!   struct literals and calls do not repeat a field or argument name;
 //! * attributes are known ones (`@derive`, `@json`, `@regex`, `@checkfree`, `@inline_always`,
-//!   `@leaf`, `@meta_limit`) and `@derive` names derivable interfaces, so a misspelling is an error, not a silent no-op.
+//!   `@leaf`, `@noalloc`, `@meta_limit`) and `@derive` names derivable interfaces, so a misspelling is an error, not a silent no-op.
 
 use crate::ast::*;
 use crate::codes::Code;
@@ -37,7 +37,8 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 17] = [
+const KNOWN_ATTRS: [&str; 19] = [
+    "assume",
     "c",
     "longdouble",
     "vector",
@@ -54,6 +55,7 @@ const KNOWN_ATTRS: [&str; 17] = [
     "checkfree",
     "inline_always",
     "leaf",
+    "noalloc",
     "meta_limit",
 ];
 
@@ -774,6 +776,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `@assume(noalloc, nowait)` takes a C function's promise on trust, so it is written where the program
+    /// already says it is unsafe.
+    fn check_assume(&mut self, i: &Item) {
+        for a in &i.attrs {
+            if self.name(&a.name) != "assume" {
+                continue;
+            }
+            if !(i.mods.is_ext && i.mods.is_unsafe && matches!(i.kind, ItemKind::Fn(_))) {
+                let msg = "`@assume` belongs on an `unsafe ext fn` declaration".to_string();
+                self.error(Code::UnknownAttribute, a.name.span, msg);
+                continue;
+            }
+            let words: Vec<&str> = a
+                .args
+                .iter()
+                .map(|e| self.src[e.span.start as usize..e.span.end as usize].trim())
+                .collect();
+            if words.is_empty() || words.iter().any(|w| !matches!(*w, "noalloc" | "nowait")) {
+                let msg = "`@assume` takes `noalloc`, `nowait` or both".to_string();
+                self.error(Code::UnknownAttribute, a.name.span, msg);
+            }
+        }
+    }
+
     fn check_field_attrs(&mut self, members: &[Member]) {
         for m in members {
             if let Member::Field(f) = m {
@@ -800,6 +826,7 @@ impl Visitor for Checker<'_> {
         let outer = self.owner;
         self.check_modifiers(i, outer);
         self.check_attrs(&i.attrs);
+        self.check_assume(i);
         match &i.kind {
             ItemKind::Struct(d) | ItemKind::Obj(d) | ItemKind::Interface(d) => {
                 self.check_field_attrs(&d.members)
