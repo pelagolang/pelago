@@ -1,0 +1,111 @@
+//! Windows that outlive the function that gives them.
+//!
+//! A window points at data someone else owns, so a function may only return one onto static data: an
+//! embed, a module constant holding one, a slice of one, or what another function declared to return a
+//! window gives. The rule needs no lifetimes: every such function keeps it, so calls can rely on it.
+
+use super::*;
+use crate::embedfile::Kind;
+
+impl<'p> Checker<'p> {
+    /// Checks a value leaving a function whose result holds a window.
+    pub(crate) fn check_static_result(&mut self, e: &'p Expr, ret: Ty) {
+        if !holds_window(&self.tt, ret) {
+            return;
+        }
+        if let Some(bad) = self.not_static(self.file, e) {
+            self.err(
+                Code::ViewNotStorable,
+                bad,
+                "a returned window must be onto static data (an embedded file, or a constant holding one): this one points into something that may be gone when the function ends; return a list (`copy w`)",
+            );
+        }
+    }
+
+    /// The place in `e` that is not static, if there is one.
+    fn not_static(&self, file: ModuleId, e: &Expr) -> Option<Span> {
+        let block = |b: &Block| b.tail.as_ref().and_then(|t| self.not_static(file, t));
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Meta(x) => self.not_static(file, x),
+            ExprKind::None | ExprKind::Return(_) => None,
+            ExprKind::Tuple(xs) => xs.iter().find_map(|x| self.not_static(file, x)),
+            ExprKind::Ternary { then, else_, .. } => self
+                .not_static(file, then)
+                .or_else(|| self.not_static(file, else_)),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => block(b),
+            ExprKind::If(i) | ExprKind::Unless(i) | ExprKind::MetaIf(i) => {
+                block(&i.then).or_else(|| i.else_.as_ref().and_then(|x| self.not_static(file, x)))
+            }
+            ExprKind::Switch(s) => s.arms.iter().find_map(|a| block(&a.body)),
+            ExprKind::Index { base, index } if matches!(index.kind, ExprKind::Range { .. }) => {
+                self.not_static(file, base)
+            }
+            ExprKind::Name(id) => (!self.static_const(file, id)).then_some(e.span),
+            ExprKind::Field { base, name, .. } => {
+                if self.res.use_at(file, name.span.start).is_some() {
+                    (!self.static_const(file, name)).then_some(e.span)
+                } else {
+                    let _ = base;
+                    Some(e.span)
+                }
+            }
+            // Only a function whose declared result holds a window was held to this rule: a generic one
+            // that hands back what it was given was not.
+            ExprKind::Call { .. } => {
+                let kept = self
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|(f, s, ..)| *f == file && s.start == e.span.start && s.end == e.span.end)
+                    .and_then(|(_, _, def, _)| self.fn_sigs.get(def))
+                    .is_some_and(|sig| holds_window(&self.tt, sig.ret));
+                (!kept).then_some(e.span)
+            }
+            _ => Some(e.span),
+        }
+    }
+
+    /// Is this name a module constant whose window is onto static data?
+    fn static_const(&self, file: ModuleId, id: &Ident) -> bool {
+        let Some(def) = self.res.use_at(file, id.span.start) else {
+            return false;
+        };
+        match self.nodes.get(&def) {
+            Some(Node::Global { file, decl, .. }) => decl
+                .init
+                .as_ref()
+                .is_some_and(|i| self.static_init(*file, i)),
+            _ => false,
+        }
+    }
+
+    fn static_init(&self, file: ModuleId, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) | ExprKind::Meta(x) => self.static_init(file, x),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Name(id) => matches!(
+                    Kind::of(id.text(&self.program.module(file).src)),
+                    Some(Kind::Bytes)
+                ),
+                _ => false,
+            },
+            ExprKind::Index { base, index } if matches!(index.kind, ExprKind::Range { .. }) => {
+                self.static_init(file, base)
+            }
+            ExprKind::Name(id) => self.static_const(file, id),
+            _ => false,
+        }
+    }
+}
+
+/// Is this a window, or does it hold one?
+pub(crate) fn holds_window(tt: &TypeTable, t: Ty) -> bool {
+    let t = tt.shallow(t);
+    match tt.kind(t) {
+        TyKind::Slice(_) => true,
+        TyKind::List(e) | TyKind::Array(e, _) | TyKind::Option(e) => holds_window(tt, *e),
+        TyKind::Tuple(ts) => ts.iter().any(|x| holds_window(tt, *x)),
+        TyKind::Result(a, b) | TyKind::Map(a, b) => holds_window(tt, *a) || holds_window(tt, *b),
+        _ => false,
+    }
+}

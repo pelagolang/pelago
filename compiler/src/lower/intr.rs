@@ -27,7 +27,8 @@ impl<'a> Lowerer<'a> {
                 || matches!(
                     name.as_str(),
                     "print" | "assert" | "panic" | "todo" | "unreachable"
-                ))
+                )
+                || crate::embedfile::Kind::of(name).is_some())
     }
 
     /// An intrinsic that is used as a function value would need a real body; none do yet.
@@ -90,6 +91,27 @@ impl<'a> Lowerer<'a> {
                     return self.unsupported(sp, "a `soa` operation on an unknown type");
                 };
                 self.intr_soa(&name, e, t, args, dst)
+            }
+            "embedText" | "embedBytes" | "embedDir" => self.embed(e, dst),
+            "rtStaticStr" | "rtStaticBytes" => {
+                let (Some(p), Some(n), Some(t)) = (
+                    self.arg_scalar(args, 0),
+                    self.arg_scalar(args, 1),
+                    self.ty_of(e),
+                ) else {
+                    return self.unsupported(sp, "a view of static data");
+                };
+                let d = dst.unwrap_or_else(|| self.slot_for(t));
+                self.store_at(d, 0, p);
+                self.store_at(d, 8, n);
+                if name == "rtStaticBytes" {
+                    let z = self.i64c(0);
+                    self.store_at(d, 16, z);
+                }
+                match dst {
+                    Some(_) => Res::Unit,
+                    None => Res::Val(d),
+                }
             }
             "rtNull" => {
                 let z = self.i64c(0);
@@ -647,6 +669,30 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A built-in function reached by its name only (when the resolver gave it no definition in `core`).
+    /// An `embed` call: the file the checker read, as static data, viewed by the result.
+    fn embed(&mut self, e: &'a Expr, dst: Option<Value>) -> Res {
+        let key = (self.f.file, e.span.start, e.span.end);
+        let (Some(found), Some(t)) = (self.typed.embeds.get(&key).cloned(), self.ty_of(e)) else {
+            return self.unsupported(e.span, "an embedded file that was not read");
+        };
+        let d = dst.unwrap_or_else(|| self.slot_for(t));
+        let (p, n) = self.static_bytes(&found.data);
+        self.store_at(d, 0, p);
+        match found.kind {
+            crate::embedfile::Kind::Dir => {}
+            crate::embedfile::Kind::Text => self.store_at(d, 8, n),
+            crate::embedfile::Kind::Bytes => {
+                self.store_at(d, 8, n);
+                let z = self.i64c(0);
+                self.store_at(d, 16, z);
+            }
+        }
+        match dst {
+            Some(_) => Res::Unit,
+            None => Res::Val(d),
+        }
+    }
+
     pub(crate) fn intrinsic_by_name(
         &mut self,
         e: &'a Expr,

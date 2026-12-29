@@ -1638,7 +1638,7 @@ fn window_types_borrow_part_of_a_list() {
     clean("fn f(w: [int..]) -> [int] = copy w");
     flagged(
         "fn f(w: [int..]) -> [int..] { return w }",
-        "cannot be returned",
+        "must be onto static data",
     );
     flagged("fn f(w!!: [int..]) { }", "cannot be taken with `sink`");
     flagged(

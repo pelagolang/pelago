@@ -111,7 +111,9 @@ fn real_main() {
             }
         },
         Some("check") => {
-            let paths: Vec<String> = args.collect();
+            let mut paths: Vec<String> = args.collect();
+            let outside = paths.iter().any(|p| p == "--allow-embed-outside");
+            paths.retain(|p| p != "--allow-embed-outside");
             if let Some(bad) = paths.iter().find(|p| p.len() > 1 && p.starts_with('-')) {
                 eprintln!("pelago: unknown option `{bad}`");
                 std::process::exit(2);
@@ -122,12 +124,16 @@ fn real_main() {
                     std::process::exit(2);
                 }
                 [one] => {
-                    if let Some(code) = pelago::driver::hand_off(&["--check", one]) {
+                    let mut handed = vec!["--check", one.as_str()];
+                    if outside {
+                        handed.push("--allow-embed-outside");
+                    }
+                    if let Some(code) = pelago::driver::hand_off(&handed) {
                         std::process::exit(code);
                     }
-                    pelago::cli::check_path(one)
+                    pelago::cli::check_path(one, outside)
                 }
-                many => pelago::cli::check_paths(many),
+                many => pelago::cli::check_paths(many, outside),
             }
         }
         Some(cmd @ ("ir" | "run" | "build")) => {

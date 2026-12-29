@@ -671,9 +671,22 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A window, or an `option` of one.
+    fn only_windows(&self, t: Ty) -> bool {
+        match self.typed.types.kind_of(t) {
+            TyKind::Slice(_) => true,
+            TyKind::Option(x) => matches!(self.typed.types.kind_of(*x), TyKind::Slice(_)),
+            _ => false,
+        }
+    }
+
     /// A view that leaves the function may not point into anything the function owns.
     fn check_view_escape(&mut self, e: &Expr) {
         let Some(want) = self.ret else { return };
+        // A returned window was already held to static data by the type checker (`typecheck/statics.rs`).
+        if self.only_windows(want) {
+            return;
+        }
         let found = self.sources(e, want);
         let local = found.places.iter().find(|p| self.is_local(p.root));
         let strand = |t: Ty| matches!(self.typed.types.kind_of(t), TyKind::Adt(d, _) if matches!(self.res.def(*d).name.as_str(), "strand" | "strand_mut"));

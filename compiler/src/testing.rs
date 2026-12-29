@@ -295,6 +295,7 @@ fn test_key(m: &crate::ir::Module, func: &str, salt: &str) -> Option<String> {
 pub fn command(args: &[String]) -> i32 {
     let mut filter: Option<String> = None;
     let (mut list, mut json) = (false, false);
+    let mut outside = false;
     let (mut cache, mut salt) = (None, String::new());
     let mut path: Option<&str> = None;
     let mut it = args.iter();
@@ -305,6 +306,7 @@ pub fn command(args: &[String]) -> i32 {
             "--cache" => cache = it.next().map(std::path::PathBuf::from),
             "--cache-salt" => salt = it.next().cloned().unwrap_or_default(),
             "--json" => json = true,
+            "--allow-embed-outside" => outside = true,
             "--native" => {
                 eprintln!(
                     "pelago test: --native is not available yet; tests run in the interpreter"
@@ -324,6 +326,7 @@ pub fn command(args: &[String]) -> i32 {
     };
     let root = std::path::Path::new(path);
     let mut program = crate::package::Program::with_core();
+    program.embed_outside = outside;
     let mut cases: Vec<TestCase> = Vec::new();
     let loaded = program.add_package_from_path_mapped(root, |files| {
         let (files, found) = rewrite(files);

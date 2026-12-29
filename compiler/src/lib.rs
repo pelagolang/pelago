@@ -17,6 +17,7 @@ pub mod diag;
 pub mod driver;
 pub mod editors;
 pub mod embed;
+pub mod embedfile;
 pub mod fmt;
 pub mod generator;
 pub mod highlight;

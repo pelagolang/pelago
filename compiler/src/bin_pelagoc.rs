@@ -77,9 +77,12 @@ fn real_main() {
         }
     }
     let checked = if mode == "check" {
-        flags.first().map_or(Ok(()), |f| {
-            Err(format!("unknown option `{f}` with `--check`"))
-        })
+        flags
+            .iter()
+            .find(|f| **f != "--allow-embed-outside")
+            .map_or(Ok(()), |f| {
+                Err(format!("unknown option `{f}` with `--check`"))
+            })
     } else {
         pelago::cli::check_flags(mode, &flags)
     };
@@ -92,7 +95,7 @@ fn real_main() {
         std::process::exit(2);
     };
     if mode == "check" {
-        pelago::cli::check_path(path);
+        pelago::cli::check_path(path, flags.contains(&"--allow-embed-outside"));
     } else {
         pelago::cli::ir_or_run(path, mode, &flags, out_name, Vec::new());
     }

@@ -24,6 +24,7 @@ mod inherit;
 mod once;
 mod pat;
 mod plain;
+mod statics;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -173,6 +174,8 @@ pub struct Typed {
     /// pattern, refers to, keyed by the file and the start of the name (the resolver cannot know:
     /// it needs the type of the value).
     pub member_uses: HashMap<(ModuleId, u32), DefId>,
+    /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
+    pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
@@ -561,6 +564,9 @@ pub(crate) struct Checker<'p> {
     implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
     calls: Vec<RawCall>,
+    embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
+    /// The bytes embedded so far, towards the program's limit.
+    embedded: u64,
     member_uses: HashMap<(ModuleId, u32), DefId>,
     owning_cache: Option<std::collections::HashSet<DefId>>,
     linear: std::collections::HashSet<DefId>,
@@ -673,6 +679,8 @@ impl<'p> Checker<'p> {
             passed_errors: Default::default(),
             calls: Vec::new(),
             member_uses: HashMap::new(),
+            embeds: HashMap::new(),
+            embedded: 0,
             owning_cache: None,
             linear: std::collections::HashSet::new(),
             pending_nonlinear: Vec::new(),
@@ -851,6 +859,7 @@ impl<'p> Checker<'p> {
             impls,
             calls,
             member_uses: self.member_uses,
+            embeds: self.embeds,
             iface_eq_hash,
             tys,
             local_tys,
@@ -2053,7 +2062,11 @@ impl<'p> Checker<'p> {
                 Some(t) => c.lower_type(t),
                 None => c.tt.void,
             };
-            if matches!(c.kind_of(ret), TyKind::Slice(_)) {
+            // A body is held to the static-window rule (`statics.rs`); code outside the language cannot be.
+            if matches!(c.kind_of(ret), TyKind::Slice(_))
+                && matches!(f.body, FnBody::None)
+                && c.foreign_fns.contains(&def)
+            {
                 if let Some(t) = &f.ret {
                     c.err(Code::ViewNotStorable,
                         t.span,
@@ -2774,6 +2787,15 @@ impl<'p> Checker<'p> {
         };
         if let Exp::Is(t) = exp {
             self.coerce_at(found, t, span, "this function's value");
+            match &f.body {
+                FnBody::Block(b) => {
+                    if let Some(tail) = &b.tail {
+                        self.check_static_result(tail, t);
+                    }
+                }
+                FnBody::Expr(x) => self.check_static_result(x, t),
+                FnBody::None => {}
+            }
         } else if void_ok {
             // Falling off the end is `ok`; a tail value must still be a `void ! E`.
             match &f.body {

@@ -397,6 +397,7 @@ impl<'p> Checker<'p> {
         match v {
             Some(x) => {
                 self.check_coerce(x, ret);
+                self.check_static_result(x, ret);
             }
             None => {
                 if !matches!(
@@ -540,6 +541,7 @@ impl<'p> Checker<'p> {
         let bt = self.check_expr(&c.body, body_exp);
         if let Exp::Is(_) = body_exp {
             self.coerce_at(bt, ret, c.body.span, "the closure's value");
+            self.check_static_result(&c.body, ret);
         }
         self.fn_ctx.pop();
         self.loops = saved_loops;

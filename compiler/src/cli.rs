@@ -12,6 +12,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--heap=",
             "--target=",
             "--arch=",
@@ -23,6 +24,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--leak-check",
             "--symbols",
             "--heap=",
@@ -42,6 +44,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--leak-check",
             "--symbols",
             "--heap=",
@@ -118,8 +121,9 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_path(path: &str) {
+pub fn check_path(path: &str, embed_outside: bool) {
     let mut program = crate::serve::program_with_core();
+    program.embed_outside = embed_outside;
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
         std::process::exit(2);
@@ -153,9 +157,10 @@ pub fn check_path(path: &str) {
 /// `check` of several projects in one program: what they share is parsed and checked once. After the
 /// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
 /// fails on an error in its own code or in anything it imports.
-pub fn check_paths(paths: &[String]) {
+pub fn check_paths(paths: &[String], embed_outside: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     let mut program = crate::serve::program_with_core();
+    program.embed_outside = embed_outside;
     let mut shared = BTreeMap::new();
     let mut roots = Vec::new();
     // Every project is added before any dependency, so one that another depends on is loaded once.
@@ -267,6 +272,7 @@ pub fn ir_or_run(
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::serve::program_with_core();
     set_build_target(&mut program, flags);
+    program.embed_outside = flags.contains(&"--allow-embed-outside");
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");

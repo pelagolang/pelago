@@ -73,6 +73,7 @@ fn key(program: &Program, flags: &[&str]) -> u128 {
         h.field(m.path.as_bytes());
         h.field(m.src.as_bytes());
     }
+    crate::embedfile::hash_inputs(program, &mut |data| h.field(data));
     h.0
 }
 
