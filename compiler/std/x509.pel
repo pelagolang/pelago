@@ -30,6 +30,7 @@ import { sha256, sha512 } = std.sha2
 import std.time
 import std.fs
 import std.env
+import std.process
 import std.net.ip
 
 const oidCommonName: [byte] = [0x55, 0x04, 0x03]
@@ -647,13 +648,14 @@ pub struct roots {
     lists: [crl]
 
     //~ Nothing trusted yet.
-    fn empty() -> roots = roots { list: [], windows: false, fromSystem: 0, lists: [] }
+    fn empty() -> roots = roots { list: [], windows: false, fromSystem: 0, lists: [], keychain: false }
 
     //~ Just this one, for a private authority or a self-signed test server.
-    fn only(sink c: certificate) -> roots = roots { list: [c], windows: false, fromSystem: 0, lists: [] }
+    fn only(sink c: certificate) -> roots = roots { list: [c], windows: false, fromSystem: 0, lists: [], keychain: false }
 
     //~ What this computer trusts: `SSL_CERT_FILE` when set, else on Linux and macOS the system's certificate
-    //~ bundle (keychain additions on macOS are not seen). On Windows, `verify` hands the chain to the system's
+    //~ bundle. On macOS a server chain it does not cover is put to `security verify-cert`, which knows the
+    //~ keychain's additions (distrust set there of a bundled root is not seen). On Windows, `verify` hands the chain to the system's
     //~ own checker, which applies its distrust rules; certificates you `add!` are trusted as well.
     fn system() -> roots ! io_error {
         var out = roots.empty()
@@ -672,6 +674,7 @@ pub struct roots {
                 for path of places {
                     if out.list.len() == 0 && fs.exists(path) { out.addBundle!(fs.readText(path)?) }
                 }
+                meta if target.os == macos { out.keychain = true }
             }
         }
         if out.list.len() == 0 {
@@ -732,6 +735,8 @@ pub struct roots {
             }
         }
     }
+    /// macOS: the system's roots are in use, so a chain they do not cover is put to the system.
+    keychain: bool
 }
 
 /// ---- Windows: the root stores in the registry ------------------------------------------------------------------
@@ -1467,7 +1472,20 @@ pub fn verify(
             }
         }
     }
-    if !bySystem { climbTo(chain, trusted, what, now)? }
+    if !bySystem {
+        switch climbTo(chain, trusted, what, now) {
+            case ok(_): {}
+            case err(problem): {
+                var accepted = false
+                meta if target.os == macos {
+                    accepted = problem.kind == x509_kind.unknownIssuer && trusted.keychain &&
+                        what == usage.server && keychainAccepts(chain, name)
+                }
+                if !accepted { return err(copy problem) }
+                checkAgainstLists(chain, trusted, now)?
+            }
+        }
+    }
 }
 
 /// ---- OCSP -------------------------------------------------------------------------------------
@@ -1585,30 +1603,61 @@ fn certifiedResponder(
     good
 }
 
-meta if target.os == windows {
-    /// The revocation lists, applied along the chain Windows accepted, with issuers found among the
-    /// certificates sent and those trusted.
-    fn checkAgainstLists(chain: [certificate], trusted: roots, now: int) -> void ! x509_error {
-        for i of 0..(trusted.lists.len() > 0 ? chain.len() : 0) {
-            if chain[i].issuer == chain[i].subject { continue }
-            var found = false
-            for j of 0..chain.len() + trusted.list.len() {
-                const signer = copy (j < chain.len() ? chain[j] : trusted.list[j - chain.len()])
-                if found || signer.subject != chain[i].issuer { continue }
-                switch checkSignature(chain[i], signer) {
-                    case ok(_): {
-                        notRevoked(chain[i], signer, trusted.lists, now)?
-                        found = true
-                    }
-                    case err(_): {}
+/// The revocation lists, applied along a chain the system accepted, with issuers found among the
+/// certificates sent and those trusted.
+fn checkAgainstLists(chain: [certificate], trusted: roots, now: int) -> void ! x509_error {
+    for i of 0..(trusted.lists.len() > 0 ? chain.len() : 0) {
+        if chain[i].issuer == chain[i].subject { continue }
+        var found = false
+        for j of 0..chain.len() + trusted.list.len() {
+            const signer = copy (j < chain.len() ? chain[j] : trusted.list[j - chain.len()])
+            if found || signer.subject != chain[i].issuer { continue }
+            switch checkSignature(chain[i], signer) {
+                case ok(_): {
+                    notRevoked(chain[i], signer, trusted.lists, now)?
+                    found = true
                 }
-            }
-            for k of 0..trusted.lists.len() {
-                if !found && trusted.lists[k].issuer == chain[i].issuer {
-                    return err(fail(x509_kind.revoked, "#(chain[i].commonName): cannot check its revocation list"))
-                }
+                case err(_): {}
             }
         }
+        for k of 0..trusted.lists.len() {
+            if !found && trusted.lists[k].issuer == chain[i].issuer {
+                return err(fail(x509_kind.revoked, "#(chain[i].commonName): cannot check its revocation list"))
+            }
+        }
+    }
+}
+
+meta if target.os == macos {
+    /// Asks macOS, through its `security` tool, whether it trusts the chain for a server of this name. The
+    /// tool is used rather than the framework, which cannot run on this program's threads. Any trouble
+    /// running it means no.
+    fn keychainAccepts(chain: [certificate], name: str) -> bool {
+        var accepted = false
+        switch askKeychain(chain, name) {
+            case ok(yes): accepted = yes
+            case err(_): {}
+        }
+        accepted
+    }
+
+    fn askKeychain(chain: [certificate], name: str) -> bool ! io_error {
+        /// A private folder, so that nothing can swap the certificates before they are read.
+        const folder = fs.tempDir("pelago-trust")?
+        var args: [string] = ["verify-cert", "-L", "-q", "-p", "ssl"]
+        if !name.isEmpty() {
+            args.push!("-s")
+            args.push!("#name")
+        }
+        for i of 0..chain.len() {
+            const at = "#(folder.path)/#i.pem"
+            fs.writeText(at, pem.encode("CERTIFICATE", chain[i].raw[..]))?
+            args.push!("-c")
+            args.push!(copy at)
+        }
+        const status = process.command("/usr/bin/security").args(args)
+            .stdout(process.stream.discard).stderr(process.stream.discard).run()?
+        ok(status.success())
     }
 }
 
