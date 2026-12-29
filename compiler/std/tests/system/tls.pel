@@ -71,6 +71,7 @@ const leafPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMR
 const otherPem = "-----BEGIN CERTIFICATE-----\nMIHnMIGaoAMCAQICAQkwBQYDK2VwMBMxETAPBgNVBAMMCG90aGVyIGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIb3RoZXIgY2Ew\nKjAFBgMrZXADIQD9FyQ4WqDHW2T7eM1gL6HZkf3r92sTxY7XAurINen2GKMTMBEw\nDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBuxJiViuVsedFWJAS2JwlmZR7TFzLM\nXXlBP40ZXHRb2SAwCw4B9lHgOaMfn2pRC++eUpFJD1IjbEL87iIleBYI\n-----END CERTIFICATE-----\n"
 const keyPem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n-----END PRIVATE KEY-----\n"
 const clientPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLdGVzdCBjbGll\nbnQwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDAjAFBgMrZXADQQCRFvNpAtpiuYxrPSRiOoJMwnLGPtuh4JZE\nOvfCB/OZ5g0dk6hHYZsl727b5E1TqTOEsTbJr+Wpa10t4S6oZeMN\n-----END CERTIFICATE-----\n"
+const secondPem = "-----BEGIN CERTIFICATE-----\nMIIBETCBxKADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFTETMBEGA1UEAwwKb3RoZXIudGVz\ndDAqMAUGAytlcAMhAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUozww\nOjAMBgNVHRMBAf8EAjAAMBUGA1UdEQQOMAyCCm90aGVyLnRlc3QwEwYDVR0lBAww\nCgYIKwYBBQUHAwEwBQYDK2VwA0EAcmX/i7dGO8KMA/xs/V0oAeDMlmxh6VZ63gPn\nrssP6wmNWPY916+gVaC3xv29WPTYk/XDVCZrXcp31pIbrYceDQ==\n-----END CERTIFICATE-----\n"
 
 fn entropy(n: int) -> [byte] {
     var out: [byte] = []
@@ -347,6 +348,44 @@ fn resumption() -> int ! error {
     ok(0)
 }
 
+/// A server with certificates for two names, asked for one.
+fn byName(asked: string, highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var c = tls.engine.clientUpTo(
+        highest,
+        asked,
+        tls.client_config { roots: copy roots, alpn: [] },
+        entropy(3),
+        at,
+    )?
+    const first = tls.identity.fromPem(leafPem, keyPem)?
+    const other = tls.identity.fromPem(secondPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config { identity: first, more: [other], alpn: [] },
+        entropy(4),
+        at,
+    )?
+    var said = ""
+    for i of 0..4 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "server: #(describe(e))" }
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                if said == "" { said = "client: #(describe(e))" }
+            }
+        }
+    }
+    print("asked #asked #highest: #(c.established()) #said")
+    ok(0)
+}
+
 fn main() -> void ! error {
     schedule()
     const now = 1800000000
@@ -390,6 +429,11 @@ fn main() -> void ! error {
     mutual("no client certificate 1.2", false, caPem, 771)?
     mutual("untrusted client certificate", true, otherPem, 772)?
     resumption()?
+    for version of [772, 771] {
+        byName("pelago.test", version)?
+        byName("other.test", version)?
+        byName("third.test", version)?
+    }
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?

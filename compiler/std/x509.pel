@@ -166,6 +166,9 @@ pub struct certificate {
     /// A constraint on a kind of name this module cannot check.
     pub otherConstraints: bool
     pub version: int
+
+    //~ Whether the certificate is for the host name or address `name`.
+    fn isFor(self, name: str) -> bool = names(self, name)
 }
 
 fn broken() -> x509_error = fail(x509_kind.malformed, "not a well-formed certificate")

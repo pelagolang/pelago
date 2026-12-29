@@ -618,6 +618,9 @@ pub struct session {
 
 pub struct server_config {
     pub identity: identity
+    //~ Further certificates, for other server names. The one whose certificate is for the name the client asks
+    //~ for is used (the first the client can verify, if several are); `identity` when none is.
+    pub more: [identity] = []
     //~ Protocols this server speaks, best first; empty accepts any client and picks none.
     pub alpn: [string]
     //~ Set, every client must show a certificate that leads to one of these; `peerCertificate` says whose.
@@ -664,6 +667,7 @@ pub struct engine {
     roots: x509.roots
     offeredAlpn: [string]
     id: identity
+    more: [identity]
     random: csprng.csrng
     now: time.moment
 
@@ -767,6 +771,7 @@ pub struct engine {
         var e = blankEngine(entropy, now)
         e.isServer = true
         e.id = copy config.identity
+        e.more = copy config.more
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
         if config.ticketKey.len() != 0 && config.ticketKey.len() != 32 {
@@ -890,6 +895,7 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         roots: x509.roots.empty(),
         offeredAlpn: [],
         id: identity { chain: [], kind: secret_kind.none_, scalar: [], rsaParts: [] },
+        more: [],
         random: csprng.csrng.fromKey(entropy),
         now: now,
         at: stage.hello,
@@ -1873,6 +1879,8 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
     const groups = numbers(gr.vec!(2)?)?
     var sr = readerOf(ext.bodies[s])
     const schemes = numbers(sr.vec!(2)?)?
+    readNames(e!, ext)?
+    pickIdentity(e!, schemes)
     const scheme = chooseScheme(e.id.kind, schemes)
     if scheme == 0 { return err(fault(tls_kind.noCommonSuite, 40, "the client accepts no signature this key can make")) }
 
@@ -1895,8 +1903,6 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
             theirs = copy key
         }
     }
-
-    readNames(e!, ext)?
 
     if group == 0 {
         if e.retried { return err(illegal("the client did not send the share that was asked for")) }
@@ -1980,6 +1986,28 @@ fn answerClientHello(
     e.writeKeys = keysFrom(e.suite, serverData)
     e.nextRead = keysFrom(e.suite, clientData)
     e.at = e.clientRoots.len() > 0 ? stage.certificate : stage.finished
+}
+
+/// Puts the identity for the server name the client asked for in front.
+fn pickIdentity(inout e: engine, schemes: [int]) {
+    if e.more.len() > 0 && e.serverName.len() > 0 && !usableFor(e.id, e.serverName, schemes) {
+        var found = -1
+        for i of 0..e.more.len() {
+            if found < 0 && usableFor(e.more[i], e.serverName, schemes) { found = i }
+        }
+        if found >= 0 { e.id = copy e.more[found] }
+    }
+}
+
+fn usableFor(id: identity, name: str, schemes: [int]) -> bool {
+    var fits = false
+    if chooseScheme(id.kind, schemes) != 0 {
+        switch x509.parse(id.chain[0]) {
+            case ok(leaf): fits = leaf.isFor(name)
+            case err(_): {}
+        }
+    }
+    fits
 }
 
 /// A server's certificate and proof, after asking for the client's when it wants one.
@@ -2335,7 +2363,9 @@ fn answerOldHello(
     var gr = readerOf(ext.bodies[g])
     const groups = numbers(gr.vec!(2)?)?
     var sr = readerOf(ext.bodies[s])
-    const scheme = chooseScheme(e.id.kind, numbers(sr.vec!(2)?)?)
+    const schemes = numbers(sr.vec!(2)?)?
+    pickIdentity(e!, schemes)
+    const scheme = chooseScheme(e.id.kind, schemes)
     var group = 0
     for offered of groups {
         if group == 0 && (offered == groupX25519 || offered == groupP256) { group = offered }

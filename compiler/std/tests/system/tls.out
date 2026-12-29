@@ -43,6 +43,12 @@ capped at 1.2: true, resumed false false, server seen true, 3 bytes, ticket fals
 no ticket key: true, resumed false false, server seen true, 3 bytes, ticket false
 certificate wanted: true, resumed false false, server seen true, 3 bytes, ticket false
 forged proof: server: the proof for the ticket is wrong [51]
+asked pelago.test 772: true 
+asked other.test 772: true 
+asked third.test 772: false client: third.test: the certificate is for another name (CN=pelago.test) [42]
+asked pelago.test 771: true 
+asked other.test 771: true 
+asked third.test 771: false client: third.test: the certificate is for another name (CN=pelago.test) [42]
 downgrade: the server speaks TLS 1.3, so this downgrade was forced by someone in between [47]
 http: the other side does not speak TLS [10]
 huge record: a record is too long [22]
