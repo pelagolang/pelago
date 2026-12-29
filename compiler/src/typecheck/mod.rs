@@ -138,6 +138,8 @@ pub struct Typed {
     pub c_long_doubles: std::collections::HashSet<DefId>,
     /// Those of them also written `@packed` or `@align(n)`.
     pub c_layouts: HashMap<DefId, CLayout>,
+    /// Of a struct with `@align` on a field: the least alignment of each field, or 0.
+    pub field_aligns: HashMap<DefId, Vec<u32>>,
     /// The members of the `@c struct`s that have bit fields.
     pub c_bits: HashMap<DefId, Vec<BitMember>>,
     pub diagnostics: Vec<Diagnostic>,
@@ -537,6 +539,7 @@ pub(crate) struct Checker<'p> {
     c_structs: std::collections::HashSet<DefId>,
     pub(crate) c_bits: HashMap<DefId, Vec<BitMember>>,
     c_layouts: HashMap<DefId, CLayout>,
+    field_aligns: HashMap<DefId, Vec<u32>>,
     /// How many `unsafe` blocks enclose the code being checked (an `unsafe fn` body counts as one).
     unsafe_depth: u32,
     /// `async fn` functions and the type of the value they produce (callers see `future<T>`).
@@ -656,6 +659,7 @@ impl<'p> Checker<'p> {
             c_vectors: std::collections::HashSet::new(),
             c_long_doubles: std::collections::HashSet::new(),
             c_layouts: HashMap::new(),
+            field_aligns: HashMap::new(),
             c_bits: HashMap::new(),
             unsafe_depth: 0,
             async_fns_decl: std::collections::HashSet::new(),
@@ -864,6 +868,7 @@ impl<'p> Checker<'p> {
             c_vectors: self.c_vectors,
             c_long_doubles: self.c_long_doubles,
             c_layouts: self.c_layouts,
+            field_aligns: self.field_aligns,
             c_bits: self.c_bits,
             diagnostics,
         }
@@ -1266,6 +1271,9 @@ impl<'p> Checker<'p> {
                     self.c_long_doubles.insert(def);
                 }
                 self.register_c_layout(file, def, &item.attrs);
+                if matches!(item.kind, ItemKind::Struct(_)) {
+                    self.register_field_aligns(file, def, &d.members);
+                }
                 self.register_bit_fields(file, def, &d.members);
                 if item.mods.is_linear {
                     self.linear.insert(def);
@@ -1572,18 +1580,9 @@ impl<'p> Checker<'p> {
                 layout.union |= name == "union";
                 continue;
             }
-            let n = match a.args.as_slice() {
-                [e] if matches!(e.kind, ExprKind::Int) => {
-                    let src = &self.program.module(file).src;
-                    src[e.span.start as usize..e.span.end as usize]
-                        .parse::<u32>()
-                        .ok()
-                }
-                _ => None,
-            };
-            match n {
-                Some(n @ (1 | 2 | 4 | 8 | 16)) => layout.align = n,
-                _ => self.err(
+            match self.align_of_attr(file, a) {
+                Some(n) => layout.align = n,
+                None => self.err(
                     Code::BadAttributeUse,
                     a.name.span,
                     "`@align` takes 1, 2, 4, 8 or 16",
@@ -1593,6 +1592,47 @@ impl<'p> Checker<'p> {
         if layout != CLayout::default() {
             self.c_layouts.insert(def, layout);
         }
+    }
+
+    /// The `n` of `@align(n)`, if it is one C can be asked for.
+    fn align_of_attr(&self, file: ModuleId, a: &Attr) -> Option<u32> {
+        let [e] = a.args.as_slice() else { return None };
+        if !matches!(e.kind, ExprKind::Int) {
+            return None;
+        }
+        let src = &self.program.module(file).src;
+        let n = src[e.span.start as usize..e.span.end as usize]
+            .parse()
+            .ok()?;
+        matches!(n, 1 | 2 | 4 | 8 | 16).then_some(n)
+    }
+
+    /// `@align(n)` on a field of a struct: C's `aligned` on a member, which raises its alignment and never
+    /// lowers it. A `@c struct` with a field aligned to 16 is itself an `@align(16)` one, which crosses by address.
+    fn register_field_aligns(&mut self, file: ModuleId, def: DefId, members: &[Member]) {
+        let aligns: Vec<u32> = members
+            .iter()
+            .filter_map(|m| match m {
+                Member::Field(f) if self.text_in(file, &f.name) != "_" => Some(f),
+                _ => None,
+            })
+            .map(|f| {
+                f.attrs
+                    .iter()
+                    .filter(|a| self.text_in(file, &a.name) == "align")
+                    .filter_map(|a| self.align_of_attr(file, a))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        if aligns.iter().all(|&n| n == 0) {
+            return;
+        }
+        if aligns.contains(&16) && self.c_structs.contains(&def) {
+            let layout = self.c_layouts.entry(def).or_default();
+            layout.align = layout.align.max(16);
+        }
+        self.field_aligns.insert(def, aligns);
     }
 
     /// `name: uint32 : 4`: the bit fields of a `@c struct`.
