@@ -396,7 +396,9 @@ fn tls_streams_work_over_a_socket() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
     let src = std::fs::read_to_string(dir.join("tls_socket.pel")).unwrap();
     let expected = std::fs::read_to_string(dir.join("tls_socket.out")).unwrap();
-    let (out, err, code) = run_with(&["--native"], &src, &[], "");
+    // Not optimised: the trace test above already builds `std.tls` optimised, and optimising it again
+    // costs far more than this exchange takes.
+    let (out, err, code) = run_with(&["--native", "--no-opt"], &src, &[], "");
     assert_eq!(out, expected, "{err}");
     assert_eq!(code, 0);
 }
