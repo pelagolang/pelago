@@ -1605,10 +1605,16 @@ fn settle(tag: int, rx: receiver<int>, leads: bool, fd: int, op: ptr, deadline: 
         if said == 0 {
             reason = 0 - (cancelled() ? eInterrupted : eTimedOut)
             if giveUp(fd, op) {
-                if remove(tag) { return reason }
+                if remove(tag) {
+                    /// The lead may have been handed to this task while it gave up: it goes on to another, or
+                    /// nobody would watch again.
+                    if (rx.tryRecv() ?? 0) == lead { handOn() }
+                    return reason
+                }
                 reason = 0
             }
             /// Its message is on the way.
+            said = rx.recv() ?? woken
             said = rx.recv() ?? woken
         }
         if said == woken { return reason }

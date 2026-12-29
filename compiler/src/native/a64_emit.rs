@@ -874,6 +874,21 @@ impl Em<'_, '_> {
                 let off = self.env.data_off[imm(&ops[1]) as usize];
                 self.a().lea_sect(r(&ops[0]), Sect::Data, off);
             }
+            op::FOREIGNADDR => {
+                let (d, k) = (r(&ops[0]), imm(&ops[1]) as usize);
+                match self.env.foreign_direct.get(k).copied().flatten() {
+                    Some(l) => {
+                        self.a().lea_label(d, l);
+                        self.a().ldr(hw::X16, d, 0, 8);
+                        self.a().add_rr(d, d, hw::X16);
+                    }
+                    None => {
+                        let slot = self.env.foreign_slots[k];
+                        self.a().lea_sect(d, Sect::Idata, slot);
+                        self.a().ldr(d, d, 0, 8);
+                    }
+                }
+            }
             op::FUNCADDR => {
                 let Operand::Sym(n) = ops[1] else {
                     panic!("funcaddr without a function")

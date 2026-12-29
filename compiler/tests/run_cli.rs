@@ -1399,6 +1399,116 @@ fn a_module_value_is_made_before_any_thread_reads_it() {
     }
 }
 
+#[test]
+fn unsigned_integers_convert_to_floats_with_their_value() {
+    let src = r#"fn f8(a: uint8) -> float64 = a to float64
+fn f16(a: uint16) -> float64 = a to float64
+fn f32(a: uint32) -> float64 = a to float64
+fn f64u(a: uint64) -> float64 = a to float64
+fn g64(a: uint64) -> float32 = a to float32
+fn i8_(a: int8) -> float64 = a to float64
+fn main() {
+    print(f8(203), f16(60000), f32(4000000000), f64u(18000000000000000000), i8_(-5))
+    print(f64u(9223372036854775808), f64u(9223372036854776833), f64u(18446744073709551615), g64(9223372586610589697), f64u(7))
+}
+"#;
+    let want = "203 60000 4000000000 18000000000000000000 -5\n9223372036854776000 9223372036854778000 18446744073709552000 9223373000000000000 7\n";
+    for flags in [["--interp"], ["--native"]] {
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(out, want, "{flags:?}: {err}");
+        assert_eq!(code, 0, "{err}");
+    }
+}
+
+#[test]
+fn temporary_texts_inside_an_else_are_dropped_each_time() {
+    let src = r#"fn text() -> string {
+    var s = ""
+    s.pushByte!(65 to byte)
+    s
+}
+
+fn size(s: str) -> int = s.len()
+
+fn main() {
+    var n = 0
+    if n > 0 { print(n) } else if n == 0 {
+        while n < 10 {
+            const k = size(text())
+            n += k
+        }
+        var m = 0
+        while m < 10 {
+            m += 1
+            n += size(text())
+        }
+        for _ of 0..10 { n += size(text()) }
+    }
+    print(n)
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("pelago-else-temps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.pel");
+    std::fs::write(&file, src).unwrap();
+    for how in ["--interp", "--native"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", how, "--leak-check"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "30\n", "{how}");
+        assert!(
+            out.status.success(),
+            "{how}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_void_body_that_is_one_expression_still_reports_success() {
+    let src = r#"fn fails(n: int) -> void ! string {
+    if n > 0 { return err("bad number #n, long enough to be on the heap") }
+}
+
+fn pick(n: int) -> void ! string = n > 0 ? fails(n) : fails(0)
+fn branch(n: int) -> void ! string = if n > 0 { fails(n) } else { fails(0) }
+fn arms(n: int) -> void ! string = switch n {
+    case 0: fails(0)
+    case _: fails(n)
+}
+fn direct(n: int) -> void ! string = fails(n)
+
+fn show(r: void ! string) {
+    switch r { case ok(_): print("ok") case err(e): print(e) }
+}
+
+fn main() {
+    for n of [2, 0, 3, 0] {
+        show(pick(n))
+        show(branch(n))
+        show(arms(n))
+        show(direct(n))
+    }
+}
+"#;
+    let want: String = [2, 0, 3, 0]
+        .iter()
+        .map(|&n| match n {
+            0 => "ok\n".repeat(4),
+            _ => format!("bad number {n}, long enough to be on the heap\n").repeat(4),
+        })
+        .collect();
+    for flags in [["--interp", "--leak-check"], ["--native", "--leak-check"]] {
+        let (out, err, code) = run_with(&flags, src, &[], "");
+        assert_eq!(out, want, "{flags:?}: {err}");
+        assert_eq!(code, 0, "{flags:?}: {err}");
+        assert!(!err.contains("leaked"), "{flags:?}: {err}");
+    }
+}
+
 /// Leaving with `?` half-way through building a value drops the parts already made.
 #[test]
 fn a_value_left_unfinished_drops_its_parts() {
