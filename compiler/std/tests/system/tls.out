@@ -43,6 +43,15 @@ capped at 1.2: true, resumed false false, server seen true, 3 bytes, ticket fals
 no ticket key: true, resumed false false, server seen true, 3 bytes, ticket false
 certificate wanted: true, resumed false false, server seen true, 3 bytes, ticket false
 forged proof: server: the proof for the ticket is wrong [51]
+0-rtt first: true, resumed false, taken false 0 bytes, logged false, 3 bytes after
+0-rtt resumed: true, resumed true, taken true 4 bytes, logged true, 3 bytes after
+0-rtt replayed: server took 0 early bytes
+0-rtt clocks apart: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
+0-rtt not offered by the server: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
+0-rtt other ticket key: true, resumed false, taken false 0 bytes, logged false, 3 bytes after
+0-rtt ticket older than the memory: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
+0-rtt small limit: true, resumed false, taken false 0 bytes, logged false, 3 bytes after
+0-rtt more than the ticket allows: true, resumed true, taken false 0 bytes, logged false, 3 bytes after
 asked pelago.test 772: true 
 asked other.test 772: true 
 asked third.test 772: false client: third.test: the certificate is for another name (CN=pelago.test) [42]

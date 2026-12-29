@@ -518,6 +518,85 @@ fn noSigning(highest: int) -> int ! error {{
 }}
 
 /// Both sides draw the same exported key and log the same secrets.
+/// One connection with 0-RTT in play. `replay` is a first flight seen before, given to a new server.
+fn zeroRtt(
+    label: str,
+    kept: tls.session?,
+    memory: tls.early_data?,
+    key: [byte],
+    at: int,
+    clientAt: int,
+    inout flight: [byte],
+    replay: bool,
+) -> tls.session? ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var config = tls.client_config {{ roots: copy roots, alpn: ["h2"], logKeys: true }}
+    config.session = copy kept
+    config.earlyData = [7, 8, 9, 10]
+    var c = tls.engine.client("pelago.test", config!!, entropy(3), time.fromUnix(clientAt))?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var server = tls.server_config {{ identity: id, alpn: ["h2"], ticketKey: copy key, logKeys: true }}
+    server.earlyData = copy memory
+    var s = tls.engine.server(server!!, entropy(at % 251), time.fromUnix(at))?
+    var taken = 0
+    for i of 0..4 {{
+        var sent = c.takeOutgoing!()
+        if i == 0 {{
+            if replay {{ sent = copy flight }} else {{ flight = copy sent }}
+        }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+        taken += s.takeEarlyData!().len()
+        /// A replayed flight has nobody who can answer the server.
+        if replay {{
+            print("#label: server took #taken early bytes")
+            return ok(none)
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+    }}
+    c.write!([1, 2, 3])?
+    s.received!(c.takeOutgoing!())?
+    var got = [0; 8].toList()
+    const n = s.read!(got[..]!)
+    var shared = false
+    for line of s.keyLog() {{ if line.startsWith("CLIENT_EARLY_TRAFFIC_SECRET") {{ shared = true }} }}
+    print(
+        "#label: #(s.established() && c.established()), resumed #(c.resumed()), taken #(c.earlyDataAccepted()) #taken bytes, logged #shared, #n bytes after",
+    )
+    ok(c.session())
+}}
+
+fn zeroRttAll() -> int ! error {{
+    const key = entropy(9)
+    const at = 1800000000
+    const memory = tls.earlyData(1000, time.fromUnix(at))
+    var flight: [byte] = []
+    const first = zeroRtt("0-rtt first", none, copy memory, key, at, at, flight!, false)?
+    zeroRtt("0-rtt resumed", copy first, copy memory, key, at + 60, at + 60, flight!, false)?
+    zeroRtt("0-rtt replayed", copy first, copy memory, key, at + 61, at + 61, flight!, true)?
+    zeroRtt("0-rtt clocks apart", copy first, copy memory, key, at + 90, at + 130, flight!, false)?
+    zeroRtt("0-rtt not offered by the server", copy first, none, key, at + 60, at + 60, flight!, false)?
+    zeroRtt("0-rtt other ticket key", copy first, copy memory, entropy(10), at + 60, at + 60, flight!, false)?
+    const later = tls.earlyData(1000, time.fromUnix(at + 30))
+    zeroRtt("0-rtt ticket older than the memory", copy first, copy later, key, at + 60, at + 60, flight!, false)?
+    const small = tls.earlyData(2, time.fromUnix(at))
+    const tiny = zeroRtt("0-rtt small limit", none, copy small, key, at, at, flight!, false)?
+    zeroRtt("0-rtt more than the ticket allows", copy tiny, copy small, key, at + 60, at + 60, flight!, false)?
+    ok(0)
+}}
+
 fn secrets(highest: int) -> int ! error {{
     var roots = x509.roots.empty()
     roots.addPem!(caPem)?
@@ -570,6 +649,7 @@ fn main() -> void ! error {{
     mutual("no client certificate 1.2", false, caPem, 771)?
     mutual("untrusted client certificate", true, otherPem, 772)?
     resumption()?
+    zeroRttAll()?
     for version of [772, 771] {{
         byName("pelago.test", version)?
         byName("other.test", version)?
