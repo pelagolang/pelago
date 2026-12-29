@@ -824,3 +824,73 @@ fn a_call_cannot_change_a_module_var_that_is_in_use() {
         "{g}fn f(a: [string]) {{ g.clear!() }}\nfn t() {{ f(copy g) }}"
     ));
 }
+
+const MK: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+
+#[test]
+fn views_follow_the_value_that_holds_them() {
+    let flag = |body: &str, needle: &str| flagged(&format!("{MK}{body}"), needle);
+    flag("fn t() -> str { const s = mk()\n s }", "points into `s`");
+    flag(
+        "fn t() { var v: str = \"\"\n { const s = mk()\n v = s }\n print(v) }",
+        "points into `s`",
+    );
+    for body in [
+        "var v: str = s\n s = mk()\n print(v)",
+        "const v = same(s)\n s = mk()\n print(v)",
+        "var l: [str] = []\n l.push!(s[0..])\n s = mk()\n print(l)",
+        "const p = (s[0..], 1)\n s = mk()\n print(p.0)",
+        "const v = s[0..]\n const f = [inout s] () ~> { s = mk() }\n f()\n print(v)",
+    ] {
+        flag(
+            &format!("fn same(x: str) -> str = x\nfn t() {{ var s = mk()\n {body} }}"),
+            "points into `s`",
+        );
+    }
+    flag("fn t() { const v: str = mk()\n print(v) }", "temporary");
+    flag(
+        "fn same(x: str) -> str = x\nfn t() { const v = same(mk())\n print(v) }",
+        "temporary",
+    );
+}
+
+#[test]
+fn views_that_stay_in_reach_are_fine() {
+    for body in [
+        "var s = mk()\n const v = s[0..]\n print(v)\n s = mk()\n print(s)",
+        "const s = mk()\n var l: [str] = []\n l.push!(s[0..])\n print(l)",
+        "var xs = [mk()]\n const f = () ~> print(xs)\n xs = [mk()]\n f()",
+    ] {
+        clean(&format!("{MK}fn t() {{ {body} }}"));
+    }
+}
+
+#[test]
+fn borrowed_by_something_still_running() {
+    const GEN: &str = "fn gen(xs: [int]) -> iter<int> { for x of xs { yield x } }\n";
+    flagged(
+        &format!("{GEN}fn t() {{ var xs = [1]\n for x of gen(xs) {{ xs.push!(x) }} }}"),
+        "while a `for` loop goes over it",
+    );
+    flagged(
+        &format!("{GEN}fn t() {{ var xs = [1]\n const g = gen(xs)\n xs = [2]\n for x of g {{ print(x) }} }}"),
+        "points into `xs`",
+    );
+    flagged(
+        "fn walk(inout xs: [int], f: fn()) { f() }\nfn t() { var xs = [1]\n walk(xs!, [inout xs] () ~> { xs.push!(1) }) }",
+        "changed by the closure",
+    );
+    flagged(
+        "fn t() { var xs = [1]\n scope s { s.spawn(() ~> print(xs))\n xs.push!(1) } }",
+        "still used by a task",
+    );
+    clean(
+        "fn t() { var xs = [1]\n scope s { s.spawn(() ~> print(xs))\n print(xs) }\n xs.push!(1) }",
+    );
+    flagged(
+        "fn t() { const xs = [1]\n const f = () ~> print(xs)\n spawn(f) }",
+        "may point at variables",
+    );
+    flagged("fn t(f: fn()) { spawn(f) }", "may point at variables");
+    clean("fn t() { const xs = [1]\n spawn([sink xs] () ~> print(xs)) }");
+}
