@@ -3,7 +3,7 @@
 //! A module `var` is in reach of every function, so a callee can replace or clear one that its caller
 //! has lent it, is looping over or holds a view of. That would free memory still in use. This module
 //! works out which variables each function can write, following the calls it makes, so that the
-//! checker can refuse the borrow.
+//! checker can refuse it.
 //!
 //! A call through a function value may be any function or closure that was ever used as a value, and
 //! a call through an `obj` or an interface any method of that name.
