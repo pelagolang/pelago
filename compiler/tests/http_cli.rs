@@ -228,3 +228,98 @@ fn client_and_server_over_loopback() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// A test authority and a certificate for localhost signed by it, both valid for a hundred years.
+const AUTHORITY: &str = r#"-----BEGIN CERTIFICATE-----
+MIIBpzCCAU2gAwIBAgIUTTm+lP2O6sdCuoAcpDCM7WqeATowCgYIKoZIzj0EAwIw
+IDEeMBwGA1UEAwwVcGVsYWdvIHRlc3QgYXV0aG9yaXR5MCAXDTI2MTIyOTAwNTky
+MVoYDzIxMjYxMjA1MDA1OTIxWjAgMR4wHAYDVQQDDBVwZWxhZ28gdGVzdCBhdXRo
+b3JpdHkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARAQGZbmy7cDp1QcakmsOPM
+fYdiqVujP2WtbvMuzBS9fXpB/GahRFXUkh698usiYzeL5pvoflm1T4ipv1El2fLE
+o2MwYTAdBgNVHQ4EFgQUON/ntN8/E6g6wskiwskMFlmciNswHwYDVR0jBBgwFoAU
+ON/ntN8/E6g6wskiwskMFlmciNswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8E
+BAMCAgQwCgYIKoZIzj0EAwIDSAAwRQIgbb17C/QsAbMi3a44jZWS+wyuCCSMJgb5
+rpoF1oCyCJoCIQDrlXG8R6PXTn7wkG8LYqZybbfZQb2CC4RYvvBzKUW3tQ==
+-----END CERTIFICATE-----
+"#;
+
+const HTTPS: &str = r##"
+import std.http
+import std.io
+import std.net.ip
+import std.x509
+
+const CHAIN = "-----BEGIN CERTIFICATE-----\nMIIBxTCCAWugAwIBAgIUa/0vY8pY9plIAt/mui7U9D5nvg0wCgYIKoZIzj0EAwIw\nIDEeMBwGA1UEAwwVcGVsYWdvIHRlc3QgYXV0aG9yaXR5MCAXDTI2MTIyOTAwNTky\nMVoYDzIxMjYxMjA1MDA1OTIxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAATcSSJJhNJS5CMF3cCLE2Na0on/VWaCycgCbMr+\nEsbJDJn8f7MFLbtCEPYoibKcdG+2TgKuHzPFEATntVU9O2dpo4GMMIGJMBoGA1Ud\nEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsG\nAQUFBwMBMAsGA1UdDwQEAwIHgDAdBgNVHQ4EFgQUHoaT0wp18mgLXljAV0AlKTL7\nrKMwHwYDVR0jBBgwFoAUON/ntN8/E6g6wskiwskMFlmciNswCgYIKoZIzj0EAwID\nSAAwRQIhAIk368DQWRR7KR9j6VQidS7Y2SyIMg5kZixiBUVqVlJTAiA6YljFnX2j\nHXcoLbvhcGXXszhQNpwjPzGFuRyVHvxlyg==\n-----END CERTIFICATE-----\n"
+const KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgylr71G05cY3TslVS\nIwYzNp3t43HE+0nkreiayHqEsTyhRANCAATcSSJJhNJS5CMF3cCLE2Na0on/VWaC\nycgCbMr+EsbJDJn8f7MFLbtCEPYoibKcdG+2TgKuHzPFEATntVU9O2dp\n-----END PRIVATE KEY-----\n"
+
+fn route(inout x: http.exchange) -> void ! error {
+    x.text!(200, "secret #(x.path)")?
+}
+
+fn get(c: http.client, address: str) -> string {
+    switch c.get(address) {
+        case ok(r):
+            switch r.text() {
+                case ok(t): "#(r.status) #t"
+                case err(_): "not text"
+            }
+        case err(e): "failed #(e.kind == http.http_kind.badCertificate)"
+    }
+}
+
+fn run() -> void ! http.http_error {
+    var server = http.listenTls(ip.endpoint { address: ip.localhost(), port: 0 }, CHAIN, KEY)?
+    const at = server.local()?
+    const port = at.port
+    const stop = server.stopper()
+    scope s {
+        s.spawn([sink port, sink stop] () ~> {
+            const c = http.newClient()
+            /// The same connection twice, then a name the certificate is not for.
+            print(get(c, "https://localhost:#port/a"))
+            print(get(c, "https://localhost:#port/b"))
+            print(get(c, "http://localhost:#port/c"))
+            /// A client that trusts nobody refuses the certificate.
+            const wary = http.clientTrusting(http.clientDefaults(), x509.roots.empty())
+            print(get(wary, "https://localhost:#port/d"))
+            stop.stop()
+        })
+        server.serve!(route, 0)?
+    }
+}
+
+fn main() {
+    switch run() {
+        case ok(_): print("done")
+        case err(e): print(e)
+    }
+}
+"##;
+
+#[test]
+fn https_between_our_client_and_server() {
+    let dir = std::env::temp_dir().join(format!("pelago-https-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.pel"), HTTPS).unwrap();
+    std::fs::write(dir.join("ca.pem"), AUTHORITY).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["run", "--native", "p.pel"])
+        .current_dir(&dir)
+        .env("SSL_CERT_FILE", dir.join("ca.pem"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "200 secret /a",
+            "200 secret /b",
+            "failed false",
+            "failed true",
+            "done"
+        ],
+        "{errors}"
+    );
+}

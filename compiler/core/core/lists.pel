@@ -451,33 +451,64 @@ impl<T> list<T> {
     //~ Sorts with a comparison that returns a negative number, zero or a positive number (stable).
     fn sortBy(inout self, cmp: fn(T, T) -> int) {
         const n = self.len()
-        var out: list<T> = []
+        if n < 2 { return }
+        /// A merge sort of the positions: the list stays as it was until the comparisons are over.
+        var order: list<int> = []
+        var next: list<int> = []
         var i = 0
         while i < n {
-            const h = rtAddrOf(self)
-            const x = rtClone<T>(rtOffset(rtHdrData(h), i * rtSizeOf<T>()))
-            var lo = 0
-            var hi = out.len()
-            while lo < hi {
-                const mid = lo + (hi - lo) / 2
-                const m = rtClone<T>(rtOffset(rtHdrData(rtAddrOf(out)), mid * rtSizeOf<T>()))
-                if cmp(m, rtClone<T>(rtAddrOf(x))) <= 0 { lo = mid + 1 } else { hi = mid }
-            }
-            out.insert!(lo, sink x)
+            order.push!(i)
+            next.push!(i)
             i += 1
         }
-        /// The sorted copies move into this buffer and the originals into `out`, which drops them: the buffer itself stays,
-        /// so sorting a window or a fixed array changes what it is a view of.
         const size = rtSizeOf<T>()
+        var width = 1
+        while width < n {
+            var start = 0
+            while start < n {
+                const mid = if n - start > width { start + width } else { n }
+                const end = if n - mid > width { mid + width } else { n }
+                var a = start
+                var b = mid
+                var k = start
+                while k < end {
+                    var first = b >= end
+                    if !first && a < mid {
+                        const data = rtHdrData(rtAddrOf(self))
+                        const x = rtClone<T>(rtOffset(data, order[a] * size))
+                        const y = rtClone<T>(rtOffset(data, order[b] * size))
+                        /// Equal items keep their order: the left run goes first.
+                        first = cmp(x, y) <= 0
+                    }
+                    if first {
+                        next[k] = order[a]
+                        a += 1
+                    } else {
+                        next[k] = order[b]
+                        b += 1
+                    }
+                    k += 1
+                }
+                start = end
+            }
+            var j = 0
+            while j < n {
+                order[j] = next[j]
+                j += 1
+            }
+            width *= 2
+        }
+        /// The items move to their places through a second buffer. The list keeps its own, so sorting
+        /// a window or a fixed array changes what it borrows.
+        const base = rtHdrData(rtAddrOf(self))
+        const tmp = rtAlloc(n * size)
         var k = 0
         while k < n {
-            rtSwapBytes(
-                rtOffset(rtHdrData(rtAddrOf(self)), k * size),
-                rtOffset(rtHdrData(rtAddrOf(out)), k * size),
-                size,
-            )
+            rtCopy(rtOffset(tmp, k * size), rtOffset(base, order[k] * size), size)
             k += 1
         }
+        rtCopy(base, tmp, n * size)
+        rtFree(tmp)
     }
 
     //~ The list cut into pieces of `size` (the last may be shorter).
