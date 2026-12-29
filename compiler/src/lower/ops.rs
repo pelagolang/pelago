@@ -8,7 +8,7 @@ impl<'a> Lowerer<'a> {
     /// `a + b`, `-a` or `a += b` on a user type: a call to the operator's method, when the checker
     /// recorded one for this expression.
     pub(crate) fn user_operator(&mut self, e: &'a Expr, _span: Span) -> Option<Res> {
-        let (def, map) = self.operator_target(e.span)?;
+        let (def, map) = self.operator_target(e)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
                 let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];
@@ -54,23 +54,58 @@ impl<'a> Lowerer<'a> {
 
     /// The method an operator calls, if it calls one. The checker resolves `a * b` on a bounded `T`
     /// through the bound; where this instance's `T` is a number there is no method, and the plain
-    /// operator does the work.
-    pub(crate) fn operator_target(&mut self, span: Span) -> Option<(DefId, HashMap<DefId, Ty>)> {
-        let (def, map) = self.call_target(span)?;
+    /// operator does the work. Where several `impl`s give the operator, `rhs` picks one.
+    pub(crate) fn operator_target(&mut self, e: &'a Expr) -> Option<(DefId, HashMap<DefId, Ty>)> {
+        let (def, map) = self.call_target(e.span)?;
+        let rhs = match &e.kind {
+            ExprKind::Binary { rhs, .. } | ExprKind::Assign { rhs, .. } => Some(rhs),
+            _ => None,
+        };
         let parent = self.res.def(def).parent;
         if let Some(parent) = parent.filter(|p| self.res.def(*p).kind == DefKind::Interface) {
             if let Some(&t) = map.get(&parent) {
                 let t = self.conc(t);
-                if matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_)) {
+                let other = rhs.and_then(|r| self.ty_of(r)).map(|r| self.conc(r));
+                if matches!(self.kind(t), TyKind::Int(_) | TyKind::Float(_))
+                    && other.is_none_or(|r| r == t)
+                {
                     return None;
+                }
+                if let Some(r) = other {
+                    let name = self.res.def(def).name.clone();
+                    if let Some(found) = self.find_operator_impl(parent, t, r, &name) {
+                        return Some(found);
+                    }
                 }
             }
         }
         Some((def, map))
     }
 
+    /// The method of the `impl iface` for `self_ty` that takes `rhs` on the right.
+    fn find_operator_impl(
+        &mut self,
+        iface: DefId,
+        self_ty: Ty,
+        rhs: Ty,
+        name: &str,
+    ) -> Option<(DefId, HashMap<DefId, Ty>)> {
+        let impls = self.typed.impls.clone();
+        for im in impls.iter().filter(|im| im.iface == Some(iface)) {
+            let Some(&m) = im.methods.get(name) else {
+                continue;
+            };
+            let mut map = HashMap::new();
+            let want = im.iface_args.first().copied().unwrap_or(im.self_ty);
+            if self.match_ty(im.self_ty, self_ty, &mut map) && self.match_ty(want, rhs, &mut map) {
+                return Some((m, map));
+            }
+        }
+        None
+    }
+
     pub(crate) fn user_operator_into(&mut self, e: &'a Expr, dst: Value) -> Option<Res> {
-        let (def, map) = self.operator_target(e.span)?;
+        let (def, map) = self.operator_target(e)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
                 let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];

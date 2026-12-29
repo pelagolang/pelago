@@ -91,6 +91,8 @@ mod tests {
             "fn main() {\n    print(\"hi\")\n}\n",
             "import std.collections.deque.{ deque }\n\ntype point { x: int, y: int }\n\nfn main() {\n    var q = deque<point>.new()\n    q.pushBack!(point(1, 2))\n    var xs = [3, 1, 2]\n    xs.sort!()\n    print(\"#(xs) #(q.len)\")\n}\n",
             "fn main() {\n    let x: int = \"no\"\n    missing(x)\n}\n",
+            // A long braid cycle adds to `core`, so the kept one does not fit.
+            "fn main() {\n    const a: (int, int, int, int, int, int, int; 7) = (1, 2, 3, 4, 5, 6, 7)\n    print(a.seventh(0))\n}\n",
         ];
         for source in sources {
             // A new thread has nothing kept, so it does it all.

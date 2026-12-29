@@ -1,8 +1,9 @@
 /// The braid: `(A, B; N)` or `braid<A, B; N>`, a fixed run of N slots whose types alternate.
 ///
 /// The slots lie one after the other like the fields of a struct (section 5 of the design), so pair `p` starts at
-/// `p * rtSizeOf<(A, B)>()` and slot B sits at the offset B has inside a pair. Every method here is written for a
-/// cycle of two types; a longer cycle has the type, the literal and constant slots, nothing more.
+/// `p * rtSizeOf<(A, B)>()` and slot B sits at the offset B has inside a pair. A cycle of two types has the most
+/// methods; three to six have the round methods written out below, and the compiler writes the same ones for a
+/// longer cycle a program names (`braidgen.rs`).
 /// The checker (`typecheck/call.rs`, `braid_rules`) adds what a signature cannot say: `tail` needs an odd `N`,
 /// `swap` and `asPairs` an even one, `toArray` one type in the cycle.
 
@@ -368,7 +369,8 @@ impl<A, B, meta K: int> [(A, B); K] {
 }
 
 //~ A cycle of three types, `(A, B, C; N)`: what the cycle of two has for reading, with a round (A, B, C) in place of a pair.
-//~ (Cycles of four, five and six types follow below, with `fourth`, `fifth` and `sixth`; longer ones have the type, literals and constant slots.)
+//~ (Cycles of four, five and six types follow below, with `fourth`, `fifth` and `sixth`; longer ones carry on with
+//~ `seventh`, `eighth` and so on.)
 impl<A, B, C, meta N: int> (A, B, C; N) {
     //~ Slots, `N`.
     fn len(self) -> int = N
