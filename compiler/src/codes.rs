@@ -4,6 +4,9 @@
 //! to: 01 syntax, 02 names, 03 types, 04 interfaces and `switch`, 05 ownership, 06 promises,
 //! 07 packages and `meta`. A code is never renumbered or reused. Notes about features that are not
 //! built yet have none.
+//!
+//! Each code has a page in `docs/errors/` (`pelago explain` prints it) with a program that reports
+//! it and the same program fixed; `tests/error_pages.rs` runs both.
 
 macro_rules! codes {
     ($($name:ident = $code:literal, $title:literal;)*) => {
@@ -23,6 +26,13 @@ macro_rules! codes {
                     .iter()
                     .copied()
                     .find(|c| c.as_str().eq_ignore_ascii_case(number))
+            }
+
+            /// What the code means, with a program that fails and the same one fixed (Markdown).
+            pub const fn page(self) -> &'static str {
+                match self {
+                    $(Code::$name => include_str!(concat!("../../docs/errors/", $code, ".md")),)*
+                }
             }
 
             /// The number as it is printed: `E0201`.

@@ -1,0 +1,6 @@
+error[E0501]: `s` was moved on line 5 and cannot be used again; write `copy s` there to keep it
+ --> use_after_move.pel:6:11
+  |
+6 |     print(s.len())
+  |           ^
+  |

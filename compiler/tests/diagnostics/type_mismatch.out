@@ -1,0 +1,6 @@
+error[E0301]: this has type `string`, but `int` is expected
+ --> type_mismatch.pel:2:17
+  |
+2 |     const n: int = "no"
+  |                    ^^^^
+  |

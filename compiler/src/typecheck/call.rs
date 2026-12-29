@@ -1374,7 +1374,11 @@ impl<'p> Checker<'p> {
                 (CallMark::None, CallMark::Changes) => format!("`{n}` only reads; remove the `!`"),
                 (CallMark::None, _) => format!("`{n}` only reads; remove the `!!`"),
             };
-            self.err(Code::MissingCallMark, name.span, msg);
+            let code = match wanted {
+                CallMark::None => Code::ExtraCallMark,
+                _ => Code::MissingCallMark,
+            };
+            self.err(code, name.span, msg);
         }
         let mut map = m.map.clone();
         let own = self.fresh_map(&m.sig.generics, e.span);
