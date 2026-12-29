@@ -681,6 +681,8 @@ pub struct engine {
     suite: int
     group: int
     share: [byte]
+    /// The key shares of the hello last sent, as they went out.
+    shares: [byte]
     helloRandom: [byte]
     sessionId: [byte]
     transcript: [byte]
@@ -911,6 +913,7 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         suite: 0,
         group: 0,
         share: [],
+        shares: [],
         helloRandom: [],
         sessionId: [],
         transcript: [],
@@ -1061,20 +1064,24 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
         extension(ext!, 16, list)
     }
     if cookie.len() > 0 { extension(ext!, 44, cookie) }
-    var list: [byte] = []
-    const mine = publicShare(e!)
-    /// The first hello offers the hybrid and X25519 alone, with one X25519 key for both.
-    if e.group == groupX25519 && !e.capped && !e.retried {
-        if mlkem.keyPair(e.random.bytes!(64)) is some(pair) {
-            e.kemSecret = copy pair.1
-            put(list!, groupHybrid, 2)
-            vector(list!, 2, joined(pair.0, mine))
+    /// A retry that asked for no other group gets the very same shares again.
+    if e.shares.len() == 0 {
+        var list: [byte] = []
+        const mine = publicShare(e!)
+        /// The first hello offers the hybrid and X25519 alone, with one X25519 key for both.
+        if e.group == groupX25519 && !e.capped && !e.retried {
+            if mlkem.keyPair(e.random.bytes!(64)) is some(pair) {
+                e.kemSecret = copy pair.1
+                put(list!, groupHybrid, 2)
+                vector(list!, 2, joined(pair.0, mine))
+            }
         }
+        put(list!, e.group, 2)
+        vector(list!, 2, mine)
+        e.shares = copy list
     }
-    put(list!, e.group, 2)
-    vector(list!, 2, mine)
     var shares: [byte] = []
-    vector(shares!, 2, list)
+    vector(shares!, 2, e.shares)
     extension(ext!, 51, shares)
     if e.offer.len() > 0 {
         offerSession(e!, body, ext)
@@ -1395,9 +1402,11 @@ fn takeContent(inout e: engine, content: int, payload: [byte]) -> void ! tls_err
         if payload.len() == 0 { return err(unexpected()) }
         if payload.len() != 2 { return err(decodeError()) }
         const description = payload[1] to int
+        /// Before TLS 1.3 a warning may be passed over; some servers send one about the name they were asked for.
+        const passed = payload[0] == 1 && (e.old || (!e.isServer && e.at == stage.hello))
         if description == 0 {
             e.closed = true
-        } else if description == 90 {
+        } else if description == 90 || passed {
             quietRecord(e!)?
         } else {
             return err(fault(tls_kind.peerAlert, description, "the other side reported alert #description (#(alertName(description)))"))
@@ -1663,12 +1672,16 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
             if group != groupP256 ||
                 e.group == groupP256 { return err(illegal("the server asked for a group that was not offered")) }
             e.group = group
+            e.shares = []
+            secret.wipe(e.kemSecret!)
+            e.kemSecret = []
         } else if cookie.len() == 0 {
             return err(illegal("the server asked again for nothing new"))
         }
         replaceFirstHello(e!)
         append(e.transcript!, message)
         if e.offer.len() > 0 && hashSize(e.offer[0].suite) != hashSize(suite) { e.offer = [] }
+        append(e.output!, [20, 3, 3, 0, 1, 1])
         sendClientHello(e!, cookie)
     } else {
         acceptServerHello(e!, message, suite, k, ext)?
@@ -1702,7 +1715,7 @@ fn acceptServerHello(
     const theirs = s.vec!(2)?
     s.done()?
     var shared: [byte] = []
-    if group == groupHybrid && e.kemSecret.len() > 0 && !e.retried {
+    if group == groupHybrid && e.kemSecret.len() > 0 {
         shared = openHybrid(e.kemSecret, e.share, theirs)?
     } else {
         if group != e.group { return err(illegal("the server answered with another group")) }
@@ -1714,6 +1727,9 @@ fn acceptServerHello(
     append(e.transcript!, message)
     startHandshakeKeys(e!, shared)
     e.readKeys = keysFrom(e.suite, e.serverSecret)
+    /// Middleboxes expect this before the first protected record, an alert included. A retried hello was already
+    /// preceded by one.
+    if !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
     e.writeKeys = keysFrom(e.suite, e.clientSecret)
     e.at = stage.encryptedExtensions
 }
@@ -1828,8 +1844,6 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     const clientData = deriveSecret(size, e.masterSecret, "c ap traffic", th)
     const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
     e.readKeys = keysFrom(e.suite, serverData)
-    /// Middleboxes expect this before the client's encrypted flight.
-    if !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
     const context = copy e.requestContext
     if e.certificateAsked {
         const scheme = chooseScheme(e.id.kind, e.requestSchemes)
