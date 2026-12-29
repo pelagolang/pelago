@@ -531,6 +531,17 @@ fn checkSignature(
 }
 
 /// The scheme this identity signs with, among those the peer offers; 0 when there is none.
+/// The signature schemes this module verifies, as `signature_algorithms` lists them.
+fn signatureSchemes() -> [byte] {
+    var offered: [byte] = []
+    for s of [sigEcdsa256, sigEcdsa384, sigEd25519, sigRsa256, sigRsa384, sigRsa512, 0x0401, 0x0501, 0x0601] {
+        put(offered!, s, 2)
+    }
+    var out: [byte] = []
+    vector(out!, 2, offered)
+    out
+}
+
 fn chooseScheme(kind: secret_kind, offered: [int]) -> int {
     var mine: [int] = []
     switch kind {
@@ -576,12 +587,16 @@ pub struct client_config {
     pub roots: x509.roots
     //~ Protocols to offer, best first, such as `["h2", "http/1.1"]`; empty for none.
     pub alpn: [string]
+    //~ The certificate to answer with when the server asks who the client is.
+    pub identity: identity? = none
 }
 
 pub struct server_config {
     pub identity: identity
     //~ Protocols this server speaks, best first; empty accepts any client and picks none.
     pub alpn: [string]
+    //~ Set, every client must show a certificate that leads to one of these; `peerCertificate` says whose.
+    pub clientRoots: x509.roots? = none
 }
 
 /// ---- Engine -----------------------------------------------------------------------------------
@@ -641,6 +656,10 @@ pub struct engine {
     leaf: [x509.certificate]
     certificateAsked: bool
     requestContext: [byte]
+    /// A client: the signature schemes the server's request accepts.
+    requestSchemes: [int]
+    /// A server that wants a client certificate: whom to trust for it.
+    clientRoots: [x509.roots]
 
     input: [byte]
     pending: [byte]
@@ -689,6 +708,7 @@ pub struct engine {
         e.name = "#name"
         e.roots = copy config.roots
         e.offeredAlpn = copy config.alpn
+        if config.identity is some(mine) { e.id = copy mine }
         e.helloRandom = e.random.bytes!(32)
         e.sessionId = e.random.bytes!(32)
         e.group = groupX25519
@@ -704,6 +724,7 @@ pub struct engine {
         e.isServer = true
         e.id = copy config.identity
         e.offeredAlpn = copy config.alpn
+        if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
         ok(e)
     }
 
@@ -788,6 +809,12 @@ pub struct engine {
     //~ On a server, the name the client asked for, or "".
     fn requestedName(self) -> string = copy self.serverName
 
+    //~ The certificate the other side showed: the server's on a client, the client's on a server that asked.
+    fn peerCertificate(self) -> x509.certificate? {
+        if self.leaf.len() == 0 || !self.established() { return none }
+        copy self.leaf[0]
+    }
+
     //~ The cipher suite in use: 0x1301, 0x1302 or 0x1303.
     fn cipherSuite(self) -> int = self.suite
 
@@ -824,6 +851,8 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         leaf: [],
         certificateAsked: false,
         requestContext: [],
+        requestSchemes: [],
+        clientRoots: [],
         input: [],
         pending: [],
         output: [],
@@ -929,22 +958,7 @@ fn sendClientHello(inout e: engine, cookie: [byte]) {
         vector(groups!, 2, [17, 236, 0, 29, 0, 23])
     }
     extension(ext!, 10, groups)
-    var schemes: [byte] = []
-    var offered: [byte] = []
-    for s of [
-        sigEcdsa256,
-        sigEcdsa384,
-        sigEd25519,
-        sigRsa256,
-        sigRsa384,
-        sigRsa512,
-        0x0401,
-        0x0501,
-        0x0601,
-    ] {
-        put(offered!, s, 2)
-    }
-    vector(schemes!, 2, offered)
+    const schemes = signatureSchemes()
     extension(ext!, 13, schemes)
     if e.capped {
         extension(ext!, 43, [2, 3, 3])
@@ -1170,8 +1184,7 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
     if e.old { return handleOld(e!, kind, message, r!) }
     if e.isServer {
         if e.at == stage.hello && kind == 1 { return onClientHello(e!, message, r!) }
-        if e.at == stage.finished && kind == 20 { return onClientFinished(e!, message, r!) }
-        return err(unexpected())
+        return onClientFlight(e!, kind, message, r!)
     }
     if e.at == stage.hello && kind == 2 { return onServerHello(e!, message, r!) }
     if e.at == stage.encryptedExtensions && kind == 8 {
@@ -1179,8 +1192,12 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
         e.at = stage.certificate
     } else if e.at == stage.certificate && kind == 13 && !e.certificateAsked {
         e.requestContext = r.vec!(1)?
-        r.vec!(2)?
+        const ext = readExtensions(r.vec!(2)?)?
         r.done()?
+        const offered = ext.find(13)
+        if offered < 0 { return err(fault(tls_kind.protocol, 109, "the certificate request lacks signature algorithms")) }
+        var sr = readerOf(ext.bodies[offered])
+        e.requestSchemes = numbers(sr.vec!(2)?)?
         e.certificateAsked = true
     } else if e.at == stage.certificate && kind == 11 {
         onCertificate(e!, r!)?
@@ -1194,6 +1211,25 @@ fn handleMessage(inout e: engine, message: [byte]) -> void ! tls_error {
         e.at = stage.finished
     } else if e.at == stage.finished && kind == 20 {
         return onServerFinished(e!, message, r!)
+    } else {
+        return err(unexpected())
+    }
+    append(e.transcript!, message)
+}
+
+/// What a server takes after its flight: the client's certificate and proof when asked for, then `Finished`.
+fn onClientFlight(inout e: engine, kind: int, message: [byte], inout r: reader) -> void ! tls_error {
+    if e.at == stage.finished && kind == 20 { return onClientFinished(e!, message, r!) }
+    if e.at == stage.certificate && kind == 11 {
+        onCertificate(e!, r!)?
+        e.at = stage.certificateVerify
+    } else if e.at == stage.certificateVerify && kind == 15 {
+        const scheme = r.number!(2)?
+        const signature = r.vec!(2)?
+        r.done()?
+        const content = signedContent(false, digest(hashSize(e.suite), e.transcript))
+        checkSignature(e.leaf[0], scheme, content, signature)?
+        e.at = stage.finished
     } else {
         return err(unexpected())
     }
@@ -1455,10 +1491,18 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
             }
         }
     }
-    if chain.len() == 0 { return err(fault(tls_kind.certificate, 50, "the server sent no certificate")) }
-    switch x509.verify(chain, e.roots, e.name, e.now, x509.usage.server) {
-        case ok(_): {}
-        case err(problem): return err(refused(problem))
+    if e.isServer {
+        if chain.len() == 0 { return err(fault(tls_kind.certificate, 116, "the client sent no certificate")) }
+        switch x509.verify(chain, e.clientRoots[0], "", e.now, x509.usage.client) {
+            case ok(_): {}
+            case err(problem): return err(refused(problem))
+        }
+    } else {
+        if chain.len() == 0 { return err(fault(tls_kind.certificate, 50, "the server sent no certificate")) }
+        switch x509.verify(chain, e.roots, e.name, e.now, x509.usage.server) {
+            case ok(_): {}
+            case err(problem): return err(refused(problem))
+        }
     }
     e.leaf = [copy chain[0]]
 }
@@ -1482,7 +1526,21 @@ fn onServerFinished(inout e: engine, message: [byte], inout r: reader) -> void !
     /// Middleboxes expect this before the client's encrypted flight.
     if !e.retried { append(e.output!, [20, 3, 3, 0, 1, 1]) }
     const context = copy e.requestContext
-    if e.certificateAsked { sendCertificate(e!, context, []) }
+    if e.certificateAsked {
+        const scheme = chooseScheme(e.id.kind, e.requestSchemes)
+        if scheme == 0 {
+            sendCertificate(e!, context, [])
+        } else {
+            const chain = copy e.id.chain
+            sendCertificate(e!, context, chain)
+            const content = signedContent(false, digest(size, e.transcript))
+            const signature = sign(e.id, scheme, content, e.random.bytes!(64))?
+            var verify: [byte] = []
+            put(verify!, scheme, 2)
+            vector(verify!, 2, signature)
+            sendHandshake(e!, 15, verify)
+        }
+    }
     const clientSecret = copy e.clientSecret
     sendFinished(e!, clientSecret)
     e.writeKeys = keysFrom(e.suite, clientData)
@@ -1651,6 +1709,14 @@ fn answerClientHello(
     var body: [byte] = []
     vector(body!, 2, encrypted)
     sendHandshake(e!, 8, body)
+    if e.clientRoots.len() > 0 {
+        /// No context, and the one extension that is required.
+        var wanted: [byte] = []
+        extension(wanted!, 13, signatureSchemes())
+        var request: [byte] = [0]
+        vector(request!, 2, wanted)
+        sendHandshake(e!, 13, request)
+    }
     const chain = copy e.id.chain
     sendCertificate(e!, [], chain)
     const size = hashSize(e.suite)
@@ -1672,7 +1738,7 @@ fn answerClientHello(
     const serverData = deriveSecret(size, e.masterSecret, "s ap traffic", th)
     e.writeKeys = keysFrom(e.suite, serverData)
     e.nextRead = keysFrom(e.suite, clientData)
-    e.at = stage.finished
+    e.at = e.clientRoots.len() > 0 ? stage.certificate : stage.finished
 }
 
 /// The server name and the application protocol of a client hello.
@@ -1840,14 +1906,27 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
             sendOldFinished(e!)
         }
         finishHandshake(e!)
+    } else if e.isServer && e.at == stage.clientKeyExchange && kind == 11 && e.clientRoots.len() > 0 &&
+        e.leaf.len() == 0 {
+        onCertificate(e!, r!)?
+        append(e.transcript!, message)
+    } else if e.isServer && e.at == stage.certificateVerify && kind == 15 {
+        const scheme = r.number!(2)?
+        const signature = r.vec!(2)?
+        r.done()?
+        const signed = copy e.transcript
+        checkOldSignature(e.leaf[0], scheme, signed, signature)?
+        append(e.transcript!, message)
+        e.at = stage.changeCipher
     } else if e.isServer && e.at == stage.clientKeyExchange && kind == 16 {
+        if e.clientRoots.len() > 0 && e.leaf.len() == 0 { return err(unexpected()) }
         const theirs = r.vec!(1)?
         r.done()?
         const shared = sharedSecret(e.group, e.share, theirs)?
         secret.wipe(e.share!)
         append(e.transcript!, message)
         oldMaster(e!, shared)
-        e.at = stage.changeCipher
+        e.at = e.clientRoots.len() > 0 ? stage.certificateVerify : stage.changeCipher
     } else if !e.isServer && e.at == stage.certificateOld && kind == 11 {
         onCertificate(e!, r!)?
         const rsaKey = e.leaf[0].keyKind == x509.key_kind.rsa
@@ -1859,6 +1938,13 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
         append(e.transcript!, message)
         e.at = stage.helloDone
     } else if !e.isServer && e.at == stage.helloDone && kind == 13 && !e.certificateAsked {
+        r.vec!(1)?
+        var sr = readerOf(r.vec!(2)?)
+        var accepted: [int] = []
+        while sr.left() > 0 { accepted.push!(sr.number!(2)?) }
+        r.vec!(2)?
+        r.done()?
+        e.requestSchemes = accepted
         e.certificateAsked = true
         append(e.transcript!, message)
     } else if !e.isServer && e.at == stage.helloDone && kind == 14 {
@@ -1920,11 +2006,29 @@ fn sendClientFlight(inout e: engine) -> void ! tls_error {
     const mine = publicShare(e!)
     const shared = sharedSecret(e.group, e.share, e.peerShare)?
     secret.wipe(e.share!)
-    if e.certificateAsked { sendHandshake(e!, 11, [0, 0, 0]) }
+    var scheme = 0
+    if e.certificateAsked {
+        scheme = chooseScheme(e.id.kind, e.requestSchemes)
+        var list: [byte] = []
+        if scheme != 0 {
+            for c of e.id.chain { vector(list!, 3, c) }
+        }
+        var certificates: [byte] = []
+        vector(certificates!, 3, list)
+        sendHandshake(e!, 11, certificates)
+    }
     var body: [byte] = []
     vector(body!, 1, mine)
     sendHandshake(e!, 16, body)
     oldMaster(e!, shared)
+    if scheme != 0 {
+        const signed = copy e.transcript
+        const signature = sign(e.id, scheme, signed, e.random.bytes!(64))?
+        var verify: [byte] = []
+        put(verify!, scheme, 2)
+        vector(verify!, 2, signature)
+        sendHandshake(e!, 15, verify)
+    }
     sendOldFinished(e!)
     e.at = stage.changeCipher
 }
@@ -1995,6 +2099,13 @@ fn answerOldHello(
     put(params!, scheme, 2)
     vector(params!, 2, signature)
     sendHandshake(e!, 12, params)
+    if e.clientRoots.len() > 0 {
+        /// RSA and ECDSA certificates (Ed25519 goes with the latter), and no list of authorities.
+        var request: [byte] = [2, 1, 64]
+        append(request!, signatureSchemes())
+        put(request!, 0, 2)
+        sendHandshake(e!, 13, request)
+    }
     sendHandshake(e!, 14, [])
     e.at = stage.clientKeyExchange
 }
@@ -2048,6 +2159,9 @@ impl stream {
 
     //~ On a server, the name the client asked for, or "".
     fn requestedName(self) -> string = self.state.requestedName()
+
+    //~ The certificate the other side showed.
+    fn peerCertificate(self) -> x509.certificate? = self.state.peerCertificate()
 
     //~ The detail behind the last `invalidData` error.
     fn lastError(self) -> tls_error? {

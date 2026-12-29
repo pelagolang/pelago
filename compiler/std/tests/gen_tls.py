@@ -53,20 +53,21 @@ def certificates():
     ca_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([1] * 32))
     key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes([2] * 32))
 
-    def build(subject, public, ca):
+    def build(subject, public, ca, use=ExtendedKeyUsageOID.SERVER_AUTH):
         b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("test ca"))
              .public_key(public).serial_number(7 if ca else 8).not_valid_before(start).not_valid_after(end)
              .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
         if not ca:
             b = (b.add_extension(x509.SubjectAlternativeName([x509.DNSName("pelago.test")]), False)
-                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
+                 .add_extension(x509.ExtendedKeyUsage([use]), False))
         return b.sign(ca_key, None)
 
     pem = serialization.Encoding.PEM
     ca = build("test ca", ca_key.public_key(), True).public_bytes(pem).decode()
     leaf = build("pelago.test", key.public_key(), False).public_bytes(pem).decode()
+    client = build("test client", key.public_key(), False, ExtendedKeyUsageOID.CLIENT_AUTH).public_bytes(pem).decode()
     private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
-    return ca, leaf, private
+    return ca, leaf, private, client
 
 
 def lit(text):
@@ -89,7 +90,7 @@ def main():
     master = get("server", 'extract secret "master"', "secret")
     keys = t[("server", "derive write traffic keys for handshake data")]
     flight = t[("server", "send handshake record+")]
-    ca, leaf, private = certificates()
+    ca, leaf, private, client = certificates()
 
     out = f'''/// Written by `gen_tls.py`; do not edit.
 import std.aes
@@ -137,6 +138,7 @@ fn schedule() {{
 const caPem = {lit(ca)}
 const leafPem = {lit(leaf)}
 const keyPem = {lit(private)}
+const clientPem = {lit(client)}
 
 fn entropy(n: int) -> [byte] {{
     var out: [byte] = []
@@ -278,6 +280,44 @@ fn garbage(label: str, bytes: str) -> void ! error {{
     }}
 }}
 
+/// A server that asks who the client is. The client shows the server's own certificate, which the server here
+/// trusts for both uses, or nothing.
+fn mutual(label: str, show: bool, trust: str, highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var wanted = x509.roots.empty()
+    wanted.addPem!(trust)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: [] }}
+    if show {{ config.identity = tls.identity.fromPem(clientPem, keyPem)? }}
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config {{ identity: id, alpn: [], clientRoots: copy wanted }},
+        entropy(4),
+        at,
+    )?
+    for i of 0..4 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
+    const who = s.peerCertificate()
+    print("#label: #(s.established() && c.established()), client certificate #(who != none)")
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -297,6 +337,11 @@ fn main() -> void ! error {{
     talk("1.2 wrong name", "other.test", caPem, [], now, none_, 0, 771)?
     talk("1.2 changed server signature", "pelago.test", caPem, [], now, fault_kind.flipServer, -12, 771)?
     talk("1.2 changed client finished", "pelago.test", caPem, [], now, fault_kind.flipClient, -1, 771)?
+    mutual("client certificate", true, caPem, 772)?
+    mutual("client certificate 1.2", true, caPem, 771)?
+    mutual("no client certificate", false, caPem, 772)?
+    mutual("no client certificate 1.2", false, caPem, 771)?
+    mutual("untrusted client certificate", true, otherPem, 772)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?

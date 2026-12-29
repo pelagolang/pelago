@@ -70,6 +70,7 @@ const caPem = "-----BEGIN CERTIFICATE-----\nMIHlMIGYoAMCAQICAQcwBQYDK2VwMBIxEDAO
 const leafPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLcGVsYWdvLnRl\nc3QwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDATAFBgMrZXADQQCJupwZEDtOO0Hc5jipJuf3jyFpS6yte1po\nmif8KofIPLYRf/j7yVgQjHQhk6hISydPy8AO8QmGt7HKhofF6MYP\n-----END CERTIFICATE-----\n"
 const otherPem = "-----BEGIN CERTIFICATE-----\nMIHnMIGaoAMCAQICAQkwBQYDK2VwMBMxETAPBgNVBAMMCG90aGVyIGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIb3RoZXIgY2Ew\nKjAFBgMrZXADIQD9FyQ4WqDHW2T7eM1gL6HZkf3r92sTxY7XAurINen2GKMTMBEw\nDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBuxJiViuVsedFWJAS2JwlmZR7TFzLM\nXXlBP40ZXHRb2SAwCw4B9lHgOaMfn2pRC++eUpFJD1IjbEL87iIleBYI\n-----END CERTIFICATE-----\n"
 const keyPem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n-----END PRIVATE KEY-----\n"
+const clientPem = "-----BEGIN CERTIFICATE-----\nMIIBEzCBxqADAgECAgEIMAUGAytlcDASMRAwDgYDVQQDDAd0ZXN0IGNhMB4XDTI1\nMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UEAwwLdGVzdCBjbGll\nbnQwKjAFBgMrZXADIQCBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlKM9\nMDswDAYDVR0TAQH/BAIwADAWBgNVHREEDzANggtwZWxhZ28udGVzdDATBgNVHSUE\nDDAKBggrBgEFBQcDAjAFBgMrZXADQQCRFvNpAtpiuYxrPSRiOoJMwnLGPtuh4JZE\nOvfCB/OZ5g0dk6hHYZsl727b5E1TqTOEsTbJr+Wpa10t4S6oZeMN\n-----END CERTIFICATE-----\n"
 
 fn entropy(n: int) -> [byte] {
     var out: [byte] = []
@@ -235,6 +236,44 @@ fn garbage(label: str, bytes: str) -> void ! error {
     }
 }
 
+/// A server that asks who the client is. The client shows the server's own certificate, which the server here
+/// trusts for both uses, or nothing.
+fn mutual(label: str, show: bool, trust: str, highest: int) -> int ! error {
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var wanted = x509.roots.empty()
+    wanted.addPem!(trust)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config { roots: copy roots, alpn: [] }
+    if show { config.identity = tls.identity.fromPem(clientPem, keyPem)? }
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(
+        tls.server_config { identity: id, alpn: [], clientRoots: copy wanted },
+        entropy(4),
+        at,
+    )?
+    for i of 0..4 {
+        switch s.received!(c.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: server: #(describe(e))")
+                return ok(0)
+            }
+        }
+        switch c.received!(s.takeOutgoing!()) {
+            case ok(_): {}
+            case err(e): {
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }
+        }
+    }
+    const who = s.peerCertificate()
+    print("#label: #(s.established() && c.established()), client certificate #(who != none)")
+    ok(0)
+}
+
 fn main() -> void ! error {
     schedule()
     const now = 1800000000
@@ -272,6 +311,11 @@ fn main() -> void ! error {
         -1,
         771,
     )?
+    mutual("client certificate", true, caPem, 772)?
+    mutual("client certificate 1.2", true, caPem, 771)?
+    mutual("no client certificate", false, caPem, 772)?
+    mutual("no client certificate 1.2", false, caPem, 771)?
+    mutual("untrusted client certificate", true, otherPem, 772)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?
