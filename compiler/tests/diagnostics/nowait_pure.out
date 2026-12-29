@@ -23,15 +23,15 @@ note: this calls `sender<int>.send`
      |               ^^^^^^^^^^
      |
 note: this calls `rtLock`
-    --> <core>/tasks.pel:1494:9
+    --> <core>/tasks.pel:1727:9
      |
-1494 |         rtLock()
+1727 |         rtLock()
      |         ^^^^^^^^
      |
 note: this waits for another thread
-    --> <core>/tasks.pel:124:50
+    --> <core>/tasks.pel:160:50
      |
- 124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+ 160 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
      |                                                  ^^^^^^^^^^^^^^^^^^^^^
      |
 error[E0605]: `f` is `@nowait` but waits for another thread
@@ -47,41 +47,41 @@ note: this calls `spawn<int>`
      |                    ^^^^^^^^^^^^^^
      |
 note: this calls `rtLock`
-    --> <core>/tasks.pel:1237:5
+    --> <core>/tasks.pel:1470:5
      |
-1237 |     rtLock()
+1470 |     rtLock()
      |     ^^^^^^^^
      |
 note: this waits for another thread
-    --> <core>/tasks.pel:124:50
+    --> <core>/tasks.pel:160:50
      |
- 124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+ 160 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
      |                                                  ^^^^^^^^^^^^^^^^^^^^^
      |
 error[E0605]: `g` is `@nowait` but waits for another thread
-   --> nowait_pure.pel:20:4
-    |
- 20 | fn g() { yield_now() }
-    |    ^
-    |
+    --> nowait_pure.pel:20:4
+     |
+  20 | fn g() { yield_now() }
+     |    ^
+     |
 note: this calls `yield_now`
-   --> nowait_pure.pel:20:10
-    |
- 20 | fn g() { yield_now() }
-    |          ^^^^^^^^^^^
-    |
+    --> nowait_pure.pel:20:10
+     |
+  20 | fn g() { yield_now() }
+     |          ^^^^^^^^^^^
+     |
 note: this calls `rtLock`
-   --> <core>/tasks.pel:993:5
-    |
-993 |     rtLock()
-    |     ^^^^^^^^
-    |
+    --> <core>/tasks.pel:1215:5
+     |
+1215 |     rtLock()
+     |     ^^^^^^^^
+     |
 note: this waits for another thread
-   --> <core>/tasks.pel:124:50
-    |
-124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
-    |                                                  ^^^^^^^^^^^^^^^^^^^^^
-    |
+    --> <core>/tasks.pel:160:50
+     |
+ 160 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+     |                                                  ^^^^^^^^^^^^^^^^^^^^^
+     |
 error[E0605]: `h` is `@nowait` but waits for another thread
    --> nowait_pure.pel:22:4
     |
@@ -101,9 +101,9 @@ note: this calls `rtSleepNanos`
     |                             ^^^^^^^^^^^^^^^^^^^^^
     |
 note: this waits for another thread
-   --> <core>/tasks.pel:124:50
+   --> <core>/tasks.pel:160:50
     |
-124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+160 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
     |                                                  ^^^^^^^^^^^^^^^^^^^^^
     |
 error[E0606]: `a` is `@pure` but prints
@@ -130,7 +130,7 @@ note: this reads or writes a module `var`
 2 | var hits = 0
   |            ^
   |
-error[E0606]: `c` is `@pure` but works with tasks or threads
+error[E0606]: `c` is `@pure` but uses an atomic or a lock
     --> nowait_pure.pel:9:4
      |
    9 | fn c() { const t = spawn(() ~> 1)
@@ -142,17 +142,17 @@ note: this calls `spawn<int>`
    9 | fn c() { const t = spawn(() ~> 1)
      |                    ^^^^^^^^^^^^^^
      |
-note: this calls `rtUnlock`
-    --> <core>/tasks.pel:1245:5
+note: this calls `rtLock`
+    --> <core>/tasks.pel:1470:5
      |
-1245 |     rtUnlock()
-     |     ^^^^^^^^^^
+1470 |     rtLock()
+     |     ^^^^^^^^
      |
-note: this works with tasks or threads
-    --> <core>/tasks.pel:108:5
+note: this uses an atomic or a lock
+    --> <core>/tasks.pel:158:13
      |
- 108 |     rtFutexWake(w, n)
-     |     ^^^^^^^^^^^^^^^^^
+ 158 |     var c = rtAtomicCas(l, 0, 1)
+     |             ^^^^^^^^^^^^^^^^^^^^
      |
 error[E0606]: `i` is `@pure` but reads the clock
    --> nowait_pure.pel:24:4
