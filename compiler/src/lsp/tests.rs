@@ -1563,3 +1563,41 @@ fn hover_shows_the_width_of_a_bit_field() {
         .unwrap();
     assert!(v.contains("(field) x: uint32 : 4"), "{v}");
 }
+
+#[test]
+fn errors_point_at_their_causes_and_offer_repairs() {
+    let mut s = started();
+    let src = "enum light { red, green }\n\
+               fn add(a: int, b: int) -> int = a + b\n\
+               fn go(l: light) {\n    switch l {\n        case .red: print(\"stop\")\n    }\n}\n\
+               fn main() {\n    add(1)\n    var xs = [1]\n    var ys = xs\n    print(\"#(xs.len()) #(ys.len())\")\n}\n";
+    let sent = open(&mut s, URI, src);
+    let shown = sent
+        .iter()
+        .find_map(|m| m.get("params")?.get("diagnostics")?.arr())
+        .unwrap();
+    let related: Vec<(i64, String)> = shown
+        .iter()
+        .filter_map(|d| d.get("relatedInformation")?.arr())
+        .flatten()
+        .map(|r| {
+            let range = r.get("location").unwrap().get("range").unwrap();
+            let line = range.get("start").unwrap().get("line").unwrap();
+            let words = r.get("message").and_then(Json::str).unwrap();
+            (line.int().unwrap(), words.to_string())
+        })
+        .collect();
+    for want in [(1, "`add` is declared here"), (10, "`xs` is moved here")] {
+        assert!(
+            related.contains(&(want.0, want.1.to_string())),
+            "{related:?}"
+        );
+    }
+    let fixes = code_actions(&mut s, URI, 0, 0, 0);
+    assert!(fixes.is_empty(), "{fixes:?}");
+    let case = code_actions(&mut s, URI, 3, 11, 11);
+    assert_eq!(case[0].0, "Add the case `.green`");
+    assert_eq!(case[0].2, "        case .green: panic(\"not handled\")\n");
+    let copy = code_actions(&mut s, URI, 11, 13, 13);
+    assert_eq!(copy[0].2, "copy ");
+}

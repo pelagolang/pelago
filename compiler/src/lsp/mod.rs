@@ -20,6 +20,7 @@ mod tests;
 
 use crate::deps::{dependents, members_below, project_of, Tree};
 use crate::package::ModuleId;
+use crate::span::Span;
 use analysis::{
     analyze, path_to_uri, uri_to_path, Analysis, Dependencies, LineMap, SourceFile,
     TOKEN_MODIFIERS, TOKEN_TYPES,
@@ -147,7 +148,45 @@ fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
     ])
 }
 
-fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+/// Where a module's text can be opened, when it is a file of the workspace.
+fn location_json(a: &Analysis, module: ModuleId, span: Span) -> Option<Json> {
+    let (uri, _) = a
+        .modules
+        .iter()
+        .chain(&a.external)
+        .find(|(_, m)| *m == module)?;
+    let map = LineMap::new(&a.program.module(module).src);
+    Some(obj(vec![
+        ("uri", text(uri.clone())),
+        (
+            "range",
+            range_json(&map, span.start as usize, span.end as usize),
+        ),
+    ]))
+}
+
+/// The labels and notes of `d`: places go to `relatedInformation`, the rest to further lines of
+/// the message, as do places that are no file (the built-in library).
+fn diagnostic_json(a: &Analysis, map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+    let mut message = d.message.clone();
+    if !d.primary.text.is_empty() {
+        message.push('\n');
+        message.push_str(&d.primary.text);
+    }
+    let mut related = Vec::new();
+    let labels = d.secondary.iter().map(|l| (l.text.as_str(), Some(l)));
+    let notes = d.notes.iter().map(|n| (n.text.as_str(), n.label.as_ref()));
+    for (words, label) in labels.chain(notes) {
+        match label.and_then(|l| location_json(a, l.module, l.span)) {
+            Some(location) => {
+                related.push(obj(vec![("location", location), ("message", text(words))]))
+            }
+            None => {
+                message.push('\n');
+                message.push_str(words);
+            }
+        }
+    }
     let mut fields = vec![
         (
             "range",
@@ -155,8 +194,11 @@ fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
         ),
         ("severity", num(if !d.is_error() { 2 } else { 1 })),
         ("source", text("pelago")),
-        ("message", text(d.message.clone())),
+        ("message", text(message)),
     ];
+    if !related.is_empty() {
+        fields.push(("relatedInformation", Json::Arr(related)));
+    }
     if let Some(code) = d.code {
         fields.push(("code", text(code.as_str().to_string())));
     }
@@ -807,7 +849,7 @@ impl Server {
                     .diags
                     .iter()
                     .filter(|d| d.module() == *m)
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(&a, &map, d))
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
                 let mut list = list;
@@ -853,7 +895,7 @@ impl Server {
                     .diags
                     .iter()
                     .filter(|d| d.module() == *m && d.is_error())
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(a, &map, d))
                     .collect();
                 if !list.is_empty() {
                     now.insert(u.clone());

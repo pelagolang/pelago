@@ -7,8 +7,10 @@
 
 use crate::ast::{File, ItemKind, StmtKind};
 use crate::codes::Code;
+use crate::lexer::tokenize;
 use crate::parser::{parse_and_check_with, ParseOptions};
 use crate::span::Span;
+use crate::token::{Punct, TokenKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -440,6 +442,22 @@ impl Diagnostic {
         self
     }
 
+    /// Offers to replace what is underlined with the name that was probably meant.
+    pub fn did_you_mean(self, name: &str) -> Self {
+        let edit = Edit {
+            module: self.module(),
+            span: self.span(),
+            text: name.to_string(),
+        };
+        self.fix(format!("Change to `{name}`"), vec![edit])
+    }
+
+    /// Rewrites the diagnostics reported since there were `from` of them, to say more about them.
+    pub fn amend(list: &mut Vec<Diagnostic>, from: usize, f: impl Fn(Diagnostic) -> Diagnostic) {
+        let late = list.split_off(from.min(list.len()));
+        list.extend(late.into_iter().map(f));
+    }
+
     pub fn module(&self) -> ModuleId {
         self.primary.module
     }
@@ -567,6 +585,33 @@ fn parse_all(sources: Vec<String>) -> Vec<Parsed> {
             done.expect("every module is parsed")
         })
         .collect()
+}
+
+/// For a syntax error that asks for a closing bracket, the bracket that is still open there.
+fn unclosed_opener(src: &str, at: Span, message: &str) -> Option<(Span, &'static str)> {
+    let wanted = message.split(", found ").next()?;
+    let (open, close, shown) = [
+        (Punct::LParen, Punct::RParen, "("),
+        (Punct::LBracket, Punct::RBracket, "["),
+        (Punct::LBrace, Punct::RBrace, "{"),
+    ]
+    .into_iter()
+    .find(|(_, close, _)| {
+        wanted.starts_with("expected ") && wanted.contains(&format!("`{}`", close.as_str()))
+    })?;
+    let mut depth = 0u32;
+    let tokens = tokenize(src).tokens;
+    for t in tokens.iter().rev().filter(|t| t.span.end <= at.start) {
+        match t.kind {
+            TokenKind::Punct(p) if p == close => depth += 1,
+            TokenKind::Punct(p) if p == open => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Some((t.span, shown)),
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_one(src: String) -> Parsed {
@@ -758,12 +803,17 @@ impl Program {
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
             m.file = parsed.file;
+            let src = &m.src;
             self.diagnostics.extend(parsed.problems.into_iter().map(
                 |(code, span, message, warning)| {
                     if warning {
-                        Diagnostic::warning(code, id, span, message)
-                    } else {
-                        Diagnostic::error(code, id, span, message)
+                        return Diagnostic::warning(code, id, span, message);
+                    }
+                    let opened = unclosed_opener(src, span, &message);
+                    let d = Diagnostic::error(code, id, span, message);
+                    match opened {
+                        Some((at, text)) => d.label(id, at, format!("`{text}` is opened here")),
+                        None => d,
                     }
                 },
             ));
