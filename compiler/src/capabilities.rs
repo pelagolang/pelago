@@ -26,7 +26,7 @@ const MODULES: &[(&str, &[&str])] = &[
     ("net.sys", &["net"]),
     ("net.tcp", &["net"]),
     ("net.udp", &["net"]),
-    ("http", &["net", "clock"]),
+    ("http", &["net", "files", "clock", "random"]),
     ("tls", &["net", "files", "clock", "random"]),
     ("x509", &["files"]),
     ("password", &["random"]),
