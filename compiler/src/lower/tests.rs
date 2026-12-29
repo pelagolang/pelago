@@ -3553,6 +3553,29 @@ fn sorting_integers_past_the_insertion_sort_limit() {
     );
 }
 
+/// `x to U` on generic integers stops when the instance cannot hold the value, and a shift count wider
+/// than the value is tested whole.
+#[test]
+fn generic_conversions_and_wide_shift_counts_stop() {
+    let overflow = Err("arithmetic overflow".to_string());
+    let src = "fn conv<T: integer, U: integer>(x: T) -> U = x to U
+        fn narrow(n: int) -> int { var y: uint8 = conv(n)\n return y to int }
+        fn unsigned(n: int) -> int { var y: uint = conv(n)\n return 0 }
+        fn wide(n: int) -> int { var w: uint256 = conv(n)\n var back: int = conv(w)\n return back }
+        fn count(n: int) -> int { var x: int8 = 1\n return (x << n) to int }";
+    assert_eq!(eval(src, "narrow", &[255]), Ok(255));
+    assert_eq!(eval(src, "narrow", &[256]), overflow);
+    assert_eq!(eval(src, "narrow", &[-1]), overflow);
+    assert_eq!(eval(src, "unsigned", &[-1]), overflow);
+    assert_eq!(eval(src, "wide", &[7]), Ok(7));
+    assert_eq!(eval(src, "wide", &[-1]), overflow);
+    assert_eq!(eval(src, "count", &[3]), Ok(8));
+    assert_eq!(
+        eval(src, "count", &[256]),
+        Err("shifted by the width or more".to_string())
+    );
+}
+
 /// `[value; n]` with a run-time count makes a list; a negative or absurd count stops.
 #[test]
 fn repeated_list_counts_that_cannot_be_built_stop() {
