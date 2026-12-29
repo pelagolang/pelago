@@ -6,7 +6,11 @@
 //! `pub fn t__3() {`, on the same line), the program's own `main` is renamed, and one more module
 //! gets a `main` that takes the number of the test to run. The package is then checked and lowered
 //! as usual, and the interpreter runs the entry once per test: a test passes when it ends, and
-//! fails when the program stops (`assert`, `panic`, a trap).
+//! fails when the program stops (`assert`, `panic`, a trap) or exits with a status other than 0.
+//!
+//! There are two engines. Where `pelago run` is native (Linux, Windows) the package is built once
+//! into an executable and every test is a process of its own; elsewhere, or with `--interp`, the
+//! interpreter runs it. `--compare` runs both and fails a test on which they differ.
 
 use crate::lexer::tokenize;
 use crate::span::LineIndex;
@@ -291,12 +295,157 @@ fn test_key(m: &crate::ir::Module, func: &str, salt: &str) -> Option<String> {
     ))
 }
 
-/// `pelago test [--filter text] [--list] [--json] <path>`; the exit code.
+/// How the tests of a run are executed.
+#[derive(Clone, Copy, PartialEq)]
+enum Engine {
+    Interp,
+    Native,
+    Compare,
+}
+
+/// What one engine saw a test do.
+#[derive(PartialEq)]
+struct Run {
+    passed: bool,
+    /// Why it stopped; empty when it passed.
+    message: String,
+    /// The module and line it stopped at.
+    at: Option<(String, u32)>,
+    output: String,
+}
+
+fn interpret(module: &crate::ir::Module, number: &str) -> Run {
+    let env = crate::ir::OsEnv {
+        argv: vec!["test".to_string(), number.to_string()],
+        env: std::env::vars().map(|(k, v)| format!("{k}={v}")).collect(),
+        ..Default::default()
+    };
+    let out = crate::ir::run_os(module, "main", &[], env);
+    let message = match &out.result {
+        Err(e) => e.clone(),
+        Ok(_) if out.status != 0 => format!("exited with status {}", out.status),
+        Ok(_) => String::new(),
+    };
+    Run {
+        passed: message.is_empty(),
+        at: out.result.is_err().then_some(out.stop_at).flatten(),
+        message,
+        output: out.output + &out.err,
+    }
+}
+
+/// The executable of a native test run, in a folder of its own that goes away with it.
+struct Built {
+    folder: std::path::PathBuf,
+    exe: std::path::PathBuf,
+}
+
+impl Built {
+    fn new(image: &[u8]) -> std::io::Result<Built> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let folder =
+            std::env::temp_dir().join(format!("pelago-test-{}-{stamp}", std::process::id()));
+        let mut maker = std::fs::DirBuilder::new();
+        // The temporary directory is shared: nobody else may put a file in this folder.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+        maker.create(&folder)?;
+        let exe = folder.join(if cfg!(windows) { "test.exe" } else { "test" });
+        let built = Built { folder, exe };
+        std::fs::write(&built.exe, image)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &built.exe,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
+        Ok(built)
+    }
+
+    fn run(&self, number: &str) -> Run {
+        let out = std::process::Command::new(&self.exe)
+            .arg(number)
+            .stdin(std::process::Stdio::null())
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                return Run {
+                    passed: false,
+                    message: format!("cannot run the test: {e}"),
+                    at: None,
+                    output: String::new(),
+                }
+            }
+        };
+        let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            output.push_str(&errors);
+            return Run {
+                passed: true,
+                message: String::new(),
+                at: None,
+                output,
+            };
+        }
+        // A program that stops says where and why on its last line: `module:line: stopped: why`.
+        let (mut message, mut at) = (String::new(), None);
+        for line in errors.lines() {
+            let stop = line.split_once("stopped: ").map(|(place, why)| {
+                let place = place.trim_end_matches(": ");
+                let place = place
+                    .rsplit_once(':')
+                    .and_then(|(m, l)| l.parse().ok().map(|l: u32| (m.to_string(), l)));
+                (place, why.to_string())
+            });
+            match stop {
+                Some((place, why)) => (at, message) = (place, why),
+                None => {
+                    output.push_str(line);
+                    output.push('\n');
+                }
+            }
+        }
+        if message.is_empty() {
+            message = match out.status.code() {
+                Some(code) => format!("exited with status {code}"),
+                None => "the test process was killed".to_string(),
+            };
+        }
+        Run {
+            passed: false,
+            message,
+            at,
+            output,
+        }
+    }
+}
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// One line for a `--compare` report.
+fn summary(r: &Run) -> String {
+    match (&r.at, r.passed) {
+        (_, true) => "passed".to_string(),
+        (Some((m, l)), _) => format!("{} at {m}:{l}", r.message),
+        (None, _) => r.message.clone(),
+    }
+}
+
+/// `pelago test [options] <path>`; the exit code.
 pub fn command(args: &[String]) -> i32 {
     let mut filter: Option<String> = None;
     let (mut list, mut json) = (false, false);
     let (mut cache, mut salt) = (None, String::new());
     let mut path: Option<&str> = None;
+    let mut asked: Option<Engine> = None;
+    let mut optimise = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -305,12 +454,19 @@ pub fn command(args: &[String]) -> i32 {
             "--cache" => cache = it.next().map(std::path::PathBuf::from),
             "--cache-salt" => salt = it.next().cloned().unwrap_or_default(),
             "--json" => json = true,
-            "--native" => {
-                eprintln!(
-                    "pelago test: --native is not available yet; tests run in the interpreter"
-                );
-                return 2;
+            "--native" | "--interp" | "--compare" => {
+                let engine = match a.as_str() {
+                    "--native" => Engine::Native,
+                    "--interp" => Engine::Interp,
+                    _ => Engine::Compare,
+                };
+                if asked.is_some_and(|other| other != engine) {
+                    eprintln!("pelago test: choose one of --native, --interp and --compare");
+                    return 2;
+                }
+                asked = Some(engine);
             }
+            "--no-opt" => optimise = false,
             s if s.starts_with("--") => {
                 eprintln!("unknown option `{s}`");
                 return 2;
@@ -319,7 +475,7 @@ pub fn command(args: &[String]) -> i32 {
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: pelago test [--filter text] [--list] [--json] [--cache dir] <file or directory>");
+        eprintln!("usage: pelago test [--filter text] [--list] [--json] [--cache dir] [--interp | --native | --compare] [--no-opt] <file or directory>");
         return 2;
     };
     let root = std::path::Path::new(path);
@@ -391,6 +547,14 @@ pub fn command(args: &[String]) -> i32 {
     if diags.iter().any(|d| d.is_error()) {
         return 1;
     }
+    let engine = asked.unwrap_or(if crate::cli::native_host().is_some() {
+        Engine::Native
+    } else {
+        Engine::Interp
+    });
+    // The interpreter has its own allocator; a native build may bring the language's.
+    let native_heap =
+        engine != Engine::Interp && crate::cli::language_heap(&program.target.os, true, &[]);
     let lowered = crate::lower::lower(&program, &resolved, &typed);
     crate::diag::emit(
         &program,
@@ -400,6 +564,33 @@ pub fn command(args: &[String]) -> i32 {
         return 1;
     }
     let module = lowered.module;
+    let built = if engine == Engine::Interp || chosen.is_empty() {
+        None
+    } else {
+        let mut own = crate::lower::lower_with(&program, &resolved, &typed, native_heap).module;
+        let image = crate::cli::test_image(&mut own, path, optimise, native_heap);
+        match image.and_then(|i| Built::new(&i).map_err(|e| e.to_string())) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!(
+                    "pelago test: native build failed: {e} (`--interp` runs the tests without one)"
+                );
+                return 2;
+            }
+        }
+    };
+    // A pass is only kept for the engine that saw it. Linked C code is not in the key.
+    if engine != Engine::Interp {
+        salt.push_str(match (engine, optimise) {
+            (Engine::Native, true) => "/native",
+            (Engine::Native, false) => "/native-no-opt",
+            (_, true) => "/compare",
+            (_, false) => "/compare-no-opt",
+        });
+        if crate::native::uses_foreign(&module) {
+            cache = None;
+        }
+    }
     let mut records: Vec<String> = Vec::new();
     let (mut passed, mut failures) = (0usize, 0usize);
     for &i in &chosen {
@@ -422,26 +613,47 @@ pub fn command(args: &[String]) -> i32 {
             }
             continue;
         }
-        let env = crate::ir::OsEnv {
-            argv: vec!["test".to_string(), c.func[3..].to_string()],
-            ..Default::default()
-        };
-        let out = crate::ir::run_os(&module, "main", &[], env);
-        let ok = out.result.is_ok();
-        let mut message = String::new();
-        let mut snippet = String::new();
-        if let Err(e) = &out.result {
-            message = e.clone();
-            if let Some((m, line)) = &out.stop_at {
-                let file = file_of(m);
-                message.push_str(&format!(" at {file}:{line}"));
-                if let Some(text) = std::fs::read_to_string(&file).ok().and_then(|t| {
-                    t.lines()
-                        .nth((*line as usize).saturating_sub(1))
-                        .map(str::to_string)
-                }) {
-                    snippet = format!("{line:>5} | {}", text.trim_end());
+        let number = &c.func[3..];
+        let run = match (&built, engine) {
+            (None, _) => interpret(&module, number),
+            (Some(b), Engine::Compare) => {
+                let (native, interp) = (b.run(number), interpret(&module, number));
+                if native == interp {
+                    native
+                } else {
+                    let mut message = format!(
+                        "native and interpreted runs differ: native {}; interpreter {}",
+                        summary(&native),
+                        summary(&interp)
+                    );
+                    if native.output != interp.output {
+                        message.push_str("; their output differs");
+                    }
+                    Run {
+                        passed: false,
+                        message,
+                        at: None,
+                        output: format!(
+                            "--- native\n{}--- interpreter\n{}",
+                            native.output, interp.output
+                        ),
+                    }
                 }
+            }
+            (Some(b), _) => b.run(number),
+        };
+        let ok = run.passed;
+        let mut message = run.message;
+        let mut snippet = String::new();
+        if let Some((m, line)) = &run.at {
+            let file = file_of(m);
+            message.push_str(&format!(" at {file}:{line}"));
+            if let Some(text) = std::fs::read_to_string(&file).ok().and_then(|t| {
+                t.lines()
+                    .nth((*line as usize).saturating_sub(1))
+                    .map(str::to_string)
+            }) {
+                snippet = format!("{line:>5} | {}", text.trim_end());
             }
         }
         if ok {
@@ -462,7 +674,7 @@ pub fn command(args: &[String]) -> i32 {
                 c.line,
                 json_str(if ok { "passed" } else { "failed" }),
                 json_str(&message),
-                json_str(&out.output)
+                json_str(&run.output)
             ));
         } else if ok {
             println!("ok    {}", label(c));
@@ -472,7 +684,7 @@ pub fn command(args: &[String]) -> i32 {
             if !snippet.is_empty() {
                 println!("      {snippet}");
             }
-            for l in out.output.lines() {
+            for l in run.output.lines() {
                 println!("      | {l}");
             }
         }

@@ -272,7 +272,7 @@ fn usage() {
     eprintln!("  run <path>  build machine code and run `main` (`--interp` uses the IR interpreter instead, `--stats` counts steps)");
     eprintln!("  build [-o out] <path>  build a native x86-64 Linux executable");
     eprintln!("  fmt [--check] <path>...  format `.pel` files in place (`-` formats standard input to standard output)");
-    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] <path>  run the test blocks of a file or directory");
+    eprintln!("  test [--filter text] [--list] [--json] [--cache dir] [--interp|--native|--compare] [--no-opt] <path>  run the tests of a package");
     eprintln!("  serve      run requests from standard input without the start-up cost of each");
     eprintln!("  check <path>...  parse, resolve names and check types of files or directories");
     eprintln!("             (with `ir`, `run`, `build`, `test`: --error-format=full|short|json, --color=auto|always|never)");
