@@ -142,12 +142,12 @@ impl<'a> Lowerer<'a> {
             }
         }
         let range = self.range_of_iter(source);
-        let borrow = self.borrowable_list(source, &fns);
+        let in_place = self.list_in_place(source, &fns);
         // A receiver that is a list already has nothing to fuse.
         if !walked
             && adapters.is_empty()
             && range.is_none()
-            && borrow.is_none()
+            && in_place.is_none()
             && self.fused_source(source).is_none()
         {
             return None;
@@ -253,7 +253,7 @@ impl<'a> Lowerer<'a> {
                 };
                 l.consume_item(end, acc, own.as_ref(), p, t, span)
             };
-            self.f.borrow_source = borrow.map(|b| (b.span.start, b.span.end));
+            self.f.in_place_source = in_place.map(|b| (b.span.start, b.span.end));
             self.for_each(
                 None,
                 std::slice::from_ref(&WILD),
@@ -410,7 +410,7 @@ impl<'a> Lowerer<'a> {
 
     /// `xs.iter()` where `xs` is a local list that no step of the chain can change: the loop may read
     /// `xs` itself instead of a copy.
-    fn borrowable_list(&mut self, e: &'a Expr, fns: &[&'a Expr]) -> Option<&'a Expr> {
+    fn list_in_place(&mut self, e: &'a Expr, fns: &[&'a Expr]) -> Option<&'a Expr> {
         let base = iter_base(e, &self.program.module(self.f.file).src)?;
         let ExprKind::Name(id) = &base.kind else {
             return None;

@@ -467,7 +467,7 @@ impl<T> list<T> {
             i += 1
         }
         /// The sorted copies move into this buffer and the originals into `out`, which drops them: the buffer itself stays,
-        /// so sorting a window or a fixed array changes what it borrows.
+        /// so sorting a window or a fixed array changes what it is a view of.
         const size = rtSizeOf<T>()
         var k = 0
         while k < n {

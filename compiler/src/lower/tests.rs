@@ -3605,7 +3605,7 @@ fn library_test_suites() {
 /// A closure moved into `spawn` outlives the creating function's frame, so a variable it uses in place
 /// is refused at lowering with a message that says how to fix it; `[sink x]` moves it in.
 #[test]
-fn spawn_refuses_a_closure_that_borrows_the_frame() {
+fn spawn_refuses_a_closure_that_looks_into_the_frame() {
     let bad = "fn start(n: int) -> task<int> {
         var m = n
         m = m + 1

@@ -1494,12 +1494,9 @@ fn await_needs_a_future() {
 }
 
 #[test]
-fn an_async_fn_cannot_borrow_inout() {
+fn an_async_fn_cannot_take_inout() {
     let e = run("async fn f(inout n: int) -> int { n }").errors();
-    assert!(
-        e.iter().any(|m| m.contains("cannot borrow `inout`")),
-        "{e:?}"
-    );
+    assert!(e.iter().any(|m| m.contains("cannot take `inout`")), "{e:?}");
     clean("async fn f(sink n: int) -> int { n }\nasync fn g(n: int) -> int { n }");
 }
 
@@ -1632,7 +1629,7 @@ fn wide_literals_must_fit() {
 }
 
 #[test]
-fn window_types_borrow_part_of_a_list() {
+fn window_types_view_part_of_a_list() {
     clean("fn f(w: [int..]) -> int = w[0]\nfn t() { var xs = [1, 2]\n f(xs)\n f(xs[0..1]) }");
     clean("fn f(w: slice<int>) -> int = w.len()\nfn t() { var a: [int; 2] = [1, 2]\n f(a) }");
     clean("fn f(w: [int..]) -> [int] = copy w");

@@ -294,7 +294,7 @@ impl<'a> Lowerer<'a> {
     /// The address of `e`'s value for a use that only reads it (a lookup key). A value that stays where
     /// it is (a variable, a field, an element) is not moved out of it: nothing here may drop it, or it
     /// would be dropped twice. Anything else is a temporary, which the current scope owns.
-    pub(crate) fn borrowed(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
+    pub(crate) fn unowned(&mut self, e: &'a Expr, want: Ty) -> Option<Value> {
         let want = self.conc(want);
         if is_place(e) && self.ty_of(e).map(|t| self.conc(t)) == Some(want) {
             if matches!(self.repr(want), Repr::Scalar(_)) {
@@ -1007,7 +1007,7 @@ impl<'a> Lowerer<'a> {
                         _ => return None,
                     },
                 };
-                let ks = self.borrowed(index, k)?;
+                let ks = self.unowned(index, k)?;
                 self.call_core_g("rtMapAt", &[k, v], vec![hdr, ks])
             }
             _ => {

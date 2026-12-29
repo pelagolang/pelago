@@ -69,7 +69,7 @@ fn finish2(xs!!: [int]) -> int = xs.len()
 clear2(scores!)
 finish2(scores!!)
 
-/// A window `[T..]` (long spelling `slice<T>`) borrows part of a list or array.
+/// A window `[T..]` (long spelling `slice<T>`) is a view of part of a list or array.
 fn shift(xs!: [int..], by: int) {
     for inout x of xs { x += by }
 }

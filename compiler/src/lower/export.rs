@@ -2,7 +2,7 @@
 //! what): it takes the library's lock, turns C's values into Pelago's, calls the function and turns the
 //! result back.
 //!
-//! What C passes is borrowed for the call where Pelago only reads it. A string is copied, so that the
+//! What C passes is only lent for the call where Pelago only reads it. A string is copied, so that the
 //! function may keep it; a slice is a view of the caller's elements.
 
 use super::abi::{self, ArgKind, Part, RetPlace};

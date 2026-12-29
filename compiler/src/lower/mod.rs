@@ -324,7 +324,7 @@ fn lower_inner(
 impl Lowerer<'_> {
     /// `fn main(args: [string])` takes the argument list; the process starts `main` with nothing. So the
     /// function gets another name and a new `main` builds the list from the start-up block
-    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are borrowed).
+    /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are not owned).
     fn add_entry(&mut self) {
         if !self.main_takes_args && self.main_result.is_none() {
             return;
