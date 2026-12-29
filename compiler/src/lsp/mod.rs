@@ -158,9 +158,18 @@ fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
         ("message", text(d.message.clone())),
     ];
     if let Some(code) = d.code {
-        fields.push(("code", text(code.as_str().to_string())));
+        fields.extend(code_fields(code));
     }
     obj(fields)
+}
+
+/// The code of a diagnostic, and the page about it, which editors make a link of.
+fn code_fields(code: crate::codes::Code) -> [(&'static str, Json); 2] {
+    let href = format!("https://pelagolang.github.io/en-US/docs/reference/errors/{code}");
+    [
+        ("code", text(code.as_str())),
+        ("codeDescription", obj(vec![("href", text(href))])),
+    ]
 }
 
 fn range_json(map: &LineMap, start: usize, end: usize) -> Json {
@@ -403,7 +412,7 @@ impl Server {
             );
         let list: Vec<Json> = spans
             .map(|(code, span, message)| {
-                obj(vec![
+                let mut fields = vec![
                     (
                         "range",
                         range_json(&map, span.start as usize, span.end as usize),
@@ -411,8 +420,9 @@ impl Server {
                     ("severity", num(1)),
                     ("source", text("pelago")),
                     ("message", text(message)),
-                    ("code", text(code.as_str().to_string())),
-                ])
+                ];
+                fields.extend(code_fields(code));
+                obj(fields)
             })
             .collect();
         if list.is_empty() {

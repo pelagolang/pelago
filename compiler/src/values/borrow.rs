@@ -37,6 +37,27 @@ impl<'a> Walker<'a> {
             .copied()
     }
 
+    /// Is this a `strand_mut`, or a value with one inside?
+    pub(super) fn holds_strand_mut(&self, t: Ty) -> bool {
+        self.holds_strand_mut_within(t, 0)
+    }
+
+    fn holds_strand_mut_within(&self, t: Ty, depth: u32) -> bool {
+        if depth > 5 {
+            return false;
+        }
+        let inner = |t: Ty| self.holds_strand_mut_within(t, depth + 1);
+        match self.typed.types.kind_of(t) {
+            TyKind::List(x) | TyKind::Array(x, _) | TyKind::Option(x) | TyKind::Box(x) => inner(*x),
+            TyKind::Map(a, b) | TyKind::Result(a, b) => inner(*a) || inner(*b),
+            TyKind::Tuple(ts) => ts.iter().any(|x| inner(*x)),
+            TyKind::Adt(d, args) => {
+                self.res.def(*d).name == "strand_mut" || args.iter().any(|x| inner(*x))
+            }
+            _ => false,
+        }
+    }
+
     /// Can a value of this type point into memory that something else owns?
     pub(super) fn holds_view(&self, t: Ty) -> bool {
         self.holds_view_within(t, 0)
