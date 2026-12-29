@@ -1349,3 +1349,12 @@ fn very_deep_nesting_is_one_error() {
         assert_eq!(errors[0].message, "this is nested too deeply");
     }
 }
+
+#[test]
+fn attributes_take_named_arguments() {
+    assert_clean("@deprecated(\"old\", since: \"1.0.0\") fn f() = 1");
+    assert_flagged(
+        "@checkfree(since: 1) fn f() = 1",
+        "takes no named arguments",
+    );
+}
