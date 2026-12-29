@@ -591,7 +591,12 @@ impl<'a> Lowerer<'a> {
                     _ => GlueKind::Show,
                 };
                 match self.glue_fn(kind, t) {
-                    Some(f) => self.wrap(Op::FuncAddr(f), ptr, sp),
+                    Some(f) => {
+                        if matches!(kind, GlueKind::Drop) {
+                            self.glue_in_table(crate::ir::glue_slot::RAW_DROP, f);
+                        }
+                        self.wrap(Op::FuncAddr(f), ptr, sp)
+                    }
                     None => {
                         let z = self.i64c(0);
                         self.wrap(Op::Cast(CastKind::IntToPtr, z, ptr), ptr, sp)
@@ -618,7 +623,13 @@ impl<'a> Lowerer<'a> {
                 } else {
                     (IrTy::I64, Some(IrTy::I64))
                 };
-                match self.emit(Op::CallPtr(ps, ret, f, vals), res, sp) {
+                let result = self.emit(Op::CallPtr(ps, ret, f, vals), res, sp);
+                // The library only calls its own drop functions this way. A program may pass anything.
+                let package = self.program.module(self.f.file).package;
+                if name == "rtCallVoid1" && self.program.package(package).name == "core" {
+                    self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::RAW_DROP));
+                }
+                match result {
                     Some(v) => Res::Val(v),
                     None => Res::Unit,
                 }

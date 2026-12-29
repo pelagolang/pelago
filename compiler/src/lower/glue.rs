@@ -563,6 +563,7 @@ impl<'a> Lowerer<'a> {
             None,
             sp,
         );
+        self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::OBJ_DROP));
     }
 
     /// Copies an object through its table.
@@ -576,6 +577,7 @@ impl<'a> Lowerer<'a> {
             None,
             sp,
         );
+        self.mark_dyn(crate::ir::DynCall::Any(crate::ir::glue_slot::OBJ_CLONE));
     }
 
     /// The drop function of one concrete object type: `deinit` of each class, the fields, the block.

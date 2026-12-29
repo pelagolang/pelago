@@ -3,6 +3,7 @@
 //! only when the program makes such a promise. Each error says what is left, and where.
 
 use crate::codes::Code;
+use crate::ir::Promise;
 use crate::ir::{opt, Func, FuncId, Module, Op, Term};
 use crate::lower::Lowered;
 use crate::package::{Diagnostic, ModuleId, Program};
@@ -19,9 +20,16 @@ pub(crate) fn promised(program: &Program) -> bool {
         let name = &program.package(m.package).name;
         name != "core"
             && name != "std"
-            && ["@leaf", "@checkfree", "@inline_always", "@noalloc"]
-                .iter()
-                .any(|a| m.src.contains(a))
+            && [
+                "@leaf",
+                "@checkfree",
+                "@inline_always",
+                "@noalloc",
+                "@nowait",
+                "@pure",
+            ]
+            .iter()
+            .any(|a| m.src.contains(a))
     })
 }
 
@@ -44,7 +52,7 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
             .collect();
     }
     // Judged before optimisation, so that every build says the same.
-    let allocating = allocations(program, &files, &module);
+    let allocating = effects(program, &files, &module);
     opt::optimize(&mut module, opt::Options::default());
     if language_heap {
         opt::expand_heap(&mut module);
@@ -59,13 +67,19 @@ pub fn check(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagnostic
     out
 }
 
-/// `@noalloc`: judged on the IR as lowered. The error shows the first calls on the way and what is at the end.
-pub fn allocations(program: &Program, files: &[ModuleId], module: &Module) -> Vec<Diagnostic> {
-    crate::ir::check_noalloc(module)
+/// `@noalloc`, `@nowait` and `@pure`: judged on the IR as lowered. The error shows the first calls on the way and what is at the end.
+pub fn effects(program: &Program, files: &[ModuleId], module: &Module) -> Vec<Diagnostic> {
+    crate::ir::check_promises(module)
         .into_iter()
         .map(|b| {
-            let message = format!("`{}` is `@noalloc` but {}", b.name, b.what);
-            let d = Diagnostic::error(Code::NoallocBroken, ModuleId(b.at.0), b.at.1, message);
+            let word = b.promise.word();
+            let message = format!("`{}` is `@{word}` but {}", b.name, b.what);
+            let code = match b.promise {
+                Promise::NoAlloc => Code::NoallocBroken,
+                Promise::NoWait => Code::NowaitBroken,
+                Promise::Pure => Code::PureBroken,
+            };
+            let d = Diagnostic::error(code, ModuleId(b.at.0), b.at.1, message);
             let mut places = b.places;
             if places.len() > SHOWN {
                 places.drain(SHOWN - 1..places.len() - 1);
