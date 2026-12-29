@@ -129,4 +129,25 @@ API void threads_churn(work_t work, int32_t count) {
     }
 }
 
+/* Variables the program reads and writes in place. */
+static int32_t triple(int32_t x) { return 3 * x; }
+API int32_t g_count = 7;
+API int32_t g_table[4] = {10, 20, 30, 40};
+API pair64 g_pair = {3, 4};
+API int32_t (*g_op)(int32_t) = triple;
+API void pair_bump(pair64 *p) { p->a += 1; p->b += 1; }
+API int64_t g_total(void) { return g_count + g_table[2] + 1000 * g_pair.b; }
+
+/* Bit fields, laid out by this compiler's rules. */
+struct version_length { uint32_t version : 4, length : 12, id : 16; };
+struct mixed_bits { uint8_t a : 4; uint32_t b : 4; int32_t c : 12; uint32_t : 3; _Bool d : 1; uint64_t e : 40; uint16_t f; int64_t g : 7; uint32_t : 0; uint32_t h : 9; };
+#pragma pack(push, 1)
+struct tight_bits { uint8_t a : 3; uint32_t b : 30; uint64_t c : 64; int8_t d : 5; };
+#pragma pack(pop)
+API int32_t bits_size(int32_t which) {
+    return which == 0 ? (int32_t)sizeof(struct version_length) : which == 1 ? (int32_t)sizeof(struct mixed_bits) : (int32_t)sizeof(struct tight_bits);
+}
+API void version_step(struct version_length *p) { p->version += 1; p->length += 100; p->id -= 1; }
+API void mixed_step(struct mixed_bits *p) { p->a += 1; p->b += 2; p->c -= 1000; p->d = !p->d; p->e += 1; p->f += 1; p->g -= 1; p->h += 1; }
+API void tight_step(struct tight_bits *p) { p->a ^= 7; p->b += 1; p->c += 1; p->d = -p->d; }
 #include "rare.c"

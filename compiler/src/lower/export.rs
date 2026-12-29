@@ -36,6 +36,8 @@ pub(super) struct Param {
     pub(super) ty: Ty,
 }
 
+const ODD_EXPORT: &str = "error: a `@packed`, `@align` or `@union` struct, or one with bit fields, is not exported by value: C's way of passing it is not built";
+
 impl Lowerer<'_> {
     pub(crate) fn exports(&mut self) {
         let mut found: Vec<DefId> = self
@@ -56,7 +58,7 @@ impl Lowerer<'_> {
         };
         let at = self.fns[&def].decl.name.span;
         if !info.generics.is_empty() || info.has_self {
-            self.unsupported(at, "exporting a generic function or a method");
+            self.export_error(def, at, "exporting a generic function or a method");
             return;
         }
         let symbol = self
@@ -71,7 +73,7 @@ impl Lowerer<'_> {
             let inout = p.mode == Some(Mode::Inout);
             let name = &p.name;
             if p.mode == Some(Mode::Sink) || p.variadic {
-                self.unsupported(at, "an exported parameter that is `sink` or variadic");
+                self.export_error(def, at, "an exported parameter that is `sink` or variadic");
                 return;
             }
             let slice = match self.types.kind_of(self.types.shallow(t)) {
@@ -80,7 +82,7 @@ impl Lowerer<'_> {
             };
             let kind = if let Some(elem) = slice {
                 let Some(c) = self.c_name(elem) else {
-                    self.unsupported(at, "an exported slice of something that is not a number, a `bool`, a `ptr` or a `@c struct`");
+                    self.export_error(def, at, "an exported slice of something that is not a number, a `bool`, a `ptr` or a `@c struct`");
                     return;
                 };
                 let constness = if inout { "" } else { "const " };
@@ -88,7 +90,7 @@ impl Lowerer<'_> {
                 decls.push(format!("int64_t {name}_len"));
                 Kind::Slice
             } else if inout {
-                self.unsupported(at, "an exported `inout` parameter that is not a slice");
+                self.export_error(def, at, "an exported `inout` parameter that is not a slice");
                 return;
             } else if matches!(self.kind(t), TyKind::String) {
                 decls.push(format!("const char *{name}"));
@@ -100,9 +102,13 @@ impl Lowerer<'_> {
                     None => Kind::Struct(t),
                 }
             } else {
-                self.unsupported(at, "an exported parameter that is not a number, a `bool`, a `ptr`, a `string`, a slice or a `@c struct`");
+                self.export_error(def, at, "an exported parameter that is not a number, a `bool`, a `ptr`, a `string`, a slice or a `@c struct`");
                 return;
             };
+            if matches!(kind, Kind::Struct(_)) && self.odd_struct(t) {
+                self.export_error(def, at, ODD_EXPORT);
+                return;
+            }
             params.push(Param { kind, ty: t });
         }
         let ret = self.conc(info.ret);
@@ -124,8 +130,12 @@ impl Lowerer<'_> {
             return;
         };
 
+        if matches!(ret_kind, Some(Kind::Struct(_))) && self.odd_struct(ret) {
+            self.export_error(def, at, ODD_EXPORT);
+            return;
+        }
         let Some(target) = self.request_fn(def, &HashMap::new()) else {
-            self.unsupported(at, "exporting this function");
+            self.export_error(def, at, "exporting this function");
             return;
         };
         let name = self.unique_name(format!("{symbol} as export"));
@@ -137,6 +147,7 @@ impl Lowerer<'_> {
         };
         let space = if ret_name.ends_with('*') { "" } else { " " };
         self.add_export(
+            def,
             at,
             &symbol,
             id,
@@ -147,13 +158,37 @@ impl Lowerer<'_> {
             let free = format!("{symbol}_free");
             let name = self.unique_name(format!("{free} as export"));
             let id = self.free_wrapper(&name);
-            self.add_export(at, &free, id, format!("void {free}(char *text);"));
+            self.add_export(def, at, &free, id, format!("void {free}(char *text);"));
         }
     }
 
-    fn add_export(&mut self, at: Span, symbol: &str, id: FuncId, declaration: String) {
+    /// An export is not part of any function being lowered, so its error is reported here and now.
+    fn export_error(&mut self, def: DefId, at: Span, what: &str) {
+        let file = self.fns[&def].file;
+        let name = self.res.def(def).name.clone();
+        // Always an error: a library without the symbol its source promises must not be written.
+        let what = match what.strip_prefix("error: ") {
+            Some(_) => what.to_string(),
+            None => format!("error: {what} is not supported"),
+        };
+        self.diags.push(super::fail_diag(file, at, &what, &name));
+    }
+
+    /// Whether C's way of passing a struct by value is one that is not built (see `CLayout`).
+    fn odd_struct(&mut self, t: Ty) -> bool {
+        match self.kind(t) {
+            TyKind::Array(e, _) => self.odd_struct(e),
+            TyKind::Adt(d, _) if self.typed.c_structs.contains(&d) => {
+                self.typed.c_layouts.contains_key(&d)
+                    || self.struct_fields(t).iter().any(|f| self.odd_struct(f.ty))
+            }
+            _ => false,
+        }
+    }
+
+    fn add_export(&mut self, def: DefId, at: Span, symbol: &str, id: FuncId, declaration: String) {
         if self.module.exports.iter().any(|e| e.symbol == symbol) {
-            self.unsupported(at, "two functions exported under one name");
+            self.export_error(def, at, "two functions exported under one name");
             return;
         }
         self.module.exports.push(Export {
