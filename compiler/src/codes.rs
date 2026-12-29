@@ -157,11 +157,11 @@ codes! {
 
     UseAfterMove = "E0501", "a value used after it was moved";
     StaleView = "E0502", "a view used after its source changed or moved";
-    EscapingBorrow = "E0503", "a borrow that would outlive what it points to";
+    EscapingView = "E0503", "a view that would outlive what it points to";
     LinearNotConsumed = "E0504", "a `linear` value that is not consumed";
     LinearRestriction = "E0505", "a `linear` value where it cannot be";
     ChangedWhileLooping = "E0506", "a list changed while a loop goes over it";
-    MoveOfBorrowed = "E0507", "moving out a value that is only borrowed";
+    MoveOfUnowned = "E0507", "moving out a value that is not owned here";
     ReadOnly = "E0508", "changing something that is read-only";
     ClosureCapture = "E0509", "a closure that needs a different capture";
     CalledTwice = "E0510", "a once-only closure used where it could run twice";
@@ -177,6 +177,7 @@ codes! {
     LeafBroken = "E0601", "a `@leaf` function that makes a call or keeps a stack slot";
     CheckfreeBroken = "E0602", "a `@checkfree` function that keeps an index test";
     InlineAlwaysBroken = "E0603", "an `@inline_always` function with a call left to it";
+    NoallocBroken = "E0604", "a `@noalloc` function that can allocate or free";
 
     MetaCondition = "E0701", "a `meta if` condition that cannot be decided";
     MetaError = "E0702", "an error raised by compile-time code";

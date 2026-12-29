@@ -620,10 +620,23 @@ fn ending_with_workers_is_clean() {
     if !cfg!(windows) {
         return;
     }
-    let program = MANY_WAITERS.replace(
+    let mut program = MANY_WAITERS.replace(
         "fn main() -> void ! io_error {\n",
         "fn main() -> void ! io_error {\n    print(workers(4))\n",
     );
+    // What was reached goes to standard error, which is not buffered, so that a run that hangs says where.
+    for (before, reached) in [
+        ("    var held: [tcp.stream] = []\n", "clients started"),
+        ("    const echo = spawn", "clients accepted"),
+        ("    for _ of 0..500 {\n", "echo connected"),
+        ("    peer.finish!()?\n", "echoed"),
+        ("    var total = 0\n", "waiters closed"),
+        ("    print(total)\n", "waiters joined"),
+    ] {
+        assert!(program.contains(before), "{before}");
+        let marked = format!("    io.eprint(\"{reached}\")\n{before}");
+        program = program.replacen(before, &marked, 1);
+    }
     let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prog.pel"), program).unwrap();
@@ -641,8 +654,29 @@ fn ending_with_workers_is_clean() {
         String::from_utf8_lossy(&built.stderr)
     );
     for run in 0..300 {
-        let out = Command::new(&exe).output().unwrap();
-        assert!(out.status.success(), "run {run}: {}", out.status);
+        let mut child = Command::new(&exe)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed().as_secs() >= 30 {
+                child.kill().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut reached = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut reached).unwrap();
+        let ended = status.map_or("hung".to_string(), |s| s.to_string());
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "run {run}: {ended}\n{reached}"
+        );
     }
 }
 

@@ -1,0 +1,43 @@
+fn order(inout xs: [int]) { xs.sortUnstable!() }
+
+fn down(inout xs: [int]) { xs.sortUnstableBy!((a, b) ~> b - a) }
+
+fn words(inout xs: [string]) { xs.sortUnstable!() }
+
+fn byLen(inout xs: [string]) { xs.sortUnstableBy!((a, b) ~> a.len() - b.len()) }
+
+fn check(n: int, kind: int) {
+    var xs: [int] = []
+    var seed = 12345
+    for i in 0..n {
+        seed = (seed *% 1103515245 +% 12345) & 0x7fffffff
+        xs.push!(switch kind {
+        case 0: seed
+        case 1: i
+        case 2: n - i
+        case 3: seed % 4
+        case 4: if i < n / 2 { i } else { n - i }
+        default: 7
+        })
+    }
+    var want = xs.sorted()
+    var got = xs.toList()
+    order(got!)
+    for i in 0..n { if got[i] != want[i] { panic("sortUnstable wrong at #i, n #n, kind #kind") } }
+    down(got!)
+    for i in 0..n { if got[i] != want[n - 1 - i] { panic("sortUnstableBy wrong at #i, n #n, kind #kind") } }
+    var s: [string] = []
+    for i in 0..n { s.push!("w#(xs[i] % 100000)") }
+    var ws = s.sorted()
+    words(s!)
+    for i in 0..n { if s[i] != ws[i] { panic("strings wrong at #i") } }
+    byLen(s!)
+    for i in 1..n { if s[i - 1].len() > s[i].len() { panic("by length wrong at #i") } }
+}
+
+fn main() {
+    for n in [0, 1, 2, 3, 24, 25, 26, 100, 129, 1000] {
+        for kind in 0..6 { check(n, kind) }
+    }
+    print("ok")
+}

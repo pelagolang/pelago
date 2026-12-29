@@ -171,6 +171,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
             if let Some(f) = found {
+                let root = chain.last().copied().unwrap_or(t);
+                if let Some(root) = self.obj_def(root) {
+                    let key = (root.0, (FIRST_VIRTUAL + i) as u32);
+                    self.module.methods.entry(key).or_default().insert(f);
+                }
                 if let Some(a) = self.emit(Op::FuncAddr(f), Some(IrTy::Ptr), sp) {
                     self.store_at(vt, ((FIRST_VIRTUAL + i) * 8) as u32, a);
                 }

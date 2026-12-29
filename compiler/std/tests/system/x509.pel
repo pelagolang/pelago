@@ -139,6 +139,7 @@ fn kindName(k: x509.x509_kind) -> string {
         case .badSignature: "badSignature"
         case .unsupported: "unsupported"
         case .badCertificate: "badCertificate"
+        case .revoked: "revoked"
     }
 }
 

@@ -251,7 +251,7 @@ impl<'p> Checker<'p> {
         if range || matches!(self.kind_of(found), TyKind::Slice(_)) {
             self.err(Code::MissingCallMark,
                 arg.span,
-                "a window only borrows part of a list, so it cannot go to a parameter that may change the list's length; declare the parameter as `[T..]`, or pass the whole list",
+                "a window is only a view of part of a list, so it cannot go to a parameter that may change the list's length; declare the parameter as `[T..]`, or pass the whole list",
             );
         }
     }
