@@ -7,6 +7,7 @@
 //! - An `abstract obj` cannot be created on its own (see `struct_lit`).
 
 use super::*;
+use crate::codes::Code;
 
 impl<'p> Checker<'p> {
     /// The fns written in the body of an `obj`.
@@ -53,11 +54,13 @@ impl<'p> Checker<'p> {
                 let bname = self.def(bd).name.clone();
                 if bitem.mods.is_final {
                     self.err(
+                        Code::BadInheritance,
                         item.span,
                         format!("`{name}` cannot extend `{bname}`: it is `final`"),
                     );
                 } else if !bitem.mods.is_open && !bitem.mods.is_abstract {
                     self.err(
+                        Code::BadInheritance,
                         item.span,
                         format!("`{name}` cannot extend `{bname}`: mark it `open` to allow that"),
                     );
@@ -69,15 +72,15 @@ impl<'p> Checker<'p> {
                 }
                 let fname = self.text(&f.name).to_string();
                 match self.find_base_method(adts, bd, &fname) {
-                    None => self.err(
+                    None => self.err(Code::BadOverride,
                         f.name.span,
                         format!("`override fn {fname}` has no method to replace in the base"),
                     ),
-                    Some(bm) if bm.is_final => self.err(
+                    Some(bm) if bm.is_final => self.err(Code::BadOverride,
                         f.name.span,
                         format!("`{fname}` is `final` in the base and cannot be overridden"),
                     ),
-                    Some(bm) if !bm.is_open && !bm.is_abstract && !bm.is_override => self.err(
+                    Some(bm) if !bm.is_open && !bm.is_abstract && !bm.is_override => self.err(Code::BadOverride,
                         f.name.span,
                         format!("`{fname}` is not `open` in the base: mark it `open` to allow an override"),
                     ),
@@ -141,6 +144,7 @@ impl<'p> Checker<'p> {
         if !missing.is_empty() {
             let name = self.def(d).name.clone();
             self.err(
+                Code::MissingInterfaceMethod,
                 item.span,
                 format!(
                     "`{name}` is not `abstract`, so it must give a body to: {}",

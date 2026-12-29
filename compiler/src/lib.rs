@@ -8,6 +8,7 @@ pub mod ast;
 pub mod ast_print;
 pub mod check;
 pub mod cli;
+pub mod codes;
 pub mod config;
 pub mod dap;
 pub mod deps;

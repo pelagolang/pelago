@@ -1,5 +1,6 @@
 //! The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
 
+use crate::codes::Code;
 use crate::span::{LineIndex, Span};
 
 /// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
@@ -126,17 +127,17 @@ pub fn check_path(path: &str) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     for d in &diags {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
     }
-    let warnings = diags.iter().filter(|d| d.warning).count();
-    let diags: Vec<_> = diags.into_iter().filter(|d| !d.warning).collect();
+    let warnings = diags.iter().filter(|d| !d.is_error()).count();
+    let diags: Vec<_> = diags.into_iter().filter(|d| d.is_error()).collect();
     let modules = program.modules.len();
     println!(
         "{} module{}, {} definitions, {} error{}",
@@ -191,20 +192,20 @@ pub fn check_paths(paths: &[String]) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
-    diags.sort_by_key(|d| (d.module, d.span.start));
+    diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     let mut broken = BTreeSet::new();
     for d in &diags {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "warning" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         let package = &program.package(module.package).name;
         eprintln!(
             "{package}: {}:{line}:{col}: {kind}: {}",
             module.path, d.message
         );
-        if !d.warning {
+        if d.is_error() {
             broken.insert(module.package.0);
         }
     }
@@ -311,11 +312,11 @@ pub fn ir_or_run(
     diags.extend(crate::values::check(&program, &resolved, &typed));
     timer.lap("value checks");
     let mut failed = false;
-    for d in diags.iter().filter(|d| !d.warning) {
-        let module = program.module(d.module);
+    for d in diags.iter().filter(|d| d.is_error()) {
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        eprintln!("{}:{line}:{col}: error: {}", module.path, d.message);
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        eprintln!("{}:{line}:{col}: {}: {}", module.path, d.head(), d.message);
         failed = true;
     }
     if failed {
@@ -325,12 +326,12 @@ pub fn ir_or_run(
     let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap);
     timer.lap("lower to IR");
     for d in &lowered.diagnostics {
-        let module = program.module(d.module);
+        let module = program.module(d.module());
         let index = LineIndex::new(&module.src);
-        let (line, col) = index.line_col(&module.src, d.span.start);
-        let kind = if d.warning { "note" } else { "error" };
+        let (line, col) = index.line_col(&module.src, d.span().start);
+        let kind = d.head();
         eprintln!("{}:{line}:{col}: {kind}: {}", module.path, d.message);
-        if !d.warning {
+        if d.is_error() {
             failed = true;
         }
     }
@@ -386,14 +387,17 @@ pub fn ir_or_run(
         }
         // `@inline_always` and `@leaf` are promises checked on the optimised code.
         for (fi, f) in module.funcs.iter().enumerate() {
-            let mut report = |at: Option<(u32, Span)>, what: &str| {
+            let mut report = |at: Option<(u32, Span)>, code: Code, what: &str| {
                 let Some((file, span)) = at else {
                     return;
                 };
                 let module = program.module(crate::package::ModuleId(file));
                 let index = LineIndex::new(&module.src);
                 let (line, col) = index.line_col(&module.src, span.start);
-                eprintln!("{}:{line}:{col}: error: `{}` {what}", module.path, f.name);
+                eprintln!(
+                    "{}:{line}:{col}: error[{code}]: `{}` {what}",
+                    module.path, f.name
+                );
                 failed = true;
             };
             if f.inline_always.is_some() {
@@ -403,12 +407,17 @@ pub fn ir_or_run(
                 if called || crate::ir::opt::calls(f, crate::ir::FuncId(fi as u32)) {
                     report(
                         f.inline_always,
+                        Code::InlineAlwaysBroken,
                         "is `@inline_always` but a call to it is left (it is recursive)",
                     );
                 }
             }
             if f.leaf.is_some() && !crate::ir::opt::is_leaf(f) {
-                report(f.leaf, "is `@leaf` but makes a call or keeps a stack slot");
+                report(
+                    f.leaf,
+                    Code::LeafBroken,
+                    "is `@leaf` but makes a call or keeps a stack slot",
+                );
             }
         }
         let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
@@ -426,8 +435,8 @@ pub fn ir_or_run(
                 let index = LineIndex::new(&module.src);
                 let (line, col) = index.line_col(&module.src, span.start);
                 eprintln!(
-                    "{}:{line}:{col}: error: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
-                    module.path, f.name
+                    "{}:{line}:{col}: error[{}]: `{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
+                    module.path, Code::CheckfreeBroken, f.name
                 );
                 failed = true;
             }
