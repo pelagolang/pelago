@@ -20,6 +20,7 @@ extern "C" {
     fn _exit(code: i32) -> !;
     fn poll(fds: *mut PollFd, n: u64, timeout_ms: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
 }
 
 #[repr(C)]
@@ -31,6 +32,8 @@ struct PollFd {
 
 const POLLIN: i16 = 1;
 const SIGKILL: i32 = 9;
+const SIGCHLD: i32 = 17;
+const SIG_DFL: usize = 0;
 const RLIMIT_CPU: i32 = 0;
 const RLIMIT_AS: i32 = 9;
 const F_SETFD: i32 = 2;
@@ -77,6 +80,9 @@ fn fork_and_wait(entry: usize, limits: &Limits, before: impl FnOnce()) -> Result
         // Opened here: the child may not allocate. The child's copy is closed there, ours below.
         let devnull = std::fs::File::open("/dev/null");
         let null = devnull.as_ref().map_or(-1, |f| f.as_raw_fd());
+        // A parent that ignores `SIGCHLD` passes that on, and then the system reaps the child itself and
+        // there is no status to wait for.
+        signal(SIGCHLD, SIG_DFL);
         let started = Instant::now();
         let pid = fork();
         if pid < 0 {
@@ -167,7 +173,12 @@ fn fork_and_wait(entry: usize, limits: &Limits, before: impl FnOnce()) -> Result
         close(out_p[0]);
         close(err_p[0]);
         let mut st = 0i32;
-        while waitpid(pid, &mut st, 0) < 0 {}
+        while waitpid(pid, &mut st, 0) < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("cannot wait for the child process: {e}"));
+            }
+        }
         let status = forced.unwrap_or(if st & 0x7f == 0 {
             Status::Exited((st >> 8) & 0xff)
         } else {
