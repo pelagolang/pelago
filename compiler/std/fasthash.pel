@@ -1,5 +1,6 @@
 /// Fast hashes for hash tables, caches and deduplication, **not for security**: FNV-1 and FNV-1a (32 and 64 bit),
-/// xxHash32, xxHash64, XXH3 (64 bit), XXH128, MurmurHash3 and SipHash-2-4 / SipHash-1-3, as `hasher`s.
+/// xxHash32, xxHash64, XXH3 (64 bit), XXH128, MurmurHash3, SipHash-2-4 / SipHash-1-3, wyhash and HighwayHash, as
+/// `hasher`s, and CityHash (32, 64 and 128 bit) as functions of the whole input.
 ///
 /// ```
 /// import std.fasthash
@@ -15,15 +16,16 @@
 /// }
 /// ```
 ///
-/// None of these resists an attacker who can choose the input, except **SipHash**, which is a keyed pseudorandom
-/// function made exactly so a hash table can survive adversarial keys (use it, with a random key from
+/// None of these resists an attacker who can choose the input, except the keyed **SipHash** and **HighwayHash**.
+/// SipHash is a pseudorandom function made exactly so a hash table can survive adversarial keys (use it, with a random key from
 /// `random.bytes(16)`, when keys come from outside); it is still not a collision-resistant hash. The digest of FNV and
 /// xxHash is the number in big-endian bytes (xxHash's canonical form); SipHash's and MurmurHash3's are little-endian,
 /// as their reference code writes them. `value()` gives the number as a `uint64`, or as `(high, low)` for `xxh128` and
 /// `(h1, h2)` for `murmur128`. xxHash and MurmurHash3 are seedable. `xxh3.new(seed)` and `xxh128.new(seed)` are the
 /// current xxHash family and the fastest on long input; `murmur32` is MurmurHash3 x86_32 and `murmur128` is x64_128.
 /// Checked against the published values, a Python port of each specification (`compiler/std/tests/fast_ref.py`) and,
-/// for XXH3 and MurmurHash3, the `xxhash` and `mmh3` libraries. Not yet here: wyhash, CityHash, HighwayHash.
+/// for XXH3 and MurmurHash3, the `xxhash` and `mmh3` libraries. wyhash is checked against its author's C code,
+/// CityHash and HighwayHash against the values in their authors' tests.
 
 import std.hash
 import { hasher } = std.hash
@@ -989,4 +991,617 @@ impl murmur128 {
         h1 = h1 +% h2
         (h1, h2 +% h1)
     }
+}
+
+/// wyhash, final version 4, with its default secret. `wyhash.new(0)`; the seed is the 64 bits of the number given.
+/// The digest is the number in little-endian bytes.
+pub struct wyhash {
+    seed: int
+    s0: uint64
+    s1: uint64
+    s2: uint64
+    /// Whether any 48-byte block has been taken.
+    blocks: bool
+    /// The last 16 bytes of the blocks: the end of the input can reach back into them.
+    tail: [byte]
+    buf: [byte]
+    total: int
+
+    //~ A new wyhash with `seed`.
+    fn new(seed: int) -> wyhash {
+        const s = wyStart(seed)
+        wyhash { seed: seed, s0: s, s1: s, s2: s, blocks: false, tail: [], buf: [], total: 0 }
+    }
+}
+
+const wy0: uint64 = 0x2d358dccaa6c78a5
+const wy1: uint64 = 0x8bb84b93962eacc9
+const wy2: uint64 = 0x4b33a62ed433d4a3
+const wy3: uint64 = 0x4d5a2da51de1aa47
+
+fn wyStart(seed: int) -> uint64 {
+    const s = rtCast<int, uint64>(seed)
+    s ^ fold64(s ^ wy0, wy1)
+}
+
+fn wyBlock(inout h: wyhash, b: [byte], at: int) {
+    h.s0 = fold64(word64(b, at) ^ wy1, word64(b, at + 8) ^ h.s0)
+    h.s1 = fold64(word64(b, at + 16) ^ wy2, word64(b, at + 24) ^ h.s1)
+    h.s2 = fold64(word64(b, at + 32) ^ wy3, word64(b, at + 40) ^ h.s2)
+    h.blocks = true
+}
+
+fn wyKeep(inout h: wyhash, b: [byte], at: int) {
+    var last: [byte] = []
+    for i of at + 32..at + 48 { last.push!(b[i]) }
+    h.tail = last
+}
+
+impl hasher for wyhash {
+    fn update(inout self, data: [byte]) {
+        self.total += data.len()
+        var i = 0
+        if self.buf.len() > 0 {
+            while i < data.len() && self.buf.len() < 48 {
+                self.buf.push!(data[i])
+                i += 1
+            }
+            if self.buf.len() < 48 { return }
+            const block = copy self.buf
+            wyBlock(self!, block, 0)
+            wyKeep(self!, block, 0)
+            self.buf = []
+        }
+        var last = -1
+        while i + 48 <= data.len() {
+            wyBlock(self!, data, i)
+            last = i
+            i += 48
+        }
+        if last >= 0 { wyKeep(self!, data, last) }
+        while i < data.len() {
+            self.buf.push!(data[i])
+            i += 1
+        }
+    }
+    fn finish(self) -> [byte] {
+        var out: [byte] = []
+        littleEndian(out!, self.value(), 8)
+        out
+    }
+    fn reset(inout self) {
+        const s = wyStart(self.seed)
+        self.s0 = s
+        self.s1 = s
+        self.s2 = s
+        self.blocks = false
+        self.tail = []
+        self.buf = []
+        self.total = 0
+    }
+    fn fresh(self) -> wyhash = wyhash.new(self.seed)
+    fn outputSize(self) -> int = 8
+    fn blockSize(self) -> int = 48
+}
+
+impl wyhash {
+    //~ The hash as a number.
+    fn value(self) -> uint64 {
+        var seed = self.s0
+        var a: uint64 = 0
+        var b: uint64 = 0
+        const len = self.total
+        if len <= 16 {
+            if len >= 4 {
+                const q = (len >> 3) << 2
+                a = ((word32(self.buf, 0) to uint64) << 32) | (word32(self.buf, q) to uint64)
+                b = ((word32(self.buf, len - 4) to uint64) << 32) | (word32(self.buf, len - 4 - q) to uint64)
+            } else if len > 0 {
+                a = ((self.buf[0] to uint64) << 16) | ((self.buf[len >> 1] to uint64) << 8) | (self.buf[len - 1] to uint64)
+            }
+        } else {
+            if self.blocks { seed = seed ^ self.s1 ^ self.s2 }
+            var at = 0
+            while self.buf.len() - at > 16 {
+                seed = fold64(word64(self.buf, at) ^ wy1, word64(self.buf, at + 8) ^ seed)
+                at += 16
+            }
+            var end = copy self.tail
+            for x of self.buf { end.push!(x) }
+            a = word64(end, end.len() - 16)
+            b = word64(end, end.len() - 8)
+        }
+        const (hi, lo) = mul128(a ^ wy1, b ^ seed)
+        fold64(lo ^ wy0 ^ rtCast<int, uint64>(len), hi ^ wy1)
+    }
+}
+
+/// HighwayHash, a keyed hash with a 32-byte key and a 64, 128 or 256 bit digest: `highway.new64(key)`,
+/// `highway.new128(key)`, `highway.new256(key)`. The digest is its 64-bit words in little-endian bytes, lowest
+/// word first.
+pub struct highway {
+    key: [uint64]
+    words: int
+    v0: [uint64]
+    v1: [uint64]
+    mul0: [uint64]
+    mul1: [uint64]
+    buf: [byte]
+
+    //~ A 64-bit HighwayHash with a 32-byte `key` (stops the program for any other length).
+    fn new64(key: [byte]) -> highway = highway.build(key, 1)
+    //~ A 128-bit HighwayHash with a 32-byte `key`.
+    fn new128(key: [byte]) -> highway = highway.build(key, 2)
+    //~ A 256-bit HighwayHash with a 32-byte `key`.
+    fn new256(key: [byte]) -> highway = highway.build(key, 4)
+    fn build(key: [byte], words: int) -> highway {
+        assert(key.len() == 32)
+        var k: [uint64] = []
+        for i of 0..4 { k.push!(word64(key, 8 * i)) }
+        var h = highway { key: k, words: words, v0: [], v1: [], mul0: [], mul1: [], buf: [] }
+        highwayStart(h!)
+        h
+    }
+}
+
+fn highwayStart(inout h: highway) {
+    h.mul0 = [0xdbe6d5d5fe4cce2f, 0xa4093822299f31d0, 0x13198a2e03707344, 0x243f6a8885a308d3]
+    h.mul1 = [0x3bd39e10cb0ef593, 0xc0acf169b5f18a8c, 0xbe5466cf34e90c6c, 0x452821e638d01377]
+    var v0: [uint64] = []
+    var v1: [uint64] = []
+    for i of 0..4 {
+        v0.push!(h.mul0[i] ^ h.key[i])
+        v1.push!(h.mul1[i] ^ rotl64(h.key[i], 32))
+    }
+    h.v0 = v0
+    h.v1 = v1
+    h.buf = []
+}
+
+/// Mixes the bytes of two lanes and adds them to two others.
+fn zipper(v1: uint64, v0: uint64) -> (uint64, uint64) {
+    const low = (((v0 & 0xff000000) | (v1 & 0xff00000000)) >> 24) |
+        (((v0 & 0xff0000000000) | (v1 & 0xff000000000000)) >> 16) | (v0 & 0xff0000) | ((v0 & 0xff00) << 32) |
+        ((v1 & 0xff00000000000000) >> 8) | (v0 << 56)
+    const high = (((v1 & 0xff000000) | (v0 & 0xff00000000)) >> 24) | (v1 & 0xff0000) |
+        ((v1 & 0xff0000000000) >> 16) | ((v1 & 0xff00) << 24) | ((v0 & 0xff000000000000) >> 8) |
+        ((v1 & 0xff) << 48) | (v0 & 0xff00000000000000)
+    (low, high)
+}
+
+fn highwayRound(inout h: highway, lanes: [uint64]) {
+    for i of 0..4 {
+        h.v1[i] = h.v1[i] +% h.mul0[i] +% lanes[i]
+        h.mul0[i] = h.mul0[i] ^ ((h.v1[i] & 0xffffffff) *% (h.v0[i] >> 32))
+        h.v0[i] = h.v0[i] +% h.mul1[i]
+        h.mul1[i] = h.mul1[i] ^ ((h.v0[i] & 0xffffffff) *% (h.v1[i] >> 32))
+    }
+    for i of [0, 2] {
+        const (low, high) = zipper(h.v1[i + 1], h.v1[i])
+        h.v0[i] = h.v0[i] +% low
+        h.v0[i + 1] = h.v0[i + 1] +% high
+    }
+    for i of [0, 2] {
+        const (low, high) = zipper(h.v0[i + 1], h.v0[i])
+        h.v1[i] = h.v1[i] +% low
+        h.v1[i + 1] = h.v1[i + 1] +% high
+    }
+}
+
+fn highwayPacket(inout h: highway, b: [byte], at: int) {
+    highwayRound(h!, [word64(b, at), word64(b, at + 8), word64(b, at + 16), word64(b, at + 24)])
+}
+
+/// The last bytes, fewer than 32, when there are any.
+fn highwayRemainder(inout h: highway, b: [byte]) {
+    const n = b.len()
+    if n == 0 { return }
+    const spread = rtCast<int, uint64>(n) *% 0x100000001
+    for i of 0..4 { h.v0[i] = h.v0[i] +% spread }
+    for i of 0..4 {
+        const low = rtCast<uint64, int>(h.v1[i]).wrapToUint32()
+        const high = rtCast<uint64, int>(h.v1[i] >> 32).wrapToUint32()
+        h.v1[i] = (rotl32(low, n) to uint64) | ((rotl32(high, n) to uint64) << 32)
+    }
+    const four = n & 3
+    const whole = n - four
+    var packet: [byte] = []
+    for i of 0..32 { packet.push!(i < whole ? b[i] : 0) }
+    if n & 16 != 0 {
+        for i of 0..4 { packet[28 + i] = b[whole + i + four - 4] }
+    } else if four != 0 {
+        packet[16] = b[whole]
+        packet[17] = b[whole + (four >> 1)]
+        packet[18] = b[whole + four - 1]
+    }
+    highwayPacket(h!, packet, 0)
+}
+
+/// `x` reduced to two words.
+fn reduce(a3: uint64, a2: uint64, a1: uint64, a0: uint64) -> (uint64, uint64) {
+    const top = a3 & 0x3fffffffffffffff
+    const m1 = a1 ^ ((top << 1) | (a2 >> 63)) ^ ((top << 2) | (a2 >> 62))
+    (a0 ^ (a2 << 1) ^ (a2 << 2), m1)
+}
+
+impl hasher for highway {
+    fn update(inout self, data: [byte]) {
+        var i = 0
+        if self.buf.len() > 0 {
+            while i < data.len() && self.buf.len() < 32 {
+                self.buf.push!(data[i])
+                i += 1
+            }
+            if self.buf.len() < 32 { return }
+            const packet = copy self.buf
+            highwayPacket(self!, packet, 0)
+            self.buf = []
+        }
+        while i + 32 <= data.len() {
+            highwayPacket(self!, data, i)
+            i += 32
+        }
+        while i < data.len() {
+            self.buf.push!(data[i])
+            i += 1
+        }
+    }
+    fn finish(self) -> [byte] {
+        var out: [byte] = []
+        for w of self.value() { littleEndian(out!, w, 8) }
+        out
+    }
+    fn reset(inout self) { highwayStart(self!) }
+    fn fresh(self) -> highway {
+        var h = copy self
+        highwayStart(h!)
+        h
+    }
+    fn outputSize(self) -> int = self.words * 8
+    fn blockSize(self) -> int = 32
+}
+
+impl highway {
+    //~ The digest as its 64-bit words, lowest first: one, two or four.
+    fn value(self) -> [uint64] {
+        var h = copy self
+        const rest = copy self.buf
+        highwayRemainder(h!, rest)
+        const rounds = self.words == 1 ? 4 : self.words == 2 ? 6 : 10
+        for r of 0..rounds {
+            const lanes = [
+                rotl64(h.v0[2], 32),
+                rotl64(h.v0[3], 32),
+                rotl64(h.v0[0], 32),
+                rotl64(h.v0[1], 32),
+            ]
+            highwayRound(h!, lanes)
+        }
+        if self.words == 1 { return [h.v0[0] +% h.v1[0] +% h.mul0[0] +% h.mul1[0]] }
+        if self.words == 2 {
+            return [
+                h.v0[0] +% h.mul0[0] +% h.v1[2] +% h.mul1[2],
+                h.v0[1] +% h.mul0[1] +% h.v1[3] +% h.mul1[3],
+            ]
+        }
+        const (a, b) = reduce(
+            h.v1[1] +% h.mul1[1],
+            h.v1[0] +% h.mul1[0],
+            h.v0[1] +% h.mul0[1],
+            h.v0[0] +% h.mul0[0],
+        )
+        const (c, d) = reduce(
+            h.v1[3] +% h.mul1[3],
+            h.v1[2] +% h.mul1[2],
+            h.v0[3] +% h.mul0[3],
+            h.v0[2] +% h.mul0[2],
+        )
+        [a, b, c, d]
+    }
+}
+
+/// CityHash (version 1.1). It reads the end of the input first, so these take the whole input at once instead of
+/// being `hasher`s. The 128-bit forms give `(low, high)`.
+const k0: uint64 = 0xc3a5c85c97cb3127
+const k1: uint64 = 0xb492b66fbe98f273
+const k2: uint64 = 0x9ae16a3b2f90404f
+
+fn rotr32(x: uint32, n: int) -> uint32 = n == 0 ? x : rotl32(x, 32 - n)
+fn rotr64(x: uint64, n: int) -> uint64 = n == 0 ? x : rotl64(x, 64 - n)
+
+fn cityMur(a0: uint32, h0: uint32) -> uint32 {
+    const a = rotr32(a0 *% 0xcc9e2d51, 17) *% 0x1b873593
+    rotr32(h0 ^ a, 19) *% 5 +% 0xe6546b64
+}
+
+fn cityScramble(x: uint32) -> uint32 = rotr32(x *% 0xcc9e2d51, 17) *% 0x1b873593
+
+//~ CityHash32 of `data`.
+pub fn city32(data: [byte]) -> uint32 {
+    const len = data.len()
+    const c1: uint32 = 0xcc9e2d51
+    if len <= 4 {
+        var b: uint32 = 0
+        var c: uint32 = 9
+        for x of data {
+            /// The byte counts as signed.
+            const v = x to uint32
+            b = b *% c1 +% (v >= 128 ? v | 0xffffff00 : v)
+            c = c ^ b
+        }
+        return fmix32(cityMur(b, cityMur(len.wrapToUint32(), c)))
+    }
+    if len <= 12 {
+        var a = len.wrapToUint32()
+        var b = a *% 5
+        var c: uint32 = 9
+        const d = b
+        a = a +% word32(data, 0)
+        b = b +% word32(data, len - 4)
+        c = c +% word32(data, (len >> 1) & 4)
+        return fmix32(cityMur(c, cityMur(b, cityMur(a, d))))
+    }
+    if len <= 24 {
+        const a = word32(data, (len >> 1) - 4)
+        const b = word32(data, 4)
+        const c = word32(data, len - 8)
+        const d = word32(data, len >> 1)
+        const e = word32(data, 0)
+        const f = word32(data, len - 4)
+        const h = len.wrapToUint32()
+        return fmix32(cityMur(f, cityMur(e, cityMur(d, cityMur(c, cityMur(b, cityMur(a, h)))))))
+    }
+    var h = len.wrapToUint32()
+    var g = c1 *% h
+    var f = g
+    const a0 = cityScramble(word32(data, len - 4))
+    const a1 = cityScramble(word32(data, len - 8))
+    const a2 = cityScramble(word32(data, len - 16))
+    const a3 = cityScramble(word32(data, len - 12))
+    const a4 = cityScramble(word32(data, len - 20))
+    h = rotr32(h ^ a0, 19) *% 5 +% 0xe6546b64
+    h = rotr32(h ^ a2, 19) *% 5 +% 0xe6546b64
+    g = rotr32(g ^ a1, 19) *% 5 +% 0xe6546b64
+    g = rotr32(g ^ a3, 19) *% 5 +% 0xe6546b64
+    f = rotr32(f +% a4, 19) *% 5 +% 0xe6546b64
+    var at = 0
+    for i of 0..(len - 1) / 20 {
+        const b0 = cityScramble(word32(data, at))
+        const b1 = word32(data, at + 4)
+        const b2 = cityScramble(word32(data, at + 8))
+        const b3 = cityScramble(word32(data, at + 12))
+        const b4 = word32(data, at + 16)
+        h = rotr32(h ^ b0, 18) *% 5 +% 0xe6546b64
+        f = rotr32(f +% b1, 19) *% c1
+        g = rotr32(g +% b2, 18) *% 5 +% 0xe6546b64
+        h = rotr32(h ^ (b3 +% b1), 19) *% 5 +% 0xe6546b64
+        g = swap32(g ^ b4) *% 5
+        h = swap32(h +% b4 *% 5)
+        f = f +% b0
+        /// `f, h, g` take each other's places.
+        const old = f
+        f = g
+        g = h
+        h = old
+        at += 20
+    }
+    g = rotr32(rotr32(g, 11) *% c1, 17) *% c1
+    f = rotr32(rotr32(f, 11) *% c1, 17) *% c1
+    h = rotr32(h +% g, 19) *% 5 +% 0xe6546b64
+    h = rotr32(h, 17) *% c1
+    h = rotr32(h +% f, 19) *% 5 +% 0xe6546b64
+    rotr32(h, 17) *% c1
+}
+
+fn shiftMix(x: uint64) -> uint64 = x ^ (x >> 47)
+
+fn city16(u: uint64, v: uint64, mul: uint64) -> uint64 {
+    const a = shiftMix((u ^ v) *% mul)
+    shiftMix((v ^ a) *% mul) *% mul
+}
+
+fn city128to64(low: uint64, high: uint64) -> uint64 = city16(low, high, 0x9ddfea08eb382d69)
+
+fn city0to16(s: [byte], at: int, len: int) -> uint64 {
+    const n = rtCast<int, uint64>(len)
+    if len >= 8 {
+        const mul = k2 +% n *% 2
+        const a = word64(s, at) +% k2
+        const b = word64(s, at + len - 8)
+        return city16(rotr64(b, 37) *% mul +% a, (rotr64(a, 25) +% b) *% mul, mul)
+    }
+    if len >= 4 {
+        const mul = k2 +% n *% 2
+        const a = word32(s, at) to uint64
+        return city16(n +% (a << 3), word32(s, at + len - 4) to uint64, mul)
+    }
+    if len > 0 {
+        const y = (s[at] to uint64) +% ((s[at + (len >> 1)] to uint64) << 8)
+        const z = n +% ((s[at + len - 1] to uint64) << 2)
+        return shiftMix(y *% k2 ^ z *% k0) *% k2
+    }
+    k2
+}
+
+fn city17to32(s: [byte], len: int) -> uint64 {
+    const mul = k2 +% rtCast<int, uint64>(len) *% 2
+    const a = word64(s, 0) *% k1
+    const b = word64(s, 8)
+    const c = word64(s, len - 8) *% mul
+    const d = word64(s, len - 16) *% k2
+    city16(rotr64(a +% b, 43) +% rotr64(c, 30) +% d, a +% rotr64(b +% k2, 18) +% c, mul)
+}
+
+/// A weak hash of the 32 bytes at `at` and two seeds.
+fn cityWeak(s: [byte], at: int, a0: uint64, b0: uint64) -> (uint64, uint64) {
+    const z = word64(s, at + 24)
+    var a = a0 +% word64(s, at)
+    var b = rotr64(b0 +% a +% z, 21)
+    const c = a
+    a = a +% word64(s, at + 8)
+    a = a +% word64(s, at + 16)
+    b = b +% rotr64(a, 44)
+    (a +% z, b +% c)
+}
+
+fn city33to64(s: [byte], len: int) -> uint64 {
+    const mul = k2 +% rtCast<int, uint64>(len) *% 2
+    var a = word64(s, 0) *% k2
+    var b = word64(s, 8)
+    const c = word64(s, len - 24)
+    const d = word64(s, len - 32)
+    const e = word64(s, 16) *% k2
+    const f = word64(s, 24) *% 9
+    const g = word64(s, len - 8)
+    const h = word64(s, len - 16) *% mul
+    const u = rotr64(a +% g, 43) +% (rotr64(b, 30) +% c) *% 9
+    const v = ((a +% g) ^ d) +% f +% 1
+    const w = swap64((u +% v) *% mul) +% h
+    const x = rotr64(e +% f, 42) +% c
+    const y = (swap64((v +% w) *% mul) +% g) *% mul
+    const z = e +% f +% c
+    a = swap64((x +% z) *% mul +% y) +% b
+    b = shiftMix((z +% a) *% mul +% d +% h) *% mul
+    b +% x
+}
+
+//~ CityHash64 of `data`.
+pub fn city64(data: [byte]) -> uint64 {
+    const len = data.len()
+    if len <= 16 { return city0to16(data, 0, len) }
+    if len <= 32 { return city17to32(data, len) }
+    if len <= 64 { return city33to64(data, len) }
+    const n = rtCast<int, uint64>(len)
+    var x = word64(data, len - 40)
+    var y = word64(data, len - 16) +% word64(data, len - 56)
+    var z = city128to64(word64(data, len - 48) +% n, word64(data, len - 24))
+    var (v0, v1) = cityWeak(data, len - 64, n, z)
+    var (w0, w1) = cityWeak(data, len - 32, y +% k1, x)
+    x = x *% k1 +% word64(data, 0)
+    var at = 0
+    for i of 0..(len - 1) / 64 {
+        x = rotr64(x +% y +% v0 +% word64(data, at + 8), 37) *% k1
+        y = rotr64(y +% v1 +% word64(data, at + 48), 42) *% k1
+        x = x ^ w1
+        y = y +% v0 +% word64(data, at + 40)
+        z = rotr64(z +% w0, 33) *% k1
+        const (p, q) = cityWeak(data, at, v1 *% k1, x +% w0)
+        const (r, t) = cityWeak(data, at + 32, z +% w1, y +% word64(data, at + 16))
+        v0 = p
+        v1 = q
+        w0 = r
+        w1 = t
+        const old = z
+        z = x
+        x = old
+        at += 64
+    }
+    city128to64(city128to64(v0, w0) +% shiftMix(y) *% k1 +% z, city128to64(v1, w1) +% x)
+}
+
+//~ CityHash64 of `data` with two seeds.
+pub fn city64Seeds(data: [byte], seed0: uint64, seed1: uint64) -> uint64 =
+    city128to64(city64(data) -% seed0, seed1)
+
+//~ CityHash64 of `data` with a seed.
+pub fn city64Seeded(data: [byte], seed: uint64) -> uint64 = city64Seeds(data, k2, seed)
+
+/// The 128-bit hash of less than 128 bytes of `s` from `from`.
+fn cityShort(s: [byte], from: int, len: int, low: uint64, high: uint64) -> (uint64, uint64) {
+    var a = low
+    var b = high
+    var c: uint64 = 0
+    var d: uint64 = 0
+    if len <= 16 {
+        a = shiftMix(a *% k1) *% k1
+        c = b *% k1 +% city0to16(s, from, len)
+        d = shiftMix(a +% (len >= 8 ? word64(s, from) : c))
+    } else {
+        c = city128to64(word64(s, from + len - 8) +% k1, a)
+        d = city128to64(b +% rtCast<int, uint64>(len), c +% word64(s, from + len - 16))
+        a = a +% d
+        var at = from
+        var left = len
+        while left > 16 {
+            a = a ^ (shiftMix(word64(s, at) *% k1) *% k1)
+            a = a *% k1
+            b = b ^ a
+            c = c ^ (shiftMix(word64(s, at + 8) *% k1) *% k1)
+            c = c *% k1
+            d = d ^ c
+            at += 16
+            left -= 16
+        }
+    }
+    a = city128to64(a, c)
+    b = city128to64(d, b)
+    (a ^ b, city128to64(b, a))
+}
+
+/// The 128-bit hash of `s` from `from` to its end.
+fn cityLong(s: [byte], from: int, low: uint64, high: uint64) -> (uint64, uint64) {
+    var len = s.len() - from
+    if len < 128 { return cityShort(s, from, len, low, high) }
+    var x = low
+    var y = high
+    var z = rtCast<int, uint64>(len) *% k1
+    var v0 = rotr64(y ^ k1, 49) *% k1 +% word64(s, from)
+    var v1 = rotr64(v0, 42) *% k1 +% word64(s, from + 8)
+    var w0 = rotr64(y +% z, 35) *% k1 +% x
+    var w1 = rotr64(x +% word64(s, from + 88), 53) *% k1
+    var at = from
+    while len >= 128 {
+        for i of 0..2 {
+            x = rotr64(x +% y +% v0 +% word64(s, at + 8), 37) *% k1
+            y = rotr64(y +% v1 +% word64(s, at + 48), 42) *% k1
+            x = x ^ w1
+            y = y +% v0 +% word64(s, at + 40)
+            z = rotr64(z +% w0, 33) *% k1
+            const (p, q) = cityWeak(s, at, v1 *% k1, x +% w0)
+            const (r, t) = cityWeak(s, at + 32, z +% w1, y +% word64(s, at + 16))
+            v0 = p
+            v1 = q
+            w0 = r
+            w1 = t
+            const old = z
+            z = x
+            x = old
+            at += 64
+        }
+        len -= 128
+    }
+    x = x +% rotr64(v0 +% z, 49) *% k0
+    y = y *% k0 +% rotr64(w1, 37)
+    z = z *% k0 +% rotr64(w0, 27)
+    w0 = w0 *% 9
+    v0 = v0 *% k0
+    var done = 0
+    while done < len {
+        done += 32
+        y = rotr64(x +% y, 42) *% k0 +% v1
+        w0 = w0 +% word64(s, at + len - done + 16)
+        x = x *% k0 +% w0
+        z = z +% w1 +% word64(s, at + len - done)
+        w1 = w1 +% v0
+        const (p, q) = cityWeak(s, at + len - done, v0 +% z, v1)
+        v0 = p *% k0
+        v1 = q
+    }
+    x = city128to64(x, v0)
+    y = city128to64(y +% z, w0)
+    (city128to64(x +% v1, w1) +% y, city128to64(x +% w1, y +% v1))
+}
+
+//~ CityHash128 of `data` with a 128-bit seed, as `(low, high)`.
+pub fn city128Seeded(data: [byte], low: uint64, high: uint64) -> (uint64, uint64) = cityLong(
+    data,
+    0,
+    low,
+    high,
+)
+
+//~ CityHash128 of `data`, as `(low, high)`.
+pub fn city128(data: [byte]) -> (uint64, uint64) {
+    if data.len() >= 16 { return cityLong(data, 16, word64(data, 0), word64(data, 8) +% k0) }
+    cityLong(data, 0, k0, k1)
 }

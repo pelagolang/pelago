@@ -2,7 +2,8 @@
 /// specifications (`fast_ref.py`).
 import std.fasthash
 import std.hash
-import { fnv, siphash, xxh32, xxh64 } = std.fasthash
+import { fnv, highway, siphash, wyhash, xxh32, xxh64 } = std.fasthash
+import { hasher } = std.hash
 
 fn pattern(n: int) -> [byte] {
     var out: [byte] = []
@@ -58,6 +59,56 @@ fn main() {
         }
         if hash.hex(a.finish()) + hash.hex(b.finish()) + hash.hex(c.finish()) != want { ok = false }
         if hash.hex(a.finish()) != hash.hex(hash.digest(xxh64.new(7), whole)) { ok = false }
+    }
+    print(ok)
+    wider()
+}
+
+fn feed<H: hasher>(inout h: H, m: [byte], step: int) {
+    var i = 0
+    while i < m.len() {
+        const end = i + step < m.len() ? i + step : m.len()
+        var part: [byte] = []
+        for j of i..end { part.push!(m[j]) }
+        h.update!(part)
+        i = end
+    }
+}
+
+/// CityHash and HighwayHash were compared with every value in their authors' tests, wyhash with its author's C code
+/// for 0 to 299 bytes; these are some of those values.
+fn wider() {
+    var key: [byte] = []
+    for i of 0..32 { key.push!(i.wrapToByte()) }
+    var ok = true
+    for n of [0, 1, 3, 4, 8, 12, 13, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 128, 129, 300] {
+        const m = pattern(n)
+        const (lo, hi) = fasthash.city128(m)
+        const (slo, shi) = fasthash.city128Seeded(m, 1, 2)
+        print(
+            n,
+            fasthash.city32(m),
+            fasthash.city64(m),
+            fasthash.city64Seeded(m, 12345),
+            lo,
+            hi,
+            slo,
+            shi,
+        )
+        const w = hash.hex(hash.digest(wyhash.new(12345), m))
+        const h = hash.hex(hash.digest(highway.new64(key), m)) +
+            " " +
+            hash.hex(hash.digest(highway.new128(key), m)) +
+            " " + hash.hex(hash.digest(highway.new256(key), m))
+        print(n, w, h)
+        for step of [1, 15, 17, 32, 49] {
+            var x = wyhash.new(12345)
+            var y = highway.new256(key)
+            feed(x!, m, step)
+            feed(y!, m, step)
+            if hash.hex(x.finish()) != w { ok = false }
+            if hash.hex(y.finish()) != hash.hex(hash.digest(highway.new256(key), m)) { ok = false }
+        }
     }
     print(ok)
 }

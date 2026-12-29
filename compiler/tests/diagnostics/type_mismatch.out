@@ -3,4 +3,5 @@ error[E0301]: this has type `string`, but `int` is expected
   |
 2 |     const n: int = "no"
   |                    ^^^^
+  |              --- expected because of this type
   |
