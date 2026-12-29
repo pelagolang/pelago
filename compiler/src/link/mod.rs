@@ -587,22 +587,25 @@ impl Linked {
     pub fn rebases(&self) -> Vec<u64> {
         self.fixes
             .iter()
-            .filter(|f| f.how == How::Abs64 && matches!(f.to, Target::At(..)))
+            .filter(|f| f.how == How::Abs64 && matches!(f.to, Target::At(..) | Target::Slot(_)))
             .map(|f| f.at)
             .collect()
     }
 
-    /// Whether a field holds an absolute address that a moved program could not put right: a 4-byte one (C built
-    /// without `-fPIC`), or one in code or in constants, which are not writable.
-    pub fn needs_fixed_address(&self) -> bool {
-        self.fixes.iter().any(|f| {
-            matches!(f.to, Target::At(..))
-                && match f.how {
-                    How::Abs32 | How::Abs32S => true,
-                    How::Abs64 => f.area != Area::Data,
-                    _ => false,
-                }
-        })
+    /// The object with a field that holds an absolute address which a moved image could not put right: a 4-byte one
+    /// (C built without `-fPIC`), or one in code or in constants, which are not writable. The loader puts a library
+    /// where it likes, and only whole words of data are told so.
+    pub fn position_dependent(&self) -> Option<&str> {
+        let fixed = |f: &&Fix| {
+            let absolute = match f.how {
+                How::Abs32 | How::Abs32S => true,
+                How::Abs64 => f.area != Area::Data,
+                _ => false,
+            };
+            absolute && matches!(f.to, Target::At(..) | Target::Slot(_))
+        };
+        let first = self.fixes.iter().find(fixed)?;
+        first.what.split(": relocation").next()
     }
 
     /// Writes every relocated field, now that the addresses are known. `base[a]` is where area `a`'s blob starts,

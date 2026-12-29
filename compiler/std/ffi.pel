@@ -39,7 +39,8 @@ meta if target.os == windows {
 
 //~ C's `long double`, which differs by target: `double` on Windows and on macOS ARM64, `__float128`'s format on
 //~ Linux ARM64, and the x87 80-bit format on Linux and macOS x86-64. `toLongDouble` and `fromLongDouble` convert
-//~ everywhere; a `float128` going to x87 is rounded to 64 bits of precision.
+//~ everywhere; a `float128` going to x87 is rounded to 64 bits of precision. A MinGW library on Windows x86-64 uses
+//~ `mingwlongdouble` instead.
 meta if target.os == windows || target.os == macos && target.arch == aarch64 {
     pub type clongdouble = float64
 
@@ -56,6 +57,49 @@ meta if target.os == linux && target.arch == aarch64 {
     pub fn fromLongDouble(x: clongdouble) -> float128 = x
 }
 
+/// The x87 80-bit format of `x`: its mantissa with the leading bit, then its sign and exponent.
+fn x87Bits(x: float128) -> (uint64, uint64) {
+    const p = rtAlloc(16)
+    rtWrite<float128>(p, x)
+    const low = rtRead<uint64>(p)
+    const high = rtRead<uint64>(rtOffset(p, 8))
+    rtFree(p)
+    var top = high >> 48
+    const exp = top & 0x7fff
+    /// The 63 bits after the point, and the 49 that do not fit.
+    var frac = ((high & 0xffff_ffff_ffff) << 15) | (low >> 49)
+    const rest = low & 0x1_ffff_ffff_ffff
+    const half: uint64 = 0x1_0000_0000_0000
+    var lead: uint64 = if exp == 0 { 0 } else { 1 }
+    if exp == 0x7fff {
+        /// A NaN whose payload is all in the lost bits must stay a NaN.
+        if frac == 0 && rest != 0 { frac = 1 << 62 }
+    } else if rest > half || rest == half && frac & 1 == 1 {
+        if frac == 0x7fff_ffff_ffff_ffff {
+            frac = 0
+            if lead == 0 { lead = 1 }
+            top += 1
+        } else {
+            frac += 1
+        }
+    }
+    ((lead << 63) | frac, top)
+}
+
+/// The other way.
+fn x87Value(mantissa: uint64, exponent: uint64) -> float128 {
+    const frac = mantissa & 0x7fff_ffff_ffff_ffff
+    var top = exponent & 0xffff
+    /// A subnormal with its leading bit set is a normal number of the smallest exponent.
+    if top & 0x7fff == 0 && mantissa >> 63 == 1 { top += 1 }
+    const p = rtAlloc(16)
+    rtWrite<uint64>(p, frac << 49)
+    rtWrite<uint64>(rtOffset(p, 8), (top << 48) | (frac >> 15))
+    const out = rtRead<float128>(p)
+    rtFree(p)
+    out
+}
+
 meta if (target.os == linux || target.os == macos) && target.arch == x86_64 {
     //~ The 80 bits as they are in memory: the mantissa with its leading bit, then the sign and exponent.
     @longdouble
@@ -65,45 +109,28 @@ meta if (target.os == linux || target.os == macos) && target.arch == x86_64 {
     }
 
     pub fn toLongDouble(x: float128) -> clongdouble {
-        const p = rtAlloc(16)
-        rtWrite<float128>(p, x)
-        const low = rtRead<uint64>(p)
-        const high = rtRead<uint64>(rtOffset(p, 8))
-        rtFree(p)
-        var top = high >> 48
-        const exp = top & 0x7fff
-        /// The 63 bits after the point, and the 49 that do not fit.
-        var frac = ((high & 0xffff_ffff_ffff) << 15) | (low >> 49)
-        const rest = low & 0x1_ffff_ffff_ffff
-        const half: uint64 = 0x1_0000_0000_0000
-        var lead: uint64 = if exp == 0 { 0 } else { 1 }
-        if exp == 0x7fff {
-            /// A NaN whose payload is all in the lost bits must stay a NaN.
-            if frac == 0 && rest != 0 { frac = 1 << 62 }
-        } else if rest > half || rest == half && frac & 1 == 1 {
-            if frac == 0x7fff_ffff_ffff_ffff {
-                frac = 0
-                if lead == 0 { lead = 1 }
-                top += 1
-            } else {
-                frac += 1
-            }
-        }
-        clongdouble { mantissa: (lead << 63) | frac, top }
+        const (mantissa, top) = x87Bits(x)
+        clongdouble { mantissa, top }
     }
 
-    pub fn fromLongDouble(x: clongdouble) -> float128 {
-        const frac = x.mantissa & 0x7fff_ffff_ffff_ffff
-        var top = x.top & 0xffff
-        /// A subnormal with its leading bit set is a normal number of the smallest exponent.
-        if top & 0x7fff == 0 && x.mantissa >> 63 == 1 { top += 1 }
-        const p = rtAlloc(16)
-        rtWrite<uint64>(p, frac << 49)
-        rtWrite<uint64>(rtOffset(p, 8), (top << 48) | (frac >> 15))
-        const out = rtRead<float128>(p)
-        rtFree(p)
-        out
+    pub fn fromLongDouble(x: clongdouble) -> float128 = x87Value(x.mantissa, x.top)
+}
+
+meta if target.os == windows && target.arch == x86_64 {
+    //~ The `long double` of a library built with MinGW's GCC: x87's 80 bits, passed by address. MSVC and Clang
+    //~ for MSVC have no such type (their `long double` is `clongdouble`).
+    @longdouble
+    pub struct mingwlongdouble {
+        mantissa: uint64
+        top: uint64
     }
+
+    pub fn toMingwLongDouble(x: float128) -> mingwlongdouble {
+        const (mantissa, top) = x87Bits(x)
+        mingwlongdouble { mantissa, top }
+    }
+
+    pub fn fromMingwLongDouble(x: mingwlongdouble) -> float128 = x87Value(x.mantissa, x.top)
 }
 
 //~ A zero-terminated copy of some text, for a C function that takes a `const char*`. It owns its memory (freed

@@ -567,7 +567,8 @@ pub fn command(args: &[String]) -> i32 {
     let built = if engine == Engine::Interp || chosen.is_empty() {
         None
     } else {
-        let mut own = crate::lower::lower_with(&program, &resolved, &typed, native_heap).module;
+        let mut own =
+            crate::lower::lower_with(&program, &resolved, &typed, native_heap, false).module;
         let image = crate::cli::test_image(&mut own, path, optimise, native_heap);
         match image.and_then(|i| Built::new(&i).map_err(|e| e.to_string())) {
             Ok(b) => Some(b),

@@ -6,6 +6,7 @@
 pub mod api;
 pub mod ast;
 pub mod ast_print;
+pub mod capabilities;
 pub mod check;
 pub mod cli;
 pub mod codes;

@@ -33,6 +33,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
+    if let Some(what) = opts
+        .lib
+        .as_ref()
+        .and(linked)
+        .and_then(|l| l.position_dependent())
+    {
+        return Err(format!(
+            "{what}: a shared library moves in memory, and this C code holds a fixed address: compile it with `-fPIC`"
+        ));
+    }
     let library = opts.lib.is_some();
     if library {
         super::check_library(m)?;
@@ -45,7 +55,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.os = opts.target;
     let main_label = main_fn.map(|i| g.funcs[i]);
-    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    // A library never runs `main`; a concurrent one has something else to run when it is loaded.
+    if library && m.concurrent {
+        let start = m
+            .funcs
+            .iter()
+            .position(|f| f.name == crate::lower::LIBRARY_START);
+        main_label = g.funcs[start.ok_or("the library has no start function")?];
+    }
     let mut uses = super::Uses::of_for(m, opts.target);
     uses.library = library;
     let rt = rt_a64::emit_for(
@@ -90,65 +108,37 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             size: (g.a.here() - start) as u64,
         });
     }
-    if let Some(name) = &opts.lib {
-        let mut exported = Vec::new();
+    // What a library gives its users: the symbol of each export and where its code starts.
+    let mut exported = Vec::new();
+    if opts.lib.is_some() {
         for e in &m.exports {
             let body = m.funcs.iter().position(|f| f.name == e.func);
             let body = body.ok_or_else(|| format!("no function `{}`", e.func))?;
             exported.push((e.symbol.clone(), syms[body].offset));
         }
-        if opts.static_lib {
-            // The C runtime of Windows passes the start code nothing; it expects the arguments of `DllMain`.
-            let mut init = 0;
-            if opts.target == Os::Windows {
-                let start = g.a.new_label();
-                g.a.bind_at(start, 0);
-                init = g.a.here() as u64;
-                g.a.mov_ri(X1, 1);
-                g.a.b(start);
-            }
-            let (code, refs) = g.a.relocatable()?;
-            let program = super::obj::Program {
-                code,
-                refs,
-                rodata: g.ro.bytes,
-                data: g.data.bytes,
-                bss: bss as u64,
-                exports: exported,
-                imports: Vec::new(),
-                init,
-            };
-            return super::static_library(m, program, inputs, opts.target, super::Arch::Aarch64);
-        }
+    }
+    if opts.static_lib {
+        // The C runtime of Windows passes the start code nothing; it expects the arguments of `DllMain`.
+        let mut init = 0;
         if opts.target == Os::Windows {
-            let dll = super::pe::Dll {
-                name: name.clone(),
-                exports: exported,
-            };
-            let imports = super::windows_imports(m);
-            return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
+            let start = g.a.new_label();
+            g.a.bind_at(start, 0);
+            init = g.a.here() as u64;
+            g.a.mov_ri(X1, 1);
+            g.a.b(start);
         }
-        if opts.target == Os::MacOs {
-            let dylib = super::macho::Dylib {
-                name: name.clone(),
-                exports: exported,
-            };
-            return super::macho::write_a64_dylib(
-                &g.a,
-                &g.ro,
-                &g.data,
-                0,
-                &super::macos_imports(m),
-                &super::search_dirs(m, Os::MacOs, &opts.lib_path, true),
-                &dylib,
-            );
-        }
-        let shared = elf::Shared {
-            name: name.clone(),
+        let (code, refs) = g.a.relocatable()?;
+        let program = super::obj::Program {
+            code,
+            refs,
+            rodata: g.ro.bytes,
+            data: g.data.bytes,
+            bss: bss as u64,
             exports: exported,
+            imports: Vec::new(),
+            init,
         };
-        let dynamic = super::library_imports(m, &opts.lib_path);
-        return elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
+        return super::static_library(m, program, inputs, opts.target, super::Arch::Aarch64);
     }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;
@@ -162,7 +152,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     // Position independent, unless a linked object holds an address that cannot be adjusted.
     let default_base = if g.a.fixed { elf::BASE } else { 0 };
-    let write = |g: &Gen| match opts.target {
+    let program = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_a64_dyn(
             &g.a,
             opts.base.unwrap_or(default_base),
@@ -193,6 +183,41 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             &super::macos_imports(m),
             &super::search_dirs(m, Os::MacOs, &opts.lib_path, opts.beside),
         ),
+    };
+    // A library is written by its own writers, a program by these.
+    let write = |g: &Gen| {
+        let Some(name) = &opts.lib else {
+            return program(g);
+        };
+        if opts.target == Os::Windows {
+            let dll = super::pe::Dll {
+                name: name.clone(),
+                exports: exported.clone(),
+            };
+            let imports = super::windows_imports(m);
+            return super::pe::write_a64_dll(&g.a, &g.ro, &g.data, bss, &imports, &dll);
+        }
+        if opts.target == Os::MacOs {
+            let dylib = super::macho::Dylib {
+                name: name.clone(),
+                exports: exported.clone(),
+            };
+            return super::macho::write_a64_dylib(
+                &g.a,
+                &g.ro,
+                &g.data,
+                bss,
+                &super::macos_imports(m),
+                &super::search_dirs(m, Os::MacOs, &opts.lib_path, true),
+                &dylib,
+            );
+        }
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported.clone(),
+        };
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        elf::write_a64_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared)
     };
     let image = write(&g)?;
     let Some(p) = place else {
