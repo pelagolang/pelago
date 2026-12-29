@@ -653,13 +653,7 @@ fn ending_with_workers_is_clean() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    // For one CI run: many more on Windows ARM64, where the hang was seen.
-    let runs = if cfg!(target_arch = "aarch64") {
-        3000
-    } else {
-        300
-    };
-    for run in 0..runs {
+    for run in 0..300 {
         let mut child = Command::new(&exe)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
