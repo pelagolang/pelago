@@ -51,7 +51,7 @@ impl<'l> Placed<'l> {
 
     /// Whether an address in the linked parts cannot be adjusted when the program moves.
     pub fn needs_fixed_address(&self) -> bool {
-        self.l.needs_fixed_address()
+        self.l.position_dependent().is_some()
     }
 
     /// Offsets in the data blob of the absolute addresses, for the systems that move a program (where the data

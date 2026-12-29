@@ -1520,6 +1520,25 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// `p + n` and `p - n` move an address by `n` bytes, like `ffi.offset`; `p - q` is the bytes between two.
+    /// Nothing checks that the result is inside a block, so all of them need `unsafe`.
+    fn ptr_arith(&mut self, e: &'p Expr, op: Punct, rhs: &'p Expr) -> Ty {
+        if self.unsafe_depth == 0 {
+            self.err(
+                Code::UnsafeNeeded,
+                e.span,
+                "nothing checks pointer arithmetic: do it inside `unsafe { ... }`, or in an `unsafe fn`",
+            );
+        }
+        let int = self.tt.int;
+        let rt = self.check_expr(rhs, Exp::Is(int));
+        if op == Punct::Minus && matches!(self.kind_of(rt), TyKind::Ptr) {
+            return int;
+        }
+        self.coerce_at(rt, int, rhs.span, "the number of bytes");
+        self.tt.mk(TyKind::Ptr)
+    }
+
     fn arith(&mut self, e: &'p Expr, op: Punct, lhs: &'p Expr, rhs: &'p Expr, exp: Exp) -> Ty {
         let operand = self.operand_exp(exp);
         let lt = self.check_expr(lhs, operand);
@@ -1528,6 +1547,9 @@ impl<'p> Checker<'p> {
             TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
         ) {
             return self.user_binary(e, op, lt, rhs);
+        }
+        if matches!(op, Punct::Plus | Punct::Minus) && matches!(self.kind_of(lt), TyKind::Ptr) {
+            return self.ptr_arith(e, op, rhs);
         }
         // Text: `+` joins.
         if op == Punct::Plus && matches!(self.kind_of(lt), TyKind::String | TyKind::Str) {
@@ -1796,6 +1818,17 @@ impl<'p> Checker<'p> {
                     TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)
                 ) {
                     self.user_binary(e, base, lt, rhs);
+                } else if matches!(base, Punct::Plus | Punct::Minus)
+                    && matches!(self.kind_of(lt), TyKind::Ptr)
+                {
+                    let moved = self.ptr_arith(e, base, rhs);
+                    if !matches!(self.kind_of(moved), TyKind::Ptr) {
+                        self.err(
+                            Code::OperatorNotSupported,
+                            e.span,
+                            "`-=` moves a pointer by a number of bytes, not by another pointer",
+                        );
+                    }
                 } else if base == Punct::Plus && matches!(self.kind_of(lt), TyKind::String) {
                     self.check_coerce(rhs, self.tt.str_);
                 } else if matches!(base, Punct::Shl | Punct::Shr) {
