@@ -894,3 +894,44 @@ fn borrowed_by_something_still_running() {
     flagged("fn t(f: fn()) { spawn(f) }", "may point at variables");
     clean("fn t() { const xs = [1]\n spawn([sink xs] () ~> print(xs)) }");
 }
+
+#[test]
+fn a_braid_is_not_used_while_a_strand_changes_it() {
+    let braid = "var b: (int, int; 4) = (1, 2, 3, 4)\n const s = b.firstStrandMut!()\n";
+    let used = "cannot be used while `s` is still needed";
+    flagged(
+        &format!("fn t() {{ {braid} print(b)\n s.set(0, 5) }}"),
+        used,
+    );
+    flagged(
+        &format!("fn t() {{ {braid} const x = b[1]\n s.set(0, x) }}"),
+        used,
+    );
+    // Writing a slot in place reads nothing; the strand sees the new value.
+    clean(&format!("fn t() {{ {braid} b[1] = 9\n s.set(0, 5) }}"));
+    flagged(
+        &format!("fn t() {{ {braid} for i in 0..2 {{ s.set(i, 0)\n print(b) }} }}"),
+        used,
+    );
+    clean(&format!("fn t() {{ {braid} s.set(0, 5)\n print(b) }}"));
+    // Two strands at once are fine: each reads and writes its slots by copy.
+    clean(&format!(
+        "fn t() {{ {braid} const u = b.secondStrandMut!()\n s.set(0, 5)\n u.set(0, 6)\n s.set(1, 7) }}"
+    ));
+    flagged(
+        "fn t() { var b: (int, int; 4) = (1, 2, 3, 4)\n for inout x of b.firstStrandMut!() { x += b[1] } }",
+        "inside a `for` loop over its `strand_mut`",
+    );
+    let take = "fn f(x: (int, int; 4), s: strand_mut<int>) {}\n";
+    let both = "cannot be passed to a call that is also given its `strand_mut`";
+    flagged(
+        &format!(
+            "{take}fn t() {{ var b: (int, int; 4) = (1, 2, 3, 4)\n f(b, b.firstStrandMut!()) }}"
+        ),
+        both,
+    );
+    flagged(&format!("{take}fn t() {{ {braid} f(b, s) }}"), both);
+    clean(&format!(
+        "{take}fn t() {{ {braid} var c: (int, int; 4) = (1, 2, 3, 4)\n f(c, s) }}"
+    ));
+}
