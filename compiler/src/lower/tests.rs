@@ -2652,7 +2652,7 @@ fn main() {
         const a = -x
         const b = a % y
         const c = (i to float) * 0.5 - b
-        acc += c + ((rtToInt(c)) to float) + ((i to float32) to float)
+        acc += c + ((unsafe { rtToInt(c) }) to float) + ((i to float32) to float)
         x = x * 1.25 + 0.0
         y = -y * 0.5
     }
@@ -3166,7 +3166,7 @@ fn native_runaway_recursion_stops_cleanly() {
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
         "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n print(t.join!!()) }",
         // `main` is busy, so another thread runs the task.
-        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n const until = rtNow() + 500000000\n while rtNow() < until {}\n print(t.join!!()) }",
+        "fn d(n: int) -> int { d(n + 1) * n }\nfn main() { const _ = workers(4)\n print(\"before\")\n const t = spawn(() ~> d(1))\n const until = unsafe { rtNow() } + 500000000\n while unsafe { rtNow() } < until {}\n print(t.join!!()) }",
     ];
     for src in programs {
         // Not optimised, so the recursion stays a recursion.
