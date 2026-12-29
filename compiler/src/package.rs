@@ -7,8 +7,10 @@
 
 use crate::ast::{File, ItemKind, StmtKind};
 use crate::codes::Code;
+use crate::lexer::tokenize;
 use crate::parser::{parse_and_check_with, ParseOptions};
 use crate::span::Span;
+use crate::token::{Punct, TokenKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -440,6 +442,22 @@ impl Diagnostic {
         self
     }
 
+    /// Offers to replace what is underlined with the name that was probably meant.
+    pub fn did_you_mean(self, name: &str) -> Self {
+        let edit = Edit {
+            module: self.module(),
+            span: self.span(),
+            text: name.to_string(),
+        };
+        self.fix(format!("Change to `{name}`"), vec![edit])
+    }
+
+    /// Rewrites the diagnostics reported since there were `from` of them, to say more about them.
+    pub fn amend(list: &mut Vec<Diagnostic>, from: usize, f: impl Fn(Diagnostic) -> Diagnostic) {
+        let late = list.split_off(from.min(list.len()));
+        list.extend(late.into_iter().map(f));
+    }
+
     pub fn module(&self) -> ModuleId {
         self.primary.module
     }
@@ -505,6 +523,10 @@ pub struct Package {
     pub dependency: bool,
     /// One of several projects checked together: its name is no import path for the others.
     pub project: bool,
+    /// `deprecated: allow:` of the package's `pelago.yaml`.
+    pub allow_deprecated: Vec<String>,
+    /// What is wrong with that `pelago.yaml`, if it could not be read.
+    pub settings_error: Option<String>,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -518,6 +540,8 @@ pub struct Program {
     pub target: crate::meta::Target,
     /// Modules added and not parsed yet.
     pending: Vec<ModuleId>,
+    /// Braid cycle lengths whose methods were added to `core.braid`.
+    long_cycles: std::collections::BTreeSet<usize>,
 }
 
 /// What one source text parses to.
@@ -527,6 +551,7 @@ struct Parsed {
     generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
     problems: Vec<(Code, Span, String, bool)>,
+    long_cycles: Vec<usize>,
 }
 
 /// Text below this many bytes is parsed on the calling thread.
@@ -572,6 +597,33 @@ fn parse_all(sources: Vec<String>) -> Vec<Parsed> {
             done.expect("every module is parsed")
         })
         .collect()
+}
+
+/// For a syntax error that asks for a closing bracket, the bracket that is still open there.
+fn unclosed_opener(src: &str, at: Span, message: &str) -> Option<(Span, &'static str)> {
+    let wanted = message.split(", found ").next()?;
+    let (open, close, shown) = [
+        (Punct::LParen, Punct::RParen, "("),
+        (Punct::LBracket, Punct::RBracket, "["),
+        (Punct::LBrace, Punct::RBrace, "{"),
+    ]
+    .into_iter()
+    .find(|(_, close, _)| {
+        wanted.starts_with("expected ") && wanted.contains(&format!("`{}`", close.as_str()))
+    })?;
+    let mut depth = 0u32;
+    let tokens = tokenize(src).tokens;
+    for t in tokens.iter().rev().filter(|t| t.span.end <= at.start) {
+        match t.kind {
+            TokenKind::Punct(p) if p == close => depth += 1,
+            TokenKind::Punct(p) if p == open => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Some((t.span, shown)),
+            },
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_one(src: String) -> Parsed {
@@ -624,6 +676,7 @@ fn parse_one(src: String) -> Parsed {
         generated,
         file,
         problems,
+        long_cycles: out.long_cycles,
     }
 }
 
@@ -669,6 +722,8 @@ impl Program {
             majors: BTreeMap::new(),
             dependency: false,
             project: false,
+            allow_deprecated: Vec::new(),
+            settings_error: None,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
@@ -770,21 +825,52 @@ impl Program {
             .iter()
             .map(|id| std::mem::take(&mut self.modules[id.0 as usize].src))
             .collect();
+        let mut long_cycles = Vec::new();
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
+            long_cycles.extend(parsed.long_cycles);
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
             m.generated = parsed.generated;
             m.file = parsed.file;
+            let src = &m.src;
             self.diagnostics.extend(parsed.problems.into_iter().map(
                 |(code, span, message, warning)| {
                     if warning {
-                        Diagnostic::warning(code, id, span, message)
-                    } else {
-                        Diagnostic::error(code, id, span, message)
+                        return Diagnostic::warning(code, id, span, message);
+                    }
+                    let opened = unclosed_opener(src, span, &message);
+                    let d = Diagnostic::error(code, id, span, message);
+                    match opened {
+                        Some((at, text)) => d.label(id, at, format!("`{text}` is opened here")),
+                        None => d,
                     }
                 },
             ));
         }
+        self.add_braid_methods(long_cycles);
+    }
+
+    /// Writes the methods of the longer braid cycles that were met into `core.braid`, and reads it again.
+    fn add_braid_methods(&mut self, lengths: Vec<usize>) {
+        let before = self.long_cycles.len();
+        self.long_cycles.extend(lengths);
+        if self.long_cycles.len() == before {
+            return;
+        }
+        let Some((_, base)) = CORE_MODULES.iter().find(|(p, _)| *p == "core.braid") else {
+            return;
+        };
+        let Some(m) = self.modules.iter_mut().find(|m| m.path == "core.braid") else {
+            return;
+        };
+        let mut src = base.to_string();
+        for k in &self.long_cycles {
+            src.push_str(&crate::braidgen::methods(*k));
+        }
+        let parsed = parse_one(src);
+        m.src = parsed.src;
+        m.generated = parsed.generated;
+        m.file = parsed.file;
     }
 
     /// Reads a package from disk. `root` is a directory (every `.pel` file below it is a module)
@@ -854,10 +940,22 @@ impl Program {
             };
             m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
         }
+        self.read_settings(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }
         Ok(pid)
+    }
+}
+
+impl Program {
+    /// Reads what the `pelago.yaml` above `root` says about the package.
+    pub(crate) fn read_settings(&mut self, pid: PackageId, root: &Path) {
+        let package = &mut self.packages[pid.0 as usize];
+        match crate::config::Config::find(root) {
+            Ok(c) => package.allow_deprecated = c.allow_deprecated,
+            Err(e) => package.settings_error = Some(e),
+        }
     }
 }
 

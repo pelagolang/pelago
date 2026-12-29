@@ -20,6 +20,7 @@ mod tests;
 
 use crate::deps::{dependents, members_below, project_of, Tree};
 use crate::package::ModuleId;
+use crate::span::Span;
 use analysis::{
     analyze, path_to_uri, uri_to_path, Analysis, Dependencies, LineMap, SourceFile,
     TOKEN_MODIFIERS, TOKEN_TYPES,
@@ -149,7 +150,45 @@ fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
     ])
 }
 
-fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+/// Where a module's text can be opened, when it is a file of the workspace.
+fn location_json(a: &Analysis, module: ModuleId, span: Span) -> Option<Json> {
+    let (uri, _) = a
+        .modules
+        .iter()
+        .chain(&a.external)
+        .find(|(_, m)| *m == module)?;
+    let map = LineMap::new(&a.program.module(module).src);
+    Some(obj(vec![
+        ("uri", text(uri.clone())),
+        (
+            "range",
+            range_json(&map, span.start as usize, span.end as usize),
+        ),
+    ]))
+}
+
+/// The labels and notes of `d`: places go to `relatedInformation`, the rest to further lines of
+/// the message, as do places that are no file (the built-in library).
+fn diagnostic_json(a: &Analysis, map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+    let mut message = d.message.clone();
+    if !d.primary.text.is_empty() {
+        message.push('\n');
+        message.push_str(&d.primary.text);
+    }
+    let mut related = Vec::new();
+    let labels = d.secondary.iter().map(|l| (l.text.as_str(), Some(l)));
+    let notes = d.notes.iter().map(|n| (n.text.as_str(), n.label.as_ref()));
+    for (words, label) in labels.chain(notes) {
+        match label.and_then(|l| location_json(a, l.module, l.span)) {
+            Some(location) => {
+                related.push(obj(vec![("location", location), ("message", text(words))]))
+            }
+            None => {
+                message.push('\n');
+                message.push_str(words);
+            }
+        }
+    }
     let mut fields = vec![
         (
             "range",
@@ -157,8 +196,15 @@ fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
         ),
         ("severity", num(if !d.is_error() { 2 } else { 1 })),
         ("source", text("pelago")),
-        ("message", text(d.message.clone())),
+        ("message", text(message)),
     ];
+    if !related.is_empty() {
+        fields.push(("relatedInformation", Json::Arr(related)));
+    }
+    if d.code == Some(crate::codes::Code::Deprecated) {
+        // `DiagnosticTag.Deprecated`: editors strike the name through.
+        fields.push(("tags", Json::Arr(vec![num(2)])));
+    }
     if let Some(code) = d.code {
         fields.extend(code_fields(code));
     }
@@ -853,7 +899,7 @@ impl Server {
                     .iter()
                     .chain(broken)
                     .filter(|d| d.module() == *m)
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(&a, &map, d))
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
                 let mut list = list;
@@ -899,7 +945,7 @@ impl Server {
                     .diags
                     .iter()
                     .filter(|d| d.module() == *m && d.is_error())
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(a, &map, d))
                     .collect();
                 if !list.is_empty() {
                     now.insert(u.clone());
@@ -1373,6 +1419,18 @@ impl Server {
                             continue;
                         }
                         end = f.edit.end;
+                        for (sp, t) in &f.also {
+                            let add = obj(vec![
+                                (
+                                    "range",
+                                    range_json(&map, sp.start as usize, sp.end as usize),
+                                ),
+                                ("newText", text(t.clone())),
+                            ]);
+                            if !edits.contains(&add) {
+                                edits.push(add);
+                            }
+                        }
                         edits.push(obj(vec![
                             (
                                 "range",
@@ -1455,6 +1513,23 @@ impl Server {
                                 .into_iter()
                                 .filter(|f| f.trigger.start <= to && from <= f.trigger.end)
                                 .map(|f| {
+                                    let mut edits: Vec<Json> = f
+                                        .also
+                                        .iter()
+                                        .map(|(sp, t)| {
+                                            obj(vec![
+                                                (
+                                                    "range",
+                                                    range_json(
+                                                        &map,
+                                                        sp.start as usize,
+                                                        sp.end as usize,
+                                                    ),
+                                                ),
+                                                ("newText", text(t.clone())),
+                                            ])
+                                        })
+                                        .collect();
                                     let edit = obj(vec![
                                         (
                                             "range",
@@ -1466,6 +1541,7 @@ impl Server {
                                         ),
                                         ("newText", text(f.new_text)),
                                     ]);
+                                    edits.push(edit);
                                     obj(vec![
                                         ("title", text(f.title)),
                                         ("kind", text("quickfix")),
@@ -1473,7 +1549,7 @@ impl Server {
                                             "edit",
                                             obj(vec![(
                                                 "changes",
-                                                obj(vec![(uri.as_str(), Json::Arr(vec![edit]))]),
+                                                obj(vec![(uri.as_str(), Json::Arr(edits))]),
                                             )]),
                                         ),
                                     ])
@@ -1488,7 +1564,14 @@ impl Server {
                     items
                         .into_iter()
                         .map(|c| {
-                            let mut fields = vec![("label", text(c.label)), ("kind", num(c.kind))];
+                            let label = c.label;
+                            let mut fields =
+                                vec![("label", text(label.clone())), ("kind", num(c.kind))];
+                            if c.deprecated {
+                                // Struck through, and after the rest.
+                                fields.push(("tags", Json::Arr(vec![num(1)])));
+                                fields.push(("sortText", text(format!("~{label}"))));
+                            }
                             if !c.detail.is_empty() {
                                 fields.push(("detail", text(c.detail)));
                             }

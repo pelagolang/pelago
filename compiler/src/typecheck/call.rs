@@ -251,7 +251,7 @@ impl<'p> Checker<'p> {
         if range || matches!(self.kind_of(found), TyKind::Slice(_)) {
             self.err(Code::MissingCallMark,
                 arg.span,
-                "a window only borrows part of a list, so it cannot go to a parameter that may change the list's length; declare the parameter as `[T..]`, or pass the whole list",
+                "a window is only a view of part of a list, so it cannot go to a parameter that may change the list's length; declare the parameter as `[T..]`, or pass the whole list",
             );
         }
     }
@@ -398,10 +398,15 @@ impl<'p> Checker<'p> {
                             .map(|m| self.def(*m).name.clone())
                             .collect();
                         let mut msg = format!("`{tn}` has no field or method `{n}`");
-                        if let Some(s) = self.closest(n, cands.iter().map(|s| s.as_str())) {
+                        let near = self.closest(n, cands.iter().map(|s| s.as_str()));
+                        if let Some(s) = &near {
                             msg.push_str(&format!("; did you mean `{s}`?"));
                         }
+                        let from = self.diags.len();
                         self.err(Code::UnknownMethod, name.span, msg);
+                        if let Some(s) = near {
+                            Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                        }
                     }
                     self.tt.unknown
                 }
@@ -546,6 +551,7 @@ impl<'p> Checker<'p> {
                             if fi.value.is_some() {
                                 self.note_member(fi.name.span, fd);
                             }
+                            let from = self.diags.len();
                             match &fi.value {
                                 Some(v) => {
                                     self.check_coerce(v, ft);
@@ -559,6 +565,10 @@ impl<'p> Checker<'p> {
                                     self.coerce_at(vt, ft, fi.name.span, "this field");
                                 }
                             }
+                            let at = fi.value.as_ref().map_or(fi.name.span, |v| v.span);
+                            self.declared_at(from, fd, fname, |found| {
+                                found.code == Some(Code::TypeMismatch) && found.span() == at
+                            });
                         }
                         None => {
                             if let Some(v) = &fi.value {
@@ -568,10 +578,15 @@ impl<'p> Checker<'p> {
                             let cands: Vec<String> =
                                 all.iter().map(|m| self.def(*m).name.clone()).collect();
                             let mut msg = format!("`{tn}` has no field `{fname}`");
-                            if let Some(s) = self.closest(fname, cands.iter().map(|s| s.as_str())) {
+                            let near = self.closest(fname, cands.iter().map(|s| s.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
+                            let from = self.diags.len();
                             self.err(Code::UnknownField, fi.name.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                         }
                     }
                 }
@@ -624,10 +639,20 @@ impl<'p> Checker<'p> {
         args: &'p [Arg],
         call: Span,
         name: &str,
+        decl: Option<DefId>,
     ) {
+        let from = self.diags.len();
         let ptys: Vec<Ty> = params.iter().map(|p| self.tt.subst(p.ty, map)).collect();
         let mut filled = vec![false; params.len()];
         let mut next = 0usize;
+        // The type parameters still open, and the argument that settles each one.
+        let mut open: Vec<(DefId, Ty)> = map.iter().map(|(g, t)| (*g, *t)).collect();
+        open.sort_by_key(|(g, _)| *g);
+        open.retain(|(_, t)| matches!(self.kind_of(*t), TyKind::Var(_)));
+        // How an open one reads; an integer literal settles it as `{integer}`, still a variable.
+        let unsettled: Vec<String> = open.iter().map(|(_, t)| self.show(*t)).collect();
+        let mut open: Vec<((DefId, Ty), String)> = open.into_iter().zip(unsettled).collect();
+        let mut chosen: Vec<(DefId, Ty, Span)> = Vec::new();
         for a in args {
             let idx = match &a.label {
                 Some(l) => {
@@ -636,11 +661,15 @@ impl<'p> Checker<'p> {
                         Some(i) => Some(i),
                         None => {
                             let mut msg = format!("`{name}` has no parameter named `{n}`");
-                            if let Some(s) = self.closest(n, params.iter().map(|p| p.name.as_str()))
-                            {
+                            let near = self.closest(n, params.iter().map(|p| p.name.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
+                            let from = self.diags.len();
                             self.err(Code::BadArgumentName, l.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                             None
                         }
                     }
@@ -709,10 +738,19 @@ impl<'p> Checker<'p> {
                     );
                 }
                 filled[i] = true;
+                let before = self.diags.len();
                 let found = self.check_expr(&a.value, Exp::Is(ptys[i]));
                 self.coerce_at(found, ptys[i], a.value.span, "this");
                 self.window_to_changing_list(p.mode, &a.value, found, ptys[i]);
+                self.chosen_elsewhere(before, a.value.span, p.ty, &chosen);
             }
+            open.retain(|((g, t), before)| {
+                let still = self.show(*t) == *before;
+                if !still {
+                    chosen.push((*g, *t, a.value.span));
+                }
+                still
+            });
         }
         let missing: Vec<String> = params
             .iter()
@@ -727,6 +765,51 @@ impl<'p> Checker<'p> {
                 format!("`{name}` is missing {}", missing.join(", ")),
             );
         }
+        if !chosen.is_empty() {
+            self.chosen_at.insert((self.file, call.start), chosen);
+        }
+        if let Some(d) = decl {
+            let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+            self.declared_at(from, d, name, |found| match found.code {
+                Some(Code::TypeMismatch) => spans.contains(&found.span()),
+                Some(Code::WrongArgumentCount | Code::BadArgumentName) => true,
+                _ => false,
+            });
+        }
+    }
+
+    /// Under a mismatch at `at`, names the argument that chose a type parameter which the parameter
+    /// type `wanted` uses.
+    fn chosen_elsewhere(
+        &mut self,
+        from: usize,
+        at: Span,
+        wanted: Ty,
+        chosen: &[(DefId, Ty, Span)],
+    ) {
+        if self.diags.len() == from {
+            return;
+        }
+        let file = self.file;
+        for &(g, ty, by) in chosen {
+            let unknown = self.tt.unknown;
+            if self.tt.subst(wanted, &HashMap::from([(g, unknown)])) == wanted {
+                continue;
+            }
+            let text = self.chosen_text(g, ty);
+            Diagnostic::amend(&mut self.diags, from, |d| {
+                if d.code == Some(Code::TypeMismatch) && d.span() == at {
+                    d.note_at(file, by, text.clone())
+                } else {
+                    d
+                }
+            });
+        }
+    }
+
+    pub(crate) fn chosen_text(&mut self, param: DefId, ty: Ty) -> String {
+        let (name, ty) = (self.def(param).name.clone(), self.show(ty));
+        format!("`{name}` is `{ty}` in this call, chosen by this argument")
     }
 
     /// Calls a function value (`f(1, 2)` where `f` has a `fn` type).
@@ -925,7 +1008,7 @@ impl<'p> Checker<'p> {
                 let map = self.generic_map(&sig.generics, explicit, e.span);
                 self.note_call(e.span, def, &map);
                 let name = d.name.clone();
-                self.match_args(&sig.params, &map, args, e.span, &name);
+                self.match_args(&sig.params, &map, args, e.span, &name, Some(def));
                 let ret = self.tt.subst(sig.ret, &map);
                 if let Exp::Is(want) = exp {
                     // Let the expected type help generic results (`const xs: [int] = empty()`).
@@ -1073,7 +1156,7 @@ impl<'p> Checker<'p> {
         let own = self.fresh_map(&sig.generics, e.span);
         map.extend(own);
         self.note_call(e.span, init, &map);
-        self.match_args(&sig.params, &map, args, e.span, &tn);
+        self.match_args(&sig.params, &map, args, e.span, &tn, Some(init));
         // `init` returns `Self`, or `Self ! error`.
         let ret = if self.tt.kind_of(sig.ret) == &TyKind::Void {
             self.own_adt_ty(def)
@@ -1122,7 +1205,7 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let n = self.def(variant).name.clone();
-        self.match_args(&params, &map, args, e.span, &n);
+        self.match_args(&params, &map, args, e.span, &n, Some(variant));
         et
     }
 
@@ -1318,26 +1401,24 @@ impl<'p> Checker<'p> {
             let mut msg = format!("`{s}` has no method `{n}`");
             if let TyKind::AltTuple(ts, _) = &rk {
                 if ts.len() != 2 && BRAID_METHODS.contains(&n) {
-                    msg = if ts.len() <= 6 {
-                        format!(
-                            "`{s}` has a cycle of {} types; `{n}` is written for a cycle of two. Use `first(r)`, `second(r)`, ... for rounds, or a constant position like `x[3]`",
-                            ts.len()
-                        )
-                    } else {
-                        format!(
-                            "`{s}` has a cycle of {} types; the methods are written for cycles of two to six. Use a constant position like `x[3]`",
-                            ts.len()
-                        )
-                    };
+                    msg = format!(
+                        "`{s}` has a cycle of {} types; `{n}` is written for a cycle of two. Use `first(r)`, `second(r)`, ... for rounds, or a constant position like `x[3]`",
+                        ts.len()
+                    );
                 } else if ts.len() == 2 && n == "toArray" {
                     msg = format!("`toArray` needs every slot to have one type, but `{s}` has two; use `split()` or `evens()`");
                 }
             }
             let cands = self.candidate_methods(recv);
-            if let Some(c) = self.closest(n, cands.iter().map(|s| s.as_str())) {
-                msg.push_str(&format!("; did you mean `{c}`?"));
+            let near = self.closest(n, cands.iter().map(|s| s.as_str()));
+            if let Some(s) = &near {
+                msg.push_str(&format!("; did you mean `{s}`?"));
             }
+            let from = self.diags.len();
             self.err(Code::UnknownMethod, name.span, msg);
+            if let Some(s) = near {
+                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+            }
             return self.tt.unknown;
         };
         self.check_unsafe_call(e.span, m.def);
@@ -1384,7 +1465,7 @@ impl<'p> Checker<'p> {
         let own = self.fresh_map(&m.sig.generics, e.span);
         map.extend(own);
         self.note_call(e.span, m.def, &map);
-        self.match_args(&m.sig.params, &map, args, e.span, n);
+        self.match_args(&m.sig.params, &map, args, e.span, n, Some(m.def));
         let ret = self.tt.subst(m.sig.ret, &map);
         self.braid_rules(e, recv, n, args, ret);
         if wrap {

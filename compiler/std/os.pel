@@ -134,6 +134,88 @@ pub fn exit(code: int) -> never {
     unreachable()
 }
 
+//~ Ends the program at once as a failure the system records as a crash: on Linux and macOS it is killed by
+//~ `SIGABRT` (a debugger stops there, and a core dump is written where the system writes them), on Windows it ends
+//~ with status 3. As with `exit`, `defer` and `deinit` do not run. What was printed is written out first. Under
+//~ `pelago run --interp` the program ends with the status a shell shows for this (134, or 3 on Windows).
+pub fn abort() -> never {
+    /// What `print` still holds.
+    rtOsWrite(2, rtIntAddr(0), 0)
+    if rtOsFs(20, rtIntAddr(0), 0) != 1 { abortNative() }
+    /// Reached under the interpreter, and where the signal is ignored (the first process of a container).
+    rtOsExit(abortStatus)
+    unreachable()
+}
+
+meta if target.os == windows {
+    const abortStatus = 3
+
+    @link("kernel32")
+    ext "C" fn TerminateProcess(handle: int, code: int) -> int32
+
+    /// The handle -1 is this process. `exit` of the C library, which may run its handlers, is passed by.
+    fn abortNative() {
+        unsafe { TerminateProcess(-1, abortStatus) }
+    }
+}
+
+meta if target.os != windows {
+    const abortStatus = 134
+
+    /// Seven words for `rtSyscall`.
+    fn kernel(number: int, a: int, b: int, c: int, d: int) -> int {
+        const q = rtAlloc(56)
+        rtStoreInt(q, number)
+        rtStoreInt(rtOffset(q, 8), a)
+        rtStoreInt(rtOffset(q, 16), b)
+        rtStoreInt(rtOffset(q, 24), c)
+        rtStoreInt(rtOffset(q, 32), d)
+        rtStoreInt(rtOffset(q, 40), 0)
+        rtStoreInt(rtOffset(q, 48), 0)
+        const r = rtSyscall(q)
+        rtFree(q)
+        r
+    }
+
+    /// Puts `SIGABRT` (6) back to its default, lets it through, and sends it to this process.
+    fn abortNative() {
+        /// A `sigaction` of zeros is the default, and the set of signals holds bit 5 for signal 6.
+        const action = rtAlloc(32)
+        for i in 0..4 { rtStoreInt(rtOffset(action, 8 * i), 0) }
+        const set = rtAlloc(8)
+        rtStoreInt(set, 32)
+        kernel(callAction, 6, rtAddrInt(action), 0, 8)
+        kernel(callMask, unblock, rtAddrInt(set), 0, 8)
+        kernel(callKill, kernel(callPid, 0, 0, 0, 0), 6, 1, 0)
+        rtFree(action)
+        rtFree(set)
+    }
+}
+
+meta if target.os == linux && target.arch == x86_64 {
+    const callAction = 13
+    const callMask = 14
+    const callPid = 39
+    const callKill = 62
+    const unblock = 1
+}
+
+meta if target.os == linux && target.arch == aarch64 {
+    const callAction = 134
+    const callMask = 135
+    const callPid = 172
+    const callKill = 129
+    const unblock = 1
+}
+
+meta if target.os == macos {
+    const callAction = 46
+    const callMask = 48
+    const callPid = 20
+    const callKill = 37
+    const unblock = 2
+}
+
 //~ The number the system gave this process (stays the same for the whole run).
 pub fn pid() -> int = rtOsFs(8, rtIntAddr(0), 0)
 

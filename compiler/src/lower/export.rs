@@ -2,7 +2,7 @@
 //! what): it takes the library's lock, turns C's values into Pelago's, calls the function and turns the
 //! result back.
 //!
-//! What C passes is borrowed for the call where Pelago only reads it. A string is copied, so that the
+//! What C passes is only lent for the call where Pelago only reads it. A string is copied, so that the
 //! function may keep it; a slice is a view of the caller's elements.
 
 use super::abi::{self, ArgKind, Part, RetPlace};
@@ -208,12 +208,24 @@ impl Lowerer<'_> {
                 return None;
             }
             if self.typed.c_long_doubles.contains(&d) {
+                // On Windows only MinGW has this type: any other compiler must not take the header.
+                if self.program.target.os == "windows" {
+                    let guard = "#if !defined(__LDBL_MANT_DIG__) || __LDBL_MANT_DIG__ != 64\n#error \"this library takes MinGW's 80-bit long double\"\n#endif".to_string();
+                    if !self.module.c_types.contains(&guard) {
+                        self.module.c_types.push(guard);
+                    }
+                }
                 return Some("long double".to_string());
             }
             let name = self.res.def(d).name.clone();
             let fields = self.typed.adts.get(&d)?.fields.clone();
             let mut body = String::new();
-            for (f, ft) in fields {
+            let least = self.typed.field_aligns.get(&d).cloned();
+            for (i, (f, ft)) in fields.into_iter().enumerate() {
+                let aligned = match least.as_ref().and_then(|l| l.get(i)) {
+                    Some(&n) if n > 0 => format!(" __attribute__((aligned({n})))"),
+                    _ => String::new(),
+                };
                 let field = self.res.def(f).name.clone();
                 let (mut ft, mut dims) = (self.conc(ft), String::new());
                 while let TyKind::Array(elem, len) = self.kind(ft) {
@@ -222,7 +234,7 @@ impl Lowerer<'_> {
                 }
                 let c = self.c_name(ft)?;
                 let space = if c.ends_with('*') { "" } else { " " };
-                body.push_str(&format!("    {c}{space}{field}{dims};\n"));
+                body.push_str(&format!("    {c}{space}{field}{dims}{aligned};\n"));
             }
             let typedef = if self.typed.c_vectors.contains(&d) {
                 // In C this is a vector type: the lanes, not the field names.
@@ -632,14 +644,18 @@ impl Lowerer<'_> {
         let outer = std::mem::replace(&mut self.f, state);
         let entry = self.f.func.entry();
         let text = self.f.func.block_params(entry)[0];
-        self.library_lock(OsKind::LibraryEnter);
+        if !self.module.concurrent {
+            self.library_lock(OsKind::LibraryEnter);
+        }
         let address = self.op(Op::Cast(CastKind::PtrToInt, text, IrTy::I64), IrTy::I64);
         let zero = self.i64c(0);
         let given = self.op(Op::Cmp(CmpOp::Ne, address, zero), IrTy::Bool);
         self.if_then_pub(given, |s| {
             s.emit(Op::Free(text, 0), None, NOWHERE);
         });
-        self.library_lock(OsKind::LibraryLeave);
+        if !self.module.concurrent {
+            self.library_lock(OsKind::LibraryLeave);
+        }
         self.terminate(Term::Return(None));
         let mut func = std::mem::replace(&mut self.f, outer).func;
         func.c_abi = Some(Box::new(CAbi {

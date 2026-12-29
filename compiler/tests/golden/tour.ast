@@ -72,6 +72,14 @@
   (const index (?? (call find names (str "Dennis")) (neg 1)))
   (fn (@ inline_always) square ((x : int)) -> int = (* x x))
   (fn
+    (@ deprecated (str "use `square`") (named since (str "0.3.0")))
+    squared
+    ((x : int))
+    ->
+    int
+    =
+    (call square x))
+  (fn
     (@ checkfree)
     dot
     ((a : (list int)) (b : (list int)))
@@ -81,6 +89,8 @@
       (var s 0)
       (for-in i (.. 0 (call (. b len))) (block (tail (+= s (* (index a i) (index b i))))))
       (tail (return s))))
+  (fn (@ noalloc) twice ((x : int)) -> int = (* (call square x) 2))
+  (fn (@ assume noalloc) unsafe ext labs ((x : int)) -> int)
   (fn meta build_table () -> (array int 256) (block (tail table)))
   (const table (meta (call build_table)))
   (fn max (generics (T ordered)) ((a : T) (b : T)) -> T (block (tail (?: (> a b) a b))))

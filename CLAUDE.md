@@ -24,6 +24,7 @@ cargo run -- parse <file>        # print the syntax tree, report errors
 cargo run -- parse-bench <file>  # time lexing plus parsing
 cargo run -- check <path>...     # parse, resolve names and check types of files or directories (several share one process)
 cargo run -- api <dir>             # public declarations of a package, one per line (used by `islet update`)
+cargo run -- capabilities <dir>    # what a package can reach (net, files, process, ..., unsafe, c, syscall), with where (`--json`)
 cargo run -- test <path>         # run the tests in `tests/` (`test` blocks, or a file's `main`; `--filter`, `--list`, `--json`, `--cache <dir>` skips passes whose code is unchanged)
 cargo run -- ir <path>           # check, lower to the IR, verify and print it
 cargo run -- run <path>          # build machine code and run `main` (`--interp` = IR interpreter, with `--opt` and `--stats`)
@@ -36,6 +37,7 @@ cargo run -- run <path>          # build machine code and run `main` (`--interp`
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
 # `build --jit` makes an executable that compiles its program when it starts (`embed.rs`, the `pelago-runner` binary)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
+# `build --lib[=static]` makes a library of the `@export` functions; `--concurrent` lets its callers run at once (no module `var`, tasks, channels or locks)
 python3 bench/harness/run.py [--runs N] [--size small,medium,large] [--save] [name ...]   # full benchmark harness (gcc, clang, tcc, g++, rustc; time, compile time, size, memory)
 cargo run -- fmt [--check] <path>   # format .pel files in place (`-` filters stdin)
 cargo run -- highlight <file>    # colour a `.pel` file (`--ansi`, `--html`, `--html-page`, `--plain`, `--theme dark|light`)

@@ -614,7 +614,11 @@ fn write_with(
 ) -> Result<Vec<u8>, String> {
     let align = page(arch);
     let pie = shared.is_none() && base == 0;
-    let relative = if pie { rebases } else { &[] };
+    let relative = if pie || shared.is_some() {
+        rebases
+    } else {
+        &[]
+    };
     let text_off = if dynamic.is_some() {
         DYN_TEXT_OFF
     } else {

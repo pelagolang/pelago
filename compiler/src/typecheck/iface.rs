@@ -26,6 +26,8 @@ pub(crate) struct PendingBound {
     pub iface: DefId,
     /// The type parameter that asked for it.
     pub param: DefId,
+    /// The right-hand type and result, for an operator bound with type arguments.
+    op: Option<(Ty, Ty)>,
 }
 
 impl<'p> Checker<'p> {
@@ -52,21 +54,7 @@ impl<'p> Checker<'p> {
                     if self.is_linear_word(file, b) {
                         self.linear.insert(d);
                     } else {
-                        if let TypeKind::Path { args, .. } = &b.kind {
-                            let iface = self.iface_of_type(file, b);
-                            if !args.is_empty() && iface.is_some_and(|i| self.is_operator_iface(i))
-                            {
-                                let saved = self.file;
-                                self.file = file;
-                                self.err(Code::BadOperatorImpl,
-                                    b.span,
-                                    "a bound on an operator interface takes no type arguments yet: `T: mul` means the same type on both sides",
-                                );
-                                self.file = saved;
-                            }
-                        }
-                        self.param_bounds.entry(d).or_default().push(b);
-                        self.note_number_bound(file, d, b);
+                        self.add_bound(file, d, b);
                     }
                 }
             }
@@ -78,16 +66,200 @@ impl<'p> Checker<'p> {
                     .last()
                     .and_then(|l| self.res.use_at(file, l.span.start));
                 if let Some(d) = d.filter(|d| self.def(*d).kind == DefKind::GenericParam) {
-                    self.param_bounds
-                        .entry(d)
-                        .or_default()
-                        .extend(w.bounds.iter());
                     for b in &w.bounds {
-                        self.note_number_bound(file, d, b);
+                        self.add_bound(file, d, b);
                     }
                 }
             }
         }
+    }
+
+    /// Files a bound of `param`. An operator interface with type arguments (`T: mul<int, T>`) is
+    /// kept apart: it gives the one operator, not the same-type interface that `T: mul` names.
+    fn add_bound(&mut self, file: ModuleId, param: DefId, b: &'p Type) {
+        if let TypeKind::Path { args, .. } = &b.kind {
+            let iface = self.iface_of_type(file, b);
+            if let Some(i) = iface.filter(|i| !args.is_empty() && self.is_operator_iface(*i)) {
+                if args.len() > 2 {
+                    let name = self.def(i).name.clone();
+                    let saved = self.file;
+                    self.file = file;
+                    self.err(
+                        Code::BadOperatorImpl,
+                        b.span,
+                        format!("`{name}` takes at most two type arguments: the right-hand type and the result"),
+                    );
+                    self.file = saved;
+                } else {
+                    self.written_op_bounds
+                        .entry(param)
+                        .or_default()
+                        .push((i, args));
+                }
+                return;
+            }
+        }
+        self.param_bounds.entry(param).or_default().push(b);
+        self.note_number_bound(file, param, b);
+    }
+
+    /// The operator bounds of `g` as (interface, right-hand type, result).
+    pub(crate) fn op_bounds(&mut self, g: DefId) -> Vec<(DefId, Ty, Ty)> {
+        if let Some(done) = self.lowered_op_bounds.get(&g) {
+            return done.clone();
+        }
+        let Some(written) = self.written_op_bounds.get(&g).cloned() else {
+            return Vec::new();
+        };
+        // A bound that mentions its own parameter's bounds sees none of them.
+        self.lowered_op_bounds.insert(g, Vec::new());
+        let file = self.def(g).file.unwrap_or(ModuleId(0));
+        let scope = self.scope;
+        let mut out = Vec::new();
+        for (i, args) in written {
+            let tys = self.with_ctx(file, scope, None, |c| c.lower_generic_args(args));
+            let Some(&rhs) = tys.first() else { continue };
+            let result = match tys.get(1) {
+                Some(&t) => t,
+                None => self.tt.mk(TyKind::Param(g)),
+            };
+            out.push((i, rhs, result));
+        }
+        self.lowered_op_bounds.insert(g, out.clone());
+        out
+    }
+
+    /// Does `t` take `rhs` on the right of the operator and give `result`?
+    pub(crate) fn provides_op(&mut self, t: Ty, iface: DefId, rhs: Ty, result: Ty) -> bool {
+        let from = self.tt.var_count();
+        let r = self.provides_op_d(t, (iface, rhs, result), 0);
+        self.tt.retire_vars_from(from);
+        r
+    }
+
+    fn provides_op_d(&mut self, t: Ty, want: (DefId, Ty, Ty), depth: u32) -> bool {
+        let (iface, rhs, result) = want;
+        if depth > 8 {
+            return true;
+        }
+        let t = self.tt.shallow(t);
+        if matches!(
+            self.kind_of(t),
+            TyKind::Unknown | TyKind::Var(_) | TyKind::Never | TyKind::Error
+        ) {
+            return true;
+        }
+        // The same type on both sides and as the result is what `T: mul` promises.
+        let mark = self.tt.snapshot();
+        let same = self.tt.unify(rhs, t) && self.tt.unify(result, t);
+        self.tt.rollback(mark);
+        if same && self.provides_d(t, iface, depth + 1) {
+            return true;
+        }
+        if let TyKind::Param(g) = self.kind_of(t) {
+            return self.op_bounds(g).into_iter().any(|(i, r, o)| {
+                let mark = self.tt.snapshot();
+                let ok = i == iface && self.tt.unify(r, rhs) && self.tt.unify(o, result);
+                self.tt.rollback(mark);
+                ok
+            });
+        }
+        let Some(h) = self.head_of(t) else {
+            return false;
+        };
+        for idx in self.impl_by_head.get(&h).cloned().unwrap_or_default() {
+            if self.impls[idx].iface != Some(iface) || self.impls[idx].iface_args.is_empty() {
+                continue;
+            }
+            let span = self.def(iface).span;
+            let gens = self.impls[idx].generics.clone();
+            let map: HashMap<DefId, Ty> = gens.iter().map(|g| (*g, self.var(span))).collect();
+            let inst = self.tt.subst(self.impls[idx].self_ty, &map);
+            let args = self.impls[idx].iface_args.clone();
+            let r = self.tt.subst(args[0], &map);
+            let o = match args.get(1) {
+                Some(&a) => self.tt.subst(a, &map),
+                None => inst,
+            };
+            let mark = self.tt.snapshot();
+            let ok = self.tt.unify(inst, t)
+                && self.tt.unify(r, rhs)
+                && self.tt.unify(o, result)
+                && self.bounds_hold(&map, &gens, depth);
+            self.tt.rollback(mark);
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The bounds of an `impl`'s own parameters, for the types `map` gives them.
+    fn bounds_hold(&mut self, map: &HashMap<DefId, Ty>, gens: &[DefId], depth: u32) -> bool {
+        for g in gens {
+            for b in self.direct_bounds(*g) {
+                if !self.provides_d(map[g], b, depth + 1) {
+                    return false;
+                }
+            }
+            for (i, r, o) in self.op_bounds(*g) {
+                let r = self.tt.subst(r, map);
+                let o = self.tt.subst(o, map);
+                if !self.provides_op_d(map[g], (i, r, o), depth + 1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The operator methods a type parameter has through its bounds, one per bound.
+    pub(crate) fn param_op_methods(
+        &mut self,
+        g: DefId,
+        iface: DefId,
+        name: &str,
+    ) -> Vec<call::Method> {
+        let bounds: Vec<(Ty, Ty)> = self
+            .op_bounds(g)
+            .into_iter()
+            .filter(|b| b.0 == iface)
+            .map(|b| (b.1, b.2))
+            .collect();
+        if bounds.is_empty() {
+            return Vec::new();
+        }
+        let Some(m) = self.res.member(iface, name) else {
+            return Vec::new();
+        };
+        let Some(sig) = self.fn_sig(m) else {
+            return Vec::new();
+        };
+        if sig.params.len() != 1 {
+            return Vec::new();
+        }
+        let t = self.tt.mk(TyKind::Param(g));
+        let map = HashMap::from([(iface, t)]);
+        let mut out = Vec::new();
+        // `T: mul + mul<int>` has the same-type form too.
+        if self.bounds_of(g).contains(&iface) {
+            out.push(call::Method {
+                def: m,
+                sig: sig.clone(),
+                map: map.clone(),
+            });
+        }
+        for (rhs, result) in bounds {
+            let mut sig = sig.clone();
+            sig.params[0].ty = rhs;
+            sig.ret = result;
+            out.push(call::Method {
+                def: m,
+                sig,
+                map: map.clone(),
+            });
+        }
+        out
     }
 
     /// `T: floating` and `T: integer` let literals take the type `T`.
@@ -243,7 +415,13 @@ impl<'p> Checker<'p> {
         let t = self.tt.shallow(t);
         match self.kind_of(t) {
             TyKind::Unknown | TyKind::Var(_) | TyKind::Never | TyKind::Error => true,
-            TyKind::Param(g) => self.bounds_of(g).contains(&iface),
+            TyKind::Param(g) => {
+                self.bounds_of(g).contains(&iface)
+                    || self
+                        .op_bounds(g)
+                        .iter()
+                        .any(|b| b.0 == iface && b.1 == t && b.2 == t)
+            }
             TyKind::Any(i) => self.iface_closure(i).contains(&iface),
             TyKind::Adt(d, args) => self.adt_provides(t, d, &args, iface, depth),
             _ => self.builtin_provides(t, iface, depth) || self.impl_provides(t, iface, depth),
@@ -414,13 +592,7 @@ impl<'p> Checker<'p> {
             let mark = self.tt.snapshot();
             let mut ok = self.tt.unify(inst, t);
             if ok {
-                for g in &gens {
-                    for b in self.direct_bounds(*g) {
-                        if !self.provides_d(map[g], b, depth + 1) {
-                            ok = false;
-                        }
-                    }
-                }
+                ok = self.bounds_hold(&map, &gens, depth);
             }
             self.tt.rollback(mark);
             if ok {
@@ -434,6 +606,7 @@ impl<'p> Checker<'p> {
 
     /// Queues the bounds of type parameters that now stand for `map[g]`.
     pub(crate) fn queue_bounds(&mut self, gens: &[DefId], tys: &[Ty], span: Span) {
+        let map: HashMap<DefId, Ty> = gens.iter().copied().zip(tys.iter().copied()).collect();
         for (g, ty) in gens.iter().zip(tys.iter()) {
             if !self.linear.contains(g) && !self.is_core_def(*g) {
                 self.pending_nonlinear.push((self.file, span, *ty, *g));
@@ -445,6 +618,18 @@ impl<'p> Checker<'p> {
                     ty: *ty,
                     iface: b,
                     param: *g,
+                    op: None,
+                });
+            }
+            for (iface, rhs, result) in self.op_bounds(*g) {
+                let op = Some((self.tt.subst(rhs, &map), self.tt.subst(result, &map)));
+                self.pending_bounds.push(PendingBound {
+                    file: self.file,
+                    span,
+                    ty: *ty,
+                    iface,
+                    param: *g,
+                    op,
                 });
             }
         }
@@ -471,7 +656,11 @@ impl<'p> Checker<'p> {
         let mut seen: Vec<(ModuleId, u32, DefId)> = Vec::new();
         for p in pending {
             let key = (p.file, p.span.start, p.iface);
-            if seen.contains(&key) || self.provides(p.ty, p.iface) {
+            let holds = match p.op {
+                Some((rhs, result)) => self.provides_op(p.ty, p.iface, rhs, result),
+                None => self.provides(p.ty, p.iface),
+            };
+            if seen.contains(&key) || holds {
                 continue;
             }
             seen.push(key);
@@ -482,7 +671,18 @@ impl<'p> Checker<'p> {
                 self.def(p.iface).name.clone(),
                 self.def(p.param).name.clone(),
             );
-            let hint = self.provide_hint(p.ty, p.iface);
+            let (ifn, hint) = match p.op {
+                Some((rhs, result)) => {
+                    let full = format!("{ifn}<{}, {}>", self.show(rhs), self.show(result));
+                    let hint = match self.kind_of(p.ty) {
+                        TyKind::Adt(..) => format!("; write `impl {full} for {ty}`"),
+                        TyKind::Param(_) => format!("; add `: {full}` to the type parameter"),
+                        _ => String::new(),
+                    };
+                    (full, hint)
+                }
+                None => (ifn, self.provide_hint(p.ty, p.iface)),
+            };
             self.err(
                 Code::UnmetBound,
                 p.span,
@@ -490,6 +690,14 @@ impl<'p> Checker<'p> {
                     "`{ty}` does not provide `{ifn}`, which the type parameter `{pn}` needs{hint}"
                 ),
             );
+            let chosen = self.chosen_at.get(&(p.file, p.span.start));
+            if let Some(&(g, t, by)) = chosen.and_then(|c| c.iter().find(|c| c.0 == p.param)) {
+                let text = self.chosen_text(g, t);
+                let from = self.diags.len().saturating_sub(1);
+                Diagnostic::amend(&mut self.diags, from, |d| {
+                    d.note_at(p.file, by, text.clone())
+                });
+            }
             self.file = saved;
         }
     }
@@ -1128,6 +1336,7 @@ impl<'p> Checker<'p> {
             };
             let name = self.def(m).name.clone();
             let promised = matches!(f.body, FnBody::None);
+            let from = self.diags.len();
             let found = self.find_own_method(self_ty, &name, span);
             let Some(found) = found else {
                 if promised {
@@ -1136,9 +1345,11 @@ impl<'p> Checker<'p> {
                         span,
                         format!("`{tn}` does not implement `{name}`, which `{inn}` promises"),
                     );
+                    self.declared_at(from, m, &name, |_| true);
                 }
                 continue;
             };
+            self.implements.push((found.def, m));
             let Some(want) = self.fn_sig(m) else { continue };
             let mark = self.tt.snapshot();
             let mut ok = want.params.len() == found.sig.params.len()
@@ -1311,7 +1522,19 @@ impl<'p> Checker<'p> {
         };
         // Several impls of the operator (`mul<int>` and `mul<float>`): pick by the type on the right.
         if let Some(iface) = self.core_iface(name) {
-            let cands = self.operator_candidates(lt, iface, name, e.span);
+            let left = self.tt.shallow(lt);
+            let (cands, least) = match self.kind_of(left) {
+                // A bound with type arguments says what goes on the right, even when it is the only one.
+                TyKind::Param(g) => (self.param_op_methods(g, iface, name), 1),
+                _ => (self.operator_candidates(lt, iface, name, e.span), 2),
+            };
+            if cands.len() >= least && least == 1 && cands.len() == 1 {
+                let m = &cands[0];
+                self.note_call(e.span, m.def, &m.map);
+                let other = self.tt.subst(m.sig.params[0].ty, &m.map);
+                self.check_coerce(rhs, other);
+                return self.tt.subst(m.sig.ret, &m.map);
+            }
             if cands.len() > 1 {
                 let rt = self.check_expr(rhs, Exp::Any);
                 let mut offered = Vec::new();

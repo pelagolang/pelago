@@ -50,6 +50,8 @@ pub struct ParseError {
 pub struct ParseOutput {
     pub file: File,
     pub errors: Vec<ParseError>,
+    /// Lengths of the braid cycles of seven or more types that the file names.
+    pub long_cycles: Vec<usize>,
 }
 
 /// What the parser keeps.
@@ -85,6 +87,7 @@ pub fn parse_with(src: &str, tokens: &[Token], options: ParseOptions) -> ParseOu
     ParseOutput {
         file,
         errors: p.errors,
+        long_cycles: p.long_cycles,
     }
 }
 
@@ -216,6 +219,8 @@ pub(crate) struct Parser<'a> {
     no_arrow: bool,
     /// Set by the `async` modifier for the function parsed next.
     next_fn_async: bool,
+    /// Lengths of the braid cycles of seven or more types that were written.
+    long_cycles: Vec<usize>,
     /// Inside the body of an `async fn`, where `await` is allowed.
     in_async: bool,
     frames: Vec<Frame>,
@@ -270,6 +275,7 @@ impl<'a> Parser<'a> {
             no_struct: false,
             no_arrow: false,
             next_fn_async: false,
+            long_cycles: Vec::new(),
             in_async: false,
             frames: Vec::new(),
             docs,

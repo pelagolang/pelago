@@ -82,7 +82,7 @@ pub(crate) struct FnState<'a> {
     /// The element of the loop being entered, for the body of an iterator ending.
     pub item: Option<super::consume::LoopItem>,
     /// Where the `xs` of an `xs.iter()` is that the next loop reads in place.
-    pub borrow_source: Option<(u32, u32)>,
+    pub in_place_source: Option<(u32, u32)>,
     /// Lowering the closure of an `async fn` body: everything it captures moves in.
     pub async_wrap: bool,
     /// Fresh owning scalars (an object, a box) nobody has taken yet, with the flag that says whether this scope still owes their drop.
@@ -109,7 +109,7 @@ pub(crate) struct FnState<'a> {
     pub hoist: Option<usize>,
     /// The closure argument being lowered for a `sink` parameter of a free function: it outlives the
     /// caller's frame, so it may not point into it (`spawn`).
-    pub no_borrow: Option<(u32, u32)>,
+    pub no_ref: Option<(u32, u32)>,
     /// The call being lowered is of a function without a receiver.
     pub free_call: bool,
     pub loops: Vec<LoopCtx>,
@@ -148,7 +148,7 @@ impl<'a> FnState<'a> {
             held_ids: 0,
             stack_env: None,
             item: None,
-            borrow_source: None,
+            in_place_source: None,
             async_wrap: false,
             owed: HashMap::new(),
             joins: HashMap::new(),
@@ -163,7 +163,7 @@ impl<'a> FnState<'a> {
             locals: HashMap::new(),
             scopes: Vec::new(),
             hoist: None,
-            no_borrow: None,
+            no_ref: None,
             free_call: false,
             loops: Vec::new(),
             stops: HashMap::new(),
@@ -222,7 +222,13 @@ impl<'a> Lowerer<'a> {
         };
         let m = self.program.module(file);
         let (line, _) = self.line_idx[&file].line_col(&m.src, span.start);
-        Span::at(n, line as u32)
+        let at = Span::at(n, line as u32);
+        if !self.columns {
+            return at;
+        }
+        let before = &m.src[..span.start as usize];
+        let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1);
+        at.within(col as u32, span.len())
     }
 
     /// Makes `local` the home of the definition `def`, and tells a debugger about it.

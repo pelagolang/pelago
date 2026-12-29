@@ -762,6 +762,18 @@ pub fn emit<'d>(program: &Program, diagnostics: impl IntoIterator<Item = &'d Dia
     eprint!("{}", describe(program, &diagnostics, format(), colour));
 }
 
+/// What [`emit`] would print, without colour, for printing later.
+pub fn stored<'d>(
+    program: &Program,
+    diagnostics: impl IntoIterator<Item = &'d Diagnostic>,
+) -> String {
+    let diagnostics: Vec<_> = diagnostics.into_iter().collect();
+    if diagnostics.is_empty() {
+        return String::new();
+    }
+    describe(program, &diagnostics, format(), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,6 +32,8 @@ impl Default for FmtConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub fmt: FmtConfig,
+    /// `deprecated: allow:`, the deprecated names that are used without a warning.
+    pub allow_deprecated: Vec<String>,
 }
 
 impl Config {
@@ -95,11 +97,36 @@ impl Config {
                         }
                     }
                 }
+                "deprecated" => {
+                    let Val::Table(t) = &e.node.v else {
+                        return Err(PErr::new(
+                            e.node.at,
+                            "`deprecated` is a section; put its keys indented below it",
+                        ));
+                    };
+                    for f in &t.entries {
+                        if f.key != "allow" {
+                            return Err(PErr::new(
+                                f.key_at,
+                                format!("unknown key `{}` in `deprecated` (known: `allow`)", f.key),
+                            ));
+                        }
+                        let Val::Arr(items) = &f.node.v else {
+                            return Err(PErr::new(f.node.at, "`allow` is a list of names"));
+                        };
+                        for item in items {
+                            let Val::Str(name) = &item.v else {
+                                return Err(PErr::new(item.at, "`allow` is a list of names"));
+                            };
+                            config.allow_deprecated.push(name.clone());
+                        }
+                    }
+                }
                 "format" => return Err(PErr::new(e.key_at, "`format` appears twice")),
                 k => {
                     return Err(PErr::new(
                         e.key_at,
-                        format!("unknown key `{k}` (known: `format`, `fmt`)"),
+                        format!("unknown key `{k}` (known: `format`, `fmt`, `deprecated`)"),
                     ))
                 }
             }

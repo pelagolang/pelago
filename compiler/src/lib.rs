@@ -6,11 +6,14 @@
 pub mod api;
 pub mod ast;
 pub mod ast_print;
+mod braidgen;
+pub mod capabilities;
 pub mod check;
 pub mod cli;
 pub mod codes;
 pub mod config;
 pub mod dap;
+pub mod deprecation;
 pub mod deps;
 pub mod derive;
 pub mod diag;

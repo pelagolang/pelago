@@ -27,6 +27,7 @@ mod tests;
 
 use crate::ast::*;
 use crate::codes::Code;
+use crate::deprecation::Deprecation;
 use crate::keyword::{PRELUDE_FUNCTIONS, PRELUDE_TYPES};
 use crate::package::{Diagnostic, ModuleId, PackageId, Program};
 use crate::span::Span;
@@ -114,6 +115,16 @@ pub struct Def {
     pub scope: Option<usize>,
 }
 
+/// A name that was found through a deprecated re-export.
+#[derive(Clone)]
+pub struct ImportUse {
+    pub module: ModuleId,
+    pub start: u32,
+    pub def: DefId,
+    /// Which of [`Resolved::import_notes`] applies.
+    pub note: usize,
+}
+
 /// The result of resolving a program.
 pub struct Resolved {
     pub defs: Vec<Def>,
@@ -127,6 +138,10 @@ pub struct Resolved {
     pub item_defs: HashMap<(ModuleId, u32), DefId>,
     /// The implicit `it` of each closure without parameters, keyed by the closure's start.
     pub closure_it: HashMap<(ModuleId, u32), DefId>,
+    /// What the `@deprecated pub import`s say.
+    pub import_notes: Vec<Deprecation>,
+    /// The names that reached their definition through one of them.
+    pub import_uses: Vec<ImportUse>,
     members: HashMap<(DefId, String), DefId>,
     scope_parent: Vec<Option<usize>>,
     scope_package: Vec<PackageId>,
@@ -185,6 +200,8 @@ struct Entry {
     vis: Vis,
     /// Other definitions that claim the same name with the same strength.
     clash: Vec<DefId>,
+    /// The entry is a deprecated re-export (or came through a glob of one): which note.
+    note: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -207,6 +224,8 @@ struct PendingImport<'p> {
     imp: &'p Import,
     vis: Vis,
     span: Span,
+    /// Which note, when the import is `@deprecated`.
+    note: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -234,6 +253,8 @@ pub(crate) struct Resolver<'p> {
     members: HashMap<(DefId, String), DefId>,
     item_defs: HashMap<(ModuleId, u32), DefId>,
     closure_it: HashMap<(ModuleId, u32), DefId>,
+    import_notes: Vec<Deprecation>,
+    import_uses: Vec<ImportUse>,
     uses: HashMap<(ModuleId, u32), DefId>,
     decls: HashMap<(ModuleId, u32), DefId>,
     diags: Vec<Diagnostic>,
@@ -296,6 +317,8 @@ impl<'p> Resolver<'p> {
             members: HashMap::new(),
             item_defs: HashMap::new(),
             closure_it: HashMap::new(),
+            import_notes: Vec::new(),
+            import_uses: Vec::new(),
             uses: HashMap::new(),
             decls: HashMap::new(),
             diags: Vec::new(),
@@ -368,6 +391,8 @@ impl<'p> Resolver<'p> {
             diagnostics,
             item_defs: self.item_defs,
             closure_it: self.closure_it,
+            import_notes: self.import_notes,
+            import_uses: self.import_uses,
             members: self.members,
             scope_parent: self.scopes.iter().map(|s| s.parent).collect(),
             scope_package: self.scopes.iter().map(|s| s.package).collect(),
@@ -467,6 +492,18 @@ impl<'p> Resolver<'p> {
     fn error_in(&mut self, code: Code, file: ModuleId, span: Span, message: impl Into<String>) {
         self.diags
             .push(Diagnostic::error(code, file, span, message));
+    }
+
+    /// Shows the first definition under the error just reported about a second one.
+    fn first_defined(&mut self, first: DefId) {
+        let def = &self.defs[first.0 as usize];
+        let (Some(file), span) = (def.file, def.span) else {
+            return;
+        };
+        let from = self.diags.len().saturating_sub(1);
+        Diagnostic::amend(&mut self.diags, from, |d| {
+            d.label(file, span, "first defined here")
+        });
     }
 
     fn text(&self, file: ModuleId, id: &Ident) -> &'p str {
@@ -660,11 +697,18 @@ impl<'p> Resolver<'p> {
             return;
         }
         if let ItemKind::Import(imp) = &item.kind {
+            let file = self.scopes[scope].file;
+            let src = &self.program.module(file).src;
+            let note = crate::deprecation::read(&item.attrs, src).map(|d| {
+                self.import_notes.push(d);
+                self.import_notes.len() - 1
+            });
             self.pending.push(PendingImport {
                 scope,
                 imp,
                 vis: item.mods.vis,
                 span: item.span,
+                note,
             });
             return;
         }
@@ -880,13 +924,14 @@ impl<'p> Resolver<'p> {
     }
 
     fn add_member(&mut self, owner: DefId, name: &str, def: DefId, span: Span) {
-        if self.members.contains_key(&(owner, name.to_string())) {
+        if let Some(&first) = self.members.get(&(owner, name.to_string())) {
             let owner_name = self.defs[owner.0 as usize].name.clone();
             self.error(
                 Code::DuplicateDefinition,
                 span,
                 format!("`{name}` is defined twice in `{owner_name}`"),
             );
+            self.first_defined(first);
             return;
         }
         self.members.insert((owner, name.to_string()), def);
@@ -897,6 +942,7 @@ impl<'p> Resolver<'p> {
         let file = self.scopes[scope].file;
         if let Some(existing) = self.scopes[scope].names.get(name) {
             if existing.origin == Origin::Local {
+                let first = existing.def;
                 if self.in_meta == 0 {
                     self.error_in(
                         Code::DuplicateDefinition,
@@ -904,6 +950,7 @@ impl<'p> Resolver<'p> {
                         span,
                         format!("`{name}` is defined twice in this module"),
                     );
+                    self.first_defined(first);
                 }
                 return;
             }
@@ -916,6 +963,7 @@ impl<'p> Resolver<'p> {
                 origin: Origin::Local,
                 vis: self.defs[def.0 as usize].vis,
                 clash: Vec::new(),
+                note: None,
             },
         );
     }
@@ -933,6 +981,7 @@ impl<'p> Resolver<'p> {
                         origin,
                         vis,
                         clash: Vec::new(),
+                        note: None,
                     },
                 );
                 true
@@ -945,6 +994,7 @@ impl<'p> Resolver<'p> {
                     origin,
                     vis,
                     clash: Vec::new(),
+                    note: None,
                 };
                 true
             }
@@ -972,11 +1022,14 @@ impl<'p> Resolver<'p> {
     fn run_imports(&mut self, report: bool) -> bool {
         let mut changed = false;
         for k in 0..self.pending.len() {
-            let (scope, imp, vis, span) = {
+            let (scope, imp, vis, span, note) = {
                 let p = &self.pending[k];
-                (p.scope, p.imp, p.vis, p.span)
+                (p.scope, p.imp, p.vis, p.span, p.note)
             };
             changed |= self.run_import(scope, imp, vis, span, report);
+            if let Some(note) = note {
+                self.mark_import(scope, imp, note);
+            }
         }
         changed
     }
@@ -1029,17 +1082,33 @@ impl<'p> Resolver<'p> {
                             // The name in the import list is a use (hover, rename and references).
                             self.uses.insert((file, n.name.span.start), *def);
                             let local = n.alias.as_ref().map_or(want, |a| self.text(file, a));
+                            if report {
+                                // Importing a deprecated re-export is a use of it.
+                                if let Some(note) =
+                                    self.scopes[m].names.get(want).and_then(|e| e.note)
+                                {
+                                    self.import_uses.push(ImportUse {
+                                        module: file,
+                                        start: n.name.span.start,
+                                        def: *def,
+                                        note,
+                                    });
+                                }
+                            }
                             changed |= self.add_name(scope, local, *def, Origin::Import, vis);
                         }
                         None if report => {
                             let mut msg =
                                 format!("`{want}` is not exported by `{}`", self.scope_path(m));
-                            if let Some(s) =
-                                self.suggest(want, exports.iter().map(|(n, _)| n.as_str()))
-                            {
+                            let near = self.suggest(want, exports.iter().map(|(n, _)| n.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
+                            let from = self.diags.len();
                             self.error_in(Code::BadImport, file, n.name.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                         }
                         None => {}
                     }
@@ -1047,12 +1116,46 @@ impl<'p> Resolver<'p> {
                 if *glob {
                     for (name, def) in &exports {
                         changed |= self.add_name(scope, name, *def, Origin::Glob, vis);
+                        let note = self.scopes[m].names.get(name).and_then(|e| e.note);
+                        if let Some(e) = self.scopes[scope].names.get_mut(name) {
+                            if e.def == *def && e.origin == Origin::Glob {
+                                e.note = note;
+                            }
+                        }
                     }
                 }
             }
         }
         let _ = span;
         changed
+    }
+
+    /// Marks the names a `@deprecated` import brought into `scope`.
+    fn mark_import(&mut self, scope: usize, imp: &'p Import, note: usize) {
+        let file = self.scopes[scope].file;
+        let names: Vec<&str> = match &imp.kind {
+            ImportKind::Module => imp
+                .path
+                .segments
+                .last()
+                .into_iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            ImportKind::Alias(a) => vec![*a],
+            ImportKind::Names { names, .. } => {
+                names.iter().map(|n| n.alias.unwrap_or(n.name)).collect()
+            }
+        }
+        .iter()
+        .map(|id| self.text(file, id))
+        .collect();
+        for name in names {
+            if let Some(e) = self.scopes[scope].names.get_mut(name) {
+                if e.origin == Origin::Import {
+                    e.note = Some(note);
+                }
+            }
+        }
     }
 
     fn scope_path(&self, s: usize) -> String {
@@ -1159,10 +1262,16 @@ impl<'p> Resolver<'p> {
                     .map(|s| s.as_str())
                     .collect();
                 let mut msg = format!("there is no module or package `{want}`");
-                if let Some(s) = self.suggest(want, names.into_iter()) {
+                let near = self.suggest(want, names.into_iter());
+                if let Some(s) = &near {
                     msg.push_str(&format!("; did you mean `{s}`?"));
                 }
-                return fail(self, segs[0].span, msg);
+                let from = self.diags.len();
+                let failed = fail(self, segs[0].span, msg);
+                if let Some(s) = near {
+                    Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                }
+                return failed;
             }
         } else {
             // The directory of the importing file is its parent module.
@@ -1199,10 +1308,16 @@ impl<'p> Resolver<'p> {
                         .map(|s| s.as_str())
                         .collect();
                     let mut msg = format!("there is no module `{want}` there");
-                    if let Some(s) = self.suggest(want, names.into_iter()) {
+                    let near = self.suggest(want, names.into_iter());
+                    if let Some(s) = &near {
                         msg.push_str(&format!("; did you mean `{s}`?"));
                     }
-                    return fail(self, segs[0].span, msg);
+                    let from = self.diags.len();
+                    let failed = fail(self, segs[0].span, msg);
+                    if let Some(s) = near {
+                        Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                    }
+                    return failed;
                 }
             }
             first = 1;
@@ -1225,10 +1340,16 @@ impl<'p> Resolver<'p> {
                 }
             }
             let mut msg = format!("`{}` has no module or item `{want}`", self.scope_path(cur));
-            if let Some(s) = self.suggest(want, exports.iter().map(|(n, _)| n.as_str())) {
+            let near = self.suggest(want, exports.iter().map(|(n, _)| n.as_str()));
+            if let Some(s) = &near {
                 msg.push_str(&format!("; did you mean `{s}`?"));
             }
-            return fail(self, seg.span, msg);
+            let from = self.diags.len();
+            let failed = fail(self, seg.span, msg);
+            if let Some(s) = near {
+                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+            }
+            return failed;
         }
         Ok(Target::Scope(cur))
     }

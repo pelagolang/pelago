@@ -120,7 +120,7 @@ impl<'a> Lowerer<'a> {
             | "rtOsExit" | "rtOsArgv" | "rtOsOpen" | "rtOsClose" | "rtOsClock" | "rtOsSleep"
             | "rtAtomicCas" | "rtAtomicAdd" | "rtAtomicSwap" | "rtThreadStart" | "rtFutexWait"
             | "rtFutexWake" | "rtOsFs" | "rtOsDents" | "rtOsIo" | "rtOsRandom" | "rtThreadWord"
-            | "rtSyscall" => self.intr_os(&name, args, sp),
+            | "rtCpuBits" | "rtSyscall" => self.intr_os(&name, args, sp),
             "rtPow5Table" => {
                 let d = self.module.add_data(&crate::lower::pow5::table());
                 let Some(p) = self.emit(Op::DataAddr(d), Some(ptr), sp) else {
@@ -769,6 +769,7 @@ impl<'a> Lowerer<'a> {
             "rtOsState" => crate::ir::OsKind::State,
             "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
+            "rtCpuBits" => crate::ir::OsKind::CpuBits,
             "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };

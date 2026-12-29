@@ -3,6 +3,7 @@
 use super::*;
 use crate::codes::Code;
 use crate::keyword::foreign_keyword_hint;
+use crate::package::Diagnostic;
 use crate::token::Punct;
 
 impl<'p> Resolver<'p> {
@@ -164,12 +165,17 @@ impl<'p> Resolver<'p> {
         let name = self.text(self.cur_file, id);
         let mut msg = format!("cannot find {what} `{name}` here");
         let names = self.visible_names();
-        if let Some(s) = self.suggest(name, names.iter().map(|s| s.as_str())) {
+        let near = self.suggest(name, names.iter().map(|s| s.as_str()));
+        if let Some(s) = &near {
             msg.push_str(&format!("; did you mean `{s}`?"));
         } else if let Some(hint) = foreign_keyword_hint(name) {
             msg.push_str(&format!(": {hint}"));
         }
+        let from = self.diags.len();
         self.error(Code::UnknownName, id.span, msg);
+        if let Some(s) = near {
+            Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+        }
     }
 
     /// Resolves a name used as a value or a type. Records the use.
@@ -503,6 +509,16 @@ impl<'p> Resolver<'p> {
         let want = self.text(self.cur_file, seg);
         let base_def = &self.defs[base.0 as usize];
         if let Some(scope) = base_def.scope {
+            if let Some(e) = self.scopes[scope].names.get(want) {
+                if let Some(note) = e.note {
+                    self.import_uses.push(ImportUse {
+                        module: self.cur_file,
+                        start: seg.span.start,
+                        def: e.def,
+                        note,
+                    });
+                }
+            }
             // A module: its exports, as seen from here.
             let exports = self.exports_of(scope, self.cur_scope);
             return match exports.iter().find(|(n, _)| n == want) {
