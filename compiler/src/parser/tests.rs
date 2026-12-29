@@ -1349,3 +1349,10 @@ fn very_deep_nesting_is_one_error() {
         assert_eq!(errors[0].message, "this is nested too deeply");
     }
 }
+
+#[test]
+fn asm_blocks() {
+    let src = "asm x86_64 (in a, out b, c!) clobbers (rcx) { \"mov #b, #a\" }\nasm()\n";
+    assert_eq!(all(src).len(), 2);
+    assert!(!errors("asm x86_64 { mov }").is_empty());
+}
