@@ -528,6 +528,10 @@ impl<'a> Parser<'a> {
 
     fn error_expected(&mut self, what: &str) {
         let t = self.tok();
+        // The lexer has already said what is wrong with this one.
+        if t.kind == TokenKind::Error {
+            return;
+        }
         let found = self.describe(t);
         let mut msg = format!("expected {what}, found {found}");
         let mut code = Code::ExpectedSyntax;
