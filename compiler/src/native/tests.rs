@@ -579,6 +579,130 @@ fn slots_read_as_zero_unless_overwritten() {
     }
 }
 
+/// A promoted slot that is read before any write gives a zero of its own type, and both backends
+/// can make it: integers, floats, pointers and the two-lane vector.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn promoted_zeros_of_every_type_run() {
+    use super::gen;
+    use crate::ir::*;
+    let types = [
+        IrTy::I8,
+        IrTy::Int(16),
+        IrTy::I32,
+        IrTy::I64,
+        IrTy::F32,
+        IrTy::F64,
+        IrTy::Bool,
+        IrTy::Ptr,
+        IrTy::V2I64,
+    ];
+    let mut m = Module::default();
+    let mut zeros = Vec::new();
+    for (n, ty) in types.into_iter().enumerate() {
+        // Reads an unwritten slot and returns 1 when all 16 bytes it lands in are zero.
+        let mut f = Func::new(&format!("zero{n}"), &[], IrTy::I64);
+        let b = f.entry();
+        let s = f
+            .emit(b, Op::Slot(ty.size(), ty.size()), Some(IrTy::Ptr))
+            .unwrap();
+        let out = f.emit(b, Op::Slot(16, 16), Some(IrTy::Ptr)).unwrap();
+        let eight = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(8)), Some(IrTy::I64))
+            .unwrap();
+        let high = f.emit(b, Op::PtrAdd(out, eight), Some(IrTy::Ptr)).unwrap();
+        let v = f.emit(b, Op::Load(ty, s), Some(ty)).unwrap();
+        f.emit(b, Op::Store(out, v), None);
+        let low = f
+            .emit(b, Op::Load(IrTy::I64, out), Some(IrTy::I64))
+            .unwrap();
+        let high = f
+            .emit(b, Op::Load(IrTy::I64, high), Some(IrTy::I64))
+            .unwrap();
+        let both = f
+            .emit(b, Op::Bin(BinOp::Or, low, high), Some(IrTy::I64))
+            .unwrap();
+        let none = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(0)), Some(IrTy::I64))
+            .unwrap();
+        let same = f
+            .emit(b, Op::Cmp(CmpOp::Eq, both, none), Some(IrTy::Bool))
+            .unwrap();
+        let one = f
+            .emit(b, Op::Const(IrTy::I64, Const::Int(1)), Some(IrTy::I64))
+            .unwrap();
+        let r = f
+            .emit(b, Op::Select(same, one, none), Some(IrTy::I64))
+            .unwrap();
+        f.terminate(b, Term::Return(Some(r)));
+        assert!(crate::ir::opt::promote_only(&mut f), "{ty:?}");
+        let errors = verify_func(&f);
+        assert!(errors.is_empty(), "{ty:?}: {errors:?}");
+        zeros.push(m.add(f));
+    }
+    // main: one digit per type.
+    let mut main = Func::new("main", &[], IrTy::Void);
+    let b = main.entry();
+    let count = zeros.len();
+    let out = main
+        .emit(b, Op::Slot(count as u32, 1), Some(IrTy::Ptr))
+        .unwrap();
+    for (i, fid) in zeros.into_iter().enumerate() {
+        let r = main
+            .emit(b, Op::Call(fid, vec![]), Some(IrTy::I64))
+            .unwrap();
+        let d = main
+            .emit(b, Op::Const(IrTy::I64, Const::Int(48)), Some(IrTy::I64))
+            .unwrap();
+        let c = main
+            .emit(b, Op::Bin(BinOp::Add, r, d), Some(IrTy::I64))
+            .unwrap();
+        let c = main
+            .emit(b, Op::Cast(CastKind::Trunc, c, IrTy::I8), Some(IrTy::I8))
+            .unwrap();
+        let off = main
+            .emit(
+                b,
+                Op::Const(IrTy::I64, Const::Int(i as i128)),
+                Some(IrTy::I64),
+            )
+            .unwrap();
+        let p = main.emit(b, Op::PtrAdd(out, off), Some(IrTy::Ptr)).unwrap();
+        main.emit(b, Op::Store(p, c), None);
+    }
+    let len = main
+        .emit(
+            b,
+            Op::Const(IrTy::I64, Const::Int(count as i128)),
+            Some(IrTy::I64),
+        )
+        .unwrap();
+    main.emit(b, Op::Print(out, len), None);
+    main.terminate(b, Term::Return(None));
+    m.add(main);
+    let want = "1".repeat(count);
+    let opts = gen::Options {
+        leak_check: false,
+        target: super::Os::Linux,
+        symbols: false,
+        base: None,
+        lib_path: Vec::new(),
+        beside: false,
+        lib: None,
+        static_lib: false,
+    };
+    let image = gen::compile(&m, "main", &opts).unwrap();
+    let r = super::exec::run_image(super::Os::Linux, &image).unwrap();
+    assert_eq!((r.out.as_str(), r.err.as_str(), r.code), (&*want, "", 0));
+    if let Some(r) = super::exec::build_and_run_a64(&m, false) {
+        assert_eq!(
+            (r.out.as_str(), r.err.as_str(), r.code),
+            (&*want, "", 0),
+            "AArch64"
+        );
+    }
+}
+
 // ---- AArch64 encoder ----------------------------------------------------------
 
 fn words(bytes: &[u8]) -> String {

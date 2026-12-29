@@ -1,0 +1,4 @@
+fn main() {
+	const n: int = "no"
+    print(n)
+}

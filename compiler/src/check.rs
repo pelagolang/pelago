@@ -154,7 +154,7 @@ fn collect(p: &Pattern, out: &mut Vec<Bound>) {
 }
 
 /// Can this pattern fail to match, judging by its shape alone?
-fn refutable(p: &Pattern) -> bool {
+pub(crate) fn refutable(p: &Pattern) -> bool {
     match &p.kind {
         PatternKind::Literal(_)
         | PatternKind::Range { .. }

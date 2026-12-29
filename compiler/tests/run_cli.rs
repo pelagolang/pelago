@@ -382,6 +382,28 @@ fn tls_streams_work_over_a_socket() {
     assert_eq!(code, 0);
 }
 
+/// Runs a command that could wait for an answer nobody will give, and fails instead of waiting.
+#[cfg(target_os = "macos")]
+fn within_a_minute(command: &mut std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no answer after a minute: {command:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// A root the macOS keychain was told to trust is honoured, and one it was told to deny is not. This changes the
 /// machine's trust settings, so it runs only on CI, where the runner is thrown away, and never on a person's Mac.
 #[cfg(target_os = "macos")]
@@ -394,10 +416,8 @@ fn x509_macos_keychain_judges_added_roots() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
     let run = |program: &str, args: &[&str]| {
-        let out = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .unwrap();
+        eprintln!("keychain test: {program} {args:?}");
+        let out = within_a_minute(std::process::Command::new(program).args(args));
         assert!(
             out.status.success(),
             "{program} {args:?}: {}",
@@ -437,9 +457,15 @@ fn main() -> void ! error {{
 }}
 "#
     );
+    let program = file("judge.pel");
+    std::fs::write(&program, &src).unwrap();
     let judge = |want: &str| {
-        let (out, err, code) = run_with(&["--native"], &src, &[], "");
-        assert_eq!(code, 0, "{out}{err}");
+        eprintln!("keychain test: asking, expecting {want}");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pelago"));
+        let done = within_a_minute(command.args(["run", "--native", &program]));
+        let out = String::from_utf8_lossy(&done.stdout);
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{out}{err}");
         assert!(out.starts_with(want), "expected {want}: {out}{err}");
     };
     /// Takes the test root out again however the test ends.
@@ -456,14 +482,21 @@ fn main() -> void ! error {{
                     "/Library/Keychains/System.keychain",
                 ],
             ] {
-                let _ = std::process::Command::new("sudo").args(args).status();
+                let mut command = std::process::Command::new("sudo");
+                let command = command.arg("-n").args(args);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    within_a_minute(command)
+                }));
             }
         }
     }
     let trust = |result: &str| {
         #[rustfmt::skip]
-        run("sudo", &["security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
+        run("sudo", &["-n", "security", "add-trusted-cert", "-d", "-r", result, "-k", "/Library/Keychains/System.keychain", &ca]);
     };
+    // Without this, changing trust settings waits for someone to type a password into a window, even as root.
+    #[rustfmt::skip]
+    run("sudo", &["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]);
 
     judge("refused");
     let added = Added(&ca);
