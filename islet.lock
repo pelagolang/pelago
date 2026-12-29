@@ -1,0 +1,35 @@
+# islet.lock: written by islet, do not edit.
+format: 1
+
+members:
+  apps/pelago: {}
+  apps/pelagoc:
+    codegen:
+      path: libs/codegen
+    ir:
+      path: libs/ir
+    semantics:
+      path: libs/semantics
+    source:
+      path: libs/source
+    syntax:
+      path: libs/syntax
+  libs/codegen:
+    ir:
+      path: libs/ir
+  libs/ir:
+    semantics:
+      path: libs/semantics
+    source:
+      path: libs/source
+    syntax:
+      path: libs/syntax
+  libs/semantics:
+    source:
+      path: libs/source
+    syntax:
+      path: libs/syntax
+  libs/source: {}
+  libs/syntax:
+    source:
+      path: libs/source

@@ -1,0 +1,7 @@
+# yaml-language-server: $schema=https://pelagolang.github.io/schema/monorepo/1.json
+format: 1
+
+workspace:
+  members:
+    - libs/*
+    - apps/*

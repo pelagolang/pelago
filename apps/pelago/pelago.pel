@@ -1,0 +1,5 @@
+//~ The `pelago` command.
+
+fn main() {
+    print("pelago: not built yet")
+}

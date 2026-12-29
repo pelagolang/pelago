@@ -1,0 +1,5 @@
+//~ Tokens, lexer, syntax tree and parser.
+
+pub fn stage() -> string {
+    return "syntax"
+}

@@ -1,0 +1,5 @@
+//~ Names, types, ownership and compile-time values.
+
+pub fn stage() -> string {
+    return "semantics"
+}
