@@ -222,7 +222,13 @@ impl<'a> Lowerer<'a> {
         };
         let m = self.program.module(file);
         let (line, _) = self.line_idx[&file].line_col(&m.src, span.start);
-        Span::at(n, line as u32)
+        let at = Span::at(n, line as u32);
+        if !self.columns {
+            return at;
+        }
+        let before = &m.src[..span.start as usize];
+        let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1);
+        at.within(col as u32, span.len())
     }
 
     /// Makes `local` the home of the definition `def`, and tells a debugger about it.

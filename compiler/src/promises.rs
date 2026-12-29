@@ -14,7 +14,7 @@ use crate::typecheck::Typed;
 const SHOWN: usize = 3;
 
 /// Whether code outside `core` and `std` makes a promise. A look at the text, so that other programs pay nothing.
-fn promised(program: &Program) -> bool {
+pub(crate) fn promised(program: &Program) -> bool {
     program.modules.iter().any(|m| {
         let name = &program.package(m.package).name;
         name != "core"
@@ -84,10 +84,13 @@ fn show(
         seen.push((at, what.clone()));
         let found = at.place().and_then(|(file, line)| {
             let module = *files.get(file as usize - 1)?;
-            Some((
-                module,
-                line_span(&program.module(module).src, line as usize)?,
-            ))
+            let mut span = line_span(&program.module(module).src, line as usize)?;
+            if let Some((col, len)) = at.columns() {
+                let start = span.start - indent(&program.module(module).src, line as usize)?;
+                let from = (start + col).min(span.end);
+                span = Span::new(from, (from + len).min(span.end));
+            }
+            Some((module, span))
         });
         d = match found {
             Some((module, span)) => d.note_at(module, span, what),
@@ -106,6 +109,12 @@ fn line_span(src: &str, line: usize) -> Option<Span> {
         (start + lead) as u32,
         (start + text.trim_end().len()) as u32,
     ))
+}
+
+/// How many blank bytes a line (from 1) starts with.
+fn indent(src: &str, line: usize) -> Option<u32> {
+    let text = src.split('\n').nth(line.checked_sub(1)?)?;
+    Some((text.len() - text.trim_start().len()) as u32)
 }
 
 /// The calls and stack slots of `f`, with what to say about each. `only` keeps the calls to one function.
