@@ -51,7 +51,7 @@ fn once(f: &mut Func) -> bool {
             b.insts.iter().any(|&i| {
                 matches!(
                     f.insts[i].op,
-                    Op::Call(..) | Op::CallPtr(..) | Op::CallForeign(..)
+                    Op::Call(..) | Op::CallPtr(..) | Op::CallForeign(..) | Op::Asm(..)
                 )
             })
         })

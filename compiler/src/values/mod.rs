@@ -1773,6 +1773,16 @@ impl<'a> Walker<'a> {
                 }
             }
             ExprKind::Paren(i) => self.expr(i, ctx),
+            // `x!` changes a variable, as an `inout` argument does.
+            ExprKind::Asm(a) => {
+                for o in &a.operands {
+                    if o.changed {
+                        self.change_place(&o.value);
+                    } else {
+                        self.expr(&o.value, Ctx::Read);
+                    }
+                }
+            }
             ExprKind::Copy(i) => self.place_read(i),
             ExprKind::Try(i) => {
                 self.expr(i, ctx);

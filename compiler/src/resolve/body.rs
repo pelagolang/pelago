@@ -826,6 +826,12 @@ impl<'p> Resolver<'p> {
     /// Resolves an expression; for a name or a module path it returns what it names.
     fn resolve_expr_res(&mut self, e: &'p Expr) -> Option<DefId> {
         match &e.kind {
+            ExprKind::Asm(a) => {
+                for o in &a.operands {
+                    self.resolve_expr(&o.value);
+                }
+                None
+            }
             ExprKind::Int
             | ExprKind::Float
             | ExprKind::Char

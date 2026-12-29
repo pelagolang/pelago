@@ -16,6 +16,7 @@
 mod abi;
 mod agg;
 mod any;
+mod asm;
 mod bits;
 mod builder;
 mod call;

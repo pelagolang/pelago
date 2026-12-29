@@ -469,6 +469,11 @@ pub fn walk_expr<V: Visitor>(v: &mut V, e: &Expr) {
         | ExprKind::Block(body)
         | ExprKind::Unsafe(body)
         | ExprKind::Loop(body) => v.visit_block(body),
+        ExprKind::Asm(a) => {
+            for o in &a.operands {
+                v.visit_expr(&o.value);
+            }
+        }
         ExprKind::While { cond, body } => {
             v.visit_expr(cond);
             v.visit_block(body);

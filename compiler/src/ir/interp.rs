@@ -2019,6 +2019,7 @@ impl Machine<'_> {
                 get(env),
             )?,
             Op::Os(k, a, b, c) => self.os_op(vals, *k, [a, b, c])?,
+            Op::Asm(..) => return Err(asm_refused()),
             Op::CallForeign(id, _) | Op::ForeignAddr(id) => return Err(self.foreign_refused(*id)),
             Op::CtxSwitch(save, to) => {
                 self.ctx_switch(addr(&get(save))?, addr(&get(to))?)?;
@@ -2286,4 +2287,10 @@ fn cast(k: CastKind, v: Val, from_bits: u32, to: IrTy) -> Val {
         (CastKind::IntToPtr, Val::Int(n)) => Val::Ptr(n as usize),
         (_, other) => other,
     }
+}
+
+/// The error for an `asm` block, which only a processor can run.
+#[inline(never)]
+fn asm_refused() -> String {
+    "`asm` needs native code (build native code: drop `--interp`)".to_string()
 }

@@ -414,6 +414,7 @@ fn analyse(f: &Func, dom: &Dom, lp: &Loop) -> Option<Plan> {
                 | Op::Alloc(_)
                 | Op::Realloc(..)
                 | Op::Os(..)
+                | Op::Asm(..)
                 | Op::Free(..) => calls = true,
                 Op::Store(a, v) => match facts.address(counter.i, *a, 0) {
                     Some((base, c, d)) if c >= 0 && stores.len() < MAX_STORES => {
@@ -877,6 +878,7 @@ fn push_plan(x: &Facts, dom: &Dom, counter: &Counter) -> Option<Push> {
                 | Op::Free(..)
                 | Op::Print(..)
                 | Op::CtxInit(..)
+                | Op::Asm(..)
                 | Op::CtxSwitch(..) => return None,
                 Op::Store(a, v) => stores.push((*a, f.ty(*v))),
                 _ => {}

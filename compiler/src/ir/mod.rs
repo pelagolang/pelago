@@ -661,6 +661,26 @@ pub enum Op {
     CallForeign(u32, Vec<Value>),
     /// The address of a foreign variable (`ext "C" var`), by its number in `Module::foreign`.
     ForeignAddr(u32),
+    /// Run an `asm` block over the buffer at the address: eight bytes for each operand.
+    Asm(Box<AsmBlock>, Value),
+}
+
+/// An assembled `asm` block: its machine code and the registers that carry operands.
+#[derive(Clone, PartialEq, Debug)]
+pub struct AsmBlock {
+    pub code: Vec<u8>,
+    pub operands: Vec<AsmReg>,
+    /// The general and float registers the block destroys, a bit each.
+    pub int_used: u32,
+    pub float_used: u32,
+}
+
+/// The register of one operand of an `asm` block.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AsmReg {
+    pub reg: u8,
+    pub float: bool,
+    pub changed: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]

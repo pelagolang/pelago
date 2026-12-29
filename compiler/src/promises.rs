@@ -135,6 +135,7 @@ fn remaining(module: &Module, f: &Func, only: Option<FuncId>) -> Vec<(Span, Stri
             Op::CallForeign(..) if only.is_none() => {
                 "a call to a foreign function is left here".into()
             }
+            Op::Asm(..) if only.is_none() => "an `asm` block is left here".into(),
             Op::Slot(..) if only.is_none() => "a value is kept on the stack here".into(),
             _ => continue,
         };
