@@ -165,7 +165,7 @@ impl<K: order, V> btreeMap<K, V> {
         self.spare.push!(right)
     }
 
-    /// Makes sure child `i` of `p` has at least `half` keys, borrowing from a neighbour or joining one.
+    /// Makes sure child `i` of `p` has at least `half` keys, taking one from a neighbour or joining one.
     /// Returns the child to go down into.
     fn thicken(inout self, p: int, i: int) -> int {
         const c = self.nodes[p].kids[i]

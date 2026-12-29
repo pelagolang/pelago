@@ -6,3 +6,10 @@ permitted-empty-sequence-excluded-nonempty: refused
 not-allowed-in-ee-critical: refused
 leaf-ku-keycertsign: refused
 forbidden-weak-rsa-in-leaf: refused
+revoked-certificate-with-crl: refused
+certificate-not-on-crl: accepted
+certificate-serial-on-crl-different-issuer: accepted
+issuer-missing-crlsign: refused
+crl-wrong-signing-key: refused
+crl-unknown-critical-extension: refused
+next-update-in-past: refused

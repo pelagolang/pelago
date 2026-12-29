@@ -274,7 +274,7 @@ fn rtArgsBlock(blk: ptr) -> int {
 }
 
 //~ Writes the program's arguments as a `[string]` header (pointer, length, capacity) at `dst`. The texts stay
-//~ in the start-up block (capacity 0: borrowed); only the array of headers is allocated, and its owner frees it.
+//~ in the start-up block (capacity 0: not owned); only the array of headers is allocated, and its owner frees it.
 pub fn rtArgsInto(dst: ptr) {
     const blk = rtIntAddr(rtOsArgv())
     const n = rtArgsBlock(blk)

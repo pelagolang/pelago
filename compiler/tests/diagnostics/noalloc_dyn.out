@@ -1,0 +1,48 @@
+error[E0604]: `bad.read` is `@noalloc` but allocates
+  --> noalloc_dyn.pel:14:8
+   |
+14 |     fn read(self) -> int = "n#(self.v)".len()
+   |        ^^^^
+   |
+note: this allocates
+  --> <core>/text.pel:93:18
+   |
+93 |     var digits = rtAlloc(24)
+   |                  ^^^^^^^^^^^
+   |
+error[E0604]: `kid.get` is `@noalloc` but allocates
+  --> noalloc_dyn.pel:23:17
+   |
+23 |     override fn get(self) -> int = "n#(self.v)".len()
+   |                 ^^^
+   |
+note: this allocates
+  --> <core>/text.pel:93:18
+   |
+93 |     var digits = rtAlloc(24)
+   |                  ^^^^^^^^^^^
+   |
+error[E0604]: `worse` is `@noalloc` but allocates
+  --> noalloc_dyn.pel:28:4
+   |
+28 | fn worse(x: any source) -> int = x.each(n ~> "#n".len())
+   |    ^^^^^
+   |
+note: this calls `any<good.each>`
+  --> noalloc_dyn.pel:28:34
+   |
+28 | fn worse(x: any source) -> int = x.each(n ~> "#n".len())
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: this calls `closure in worse`
+  --> noalloc_dyn.pel:10:5
+   |
+10 |     fn each(self, f: fn(int) -> int) -> int = f(self.v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: this allocates
+  --> <core>/text.pel:93:18
+   |
+93 |     var digits = rtAlloc(24)
+   |                  ^^^^^^^^^^^
+   |
