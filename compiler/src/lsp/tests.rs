@@ -193,6 +193,15 @@ fn syntax_errors_are_reported() {
 }
 
 #[test]
+fn a_diagnostic_links_to_the_page_of_its_code() {
+    let mut s = started();
+    let out = open(&mut s, URI, "fn main() {\n    const x: int = \"no\"\n}\n");
+    let sent: String = out.iter().map(Json::dump).collect();
+    assert!(sent.contains("E0301"), "{sent}");
+    assert!(sent.contains("/docs/reference/errors/E0301"), "{sent}");
+}
+
+#[test]
 fn hover_definition_references() {
     let mut s = started();
     open(&mut s, URI, SRC);

@@ -2321,3 +2321,46 @@ fn a_long_function_is_simplified_in_reasonable_time() {
     let m = module_of(f);
     assert_eq!(run_full(&m, "main", &[]).result.ok(), Some(Val::int(0)));
 }
+
+/// The zero a promoted slot starts from is well formed for every type a slot can hold, vectors
+/// and floats included, and a read before any write sees it on both targets.
+#[test]
+fn every_slot_type_starts_from_a_zero_of_its_own() {
+    for ty in [
+        IrTy::I8,
+        IrTy::Int(16),
+        IrTy::I32,
+        IrTy::I64,
+        IrTy::F32,
+        IrTy::F64,
+        IrTy::Bool,
+        IrTy::Ptr,
+        IrTy::V2I64,
+    ] {
+        let mut f = Func::new("main", &[], IrTy::I64);
+        let e = f.entry();
+        let s = f
+            .emit(e, Op::Slot(ty.size(), ty.size()), Some(IrTy::Ptr))
+            .unwrap();
+        let out = f.emit(e, Op::Slot(16, 16), Some(IrTy::Ptr)).unwrap();
+        let v = f.emit(e, Op::Load(ty, s), Some(ty)).unwrap();
+        // Through a second slot kept in memory, to read the bytes of the zero back.
+        f.emit(e, Op::Store(out, v), None);
+        let r = f.emit(e, Op::Load(IrTy::I8, out), Some(IrTy::I8)).unwrap();
+        let r = f
+            .emit(e, Op::Cast(CastKind::ZExt, r, IrTy::I64), Some(IrTy::I64))
+            .unwrap();
+        f.terminate(e, Term::Return(Some(r)));
+        let mut promoted = f.clone();
+        assert!(promote::run(&mut promoted), "{ty:?}");
+        let m = module_of(promoted);
+        let errors = verify_module(&m);
+        assert!(
+            errors.is_empty(),
+            "{ty:?}: {errors:?}\n{}",
+            print_module(&m)
+        );
+        assert_eq!(run_full(&m, "main", &[]).result.ok(), Some(Val::int(0)));
+        both(&module_of(f));
+    }
+}

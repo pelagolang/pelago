@@ -1,0 +1,7 @@
+fn take(sink s: [int]) -> int = s.len()
+
+fn main() {
+    const s = [1, 2]
+    print(take(sink s))
+    print(s.len())
+}

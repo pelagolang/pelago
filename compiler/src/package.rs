@@ -497,6 +497,8 @@ pub struct Module {
     pub children: Vec<ModuleId>,
     pub src: String,
     pub file: File,
+    /// Where it was read from; `None` for `core`, `std` and sources given as text.
+    pub disk: Option<std::path::PathBuf>,
     /// Made up because only a directory exists, not a front file.
     pub synthetic: bool,
 }
@@ -778,6 +780,7 @@ impl Program {
             children: Vec::new(),
             src: src.unwrap_or("").to_string(),
             file: empty,
+            disk: None,
             synthetic: src.is_none(),
         });
         by_path.insert(path.to_string(), id);
@@ -876,6 +879,17 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
+        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
+            let on_disk = if root.is_dir() {
+                let mut path = root.to_path_buf();
+                path.extend(m.path.split('.'));
+                path.set_extension("pel");
+                path
+            } else {
+                root.to_path_buf()
+            };
+            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
+        }
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }

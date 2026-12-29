@@ -93,6 +93,10 @@ impl<'p> Checker<'p> {
     /// A pattern that must always match (`const (a, b) = pair`, `for (k, v) of m`).
     pub(crate) fn check_irrefutable(&mut self, p: &'p Pattern, ty: Ty) {
         self.check_pattern(p, ty);
+        // A pattern that visibly can fail was reported with the syntax.
+        if crate::check::refutable(p) {
+            return;
+        }
         self.pending_matches.push(PendingMatch {
             file: self.file,
             span: p.span,

@@ -508,7 +508,8 @@ impl<'p> Checker<'p> {
                         );
                     }
                 }
-                let mode = written.or(given);
+                // After a mismatch the expected mode wins, so it is reported once.
+                let mode = given.or(written);
                 params.push(ParamTy { mode, ty });
                 self.check_pattern(&p.pattern, ty);
             }
