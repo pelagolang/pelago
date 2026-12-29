@@ -1,8 +1,6 @@
 //! The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
 
-use crate::codes::Code;
 use crate::package::Diagnostic;
-use crate::span::Span;
 
 /// The options of `ir`, `run` and `build`: a plain word is a switch, a word ending in `=` takes a value.
 const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
@@ -31,6 +29,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--lib",
             "--lib=",
             "--lib-path=",
+            "--concurrent",
             "--cache",
             "--profile-use=",
             "--jit",
@@ -128,6 +127,9 @@ pub fn check_path(path: &str) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
+    if !diags.iter().any(Diagnostic::is_error) {
+        diags.extend(crate::promises::check(&program, &resolved, &typed));
+    }
     diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     crate::diag::emit(&program, &diags);
@@ -187,6 +189,9 @@ pub fn check_paths(paths: &[String]) {
     let typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
+    if !diags.iter().any(Diagnostic::is_error) {
+        diags.extend(crate::promises::check(&program, &resolved, &typed));
+    }
     diags.sort_by_key(|d| (d.module(), d.span().start));
     diags.dedup();
     let mut broken = BTreeSet::new();
@@ -299,7 +304,24 @@ pub fn ir_or_run(
         std::process::exit(1);
     }
     let language_heap = language_heap(&program.target.os, native, flags);
-    let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap);
+    let concurrent = flags.contains(&"--concurrent");
+    if concurrent {
+        let refused = match () {
+            _ if library_flag(flags).is_none() => Some("`--concurrent` needs `--lib`"),
+            _ if flags.contains(&"--leak-check") => {
+                Some("`--concurrent` cannot be used with `--leak-check`")
+            }
+            _ if flags.contains(&"--heap=asm") => {
+                Some("`--concurrent` cannot be used with `--heap=asm`")
+            }
+            _ => None,
+        };
+        if let Some(message) = refused {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+    let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap, concurrent);
     timer.lap("lower to IR");
     crate::diag::emit(&program, &lowered.diagnostics);
     failed |= lowered.diagnostics.iter().any(|d| d.is_error());
@@ -318,6 +340,11 @@ pub fn ir_or_run(
     } else {
         flags.contains(&"--opt")
     };
+    // `@noalloc` is judged on the module as lowered, so that every build says the same.
+    let allocating = crate::promises::allocations(&program, &lowered.files, &module);
+    failed |= !allocating.is_empty();
+    crate::diag::emit(&program, &allocating);
+    timer.lap("noalloc check");
     if language_heap && !optimise {
         crate::ir::opt::expand_heap(&mut module);
     }
@@ -353,59 +380,16 @@ pub fn ir_or_run(
         if language_heap {
             crate::ir::opt::expand_heap(&mut module);
         }
-        // `@inline_always` and `@leaf` are promises checked on the optimised code.
-        for (fi, f) in module.funcs.iter().enumerate() {
-            let mut report = |at: Option<(u32, Span)>, code: Code, what: &str| {
-                let Some((file, span)) = at else {
-                    return;
-                };
-                let message = format!("`{}` {what}", f.name);
-                let module = crate::package::ModuleId(file);
-                let d = Diagnostic::error(code, module, span, message);
-                crate::diag::emit(&program, [&d]);
-                failed = true;
-            };
-            if f.inline_always.is_some() {
-                let called = module.funcs.iter().enumerate().any(|(gi, g)| {
-                    gi != fi && crate::ir::opt::calls(g, crate::ir::FuncId(fi as u32))
-                });
-                if called || crate::ir::opt::calls(f, crate::ir::FuncId(fi as u32)) {
-                    report(
-                        f.inline_always,
-                        Code::InlineAlwaysBroken,
-                        "is `@inline_always` but a call to it is left (it is recursive)",
-                    );
-                }
-            }
-            if f.leaf.is_some() && !crate::ir::opt::is_leaf(f) {
-                report(
-                    f.leaf,
-                    Code::LeafBroken,
-                    "is `@leaf` but makes a call or keeps a stack slot",
-                );
-            }
-        }
-        let exported: Vec<String> = module.exports.iter().map(|e| e.func.clone()).collect();
-        let mut roots: Vec<&str> = exported.iter().map(String::as_str).collect();
-        roots.push("main");
-        crate::ir::opt::prune(&mut module, &roots);
-        // `@checkfree` is judged on the optimised code.
-        for f in &module.funcs {
-            let Some((file, span)) = f.checkfree else {
-                continue;
-            };
-            let kept = crate::ir::opt::kept_checks(f);
-            if kept > 0 {
-                let message = format!(
-                    "`{}` is `@checkfree` but keeps {kept} index test(s) the optimiser could not prove",
-                    f.name
-                );
-                let module = crate::package::ModuleId(file);
-                let d = Diagnostic::error(Code::CheckfreeBroken, module, span, message);
-                crate::diag::emit(&program, [&d]);
-                failed = true;
-            }
-        }
+        // `@inline_always`, `@leaf` and `@checkfree` are promises checked on the optimised code.
+        let mut broken = crate::promises::calls_left(&program, &lowered.files, &module);
+        crate::promises::prune(&mut module);
+        broken.extend(crate::promises::checks_left(
+            &program,
+            &lowered.files,
+            &module,
+        ));
+        failed |= !broken.is_empty();
+        crate::diag::emit(&program, &broken);
         timer.lap("optimise IR");
         if timer.on {
             for (name, d, runs) in crate::ir::opt::pass_times().iter().take(8) {
@@ -612,6 +596,10 @@ fn add_to_windows_path(dirs: &[String]) {
 /// `--heap=pelago` and `--heap=asm` choose. Without either, native programs for Windows and macOS get the Pelago heap
 /// and Linux ones the assembly heap (there `--heap=pelago` is experimental); so do the leak check and the tiered engine, which only the assembly heap serves.
 pub(crate) fn language_heap(target_os: &str, native: bool, flags: &[&str]) -> bool {
+    // The assembly heap keeps a cache for each thread the program starts, and a library's callers are not those.
+    if flags.contains(&"--concurrent") {
+        return true;
+    }
     if let Some(name) = flags.iter().rev().find_map(|f| f.strip_prefix("--heap=")) {
         // `check_flags` has already refused any other name.
         return name == "pelago";

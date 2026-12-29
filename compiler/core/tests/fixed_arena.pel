@@ -1,0 +1,22 @@
+struct p {
+    x: int
+    y: uint8
+}
+
+fn main() {
+    var a = fixedarena(64)
+    const first = a.new!(p { x: 1, y: 2 })
+    const n = a.new!(7)
+    print("#(a.get(first).x) #(a.get(n)) #(a.used()) #(a.capacity())")
+    a.set!(n, 9)
+    print(a.get(n))
+    a.reset!()
+    const again = a.new!(3)
+    print("#(a.get(again)) #(a.used())")
+    var i = 0
+    while i < 7 {
+        const r = a.alloc!(i)
+        i += 1
+    }
+    print(a.used())
+}

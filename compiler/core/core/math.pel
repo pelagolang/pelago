@@ -315,5 +315,7 @@ impl signed for float256 {
 pub interface floating : signed, order, show, add, sub, mul, div, rem, neg {}
 
 //~ Every integer width, signed and unsigned. A generic body may use `+ - * / %`, the comparisons and
-//~ the literals `0` to `127`, which fit every width. Built in: no `impl`.
+//~ the literals `0` to `127`, which fit every width. It also has the integers' own operators,
+//~ `& | ^ ~ << >> +% -% *%`, and `to` to and from any integer (and to any float). Where the widths make a
+//~ value not fit, `to` stops the program like an overflow. Built in: no `impl`.
 pub interface integer : order, hash, show, add, sub, mul, div, rem {}

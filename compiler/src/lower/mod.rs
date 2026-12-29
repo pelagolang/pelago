@@ -26,6 +26,7 @@ mod consume;
 mod ctl;
 mod export;
 mod expr;
+mod fit;
 mod foreign;
 mod func;
 mod generator;
@@ -70,6 +71,8 @@ pub struct Lowered {
     pub module: Module,
     /// Functions that could not be lowered yet, and why.
     pub diagnostics: Vec<Diagnostic>,
+    /// The module of each file number of `module.files`, in the same order.
+    pub files: Vec<ModuleId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -196,29 +199,35 @@ pub(crate) struct Lowerer<'a> {
     pub meta_limits: Vec<(ModuleId, Span, u64)>,
     /// The number each source file has in `Module::files` (locations name files by it), and each file's lines.
     pub file_nums: HashMap<ModuleId, u32>,
+    /// Locations say where in their line they are, for the notes of a broken promise.
+    pub columns: bool,
     pub line_idx: HashMap<ModuleId, crate::span::LineIndex>,
     /// Keep the source variables of each function (`Func::vars`).
     pub debug: bool,
 }
 
 pub fn lower(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_with(program, res, typed, false)
+    lower_with(program, res, typed, false, false)
 }
 
 /// Like `lower`; with `language_heap` the library's `heap_alloc`, `heap_free` and `heap_realloc` are lowered too, for
 /// `opt::expand_heap` to call.
+/// The `core` function a concurrent library runs when it is loaded.
+pub const LIBRARY_START: &str = "rtLibraryStart";
+
 pub fn lower_with(
     program: &Program,
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
 ) -> Lowered {
-    lower_inner(program, res, typed, language_heap, false)
+    lower_inner(program, res, typed, language_heap, concurrent, false)
 }
 
 /// Like `lower`, and every function lists its source variables (`Func::vars`) for a debugger.
 pub fn lower_debug(program: &Program, res: &Resolved, typed: &Typed) -> Lowered {
-    lower_inner(program, res, typed, false, true)
+    lower_inner(program, res, typed, false, false, true)
 }
 
 fn lower_inner(
@@ -226,6 +235,7 @@ fn lower_inner(
     res: &Resolved,
     typed: &Typed,
     language_heap: bool,
+    concurrent: bool,
     debug: bool,
 ) -> Lowered {
     let types = typed.types.clone();
@@ -235,7 +245,10 @@ fn lower_inner(
         res,
         typed,
         types,
-        module: Module::default(),
+        module: Module {
+            concurrent,
+            ..Module::default()
+        },
         diags: Vec::new(),
         main_takes_args: false,
         main_result: None,
@@ -267,6 +280,7 @@ fn lower_inner(
         meta_limits: Vec::new(),
         file_nums: HashMap::new(),
         line_idx: HashMap::new(),
+        columns: crate::promises::promised(program),
         debug,
     };
     lw.index();
@@ -293,6 +307,13 @@ fn lower_inner(
     lw.run_jobs();
     lw.exports();
     lw.run_jobs();
+    if concurrent {
+        // Run when the library is loaded (see `native::gen`).
+        if let Some(def) = lw.core_fn(LIBRARY_START) {
+            lw.request_fn(def, &HashMap::new());
+            lw.run_jobs();
+        }
+    }
     if language_heap {
         for name in crate::ir::opt::HEAP_FNS.into_iter().chain([
             "heap_threads_on",
@@ -307,7 +328,10 @@ fn lower_inner(
         lw.run_jobs();
     }
     lw.add_entry();
+    let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
+    files.sort_by_key(|(n, _)| *n);
     Lowered {
+        files: files.into_iter().map(|(_, m)| m).collect(),
         module: lw.module,
         diagnostics: lw.diags,
     }
@@ -868,6 +892,71 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether the function is written `@noalloc`, or stands for a method that is: one of an interface its
+    /// type provides, or one it overrides.
+    pub(crate) fn promises_noalloc(&mut self, def: DefId) -> bool {
+        // Nothing to look for in a program that makes no promise.
+        if !self.columns {
+            return false;
+        }
+        if self.written_noalloc(def) {
+            return true;
+        }
+        let from_iface: Vec<DefId> = self
+            .typed
+            .implements
+            .iter()
+            .filter(|(own, _)| *own == def)
+            .map(|(_, m)| *m)
+            .collect();
+        if from_iface.into_iter().any(|m| self.written_noalloc(m)) {
+            return true;
+        }
+        let Some(owner) = self.res.def(def).parent else {
+            return false;
+        };
+        if self.res.def(owner).kind != DefKind::Obj {
+            return false;
+        }
+        let ty = self.types.mk(TyKind::Adt(owner, vec![]));
+        let name = self.res.def(def).name.clone();
+        for base in self.obj_chain(ty) {
+            if let Some(m) = self.obj_def(base).and_then(|d| self.res.member(d, &name)) {
+                if self.written_noalloc(m) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a C function is declared `@assume(noalloc)`.
+    pub(crate) fn assumes_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| {
+                a.name.text(src) == "assume"
+                    && a.args.iter().any(|w| {
+                        src[w.span.start as usize..w.span.end as usize].trim() == "noalloc"
+                    })
+            })
+        })
+    }
+
+    fn written_noalloc(&self, def: DefId) -> bool {
+        self.fns.get(&def).is_some_and(|e| {
+            let src = &self.program.module(e.file).src;
+            e.attrs.iter().any(|a| a.name.text(src) == "noalloc")
+        })
+    }
+
+    /// Marks the call just emitted as one through a method table.
+    pub(crate) fn mark_dyn(&mut self, call: crate::ir::DynCall) {
+        if let Some(last) = self.f.func.insts.len().checked_sub(1) {
+            self.f.func.dyn_calls.insert(last, call);
+        }
+    }
+
     fn lower_fn_job(&mut self, id: FuncId, def: DefId, subst: HashMap<DefId, Ty>) {
         let Some(info) = self.typed.fn_infos.get(&def).cloned() else {
             return;
@@ -908,6 +997,9 @@ impl<'a> Lowerer<'a> {
                 }
                 if attrs.iter().any(|a| a.name.text(src) == "leaf") {
                     func.leaf = Some((file.0, decl.name.span));
+                }
+                if self.promises_noalloc(def) {
+                    func.noalloc = Some((file.0, decl.name.span));
                 }
                 self.module.funcs[id.0 as usize] = func;
             }

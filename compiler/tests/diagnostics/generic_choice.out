@@ -1,0 +1,15 @@
+error[E0301]: this has type `{integer}`, but `string` is expected
+ --> generic_choice.pel:4:24
+  |
+1 | fn same<T>(a: T, b: T) -> bool = true
+  |    ---- `same` is declared here
+...
+4 |     print("#(same("a", 2))")
+  |                        ^
+  |
+note: `T` is `string` in this call, chosen by this argument
+ --> generic_choice.pel:4:19
+  |
+4 |     print("#(same("a", 2))")
+  |                   ^^^
+  |

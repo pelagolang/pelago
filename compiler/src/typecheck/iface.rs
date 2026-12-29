@@ -490,6 +490,14 @@ impl<'p> Checker<'p> {
                     "`{ty}` does not provide `{ifn}`, which the type parameter `{pn}` needs{hint}"
                 ),
             );
+            let chosen = self.chosen_at.get(&(p.file, p.span.start));
+            if let Some(&(g, t, by)) = chosen.and_then(|c| c.iter().find(|c| c.0 == p.param)) {
+                let text = self.chosen_text(g, t);
+                let from = self.diags.len().saturating_sub(1);
+                Diagnostic::amend(&mut self.diags, from, |d| {
+                    d.note_at(p.file, by, text.clone())
+                });
+            }
             self.file = saved;
         }
     }
@@ -1128,6 +1136,7 @@ impl<'p> Checker<'p> {
             };
             let name = self.def(m).name.clone();
             let promised = matches!(f.body, FnBody::None);
+            let from = self.diags.len();
             let found = self.find_own_method(self_ty, &name, span);
             let Some(found) = found else {
                 if promised {
@@ -1136,9 +1145,11 @@ impl<'p> Checker<'p> {
                         span,
                         format!("`{tn}` does not implement `{name}`, which `{inn}` promises"),
                     );
+                    self.declared_at(from, m, &name, |_| true);
                 }
                 continue;
             };
+            self.implements.push((found.def, m));
             let Some(want) = self.fn_sig(m) else { continue };
             let mark = self.tt.snapshot();
             let mut ok = want.params.len() == found.sig.params.len()

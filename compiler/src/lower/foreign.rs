@@ -22,6 +22,8 @@ struct CCall {
     copy_back: Vec<(Value, Value, Ty)>,
     ret_ty: Ty,
     own_ret: IrTy,
+    /// Declared `@assume(noalloc)`.
+    assumed: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -105,7 +107,13 @@ impl<'a> Lowerer<'a> {
             TyKind::Adt(d, _) if size == 16 && self.typed.c_vectors.contains(&d) => {
                 abi::Class::Vector
             }
-            TyKind::Adt(d, _) if self.typed.c_long_doubles.contains(&d) => abi::Class::LongDouble,
+            // MinGW passes its `long double` as any 16-byte struct, by address.
+            TyKind::Adt(d, _)
+                if self.typed.c_long_doubles.contains(&d)
+                    && self.program.target.os != "windows" =>
+            {
+                abi::Class::LongDouble
+            }
             _ => abi::Class::Struct,
         };
         let mut leaves = Vec::new();
@@ -397,6 +405,7 @@ impl<'a> Lowerer<'a> {
         self.c_call(
             e,
             CCall {
+                assumed: false,
                 lib: None,
                 symbol: "function pointer".to_string(),
                 target: Some(target),
@@ -585,6 +594,7 @@ impl<'a> Lowerer<'a> {
         self.c_call(
             e,
             CCall {
+                assumed: self.assumes_noalloc(def),
                 lib: self.attr_text(def, "link"),
                 symbol,
                 target,
@@ -613,6 +623,7 @@ impl<'a> Lowerer<'a> {
             copy_back,
             ret_ty,
             own_ret,
+            assumed,
         } = call;
         let ret_struct = (self.is_mem(ret_ty)).then(|| self.struct_desc(ret_ty));
         let ret = Self::wire(own_ret);
@@ -680,6 +691,9 @@ impl<'a> Lowerer<'a> {
             (ret != IrTy::Void).then_some(ret),
             e.span,
         );
+        if assumed {
+            self.mark_dyn(crate::ir::DynCall::Assumed);
+        }
         if matches!(self.kind(ret_ty), TyKind::Never) {
             self.terminate(Term::Unreachable);
             return Res::Never;

@@ -392,6 +392,62 @@ fn main() {
 }
 "##;
 
+/// A read whose time passes leaves the connection usable, and `abort` in one half wakes a read in the other.
+const GIVEN_UP: &str = r##"
+import std.io
+import std.net.ip
+import std.net.tcp
+import std.time
+
+fn listen_(sink from: tcp.read_half) -> int {
+    var r = from
+    var buf: [byte; 8] = [0; 8]
+    switch r.read!(buf[..]!) {
+        case ok(n): return n
+        case err(_): return -1
+    }
+}
+
+fn run() -> void ! io_error {
+    var server = tcp.listen(ip.endpoint { address: ip.localhost(), port: 0 })?
+    const at = server.local()?
+    var client = tcp.connect(at)?
+    var peer = server.accept!()?
+    var buf: [byte; 8] = [0; 8]
+    client.deadline!(time.deadline(time.millis(20))?)
+    switch client.read!(buf[..]!) {
+        case ok(_): print("data")
+        case err(e): print("#(e)".len() > 0)
+    }
+    client.deadline!(time.deadline(time.seconds(30))?)
+    io.writeAll!(peer!, "late".bytes().toList())?
+    var four: [byte; 4] = [0; 4]
+    io.readExact(inout client, four[..]!)?
+    print(four[0])
+    var (from, into) = client.split!!()
+    const task = spawn([sink from] () ~> listen_(from!!))
+    time.sleep(time.millis(20))
+    into.abort!()
+    print(task.join!!())
+}
+
+fn main() {
+    switch run() {
+        case ok(_): print("done")
+        case err(e): print(e)
+    }
+}
+"##;
+
+#[test]
+fn a_wait_given_up() {
+    for workers in ["", "    print(workers(4))\n"] {
+        let program = GIVEN_UP.replace("fn main() {\n", &format!("fn main() {{\n{workers}"));
+        let (text, errors) = run("net-given-up", &program);
+        assert!(text.ends_with("true\n108\n0\ndone\n"), "{text}{errors}");
+    }
+}
+
 /// Two waits are cancelled together, round after round. The one told to lead may be giving up at that moment, and
 /// the next round's waits must still be watched.
 const CANCELLED_TOGETHER: &str = r#"
@@ -554,6 +610,73 @@ fn many_waiting_sockets() {
         );
         let (text, errors) = run("net-waiters", &program);
         assert!(text.ends_with("500\n200\n"), "{text}{errors}");
+    }
+}
+
+/// The workers are still waiting for work when the program ends, and ending must be clean every time.
+#[test]
+fn ending_with_workers_is_clean() {
+    // Each run costs a process start; Windows is where the exit is in question.
+    if !cfg!(windows) {
+        return;
+    }
+    let mut program = MANY_WAITERS.replace(
+        "fn main() -> void ! io_error {\n",
+        "fn main() -> void ! io_error {\n    print(workers(4))\n",
+    );
+    // What was reached goes to standard error, which is not buffered, so that a run that hangs says where.
+    for (before, reached) in [
+        ("    var held: [tcp.stream] = []\n", "clients started"),
+        ("    const echo = spawn", "clients accepted"),
+        ("    for _ of 0..500 {\n", "echo connected"),
+        ("    peer.finish!()?\n", "echoed"),
+        ("    var total = 0\n", "waiters closed"),
+        ("    print(total)\n", "waiters joined"),
+    ] {
+        assert!(program.contains(before), "{before}");
+        let marked = format!("    io.eprint(\"{reached}\")\n{before}");
+        program = program.replacen(before, &marked, 1);
+    }
+    let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prog.pel"), program).unwrap();
+    let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg("prog.pel")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for run in 0..300 {
+        let mut child = Command::new(&exe)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed().as_secs() >= 30 {
+                child.kill().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut reached = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut reached).unwrap();
+        let ended = status.map_or("hung".to_string(), |s| s.to_string());
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "run {run}: {ended}\n{reached}"
+        );
     }
 }
 

@@ -20,6 +20,7 @@ mod tests;
 
 use crate::deps::{dependents, members_below, project_of, Tree};
 use crate::package::ModuleId;
+use crate::span::Span;
 use analysis::{
     analyze, path_to_uri, uri_to_path, Analysis, Dependencies, LineMap, SourceFile,
     TOKEN_MODIFIERS, TOKEN_TYPES,
@@ -83,6 +84,8 @@ pub struct Server {
     /// per edit, not once per request; dropped whenever the documents change.
     disk: std::cell::RefCell<HashMap<PathBuf, DiskFiles>>,
     /// The uris that currently have diagnostics shown, each with the key of its package.
+    /// The broken promises of each package, with the analysis they were judged on.
+    promises: HashMap<String, (Rc<Analysis>, Vec<crate::package::Diagnostic>)>,
     published: HashMap<String, String>,
     /// Can the client watch files for us?
     watches_files: bool,
@@ -147,7 +150,45 @@ fn call_item_json(map: &LineMap, uri: &str, item: &analysis::CallItem) -> Json {
     ])
 }
 
-fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+/// Where a module's text can be opened, when it is a file of the workspace.
+fn location_json(a: &Analysis, module: ModuleId, span: Span) -> Option<Json> {
+    let (uri, _) = a
+        .modules
+        .iter()
+        .chain(&a.external)
+        .find(|(_, m)| *m == module)?;
+    let map = LineMap::new(&a.program.module(module).src);
+    Some(obj(vec![
+        ("uri", text(uri.clone())),
+        (
+            "range",
+            range_json(&map, span.start as usize, span.end as usize),
+        ),
+    ]))
+}
+
+/// The labels and notes of `d`: places go to `relatedInformation`, the rest to further lines of
+/// the message, as do places that are no file (the built-in library).
+fn diagnostic_json(a: &Analysis, map: &LineMap, d: &crate::package::Diagnostic) -> Json {
+    let mut message = d.message.clone();
+    if !d.primary.text.is_empty() {
+        message.push('\n');
+        message.push_str(&d.primary.text);
+    }
+    let mut related = Vec::new();
+    let labels = d.secondary.iter().map(|l| (l.text.as_str(), Some(l)));
+    let notes = d.notes.iter().map(|n| (n.text.as_str(), n.label.as_ref()));
+    for (words, label) in labels.chain(notes) {
+        match label.and_then(|l| location_json(a, l.module, l.span)) {
+            Some(location) => {
+                related.push(obj(vec![("location", location), ("message", text(words))]))
+            }
+            None => {
+                message.push('\n');
+                message.push_str(words);
+            }
+        }
+    }
     let mut fields = vec![
         (
             "range",
@@ -155,8 +196,11 @@ fn diagnostic_json(map: &LineMap, d: &crate::package::Diagnostic) -> Json {
         ),
         ("severity", num(if !d.is_error() { 2 } else { 1 })),
         ("source", text("pelago")),
-        ("message", text(d.message.clone())),
+        ("message", text(message)),
     ];
+    if !related.is_empty() {
+        fields.push(("relatedInformation", Json::Arr(related)));
+    }
     if let Some(code) = d.code {
         fields.extend(code_fields(code));
     }
@@ -193,6 +237,7 @@ impl Server {
             history: Vec::new(),
             disk: Default::default(),
             published: HashMap::new(),
+            promises: HashMap::new(),
             watches_files: false,
             shutting_down: false,
             exited: false,
@@ -248,6 +293,17 @@ impl Server {
                     self.docs
                         .insert(norm(uri), (uri.to_string(), src.to_string()));
                     self.invalidate();
+                    self.judge_promises(uri);
+                    out.extend(self.diagnostics_for_open(Some(uri)));
+                }
+            }
+            ("textDocument/didSave", _) => {
+                if let Some(uri) = params
+                    .get("textDocument")
+                    .and_then(|d| d.get("uri"))
+                    .and_then(Json::str)
+                {
+                    self.judge_promises(uri);
                     out.extend(self.diagnostics_for_open(Some(uri)));
                 }
             }
@@ -445,7 +501,11 @@ impl Server {
                 obj(vec![
                     (
                         "textDocumentSync",
-                        obj(vec![("openClose", Json::Bool(true)), ("change", num(1))]),
+                        obj(vec![
+                            ("openClose", Json::Bool(true)),
+                            ("change", num(1)),
+                            ("save", Json::Bool(true)),
+                        ]),
                     ),
                     ("hoverProvider", Json::Bool(true)),
                     ("definitionProvider", Json::Bool(true)),
@@ -558,6 +618,19 @@ impl Server {
         }
         self.cache.insert(n, checked.clone());
         Some(checked)
+    }
+
+    /// Lowers and optimises the package of `uri` to judge its `@leaf`, `@checkfree` and `@inline_always`
+    /// promises. That costs more than a check, so it happens when a file is opened or saved, not while typing;
+    /// the answer holds for as long as the analysis it was made from.
+    fn judge_promises(&mut self, uri: &str) {
+        let Some(c) = self.checked(uri) else { return };
+        let a = c.analysis;
+        if a.diags.iter().any(|d| d.is_error()) {
+            return;
+        }
+        let found = crate::promises::check(&a.program, &a.resolved, &a.typed);
+        self.promises.insert(c.key, (a, found));
     }
 
     /// The `.pel` files of the package in `dir`, without those below `skip`: the open documents
@@ -808,6 +881,10 @@ impl Server {
             analysis: a,
         }) = self.checked(uri)
         {
+            let broken: &[_] = match self.promises.get(&k) {
+                Some((from, found)) if Rc::ptr_eq(from, &a) => found,
+                _ => &[],
+            };
             key = Some(k);
             shown_analysis = Some(a.clone());
             for (u, m) in &a.modules {
@@ -816,8 +893,9 @@ impl Server {
                 let list: Vec<Json> = a
                     .diags
                     .iter()
+                    .chain(broken)
                     .filter(|d| d.module() == *m)
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(&a, &map, d))
                     .collect();
                 // Unused imports are not compile errors, so they only show in the editor.
                 let mut list = list;
@@ -863,7 +941,7 @@ impl Server {
                     .diags
                     .iter()
                     .filter(|d| d.module() == *m && d.is_error())
-                    .map(|d| diagnostic_json(&map, d))
+                    .map(|d| diagnostic_json(a, &map, d))
                     .collect();
                 if !list.is_empty() {
                     now.insert(u.clone());

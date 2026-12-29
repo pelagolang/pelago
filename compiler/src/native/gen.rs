@@ -116,6 +116,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     };
     let m = linked.as_ref().map_or(m, |(with, _)| with);
     let linked = linked.as_ref().map(|(_, l)| l);
+    if let Some(what) = opts
+        .lib
+        .as_ref()
+        .and(linked)
+        .and_then(|l| l.position_dependent())
+    {
+        return Err(format!(
+            "{what}: a shared library moves in memory, and this C code holds a fixed address: compile it with `-fPIC`"
+        ));
+    }
     let library = opts.lib.is_some();
     if library {
         super::check_library(m)?;
@@ -128,7 +138,15 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     g.foreign_slots = super::foreign_slots(m, opts.target);
     g.win = opts.target == Os::Windows;
     let main_label = main_fn.map(|i| g.funcs[i]);
-    let main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    let mut main_label = main_label.unwrap_or_else(|| g.a.new_label());
+    // A library never runs `main`; a concurrent one has something else to run when it is loaded.
+    if library && m.concurrent {
+        let start = m
+            .funcs
+            .iter()
+            .position(|f| f.name == crate::lower::LIBRARY_START);
+        main_label = g.funcs[start.ok_or("the library has no start function")?];
+    }
     let mut uses = super::Uses::of_for(m, opts.target);
     uses.library = library;
     let rt = rt::emit_for(
@@ -213,22 +231,6 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         };
         return super::static_library(m, program, inputs, opts.target, super::Arch::X86_64);
     }
-    if let Some(name) = &opts.lib {
-        if opts.target == Os::Windows {
-            let dll = pe::Dll {
-                name: name.clone(),
-                exports: exported,
-            };
-            let imports = super::windows_imports(m);
-            return pe::write_dll(&g.a, &g.ro, &g.data, 0, &imports, &dll);
-        }
-        let dynamic = super::library_imports(m, &opts.lib_path);
-        let shared = elf::Shared {
-            name: name.clone(),
-            exports: exported,
-        };
-        return elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared);
-    }
     if let Some(p) = &mut place {
         p.code(&mut g.a.code)?;
         for (l, at) in g.foreign_direct.iter().zip(p.entries()) {
@@ -241,7 +243,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     // Position independent, unless a linked object holds an address that cannot be adjusted.
     let default_base = if g.a.fixed { elf::BASE } else { 0 };
-    let write = |g: &Gen| match opts.target {
+    let program = |g: &Gen| match opts.target {
         Os::Linux if super::uses_foreign(m) => elf::write_dyn(
             &g.a,
             opts.base.unwrap_or(default_base),
@@ -265,6 +267,25 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         ),
         Os::Windows => pe::write(&g.a, &g.ro, &g.data, bss, &super::windows_imports(m)),
         Os::MacOs => Err("macOS programs are built for AArch64 only (use --arch=aarch64)".into()),
+    };
+    let write = |g: &Gen| {
+        let Some(name) = &opts.lib else {
+            return program(g);
+        };
+        if opts.target == Os::Windows {
+            let dll = pe::Dll {
+                name: name.clone(),
+                exports: exported.clone(),
+            };
+            let imports = super::windows_imports(m);
+            return pe::write_dll(&g.a, &g.ro, &g.data, bss, &imports, &dll);
+        }
+        let dynamic = super::library_imports(m, &opts.lib_path);
+        let shared = elf::Shared {
+            name: name.clone(),
+            exports: exported.clone(),
+        };
+        elf::write_shared(&g.a, &g.ro, &g.data, bss, &dynamic, &shared)
     };
     let image = write(&g)?;
     let Some(p) = place else {

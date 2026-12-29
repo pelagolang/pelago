@@ -7,6 +7,8 @@
 //! This first version has scalar types and pointers; aggregates arrive with the lowering of
 //! structs and enums.
 
+mod effects;
+pub use effects::{check as check_noalloc, Broken};
 pub mod image;
 mod interp;
 pub mod opt;
@@ -721,6 +723,11 @@ pub struct Func {
     /// Set for a function written `@leaf`: a promise that, once optimised, it makes no calls and keeps
     /// no stack slot, so the code generator needs no frame for it; the build fails otherwise.
     pub leaf: Option<(u32, Span)>,
+    /// Set for a function written `@noalloc`: the build fails if it, or anything it calls, can allocate or free
+    /// (`effects`).
+    pub noalloc: Option<(u32, Span)>,
+    /// The calls (instruction numbers) that go through a method table, for `effects`.
+    pub dyn_calls: std::collections::BTreeMap<usize, DynCall>,
     /// C calls this function (a callback): it takes and gives what the C convention passes. Only the
     /// Windows x86-64 backend, whose own convention differs, gives it an entry of its own.
     pub c_callback: bool,
@@ -736,6 +743,21 @@ pub struct Func {
     /// The source variables of the function, for a debugger. Set by lowering; the optimiser does not
     /// keep them in step, so a debug run is not optimised.
     pub vars: Vec<DebugVar>,
+}
+
+/// A call through a method table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynCall {
+    /// Any method in the slot `Module::methods` names.
+    Any((u32, u32)),
+    /// The same, for a method declared `@noalloc`: each of them is checked where it is written.
+    Promised((u32, u32)),
+    /// The drop of a boxed value, which frees its heap copy.
+    Frees,
+    /// A C function declared `@assume(noalloc)`.
+    Assumed,
+    /// A call of a function value: where it cannot be traced, it may be any of `Module::values`.
+    Value,
 }
 
 /// How a debugger shows a variable.
@@ -850,6 +872,10 @@ pub struct Module {
     pub foreign: Vec<ForeignFn>,
     /// The `@export` functions (what a shared library gives its users).
     pub exports: Vec<Export>,
+    /// A shared library whose callers run at the same time (`build --lib --concurrent`): no export lock.
+    pub concurrent: bool,
+    /// The module `var`s the code reaches: their data block and who declares them.
+    pub shared_vars: Vec<SharedVar>,
     /// The `typedef`s of the `@c struct`s the exports use, each after those it holds.
     pub c_types: Vec<String>,
     /// Static data, such as string literals.
@@ -859,6 +885,20 @@ pub struct Module {
     /// The source files that locations (`Span::at`) name: file number `n` is `files[n - 1]`, written as a
     /// diagnostic writes it (`core.rt`, `main`).
     pub files: Vec<String>,
+    /// What each method table slot can hold, by (interface or root `obj`, slot): filled in by lowering as
+    /// it builds the tables, and read by `effects`.
+    /// The functions that are used as values (closures, and functions passed or stored by name).
+    pub values: std::collections::BTreeSet<FuncId>,
+    pub methods: std::collections::BTreeMap<(u32, u32), std::collections::BTreeSet<FuncId>>,
+}
+
+/// A module `var` in static data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedVar {
+    pub data: u32,
+    pub name: String,
+    /// The package that declares it (`core`, `std`, or one of the program's).
+    pub package: String,
 }
 
 /// The words `rtDataWord` can name: the library keeps its own state there (the heap's chunk lists).
@@ -918,6 +958,8 @@ impl Func {
             checkfree: None,
             inline_always: None,
             leaf: None,
+            noalloc: None,
+            dyn_calls: Default::default(),
             c_callback: false,
             c_abi: None,
             let_ptrs: Vec::new(),

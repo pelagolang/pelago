@@ -192,6 +192,20 @@ fn number_bounds_take_literals_and_only_numbers_have_them() {
 }
 
 #[test]
+fn generic_integers_have_the_bit_operators_and_convert() {
+    clean("fn f<T: integer, U: integer>(x: T, n: U) -> T { var r = ~x & (x | 3) ^ (x << n) >> 1\n r |= x +% x -% x *% x\n r <<= n\n return r }");
+    clean("fn f<T: integer, U: integer>(x: T) -> U = x to U\nfn g<T: integer>(x: T) -> int = x to int\nfn h<T: integer>(x: int) -> T = x to T\nfn i<T: integer>(x: T) -> float = x to float\nfn j<T: integer>() -> T = 100 to T");
+    flagged("fn f<T: floating>(x: T) -> T = x | x", "`|`");
+    flagged(
+        "fn f<T: floating>(x: T) -> int = x to int",
+        "cannot convert",
+    );
+    flagged("fn f<T: mul>(x: T) -> int = x to int", "cannot convert");
+    flagged("fn f<T: integer>(x: float) -> T = x to T", "cannot convert");
+    flagged("fn f<T: integer>(x: T) -> T = x & 200", "`0` to `127`");
+}
+
+#[test]
 fn arithmetic_and_comparison() {
     assert_eq!(probe("const probe = 1 + 2 * 3"), "int");
     assert_eq!(probe("const probe = 1.5 * 2.0"), "float");
@@ -1963,4 +1977,22 @@ fn c_unions() {
         "@union\nstruct u { a: int32 }",
         "`@union` goes on a `@c struct`",
     );
+}
+
+#[test]
+fn pointer_arithmetic_needs_unsafe() {
+    let moved = "fn f(p: ptr) -> ptr = unsafe { p + 8 - 1 }\n";
+    clean(&format!(
+        "{moved}fn g(p: ptr) -> int = unsafe {{ f(p) - p }}"
+    ));
+    clean("unsafe fn f(p: ptr) { var q = p\n q += 1\n q -= 1 }");
+    flagged(
+        "fn f(p: ptr) { const q = p + 1 }",
+        "nothing checks pointer arithmetic",
+    );
+    flagged(
+        "unsafe fn f(p: ptr) { var q = p\n q -= p }",
+        "by a number of bytes",
+    );
+    flagged("unsafe fn f(p: ptr) { const q = p * 2 }", "cannot use `*`");
 }
