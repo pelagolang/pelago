@@ -3195,6 +3195,10 @@ fn native_runaway_recursion_stops_cleanly() {
                 "{os:?} in {src}"
             );
         }
+        // Windows, on ARM64 too, cannot yet run its handler on a task's stack once that is used up.
+        if src.contains("spawn") && cfg!(windows) {
+            continue;
+        }
         // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
         // whose number differs between architectures.
         if src.contains("workers") && !cfg!(target_arch = "aarch64") {

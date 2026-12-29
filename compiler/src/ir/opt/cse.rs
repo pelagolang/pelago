@@ -15,6 +15,7 @@ use super::dom::Dom;
 use super::fx::HashMap;
 use crate::ir::*;
 use std::mem::{discriminant, Discriminant};
+use std::ops::Range;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -76,7 +77,9 @@ pub fn run(f: &mut Func) -> bool {
     }
     let mut rep: HashMap<Value, Value> = HashMap::default();
     let mut gone: Vec<usize> = Vec::new();
-    let mut seen: HashMap<Key, Vec<(Value, BlockId)>> = HashMap::default();
+    // The earlier copies of each operation, each with the range of blocks it dominates. A copy is
+    // only added where none dominates, so the ranges are apart and sorted by where they start.
+    let mut seen: HashMap<Key, Vec<(Range<u32>, Value)>> = HashMap::default();
     // The loads whose value is still known: a block with one way in starts with what that way
     // ended with; any instruction that may write memory forgets them all.
     let preds = f.predecessors();
@@ -177,11 +180,15 @@ pub fn run(f: &mut Func) -> bool {
                 _ => continue,
             };
             let list = seen.entry(key).or_default();
-            if let Some(&(w, _)) = list.iter().find(|(_, wb)| dom.dominates(*wb, b)) {
-                rep.insert(r, w);
-                gone.push(ii);
-            } else {
-                list.push((r, b));
+            // Searched, not scanned: a long function repeats one address in thousands of blocks.
+            let here = dom.range(b);
+            let at = list.partition_point(|(d, _)| d.start <= here.start);
+            match list[..at].last() {
+                Some((d, w)) if d.contains(&here.start) => {
+                    rep.insert(r, *w);
+                    gone.push(ii);
+                }
+                _ => list.insert(at, (here, r)),
             }
         }
         loads_out[b.0 as usize] = Some(loads);
