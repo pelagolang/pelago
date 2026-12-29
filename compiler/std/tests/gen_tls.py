@@ -429,6 +429,13 @@ fn resumption() -> int ! error {{
     again("no ticket key", copy first, [], at + 60, 772, false, false)?
     again("certificate wanted", copy first, key, at + 60, 772, true, false)?
     again("forged proof", copy first, key, at + 60, 772, false, true)?
+    const old = again("1.2 first", none, key, at, 771, false, false)?
+    const older = again("1.2 resumed", copy old, key, at + 60, 771, false, false)?
+    again("1.2 resumed again", copy older, key, at + 120, 771, false, false)?
+    again("1.2 ticket, newer client", copy old, key, at + 60, 772, false, false)?
+    again("1.2 other ticket key", copy old, entropy(10), at + 60, 771, false, false)?
+    again("1.2 a day later", copy old, key, at + 90000, 771, false, false)?
+    again("1.2 certificate wanted", copy old, key, at + 60, 771, true, false)?
     ok(0)
 }}
 
@@ -667,6 +674,49 @@ fn encrypted() -> int ! error {{
     ok(0)
 }}
 
+/// Each side limited to some key exchanges.
+fn agree(label: str, mine: [tls.key_group], theirs: [tls.key_group], highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: [], groups: copy mine }}
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [], groups: copy theirs }}, entropy(4), at)?
+    for i of 0..5 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label #highest: server: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label #highest: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
+    print("#label #highest: #(s.established() && c.established()), group #(c.keyGroup())")
+    ok(0)
+}}
+
+fn exchanges() -> int ! error {{
+    const none_: [tls.key_group] = []
+    for version of [772, 771] {{
+        agree("x25519", [.x25519], none_, version)?
+        agree("p256", [.p256], none_, version)?
+        agree("p384", [.p384], none_, version)?
+        agree("server wants p384", none_, [.p384], version)?
+        agree("no p256", [.x25519, .p384], [.p256, .p384], version)?
+        agree("nothing shared", [.p256], [.p384], version)?
+    }}
+    agree("hybrid only", [.x25519mlkem768], none_, 772)?
+    ok(0)
+}}
+
 fn secrets(highest: int) -> int ! error {{
     var roots = x509.roots.empty()
     roots.addPem!(caPem)?
@@ -721,6 +771,7 @@ fn main() -> void ! error {{
     resumption()?
     zeroRttAll()?
     encrypted()?
+    exchanges()?
     for version of [772, 771] {{
         byName("pelago.test", version)?
         byName("other.test", version)?

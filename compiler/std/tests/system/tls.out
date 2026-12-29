@@ -39,10 +39,17 @@ resumed again: true, resumed true true, server seen true, 3 bytes, ticket true
 other ticket key: true, resumed false false, server seen true, 3 bytes, ticket true
 a day later: true, resumed false false, server seen true, 3 bytes, ticket true
 renewed ticket, a day after the first: true, resumed false false, server seen true, 3 bytes, ticket true
-capped at 1.2: true, resumed false false, server seen true, 3 bytes, ticket false
+capped at 1.2: true, resumed false false, server seen true, 3 bytes, ticket true
 no ticket key: true, resumed false false, server seen true, 3 bytes, ticket false
 certificate wanted: true, resumed false false, server seen true, 3 bytes, ticket false
 forged proof: server: the proof for the ticket is wrong [51]
+1.2 first: true, resumed false false, server seen true, 3 bytes, ticket true
+1.2 resumed: true, resumed true true, server seen true, 3 bytes, ticket true
+1.2 resumed again: true, resumed true true, server seen true, 3 bytes, ticket true
+1.2 ticket, newer client: true, resumed false false, server seen true, 3 bytes, ticket true
+1.2 other ticket key: true, resumed false false, server seen true, 3 bytes, ticket true
+1.2 a day later: true, resumed false false, server seen true, 3 bytes, ticket true
+1.2 certificate wanted: true, resumed false false, server seen true, 3 bytes, ticket false
 0-rtt first: true, resumed false, taken false 0 bytes, logged false, 3 bytes after
 0-rtt resumed: true, resumed true, taken true 4 bytes, logged true, 3 bytes after
 0-rtt replayed: server took 0 early bytes
@@ -60,6 +67,19 @@ ech no keys at the server: client: the server did not take the encrypted client 
 ech changed on the way: client: the server hello is wrong [47], new configurations false, name in clear false
 ech public name without a certificate: client: public.test: the certificate is for another name (CN=pelago.test) [42], new configurations false, name in clear false
 ech junk list: client: no usable configuration for Encrypted Client Hello [-1]
+x25519 772: true, group 29
+p256 772: true, group 23
+p384 772: true, group 24
+server wants p384 772: true, group 24
+no p256 772: true, group 24
+nothing shared 772: server: no key exchange group in common [40]
+x25519 771: true, group 29
+p256 771: true, group 23
+p384 771: true, group 24
+server wants p384 771: true, group 24
+no p256 771: true, group 24
+nothing shared 771: server: nothing in common with the client for TLS 1.2 [40]
+hybrid only 772: true, group 4588
 asked pelago.test 772: true 
 asked other.test 772: true 
 asked third.test 772: false client: third.test: the certificate is for another name (CN=pelago.test) [42]

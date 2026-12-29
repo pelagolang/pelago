@@ -13,7 +13,10 @@
 /// `verify` builds a path from the server's certificate to a trusted root, in whatever order the other
 /// certificates come, and checks each step: signature, dates, that the issuer is a certificate authority
 /// allowed this depth and use, name constraints, and unknown critical extensions (refused). Names come only
-/// from the subject alternative names. Revocation is **not** checked.
+/// from the subject alternative names. Revocation is checked only against revocation lists added to the roots;
+/// nothing is fetched.
+///
+/// **Unaudited and experimental. Do not use it in production.**
 ///
 /// Signatures: RSA (PKCS #1 v1.5 and PSS, 2048 bits and more), ECDSA on P-256 and P-384, and Ed25519, over
 /// SHA-256, SHA-384 or SHA-512. Anything else, SHA-1 included, gives `unsupported`.

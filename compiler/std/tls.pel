@@ -15,8 +15,15 @@
 /// }
 /// ```
 ///
-/// **Experimental.** No cryptography reviewer outside the project has read this yet. Revocation is not checked.
-/// There is no switch that turns certificate checking off: trust a test server's certificate as a root instead.
+/// **Unaudited and experimental. Do not use it in production.** No cryptography reviewer outside the project has
+/// read this. There is no switch that turns certificate checking off: trust a test server's certificate as a root
+/// instead. Revocation is checked only against what the program gives (lists added to the roots) and what a
+/// server staples; nothing is fetched.
+///
+/// Also here: client certificates, resumption, 0-RTT early data (**which can be replayed**), Encrypted Client
+/// Hello, a key log and exporters. **Not supported: SSL 3, TLS 1.0 and TLS 1.1**, so a server or client that
+/// speaks nothing newer cannot be reached. Not here yet either: P-384 key exchange, resumption under TLS 1.2 or
+/// together with Encrypted Client Hello.
 ///
 /// The protocol is in `engine`, a value with no input or output of its own: give it the bytes that arrive and send
 /// the bytes it has to say. `stream` is an engine joined to a TCP connection.
@@ -45,6 +52,38 @@ import std.x509
 import { sha256, sha512 } = std.sha2
 
 /// ---- Errors -----------------------------------------------------------------------------------
+
+//~ A key exchange a connection may use.
+pub enum key_group {
+    //~ X25519 together with ML-KEM-768, safe against a quantum computer too. TLS 1.3 only.
+    x25519mlkem768
+    x25519
+    p256
+    p384
+}
+
+//~ The numbers of these groups, in the order this library prefers them; all of them for an empty list.
+fn groupNumbers(wanted: [key_group]) -> [int] {
+    var out: [int] = []
+    var all = wanted.len() == 0
+    var hybrid = all
+    var x = all
+    var second = all
+    var third = all
+    for g of wanted {
+        switch g {
+            case .x25519mlkem768: hybrid = true
+            case .x25519: x = true
+            case .p256: second = true
+            case .p384: third = true
+        }
+    }
+    if hybrid { out.push!(groupHybrid) }
+    if x { out.push!(groupX25519) }
+    if second { out.push!(groupP256) }
+    if third { out.push!(groupP384) }
+    out
+}
 
 pub enum tls_kind {
     //~ The connection underneath failed.
@@ -633,6 +672,8 @@ pub struct client_config {
     //~ hello are encrypted to that key (Encrypted Client Hello, RFC 9849), and only TLS 1.3 is offered. Nothing
     //~ is resumed with it. Unaudited and experimental.
     pub ech: [byte] = []
+    //~ The key exchanges to use; empty for all of them. To avoid one, leave it out.
+    pub groups: [key_group] = []
     //~ A session from an earlier connection to the same name, to resume it without certificates (TLS 1.3 only).
     pub session: session? = none
 }
@@ -651,6 +692,8 @@ pub struct session {
     maxEarly: int
     alpn: string
     leaf: [x509.certificate]
+    //~ Of TLS 1.2: `psk` is then the master secret.
+    old: bool
 }
 
 pub struct server_config {
@@ -673,6 +716,8 @@ pub struct server_config {
     //~ The keys for Encrypted Client Hello, made by `tls.echKey`. Publish `tls.echConfigList` of them in the DNS.
     //~ Unaudited and experimental.
     pub echKeys: [ech_key] = []
+    //~ As `client_config.groups`.
+    pub groups: [key_group] = []
 }
 
 //~ One key a server takes encrypted client hellos with: the configuration clients are given, and the secret.
@@ -735,6 +780,7 @@ pub fn earlyData(limit: int, now: time.moment) -> early_data =
 
 const groupX25519 = 0x001d
 const groupP256 = 0x0017
+const groupP384 = 0x0018
 //~ X25519MLKEM768 (RFC 10024): safe while either X25519 or ML-KEM holds.
 const groupHybrid = 0x11ec
 
@@ -851,6 +897,14 @@ pub struct engine {
     echOpen: [hpke]
     echTaken: bool
     echRefused: bool
+    /// The key exchanges allowed.
+    groups: [int]
+    /// TLS 1.2: without the extended master secret; a ticket to resume with; whether a ticket is to come; and
+    /// the one that came, kept only if the handshake ends well.
+    noMaster: bool
+    oldOffer: [session]
+    ticketPromised: bool
+    held: [session]
 
     //~ A client that will check the server's certificate for `name` (a DNS name or an IP address) at time `now`.
     //~ `entropy` is 32 fresh random bytes. The first bytes to send are ready at once.
@@ -880,6 +934,10 @@ pub struct engine {
         e.offeredAlpn = copy config.alpn
         e.logKeys = config.logKeys
         e.early = copy config.earlyData
+        e.groups = groupNumbers(config.groups)
+        if highest <= 0x0303 && e.groups == [groupHybrid] {
+            return err(fault(tls_kind.badConfig, -1, "none of these key exchanges exists in TLS 1.2"))
+        }
         if config.ech.len() > 0 {
             if e.capped { return err(fault(tls_kind.badConfig, -1, "Encrypted Client Hello needs TLS 1.3")) }
             e.ech = [chooseEch(e!, config.ech)?]
@@ -890,14 +948,21 @@ pub struct engine {
         if config.identity is some(mine) { e.id = copy mine }
         if config.session is some(kept) {
             const age = now.unixSeconds() - kept.received
-            if highest >= 0x0304 &&
-                kept.name == e.name &&
-                age >= 0 &&
-                age < kept.lifetime { e.offer.push!(copy kept) }
+            if kept.name == e.name && age >= 0 && age < kept.lifetime {
+                if kept.old {
+                    if config.ech.len() == 0 { e.oldOffer.push!(copy kept) }
+                } else if highest >= 0x0304 {
+                    e.offer.push!(copy kept)
+                }
+            }
         }
         e.helloRandom = e.random.bytes!(32)
         e.sessionId = e.random.bytes!(32)
-        e.group = groupX25519
+        /// X25519 also stands for the hybrid's classical half.
+        e.group = has(e.groups, groupHybrid) || has(
+            e.groups,
+            groupX25519,
+        ) ? groupX25519 : e.groups[0]
         e.capped = highest <= 0x0303
         sendClientHello(e!, [])
         ok(e)
@@ -912,6 +977,7 @@ pub struct engine {
         e.logKeys = config.logKeys
         if config.earlyData is some(memory) { e.earlyMemory.push!(copy memory) }
         e.echKeys = copy config.echKeys
+        e.groups = groupNumbers(config.groups)
         e.more = copy config.more
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
@@ -1024,6 +1090,7 @@ pub struct engine {
         if !self.established() || length < 0 || length > 8160 || label.len() > 200 ||
             context.len() > 65535 { return none }
         if self.old {
+            if self.noMaster { return none }
             var seed = joined(self.helloRandom, self.serverRandom)
             /// An empty context is left out, as other libraries do, not sent as a length of zero.
             if context.len() > 0 {
@@ -1145,6 +1212,11 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         echOpen: [],
         echTaken: false,
         echRefused: false,
+        groups: groupNumbers([]),
+        noMaster: false,
+        oldOffer: [],
+        ticketPromised: false,
+        held: [],
     }
 
 /// ---- Sending ----------------------------------------------------------------------------------
@@ -1195,8 +1267,13 @@ fn publicShare(inout e: engine) -> [byte] {
         return x25519.publicKey(e.share)
     }
     while true {
-        e.share = e.random.bytes!(32)
-        if p256.publicKey(e.share) is some(public) { return copy public }
+        if e.group == groupP384 {
+            e.share = e.random.bytes!(48)
+            if p384.publicKey(e.share) is some(public) { return copy public }
+        } else {
+            e.share = e.random.bytes!(32)
+            if p256.publicKey(e.share) is some(public) { return copy public }
+        }
     }
     []
 }
@@ -1260,11 +1337,11 @@ fn helloBody(
         extension(ext!, 0, list)
     }
     var groups: [byte] = []
-    if e.capped {
-        vector(groups!, 2, [0, 29, 0, 23])
-    } else {
-        vector(groups!, 2, [17, 236, 0, 29, 0, 23])
+    var offered: [byte] = []
+    for g of e.groups {
+        if !(e.capped && g == groupHybrid) { put(offered!, g, 2) }
     }
+    vector(groups!, 2, offered)
     extension(ext!, 10, groups)
     const schemes = signatureSchemes()
     extension(ext!, 13, schemes)
@@ -1276,6 +1353,8 @@ fn helloBody(
         extension(ext!, 43, [4, 3, 4, 3, 3])
     }
     extension(ext!, 5, [1, 0, 0, 0, 0])
+    /// TLS 1.2 resumption: the ticket, or nothing to ask for one.
+    if !only13 { extension(ext!, 35, e.oldOffer.len() > 0 ? e.oldOffer[0].ticket : []) }
     /// These are TLS 1.2's, and a hello for 1.3 alone leaves them out.
     if !only13 {
         extension(ext!, 11, [1, 0])
@@ -1297,15 +1376,17 @@ fn helloBody(
         var list: [byte] = []
         const mine = publicShare(e!)
         /// The first hello offers the hybrid and X25519 alone, with one X25519 key for both.
-        if e.group == groupX25519 && !e.capped && !e.retried {
+        if e.group == groupX25519 && !e.capped && !e.retried && has(e.groups, groupHybrid) {
             if mlkem.keyPair(e.random.bytes!(64)) is some(pair) {
                 e.kemSecret = copy pair.1
                 put(list!, groupHybrid, 2)
                 vector(list!, 2, joined(pair.0, mine))
             }
         }
-        put(list!, e.group, 2)
-        vector(list!, 2, mine)
+        if has(e.groups, e.group) {
+            put(list!, e.group, 2)
+            vector(list!, 2, mine)
+        }
         e.shares = copy list
     }
     var shares: [byte] = []
@@ -1885,6 +1966,7 @@ fn keepTicket(
         leaf: copy e.leaf,
         maxEarly: maxEarly,
         alpn: copy e.alpnChosen,
+        old: false,
     }
     e.tickets = [kept]
 }
@@ -2121,6 +2203,8 @@ fn openRecord(inout e: engine, kind: int, header: [byte], body: [byte]) -> void 
         if e.old {
             /// In TLS 1.2 this message switches the keys on, exactly once.
             if e.at != stage.changeCipher || e.pending.len() > 0 { return err(unexpected()) }
+            /// A promised ticket comes first.
+            if !e.isServer && e.ticketPromised { return err(unexpected()) }
             e.readKeys = oldKeys(e, !e.isServer)
             e.at = stage.finished
         } else {
@@ -2361,9 +2445,13 @@ fn sharedSecret(group: int, mine: [byte], theirs: [byte]) -> [byte] ! tls_error 
         if theirs.len() == 32 {
             if x25519.shared(mine, theirs) is some(s) { return ok(copy s) }
         }
-    } else {
+    } else if group == groupP256 {
         if theirs.len() == 65 {
             if p256.shared(mine, theirs) is some(s) { return ok(copy s) }
+        }
+    } else if group == groupP384 {
+        if theirs.len() == 97 {
+            if p384.shared(mine, theirs) is some(s) { return ok(copy s) }
         }
     }
     err(illegal("the key share is not valid"))
@@ -2485,8 +2573,10 @@ fn onServerHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
             var g = readerOf(ext.bodies[k])
             const group = g.number!(2)?
             g.done()?
-            if group != groupP256 ||
-                e.group == groupP256 { return err(illegal("the server asked for a group that was not offered")) }
+            /// Only a group that was listed and has no share yet.
+            if group == groupHybrid ||
+                !has(e.groups, group) ||
+                group == e.group { return err(illegal("the server asked for a group that was not offered")) }
             e.group = group
             e.shares = []
             secret.wipe(e.kemSecret!)
@@ -2580,7 +2670,8 @@ fn acceptServerHello(
     if group == groupHybrid && e.kemSecret.len() > 0 {
         shared = openHybrid(e.kemSecret, e.share, theirs)?
     } else {
-        if group != e.group { return err(illegal("the server answered with another group")) }
+        if group != e.group ||
+            !has(e.groups, group) { return err(illegal("the server answered with another group")) }
         shared = sharedSecret(group, e.share, theirs)?
     }
     secret.wipe(e.kemSecret!)
@@ -2891,7 +2982,7 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
             groups,
             offered,
         ) { return err(illegal("a key share is for a group that was not offered")) }
-        const usable = offered == groupHybrid || offered == groupX25519 || offered == groupP256
+        const usable = has(e.groups, offered)
         /// The hybrid wins wherever it stands in the list.
         if usable && (group == 0 || offered == groupHybrid) {
             group = offered
@@ -2901,10 +2992,10 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
 
     if group == 0 {
         if e.retried { return err(illegal("the client did not send the share that was asked for")) }
-        const want = has(
-            groups,
-            groupX25519,
-        ) ? groupX25519 : (has(groups, groupP256) ? groupP256 : 0)
+        var want = 0
+        for one of e.groups {
+            if want == 0 && one != groupHybrid && has(groups, one) { want = one }
+        }
         if want == 0 { return err(fault(tls_kind.noCommonSuite, 40, "no key exchange group in common")) }
         append(e.transcript!, message)
         replaceFirstHello(e!)
@@ -3215,10 +3306,13 @@ fn oldKeys(e: engine, server: bool) -> keys {
     }
 }
 
-/// Only the extended master secret: it binds the secret to the whole handshake.
+/// The extended master secret binds the secret to the whole handshake. A peer without it gets the old one, and
+/// such a connection is not resumed and exports no keys (RFC 7627).
 fn oldMaster(inout e: engine, shared: [byte]) {
     const size = hashSize(e.suite)
-    e.masterSecret = prf(size, shared, "extended master secret", digest(size, e.transcript), 48)
+    e.masterSecret = e.noMaster
+        ? prf(size, shared, "master secret", joined(e.helloRandom, e.serverRandom), 48)
+        : prf(size, shared, "extended master secret", digest(size, e.transcript), 48)
     e.exporterSecret = copy e.masterSecret
     const kept = copy e.masterSecret
     logSecret(e!, "CLIENT_RANDOM", kept)
@@ -3248,8 +3342,11 @@ fn acceptOldHello(
     }
     if !forEcdsa(suite) &&
         !forRsa(suite) { return err(illegal("the server chose a suite that was not offered")) }
-    if session.len() > 32 ||
-        session == e.sessionId { return err(illegal("the server resumed a session that does not exist")) }
+    /// Echoing the session id is how a server says it took the ticket.
+    const resuming = e.oldOffer.len() > 0 && session == e.sessionId
+    if session.len() > 32 || (session == e.sessionId && !resuming) {
+        return err(illegal("the server resumed a session that does not exist"))
+    }
     var master = false
     for i of 0..ext.kinds.len() {
         const kind = ext.kinds[i]
@@ -3264,6 +3361,8 @@ fn acceptOldHello(
             e.stapleWanted = true
         } else if kind == 0 {
             nameAck(e, ext.bodies[i])?
+        } else if kind == 35 && ext.bodies[i].len() == 0 {
+            e.ticketPromised = true
         } else if kind == 11 {
             var formats = readerOf(ext.bodies[i])
             const listed = formats.vec!(1)?
@@ -3274,13 +3373,58 @@ fn acceptOldHello(
             return err(fault(tls_kind.protocol, 110, "the server sent an extension that was not asked for"))
         }
     }
-    if !master { return err(fault(tls_kind.protocol, 40, "the server lacks the extended master secret")) }
+    e.noMaster = !master
+    if resuming {
+        if !master { return err(fault(tls_kind.protocol, 40, "the server resumed without the extended master secret")) }
+        if suite != e.oldOffer[0].suite { return err(illegal("the server resumed with another suite")) }
+    }
     e.old = true
     e.suite = suite
     e.serverRandom = copy random
     secret.wipe(e.share!)
     append(e.transcript!, message)
     e.at = stage.certificateOld
+    if resuming {
+        var master = copy e.oldOffer[0].psk
+        resumeOld(e!, master!!)
+        e.leaf = copy e.oldOffer[0].leaf
+        e.held = [copy e.oldOffer[0]]
+    }
+}
+
+/// Takes up an earlier master secret; what follows the hellos is the change of keys.
+fn resumeOld(inout e: engine, sink master: [byte]) {
+    e.masterSecret = copy master
+    e.exporterSecret = copy e.masterSecret
+    const kept = copy e.masterSecret
+    logSecret(e!, "CLIENT_RANDOM", kept)
+    e.resumedSession = true
+    e.at = stage.changeCipher
+}
+
+/// A client: a TLS 1.2 ticket, which comes before the server changes its keys.
+fn onOldTicket(inout e: engine, message: [byte], inout r: reader) -> void ! tls_error {
+    const hint = r.number!(4)?
+    const ticket = r.vec!(2)?
+    r.done()?
+    e.ticketPromised = false
+    append(e.transcript!, message)
+    if ticket.len() > 0 && !e.noMaster {
+        const kept = session {
+            name: copy e.name,
+            suite: e.suite,
+            psk: copy e.masterSecret,
+            ticket: copy ticket,
+            ageAdd: 0,
+            received: e.now.unixSeconds(),
+            lifetime: hint == 0 || hint > ticketSeconds ? ticketSeconds : hint,
+            leaf: copy e.leaf,
+            maxEarly: 0,
+            alpn: copy e.alpnChosen,
+            old: true,
+        }
+        e.held = [copy kept]
+    }
 }
 
 /// The 1.2 handshake after the hellos, for both sides.
@@ -3291,11 +3435,16 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
         if !hash.equalConstTime(oldFinished(e, label), r.data) {
             return err(fault(tls_kind.protocol, 51, "the Finished message does not match the handshake"))
         }
-        if e.isServer {
+        /// The side that sent its `Finished` second: the server, or the client of a resumed session.
+        if e.isServer != e.resumedSession {
             append(e.transcript!, message)
+            if e.isServer && e.ticketPromised { sendOldTicket(e!) }
             sendOldFinished(e!)
         }
+        if !e.isServer { e.tickets = copy e.held }
         finishHandshake(e!)
+    } else if !e.isServer && e.at == stage.changeCipher && kind == 4 && e.ticketPromised {
+        onOldTicket(e!, message, r!)?
     } else if e.isServer &&
         e.at == stage.clientKeyExchange &&
         kind == 11 &&
@@ -3360,7 +3509,7 @@ fn onKeyExchange(inout e: engine, inout r: reader) -> void ! tls_error {
     const scheme = r.number!(2)?
     const signature = r.vec!(2)?
     r.done()?
-    if curveType != 3 || (group != groupX25519 && group != groupP256) {
+    if curveType != 3 || group == groupHybrid || !has(e.groups, group) {
         return err(illegal("the server chose a group that was not offered"))
     }
     var content = joined(e.helloRandom, e.serverRandom)
@@ -3441,7 +3590,7 @@ fn answerOldHello(
         40,
         "nothing in common with the client for TLS 1.2",
     )
-    if ext.find(23) < 0 { return err(fault(tls_kind.protocol, 40, "the client lacks the extended master secret")) }
+    e.noMaster = ext.find(23) < 0
     const reneg = ext.find(0xff01)
     if reneg >= 0 &&
         ext.bodies[reneg] != [0] { return err(illegal("the client sent renegotiation data")) }
@@ -3454,10 +3603,19 @@ fn answerOldHello(
     var sr = readerOf(ext.bodies[s])
     const schemes = numbers(sr.vec!(2)?)?
     pickIdentity(e!, schemes)
+    const ticketAt = ext.find(35)
+    const tickets = ticketAt >= 0 && e.ticketKey.len() == 32 && e.clientRoots.len() == 0
+    if tickets && ext.bodies[ticketAt].len() > 40 && e.sessionId.len() > 0 {
+        if openOldTicket(e, ext.bodies[ticketAt], suites) is some(found) {
+            if e.noMaster { return err(fault(tls_kind.protocol, 40, "the client resumes without the extended master secret")) }
+            var master = copy found.1
+            return answerResumed(e!, message, found.0, master!!, ext)
+        }
+    }
     const scheme = chooseScheme(e.id.kind, schemes)
     var group = 0
     for offered of groups {
-        if group == 0 && (offered == groupX25519 || offered == groupP256) { group = offered }
+        if group == 0 && offered != groupHybrid && has(e.groups, offered) { group = offered }
     }
     var suite = 0
     for offered of suites {
@@ -3475,7 +3633,9 @@ fn answerOldHello(
 
     var helloExt: [byte] = []
     extension(helloExt!, 0xff01, [0])
-    extension(helloExt!, 23, [])
+    if !e.noMaster { extension(helloExt!, 23, []) }
+    e.ticketPromised = tickets && !e.noMaster
+    if e.ticketPromised { extension(helloExt!, 35, []) }
     if ext.find(11) >= 0 { extension(helloExt!, 11, [1, 0]) }
     const stapling = e.stapleWanted && e.id.stapled.len() > 0
     if stapling { extension(helloExt!, 5, []) }
@@ -3510,6 +3670,79 @@ fn answerOldHello(
     }
     sendHandshake(e!, 14, [])
     e.at = stage.clientKeyExchange
+}
+
+/// The suite and master secret in a TLS 1.2 ticket of ours that is still good and fits this hello.
+fn openOldTicket(e: engine, ticket: [byte], suites: [int]) -> (int, [byte])? {
+    var out: (int, [byte])? = none
+    if aead.openExtended(
+        e.ticketKey,
+        cut(ticket, 0, 24),
+        cut(ticket, 24, ticket.len()),
+        [2],
+    ) is some(plain) {
+        switch readOldTicket(e, plain, suites) {
+            case ok(found): {
+                if found.0 != 0 { out = (found.0, copy found.1) }
+            }
+            case err(_): {}
+        }
+    }
+    out
+}
+
+fn readOldTicket(e: engine, plain: [byte], suites: [int]) -> (int, [byte]) ! tls_error {
+    var r = readerOf(plain)
+    const suite = r.number!(2)?
+    const born = r.number!(8)?
+    const master = r.vec!(1)?
+    const name = r.vec!(1)?
+    r.done()?
+    const age = e.now.unixSeconds() - born
+    const fits = e.id.kind == secret_kind.rsa ? forRsa(suite) : forEcdsa(suite)
+    const good = age >= 0 && age < ticketSeconds && fits && has(suites, suite) &&
+        name == e.serverName.bytes().toList()
+    ok((good ? suite : 0, copy master))
+}
+
+fn sendOldTicket(inout e: engine) {
+    var state: [byte] = []
+    put(state!, e.suite, 2)
+    put(state!, e.now.unixSeconds(), 8)
+    vector(state!, 1, e.masterSecret)
+    vector(state!, 1, e.serverName.bytes().toList())
+    const seed = e.random.bytes!(24)
+    var ticket: [byte] = copy seed
+    /// The other data keeps this from being taken for a TLS 1.3 ticket.
+    append(ticket!, aead.sealExtended(e.ticketKey, seed, state, [2]))
+    var body: [byte] = []
+    put(body!, ticketSeconds, 4)
+    vector(body!, 2, ticket)
+    sendHandshake(e!, 4, body)
+}
+
+/// The short handshake: hello, the change of keys and `Finished`, with the server going first.
+fn answerResumed(
+    inout e: engine,
+    message: [byte],
+    suite: int,
+    sink master: [byte],
+    ext: extensions,
+) -> void ! tls_error {
+    e.old = true
+    e.suite = suite
+    var random = e.random.bytes!(24)
+    append(random!, hash.fromHex(downgrade) ?? [])
+    e.serverRandom = copy random
+    append(e.transcript!, message)
+    var helloExt: [byte] = []
+    extension(helloExt!, 0xff01, [0])
+    extension(helloExt!, 23, [])
+    if ext.find(11) >= 0 { extension(helloExt!, 11, [1, 0]) }
+    if e.alpnChosen.len() > 0 { extension(helloExt!, 16, protocolList(e.alpnChosen)) }
+    sendServerHello(e!, random, helloExt)
+    resumeOld(e!, master!!)
+    sendOldFinished(e!)
 }
 
 /// ---- After the handshake ----------------------------------------------------------------------
