@@ -22,8 +22,8 @@ struct CCall {
     copy_back: Vec<(Value, Value, Ty)>,
     ret_ty: Ty,
     own_ret: IrTy,
-    /// Declared `@assume(noalloc)`.
-    assumed: bool,
+    /// The promises (bits) declared with `@assume`.
+    assumed: u8,
 }
 
 impl<'a> Lowerer<'a> {
@@ -42,7 +42,9 @@ impl<'a> Lowerer<'a> {
             variadic: false,
             data: true,
         });
-        self.emit(Op::ForeignAddr(id), Some(IrTy::Ptr), sp)
+        let place = self.emit(Op::ForeignAddr(id), Some(IrTy::Ptr), sp);
+        self.mark_dyn(crate::ir::DynCall::ModuleVar);
+        place
     }
 
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {
@@ -405,7 +407,7 @@ impl<'a> Lowerer<'a> {
         self.c_call(
             e,
             CCall {
-                assumed: false,
+                assumed: 0,
                 lib: None,
                 symbol: "function pointer".to_string(),
                 target: Some(target),
@@ -594,7 +596,7 @@ impl<'a> Lowerer<'a> {
         self.c_call(
             e,
             CCall {
-                assumed: self.assumes_noalloc(def),
+                assumed: self.assumed_bits(def),
                 lib: self.attr_text(def, "link"),
                 symbol,
                 target,
@@ -691,8 +693,8 @@ impl<'a> Lowerer<'a> {
             (ret != IrTy::Void).then_some(ret),
             e.span,
         );
-        if assumed {
-            self.mark_dyn(crate::ir::DynCall::Assumed);
+        if assumed != 0 {
+            self.mark_dyn(crate::ir::DynCall::Assumed(assumed));
         }
         if matches!(self.kind(ret_ty), TyKind::Never) {
             self.terminate(Term::Unreachable);

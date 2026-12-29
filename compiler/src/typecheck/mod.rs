@@ -563,6 +563,9 @@ pub(crate) struct Checker<'p> {
     meta_depth: u32,
     /// The interfaces each generic parameter must provide, as written.
     param_bounds: HashMap<DefId, Vec<&'p Type>>,
+    /// Operator bounds with type arguments, as written and once lowered.
+    written_op_bounds: HashMap<DefId, Vec<(DefId, &'p [GenericArg])>>,
+    lowered_op_bounds: HashMap<DefId, Vec<(DefId, Ty, Ty)>>,
     /// `@derive(...)` names of types.
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
@@ -683,6 +686,8 @@ impl<'p> Checker<'p> {
             generators: HashMap::new(),
             meta_depth: 0,
             param_bounds: HashMap::new(),
+            written_op_bounds: HashMap::new(),
+            lowered_op_bounds: HashMap::new(),
             derives: HashMap::new(),
             pending_bounds: Vec::new(),
             chosen_at: HashMap::new(),
@@ -1289,6 +1294,7 @@ impl<'p> Checker<'p> {
                     self.c_long_doubles.insert(def);
                 }
                 self.register_c_layout(file, def, &item.attrs);
+                self.check_field_layout_attrs(file, &d.members);
                 if matches!(item.kind, ItemKind::Struct(_)) {
                     self.register_field_aligns(file, def, &d.members);
                 }
@@ -1623,6 +1629,26 @@ impl<'p> Checker<'p> {
             .parse()
             .ok()?;
         matches!(n, 1 | 2 | 4 | 8 | 16).then_some(n)
+    }
+
+    /// The layout attributes that would do nothing on a field are refused.
+    fn check_field_layout_attrs(&mut self, file: ModuleId, members: &[Member]) {
+        self.file = file;
+        for m in members {
+            let Member::Field(f) = m else { continue };
+            for a in &f.attrs {
+                let what = match self.text_in(file, &a.name) {
+                    "align" if self.align_of_attr(file, a).is_none() => {
+                        "`@align` takes 1, 2, 4, 8 or 16"
+                    }
+                    "packed" => {
+                        "`@packed` goes on a `@c struct`, where it packs every field, not on one field"
+                    }
+                    _ => continue,
+                };
+                self.err(Code::BadAttributeUse, a.name.span, what);
+            }
+        }
     }
 
     /// `@align(n)` on a field of a struct: C's `aligned` on a member, which raises its alignment and never
@@ -2502,6 +2528,17 @@ impl<'p> Checker<'p> {
         let (gens, t) = self.alias_tys[&def].clone();
         let map: HashMap<DefId, Ty> = gens.iter().copied().zip(args.iter().copied()).collect();
         self.tt.subst(t, &map)
+    }
+
+    /// The type an alias stands for, where parameters left unwritten are to be inferred.
+    pub(crate) fn alias_instance(&mut self, def: DefId, mut args: Vec<Ty>, span: Span) -> Ty {
+        let t = self.alias_ty(def, &args);
+        let gens = self.alias_tys.get(&def).map_or(0, |a| a.0.len());
+        if !args.is_empty() || gens == 0 {
+            return t;
+        }
+        args.extend((0..gens).map(|_| self.var(span)));
+        self.alias_ty(def, &args)
     }
 
     /// `soa<T>` needs a struct: one column per field.

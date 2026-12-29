@@ -1239,6 +1239,7 @@ impl Machine<'_> {
             }
             // Nothing is resident in the interpreter's memory to give back, and it keeps no state words.
             OsKind::State => 0,
+            OsKind::CpuBits => -1,
             // The interpreter has no system calls of its own to make.
             OsKind::Syscall => OS_FAIL,
             // Only a shared library has the lock.

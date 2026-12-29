@@ -1,0 +1,180 @@
+error[E0605]: `d` is `@nowait` but prints
+  --> nowait_pure.pel:12:4
+   |
+12 | fn d() { print(1) }
+   |    ^
+   |
+note: this prints
+  --> nowait_pure.pel:12:10
+   |
+12 | fn d() { print(1) }
+   |          ^^^^^^^^
+   |
+error[E0605]: `e` is `@nowait` but waits for another thread
+    --> nowait_pure.pel:14:4
+     |
+  14 | fn e() { const (tx, rx) = chan<int>(1)
+     |    ^
+     |
+note: this calls `sender<int>.send`
+    --> nowait_pure.pel:15:15
+     |
+  15 |     const r = tx.send(1) }
+     |               ^^^^^^^^^^
+     |
+note: this calls `rtLock`
+    --> <core>/tasks.pel:1494:9
+     |
+1494 |         rtLock()
+     |         ^^^^^^^^
+     |
+note: this waits for another thread
+    --> <core>/tasks.pel:124:50
+     |
+ 124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+     |                                                  ^^^^^^^^^^^^^^^^^^^^^
+     |
+error[E0605]: `f` is `@nowait` but waits for another thread
+    --> nowait_pure.pel:17:4
+     |
+  17 | fn f() { const t = spawn(() ~> 1)
+     |    ^
+     |
+note: this calls `spawn<int>`
+    --> nowait_pure.pel:17:20
+     |
+  17 | fn f() { const t = spawn(() ~> 1)
+     |                    ^^^^^^^^^^^^^^
+     |
+note: this calls `rtLock`
+    --> <core>/tasks.pel:1237:5
+     |
+1237 |     rtLock()
+     |     ^^^^^^^^
+     |
+note: this waits for another thread
+    --> <core>/tasks.pel:124:50
+     |
+ 124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+     |                                                  ^^^^^^^^^^^^^^^^^^^^^
+     |
+error[E0605]: `g` is `@nowait` but waits for another thread
+   --> nowait_pure.pel:20:4
+    |
+ 20 | fn g() { yield_now() }
+    |    ^
+    |
+note: this calls `yield_now`
+   --> nowait_pure.pel:20:10
+    |
+ 20 | fn g() { yield_now() }
+    |          ^^^^^^^^^^^
+    |
+note: this calls `rtLock`
+   --> <core>/tasks.pel:993:5
+    |
+993 |     rtLock()
+    |     ^^^^^^^^
+    |
+note: this waits for another thread
+   --> <core>/tasks.pel:124:50
+    |
+124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+    |                                                  ^^^^^^^^^^^^^^^^^^^^^
+    |
+error[E0605]: `h` is `@nowait` but waits for another thread
+   --> nowait_pure.pel:22:4
+    |
+ 22 | fn h() { time.sleep(time.millis(1)) }
+    |    ^
+    |
+note: this calls `sleep`
+   --> nowait_pure.pel:22:10
+    |
+ 22 | fn h() { time.sleep(time.millis(1)) }
+    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: this calls `rtSleepNanos`
+   --> <std>/time.pel:136:29
+    |
+136 | pub fn sleep(d: duration) = rtSleepNanos(d.nanos)
+    |                             ^^^^^^^^^^^^^^^^^^^^^
+    |
+note: this waits for another thread
+   --> <core>/tasks.pel:124:50
+    |
+124 |         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
+    |                                                  ^^^^^^^^^^^^^^^^^^^^^
+    |
+error[E0606]: `a` is `@pure` but prints
+ --> nowait_pure.pel:4:4
+  |
+4 | fn a() { print(1) }
+  |    ^
+  |
+note: this prints
+ --> nowait_pure.pel:4:10
+  |
+4 | fn a() { print(1) }
+  |          ^^^^^^^^
+  |
+error[E0606]: `b` is `@pure` but reads or writes a module `var`
+ --> nowait_pure.pel:6:4
+  |
+6 | fn b() -> int { hits += 1
+  |    ^
+  |
+note: this reads or writes a module `var`
+ --> nowait_pure.pel:2:12
+  |
+2 | var hits = 0
+  |            ^
+  |
+error[E0606]: `c` is `@pure` but works with tasks or threads
+    --> nowait_pure.pel:9:4
+     |
+   9 | fn c() { const t = spawn(() ~> 1)
+     |    ^
+     |
+note: this calls `spawn<int>`
+    --> nowait_pure.pel:9:20
+     |
+   9 | fn c() { const t = spawn(() ~> 1)
+     |                    ^^^^^^^^^^^^^^
+     |
+note: this calls `rtUnlock`
+    --> <core>/tasks.pel:1245:5
+     |
+1245 |     rtUnlock()
+     |     ^^^^^^^^^^
+     |
+note: this works with tasks or threads
+    --> <core>/tasks.pel:108:5
+     |
+ 108 |     rtFutexWake(w, n)
+     |     ^^^^^^^^^^^^^^^^^
+     |
+error[E0606]: `i` is `@pure` but reads the clock
+   --> nowait_pure.pel:24:4
+    |
+ 24 | fn i() -> int { time.now()
+    |    ^
+    |
+note: this calls `now`
+   --> nowait_pure.pel:24:17
+    |
+ 24 | fn i() -> int { time.now()
+    |                 ^^^^^^^^^^
+    |
+note: this calls `read`
+   --> <std>/time.pel:130:55
+    |
+130 | pub fn now() -> instant ! io_error = ok(instant { at: read(1)? })
+    |                                                       ^^^^^^^
+    |
+note: this reads the clock
+   --> <std>/time.pel:122:15
+    |
+122 |     const r = rtOsClock(which, rtHdrData(rtAddrOf(buf)))
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |

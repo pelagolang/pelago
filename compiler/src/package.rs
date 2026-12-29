@@ -540,6 +540,8 @@ pub struct Program {
     pub target: crate::meta::Target,
     /// Modules added and not parsed yet.
     pending: Vec<ModuleId>,
+    /// Braid cycle lengths whose methods were added to `core.braid`.
+    long_cycles: std::collections::BTreeSet<usize>,
 }
 
 /// What one source text parses to.
@@ -549,6 +551,7 @@ struct Parsed {
     generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
     problems: Vec<(Code, Span, String, bool)>,
+    long_cycles: Vec<usize>,
 }
 
 /// Text below this many bytes is parsed on the calling thread.
@@ -673,6 +676,7 @@ fn parse_one(src: String) -> Parsed {
         generated,
         file,
         problems,
+        long_cycles: out.long_cycles,
     }
 }
 
@@ -821,7 +825,9 @@ impl Program {
             .iter()
             .map(|id| std::mem::take(&mut self.modules[id.0 as usize].src))
             .collect();
+        let mut long_cycles = Vec::new();
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
+            long_cycles.extend(parsed.long_cycles);
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
             m.generated = parsed.generated;
@@ -841,6 +847,30 @@ impl Program {
                 },
             ));
         }
+        self.add_braid_methods(long_cycles);
+    }
+
+    /// Writes the methods of the longer braid cycles that were met into `core.braid`, and reads it again.
+    fn add_braid_methods(&mut self, lengths: Vec<usize>) {
+        let before = self.long_cycles.len();
+        self.long_cycles.extend(lengths);
+        if self.long_cycles.len() == before {
+            return;
+        }
+        let Some((_, base)) = CORE_MODULES.iter().find(|(p, _)| *p == "core.braid") else {
+            return;
+        };
+        let Some(m) = self.modules.iter_mut().find(|m| m.path == "core.braid") else {
+            return;
+        };
+        let mut src = base.to_string();
+        for k in &self.long_cycles {
+            src.push_str(&crate::braidgen::methods(*k));
+        }
+        let parsed = parse_one(src);
+        m.src = parsed.src;
+        m.generated = parsed.generated;
+        m.file = parsed.file;
     }
 
     /// Reads a package from disk. `root` is a directory (every `.pel` file below it is a module)

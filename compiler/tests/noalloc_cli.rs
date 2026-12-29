@@ -1,4 +1,4 @@
-//! `@noalloc` (a prototype): calls through function values are judged by what each caller passes.
+//! `@noalloc`, `@nowait` and `@pure`, through `pelago ir`.
 
 use std::process::Command;
 
@@ -17,8 +17,10 @@ fn refused(name: &str, src: &str) -> Vec<String> {
     let mut names: Vec<String> = text
         .lines()
         .filter_map(|l| {
-            l.strip_prefix("error[E0604]: `")?
-                .split_once("` is `@noalloc`")
+            l.strip_prefix("error[E060")?
+                .split_once("]: `")?
+                .1
+                .split_once("` is `@")
         })
         .map(|(n, _)| n.to_string())
         .collect();
@@ -173,4 +175,49 @@ fn stored_function_values_are_any_with_that_signature() {
         "    const bad: [fn(int) -> int] = [n ~> \"#n\".len()]\n    print(",
     );
     assert_eq!(refused("stored-bad", &worse), ["first"]);
+}
+
+const HONEST: &str = r##"
+interface shape {
+    fn area(self) -> float
+}
+struct sq { s: float }
+impl shape for sq { fn area(self) -> float = self.s * self.s }
+const limit = 3
+open obj base {
+    v: int = 1
+    open fn get(self) -> int = self.v
+}
+
+@pure
+@nowait
+fn work(n: int, s: any shape, inout xs: [int]) -> string {
+    var m: map<string, int> = {:}
+    var i = 0
+    while i < n {
+        m.insert!("k#i", i)
+        xs.push!(i)
+        i += 1
+    }
+    xs.sort!()
+    xs.sortUnstable!()
+    const names = "#(xs.len())" + " #(s.area()) #(1.5.sqrt()) " + "a,b".split(",").join("-")
+    const b = base { v: 1 }
+    const f = x ~> x + limit
+    var a = arena()
+    const r = a.new!("x")
+    a.reset!()
+    names + "#(b.get()) #(f(1))"
+}
+
+fn main() {
+    var xs: [int] = []
+    const s: any shape = sq { s: 2.0 }
+    print(work(3, s, xs!))
+}
+"##;
+
+#[test]
+fn ordinary_code_is_pure_and_never_waits() {
+    assert_eq!(refused("honest", HONEST), Vec::<String>::new());
 }

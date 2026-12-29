@@ -4786,6 +4786,10 @@ fn emit_os(
             }
         }
     }
+    // cpu_bits(): every ARM64 processor Pelago runs on has all of what x86-64 has to ask about.
+    a.bind(rt.os[os_index(OsKind::CpuBits)]);
+    a.mov_ri(X0, -1);
+    a.ret();
     if io {
         // io(op, fd, arg): the calls of `OsKind::Io`. 0 to 2 are `lseek` (the op is the `whence`; `SetFilePointerEx` on
         // Windows), 3 asks whether `fd` is a terminal (`ioctl`; `GetConsoleMode`), 4 `fsync` (`FlushFileBuffers`), 5
