@@ -854,6 +854,9 @@ fn rtLoop(until: int) {
                 rtLock()
                 rtPoller = 0
                 rtWaking = 0
+                /// The lock was let go: `main` may be ready or the program over, and this look may have taken the
+                /// poke that said so. Look again before any sleep.
+                continue
             }
         }
         /// `main`'s thread, waiting, has nothing else to do: it takes any task at once only when no worker can.
