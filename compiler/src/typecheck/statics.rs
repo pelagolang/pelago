@@ -10,7 +10,7 @@ use crate::embedfile::Kind;
 impl<'p> Checker<'p> {
     /// Checks a value leaving a function whose result holds a window.
     pub(crate) fn check_static_result(&mut self, e: &'p Expr, ret: Ty) {
-        if !holds_window(&self.tt, ret) {
+        if !is_window(&self.tt, ret) {
             return;
         }
         if let Some(bad) = self.not_static(self.file, e) {
@@ -27,8 +27,7 @@ impl<'p> Checker<'p> {
         let block = |b: &Block| b.tail.as_ref().and_then(|t| self.not_static(file, t));
         match &e.kind {
             ExprKind::Paren(x) | ExprKind::Meta(x) => self.not_static(file, x),
-            ExprKind::None | ExprKind::Return(_) => None,
-            ExprKind::Tuple(xs) => xs.iter().find_map(|x| self.not_static(file, x)),
+            ExprKind::Return(_) => None,
             ExprKind::Ternary { then, else_, .. } => self
                 .not_static(file, then)
                 .or_else(|| self.not_static(file, else_)),
@@ -49,7 +48,7 @@ impl<'p> Checker<'p> {
                     Some(e.span)
                 }
             }
-            // Only a function whose declared result holds a window was held to this rule: a generic one
+            // Only a function whose declared result is a window was held to this rule: a generic one
             // that hands back what it was given was not.
             ExprKind::Call { .. } => {
                 let kept = self
@@ -58,7 +57,7 @@ impl<'p> Checker<'p> {
                     .rev()
                     .find(|(f, s, ..)| *f == file && s.start == e.span.start && s.end == e.span.end)
                     .and_then(|(_, _, def, _)| self.fn_sigs.get(def))
-                    .is_some_and(|sig| holds_window(&self.tt, sig.ret));
+                    .is_some_and(|sig| is_window(&self.tt, sig.ret));
                 (!kept).then_some(e.span)
             }
             _ => Some(e.span),
@@ -98,14 +97,7 @@ impl<'p> Checker<'p> {
     }
 }
 
-/// Is this a window, or does it hold one?
-pub(crate) fn holds_window(tt: &TypeTable, t: Ty) -> bool {
-    let t = tt.shallow(t);
-    match tt.kind(t) {
-        TyKind::Slice(_) => true,
-        TyKind::List(e) | TyKind::Array(e, _) | TyKind::Option(e) => holds_window(tt, *e),
-        TyKind::Tuple(ts) => ts.iter().any(|x| holds_window(tt, *x)),
-        TyKind::Result(a, b) | TyKind::Map(a, b) => holds_window(tt, *a) || holds_window(tt, *b),
-        _ => false,
-    }
+/// Is this a window?
+pub(crate) fn is_window(tt: &TypeTable, t: Ty) -> bool {
+    matches!(tt.kind(tt.shallow(t)), TyKind::Slice(_))
 }

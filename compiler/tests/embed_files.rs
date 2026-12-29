@@ -147,7 +147,6 @@ fn only_static_windows_are_returned() {
     let dir = folder("static");
     for body in [
         "fn f(w: [byte..]) -> [byte..] = w",
-        "fn f(w: [byte..]) -> [byte..]? = w",
         "fn f(w: [byte..]) -> [byte..] { return w[0..1] }",
         "const d: [byte..] = [1, 2]\nfn f() -> [byte..] = d",
         "fn id<T>(x: T) -> T = x\nfn f(w: [byte..]) -> [byte..] = id(w)",

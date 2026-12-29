@@ -566,6 +566,8 @@ pub(crate) struct Checker<'p> {
     implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
     calls: Vec<RawCall>,
+    /// How many closure bodies the code being checked is inside.
+    closure_depth: u32,
     embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
     /// The bytes embedded so far, towards the program's limit.
     embedded: u64,
@@ -682,6 +684,7 @@ impl<'p> Checker<'p> {
             calls: Vec::new(),
             member_uses: HashMap::new(),
             embeds: HashMap::new(),
+            closure_depth: 0,
             embedded: 0,
             owning_cache: None,
             linear: std::collections::HashSet::new(),

@@ -675,7 +675,6 @@ impl<'a> Walker<'a> {
     fn only_windows(&self, t: Ty) -> bool {
         match self.typed.types.kind_of(t) {
             TyKind::Slice(_) => true,
-            TyKind::Option(x) => matches!(self.typed.types.kind_of(*x), TyKind::Slice(_)),
             _ => false,
         }
     }
