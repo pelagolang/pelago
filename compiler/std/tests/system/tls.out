@@ -80,6 +80,12 @@ server wants p384 771: true, group 24
 no p256 771: true, group 24
 nothing shared 771: server: nothing in common with the client for TLS 1.2 [40]
 hybrid only 772: true, group 4588
+dhe: true, suite 158
+rsa key exchange: true, suite 156
+dhe before rsa: true, suite 158
+neither asked for: server: nothing in common with the client for TLS 1.2 [40]
+only the client asks: server: nothing in common with the client for TLS 1.2 [40]
+only the server allows: server: nothing in common with the client for TLS 1.2 [40]
 asked pelago.test 772: true 
 asked other.test 772: true 
 asked third.test 772: false client: third.test: the certificate is for another name (CN=pelago.test) [42]

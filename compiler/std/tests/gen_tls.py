@@ -43,6 +43,38 @@ def trace(path):
     return out
 
 
+# A test key, fixed so that the written file does not change from run to run.
+RSA_KEY = """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDm+X3qv8lWee4+
+vPQOZZ7BPqknH/oGEa38nUatF1Ys3E66gWWvdI/7n8/asg3h3UqtIBptq7Pe0LPo
+3cpgDbJduwv9JXVGDxDTROPO75hc3CJ7dkZc0dL1oqs09EIArdkiP9BH6S9nSun9
+x/EeM+b4H6x6dJjgti+TFYyTlC+/gZ/CHXQ53UB5y//1DnzZfpSI4LyLpZZnY5gX
+AqIXKEb5ouv5d+Hs8h9xplXQU9lJJCPDXxETby80+k2Xuz5FrSZoqhz3FHQg0Cxo
+1QRgY5F4QBQinwLNY9w5EIXHud0+IHC2r+pffIQnQTDsfvEzhyUwDlDUPvdFCeTI
+Qw91gptNAgMBAAECggEAAJv2fwRWCDU5fT2xWXgwsd9WweGdwZ76aHXxMbyA4qQL
+B9hzzXAVImoXucK4j6cuRhug+pSfIlXplzUm63TCKABRKl6LPg3WZEvnW49Uf8eo
+rxRpMbzYfb2lgpjWhQDB16KDACzUa1DUOXIvs2al6y1akvnAB3r60CUYoiVh9lBN
+P7al3GGhVHTbgLOmwYpYQg5wBzinrt+yAu0vMUR8h+7IJbONHTmX54B1Xh+QFkZe
+nY4EAC7SYc8KjEYN6lDkECDW+QBI6IAow/QiRB8+54Vg9h1sCI5utsCiKC4xE1uf
+b00J8JnfSPKUtl8b61TFifmHQK36klVay4vmBkYtEQKBgQD+UsnqvflXYTR4XwYH
+kzYFHMo47EZ46IfDMfexKBmFt5wTOQxbu7vcFWDMCkeo4J4SFobYXAIjfJdUjB1s
+lM4Jz4U+N2T4V4BkwXEfs/sdvaEN+Osz90aWBVyNpaARDRvE9N7WU2zC8YQmBIwh
+j1Z18vamTNkUbw4xxQQBCTGhSQKBgQDof0xb3kBKcLMN/owfOxgwljTzMqfBXZVA
+0pPi3m9hp7+CNYYeHh+n2xhLLxhUusepctOhGQbVEaAsNb0tboQ2nvFKsFw21jQf
+iPpr3hG1+eHTr5AuL9QsamMfhN/dJhaukArh0x80P9UbREzaKe6jf12bRuddfj71
+dvGbICet5QKBgARcnyHriC87d47o8k2G9NI5oC5BvyOruUhbvwfGzElC0OZzgAbC
+vYIUy8g0FO6Mi6l7wWxMh6zcIixNCuQl2TLJ4Fsk0BKCTa1ss+f7Sj9EVVLMBhyq
+DQfdp6y2PnyMYQGLwZajb6YYRk/wnAanUrBLLnfDsaVsEi5AVsU9xyAhAoGAcWFj
+A4onICZFq5VvD+vpqAgYWmFhndLdbndC12hSOPVtVzpy5U0bcuhNuJyG6QsNQ31T
+50QlKNMnoWezkexLXbe1RA8taTCcyqQqO2BYkr4BexIq5ds9RUu8eyp5YYepmAd2
+xxoGJZzbeCieseWxEtqR859oRRfD7EDNIjFUKGECgYEAysMVdQhyVdhrRF0GCqGn
+mM/+u6VYyzdKFSZv703W+ZqwbrdpHJr8U2F8s+LzMK6dwyloms+3z4OGm9X64PBS
+SOkrlvpFhoG5bbOdXFs1dhj84+kgszZWyKYFMmiyt6NpoXbWknDA3EUc37OiWrmo
+n9SfLa9CWgc6DIWNC6gwKMs=
+-----END PRIVATE KEY-----
+"""
+
+
 def certificates():
     start = dt.datetime(2025, 1, 1)
     end = dt.datetime(2035, 1, 1)
@@ -71,7 +103,9 @@ def certificates():
     second = build("other.test", key.public_key(), False, host="other.test").public_bytes(pem).decode()
     sealed = build("pelago.test", key.public_key(), False, may_sign=False).public_bytes(pem).decode()
     private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
-    return ca, leaf, private, client, second, sealed
+    rsa_key = serialization.load_pem_private_key(RSA_KEY.encode(), None)
+    rsa_leaf = build("pelago.test", rsa_key.public_key(), False).public_bytes(pem).decode()
+    return ca, leaf, private, client, second, sealed, rsa_leaf
 
 
 def responses():
@@ -136,7 +170,7 @@ def main():
     master = get("server", 'extract secret "master"', "secret")
     keys = t[("server", "derive write traffic keys for handshake data")]
     flight = t[("server", "send handshake record+")]
-    ca, leaf, private, client, second, sealed = certificates()
+    ca, leaf, private, client, second, sealed, rsa_leaf = certificates()
 
     staples = "".join(f'    stapled({lit(n)}, "{r}", {v})?\n' for n, r in responses() for v in (772, 771)).rstrip()
     out = f'''/// Written by `gen_tls.py`; do not edit.
@@ -188,6 +222,8 @@ const keyPem = {lit(private)}
 const clientPem = {lit(client)}
 const secondPem = {lit(second)}
 const sealedPem = {lit(sealed)}
+const rsaPem = {lit(rsa_leaf)}
+const rsaKeyPem = {lit(RSA_KEY)}
 
 fn entropy(n: int) -> [byte] {{
     var out: [byte] = []
@@ -703,6 +739,40 @@ fn agree(label: str, mine: [tls.key_group], theirs: [tls.key_group], highest: in
     ok(0)
 }}
 
+/// TLS 1.2 without a curve in common, where only the older key exchanges, if allowed, are left.
+fn older(label: str, clientDhe: bool, clientRsa: bool, serverDhe: bool, serverRsa: bool) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{
+        roots: copy roots, alpn: [], groups: [.p256], finiteFieldExchange: clientDhe, rsaKeyExchange: clientRsa,
+    }}
+    var c = tls.engine.clientUpTo(771, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(rsaPem, rsaKeyPem)?
+    var server = tls.server_config {{
+        identity: id, alpn: [], groups: [.x25519], finiteFieldExchange: serverDhe, rsaKeyExchange: serverRsa,
+    }}
+    var s = tls.engine.server(server!!, entropy(4), at)?
+    for i of 0..5 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
+    print("#label: #(s.established() && c.established()), suite #(c.cipherSuite())")
+    ok(0)
+}}
+
 fn exchanges() -> int ! error {{
     const none_: [tls.key_group] = []
     for version of [772, 771] {{
@@ -714,6 +784,12 @@ fn exchanges() -> int ! error {{
         agree("nothing shared", [.p256], [.p384], version)?
     }}
     agree("hybrid only", [.x25519mlkem768], none_, 772)?
+    older("dhe", true, false, true, false)?
+    older("rsa key exchange", false, true, false, true)?
+    older("dhe before rsa", true, true, true, true)?
+    older("neither asked for", false, false, false, false)?
+    older("only the client asks", true, true, false, false)?
+    older("only the server allows", false, false, true, true)?
     ok(0)
 }}
 

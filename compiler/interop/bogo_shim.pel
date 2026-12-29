@@ -162,6 +162,8 @@ fn connection(o: options, kept: tls.session?, last: bool) -> tls.session? ! erro
     io.writeAll(socket!, id)?
     var config = tls.client_config { roots: copy roots, alpn: copy o.alpn }
     config.session = copy kept
+    config.finiteFieldExchange = true
+    config.rsaKeyExchange = true
     config.ech = copy o.ech
     const writesFirst = o.writesFirst || (o.resumedWritesFirst && kept != none)
     const early = o.early && writesFirst && kept != none

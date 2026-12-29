@@ -26,6 +26,10 @@
 /// cannot be reached. Not here yet: resumption together with Encrypted Client Hello. A TLS 1.2 peer without the
 /// extended master secret is accepted, without resumption or exporters for that connection.
 ///
+/// For old TLS 1.2 peers, ECDHE with AES-CBC is offered too, after every AEAD suite. Finite-field Diffie-Hellman
+/// and RSA key exchange are off unless `finiteFieldExchange` or `rsaKeyExchange` asks for them: RFC 10015
+/// forbids both. RC4, 3DES, NULL and export suites are not here at all.
+///
 /// The protocol is in `engine`, a value with no input or output of its own: give it the bytes that arrive and send
 /// the bytes it has to say. `stream` is an engine joined to a TCP connection.
 
@@ -36,8 +40,10 @@ import std.der
 import std.ed25519
 import std.hash
 import std.io
+import std.legacy
 import std.mac
 import std.mlkem
+import std.montgomery
 import std.net.ip
 import std.net.tcp
 import std.p256
@@ -251,19 +257,85 @@ const rsaChacha = 0xcca8
 const rsaAes128 = 0xc02f
 const rsaAes256 = 0xc030
 
+/// Older TLS 1.2 suites, for old peers: CBC with a MAC (the ECDHE ones offered by default), and finite-field
+/// Diffie-Hellman and RSA key exchange (only when the program asks).
+const cbcEcdsa = [0xc009, 0xc00a, 0xc023, 0xc024]
+const cbcRsa = [0xc013, 0xc014, 0xc027, 0xc028]
+const aeadDhe = [0xccaa, 0x009e, 0x009f]
+const cbcDhe = [0x0033, 0x0039, 0x0067, 0x006b]
+const aeadKx = [0x009c, 0x009d]
+const cbcKx = [0x002f, 0x0035, 0x003c, 0x003d]
+
+fn isCbc(suite: int) -> bool = has(cbcEcdsa, suite) ||
+    has(cbcRsa, suite) ||
+    has(cbcDhe, suite) ||
+    has(cbcKx, suite)
+
+fn isDhe(suite: int) -> bool = has(aeadDhe, suite) || has(cbcDhe, suite)
+
+fn isRsaKx(suite: int) -> bool = has(aeadKx, suite) || has(cbcKx, suite)
+
 fn hashSize(suite: int) -> int =
-    suite == aes256 || suite == ecdsaAes256 || suite == rsaAes256 ? 48 : 32
+    has([aes256, ecdsaAes256, rsaAes256, 0xc024, 0xc028, 0x009f, 0x009d], suite) ? 48 : 32
 
-fn isChacha(suite: int) -> bool = suite == chacha || suite == ecdsaChacha || suite == rsaChacha
+fn macSize(suite: int) -> int = has(
+    [0xc009, 0xc00a, 0xc013, 0xc014, 0x0033, 0x0039, 0x002f, 0x0035],
+    suite,
+) ? 20 : (suite == 0xc024 || suite == 0xc028 ? 48 : 32)
 
-fn keySize(suite: int) -> int =
-    suite == aes128 || suite == ecdsaAes128 || suite == rsaAes128 ? 16 : 32
+fn isChacha(suite: int) -> bool = has([chacha, ecdsaChacha, rsaChacha, 0xccaa], suite)
 
-fn forEcdsa(suite: int) -> bool = suite == ecdsaChacha ||
-    suite == ecdsaAes128 ||
-    suite == ecdsaAes256
+fn keySize(suite: int) -> int = has(
+    [
+        aes128,
+        ecdsaAes128,
+        rsaAes128,
+        0xc009,
+        0xc023,
+        0xc013,
+        0xc027,
+        0x009e,
+        0x0033,
+        0x0067,
+        0x009c,
+        0x002f,
+        0x003c,
+    ],
+    suite,
+) ? 16 : 32
 
-fn forRsa(suite: int) -> bool = suite == rsaChacha || suite == rsaAes128 || suite == rsaAes256
+fn forEcdsa(suite: int) -> bool = has([ecdsaChacha, ecdsaAes128, ecdsaAes256], suite) || has(
+    cbcEcdsa,
+    suite,
+)
+
+fn forRsa(suite: int) -> bool = has([rsaChacha, rsaAes128, rsaAes256], suite) ||
+    has(cbcRsa, suite) ||
+    isDhe(suite) ||
+    isRsaKx(suite)
+
+/// The TLS 1.2 suites on offer or accepted, best first.
+fn oldSuites(dhe: bool, rsaKx: bool) -> [int] {
+    var out: [int] = [ecdsaChacha, rsaChacha, ecdsaAes128, rsaAes128, ecdsaAes256, rsaAes256]
+    for s of [0xc009, 0xc013, 0xc00a, 0xc014, 0xc023, 0xc027, 0xc024, 0xc028] { out.push!(s) }
+    if dhe { for s of [0x009e, 0x009f, 0xccaa, 0x0033, 0x0039, 0x0067, 0x006b] { out.push!(s) } }
+    if rsaKx { for s of [0x009c, 0x009d, 0x002f, 0x0035, 0x003c, 0x003d] { out.push!(s) } }
+    out
+}
+
+/// Lower is better: forward secrecy by elliptic curves, then by finite fields, then none; AEAD before CBC.
+fn rank(suite: int) -> int = (isRsaKx(suite) ? 4 : (isDhe(suite) ? 2 : 0)) + (isCbc(suite) ? 1 : 0)
+
+fn macOf(size: int, key: [byte], data: [byte]) -> [byte] {
+    if size == 20 { return mac.sign(legacy.sha1.new(), key, data) }
+    hmac(size, key, data)
+}
+
+/// 1 if `a < b`, for small non-negative numbers, without a branch.
+fn below(a: int, b: int) -> int = ((a - b) >> 63) & 1
+
+/// 1 if `a == b`, without a branch.
+fn same(a: int, b: int) -> int = 1 - (below(a, b) | below(b, a))
 
 struct keys {
     on: bool
@@ -273,12 +345,18 @@ struct keys {
     secret: [byte]
     key: [byte]
     iv: [byte]
+    //~ CBC only: the MAC key, a secret the record IVs come from, and encrypt-then-MAC (RFC 7366).
+    macKey: [byte]
+    ivKey: [byte]
+    etm: bool
     seq: int
 
     deinit {
         secret.wipe(self.secret!)
         secret.wipe(self.key!)
         secret.wipe(self.iv!)
+        secret.wipe(self.macKey!)
+        secret.wipe(self.ivKey!)
     }
 
     fn nonce(self) -> [byte] {
@@ -314,7 +392,77 @@ struct keys {
         out
     }
 
+    /// The MAC of a CBC record: over what came out of the cipher or what goes into it, by `etm`.
+    fn recordMac(self, kind: int, data: [byte]) -> [byte] {
+        var all = self.additional(kind, data.len())
+        append(all!, data)
+        macOf(macSize(self.suite), self.macKey, all)
+    }
+
+    fn sealCbc(inout self, kind: int, data: [byte]) -> [byte] {
+        var count: [byte] = []
+        put(count!, self.seq, 8)
+        /// Nobody outside can guess it before the record is sent, as CBC needs.
+        const iv = cut(hmac(32, self.ivKey, count), 0, 16)
+        var plain: [byte] = copy data
+        if !self.etm { append(plain!, self.recordMac(kind, data)) }
+        const padding = 15 - plain.len() % 16
+        for i of 0..padding + 1 { plain.push!(padding.wrapToByte()) }
+        var body: [byte] = copy iv
+        append(body!, aes.cbcEncrypt(self.key, iv, plain))
+        if self.etm { append(body!, self.recordMac(kind, body)) }
+        var out: [byte] = [kind.wrapToByte(), 3, 3]
+        vector(out!, 2, body)
+        self.seq += 1
+        out
+    }
+
+    fn openCbc(inout self, kind: int, body: [byte]) -> [byte]? {
+        const size = macSize(self.suite)
+        const tail = self.etm ? size : 0
+        const length = body.len() - 16 - tail
+        if length < 16 || length % 16 != 0 || (!self.etm && length < size + 1) { return none }
+        if self.etm {
+            const signed = cut(body, 0, body.len() - size)
+            const sent = cut(body, body.len() - size, body.len())
+            if !hash.equalConstTime(self.recordMac(kind, signed), sent) { return none }
+        }
+        const plain = aes.cbcDecrypt(self.key, cut(body, 0, 16), cut(body, 16, 16 + length))
+        /// From here nothing may branch or index by the padding's length: an attacker who can tell how much
+        /// was padding can read the record (Vaudenay; Lucky Thirteen).
+        const room = self.etm ? 0 : size
+        const claimed = plain[length - 1] to int
+        var good = 1 - below(length, claimed + 1 + room)
+        const reach = length < 256 ? length : 256
+        for i of 0..reach {
+            const inside = 1 - below(claimed, i)
+            good = good & (1 - (inside & (1 - same(plain[length - 1 - i] to int, claimed))))
+        }
+        const n = length - (claimed + 1) * good - room
+        if self.etm {
+            if good == 0 { return none }
+            self.seq += 1
+            return cut(plain, 0, n)
+        }
+        /// The MAC as received, read from every place it could be.
+        var given: [byte] = [0; size]
+        const first = length - size - 256 > 0 ? length - size - 256 : 0
+        for at of first..length - size + 1 {
+            const here = same(at, n) * 255
+            for j of 0..size { given[j] = given[j] | ((plain[at + j] to int) & here).wrapToByte() }
+        }
+        const data = cut(plain, 0, n)
+        const expected = self.recordMac(kind, data)
+        /// Hashing what was left out, so that the time says less about the length.
+        const spent = macOf(size, self.macKey, cut(plain, n, length))
+        const matches = hash.equalConstTime(expected, given)
+        if !matches || good == 0 || spent.len() == 0 { return none }
+        self.seq += 1
+        data
+    }
+
     fn sealOld(inout self, kind: int, data: [byte]) -> [byte] {
+        if isCbc(self.suite) { return self.sealCbc!(kind, data) }
         const aad = self.additional(kind, data.len())
         var body: [byte] = []
         var sealed: [byte] = []
@@ -334,6 +482,7 @@ struct keys {
     }
 
     fn openOld(inout self, header: [byte], body: [byte]) -> [byte]? {
+        if isCbc(self.suite) { return self.openCbc!(header[0] to int, body) }
         const explicit = isChacha(self.suite) ? 0 : 8
         if body.len() < explicit + 16 { return none }
         const aad = self.additional(header[0] to int, body.len() - explicit - 16)
@@ -360,7 +509,18 @@ struct keys {
     }
 }
 
-fn noKeys() -> keys = keys { on: false, old: false, suite: 0, secret: [], key: [], iv: [], seq: 0 }
+fn noKeys() -> keys = keys {
+    on: false,
+    old: false,
+    suite: 0,
+    secret: [],
+    key: [],
+    iv: [],
+    macKey: [],
+    ivKey: [],
+    etm: false,
+    seq: 0,
+}
 
 fn keysFrom(suite: int, trafficSecret: [byte]) -> keys {
     const size = hashSize(suite)
@@ -372,6 +532,9 @@ fn keysFrom(suite: int, trafficSecret: [byte]) -> keys {
         secret: copy trafficSecret,
         key: expandLabel(size, trafficSecret, "key", [], length),
         iv: expandLabel(size, trafficSecret, "iv", [], 12),
+        macKey: [],
+        ivKey: [],
+        etm: false,
         seq: 0,
     }
 }
@@ -630,6 +793,16 @@ fn chooseScheme(kind: secret_kind, offered: [int]) -> int {
     0
 }
 
+fn privateOf(id: identity) -> rsa.privateKey = rsa.privateKey {
+    n: copy id.rsaParts[0],
+    e: copy id.rsaParts[1],
+    p: copy id.rsaParts[3],
+    q: copy id.rsaParts[4],
+    dp: copy id.rsaParts[5],
+    dq: copy id.rsaParts[6],
+    qinv: copy id.rsaParts[7],
+}
+
 fn sign(id: identity, scheme: int, content: [byte], entropy: [byte]) -> [byte] ! tls_error {
     const failed = fault(tls_kind.badConfig, 80, "signing with the private key failed")
     if scheme == sigEd25519 { return ok(ed25519.sign(id.scalar, content)) }
@@ -637,15 +810,7 @@ fn sign(id: identity, scheme: int, content: [byte], entropy: [byte]) -> [byte] !
         if p256.sign(id.scalar, digest(32, content)) is some(raw) { return ok(derSignature(raw)) }
         return err(failed)
     }
-    const key = rsa.privateKey {
-        n: copy id.rsaParts[0],
-        e: copy id.rsaParts[1],
-        p: copy id.rsaParts[3],
-        q: copy id.rsaParts[4],
-        dp: copy id.rsaParts[5],
-        dq: copy id.rsaParts[6],
-        qinv: copy id.rsaParts[7],
-    }
+    const key = privateOf(id)
     if rsa.signPss(
         key,
         digest(scheme == sigRsa384 ? 48 : 32, content),
@@ -675,6 +840,10 @@ pub struct client_config {
     pub ech: [byte] = []
     //~ The key exchanges to use; empty for all of them. To avoid one, leave it out.
     pub groups: [key_group] = []
+    //~ Also speak TLS 1.2 with finite-field Diffie-Hellman (DHE), or with RSA key exchange, which has no
+    //~ forward secrecy. RFC 10015 forbids both; they are here only for old peers. Off by default.
+    pub finiteFieldExchange: bool = false
+    pub rsaKeyExchange: bool = false
     //~ A session from an earlier connection to the same name, to resume it without certificates.
     pub session: session? = none
 }
@@ -719,6 +888,9 @@ pub struct server_config {
     pub echKeys: [ech_key] = []
     //~ As `client_config.groups`.
     pub groups: [key_group] = []
+    //~ As in `client_config`.
+    pub finiteFieldExchange: bool = false
+    pub rsaKeyExchange: bool = false
 }
 
 //~ One key a server takes encrypted client hellos with: the configuration clients are given, and the secret.
@@ -903,6 +1075,12 @@ pub struct engine {
     /// TLS 1.2: without the extended master secret; a ticket to resume with; whether a ticket is to come; and
     /// the one that came, kept only if the handshake ends well.
     noMaster: bool
+    //~ The older TLS 1.2 key exchanges allowed; encrypt-then-MAC agreed; and the Diffie-Hellman group in use.
+    dhe: bool
+    rsaKx: bool
+    etm: bool
+    prime: [byte]
+    generator: [byte]
     oldOffer: [session]
     ticketPromised: bool
     held: [session]
@@ -936,6 +1114,8 @@ pub struct engine {
         e.logKeys = config.logKeys
         e.early = copy config.earlyData
         e.groups = groupNumbers(config.groups)
+        e.dhe = config.finiteFieldExchange
+        e.rsaKx = config.rsaKeyExchange
         if highest <= 0x0303 && e.groups == [groupHybrid] {
             return err(fault(tls_kind.badConfig, -1, "none of these key exchanges exists in TLS 1.2"))
         }
@@ -979,6 +1159,8 @@ pub struct engine {
         if config.earlyData is some(memory) { e.earlyMemory.push!(copy memory) }
         e.echKeys = copy config.echKeys
         e.groups = groupNumbers(config.groups)
+        e.dhe = config.finiteFieldExchange
+        e.rsaKx = config.rsaKeyExchange
         e.more = copy config.more
         e.offeredAlpn = copy config.alpn
         if config.clientRoots is some(set) { e.clientRoots.push!(copy set) }
@@ -1215,6 +1397,11 @@ fn blankEngine(entropy: [byte], now: time.moment) -> engine =
         echRefused: false,
         groups: groupNumbers([]),
         noMaster: false,
+        dhe: false,
+        rsaKx: false,
+        etm: false,
+        prime: [],
+        generator: [],
         oldOffer: [],
         ticketPromised: false,
         held: [],
@@ -1310,22 +1497,16 @@ fn helloBody(
     var body: [byte] = [3, 3]
     append(body!, random)
     vector(body!, 1, e.sessionId)
-    put(body!, only13 ? 6 : (e.capped ? 12 : 18), 2)
+    var suites: [byte] = []
     if !e.capped {
-        put(body!, chacha, 2)
-        put(body!, aes128, 2)
-        put(body!, aes256, 2)
+        put(suites!, chacha, 2)
+        put(suites!, aes128, 2)
+        put(suites!, aes256, 2)
     }
     if !only13 {
-        for s of [
-            ecdsaChacha,
-            rsaChacha,
-            ecdsaAes128,
-            rsaAes128,
-            ecdsaAes256,
-            rsaAes256,
-        ] { put(body!, s, 2) }
+        for s of oldSuites(e.dhe, e.rsaKx) { put(suites!, s, 2) }
     }
+    vector(body!, 2, suites)
     body.push!(1)
     body.push!(0)
 
@@ -1359,6 +1540,7 @@ fn helloBody(
     /// These are TLS 1.2's, and a hello for 1.3 alone leaves them out.
     if !only13 {
         extension(ext!, 11, [1, 0])
+        extension(ext!, 22, [])
         extension(ext!, 23, [])
         extension(ext!, 0xff01, [0])
     }
@@ -2200,7 +2382,7 @@ fn processInput(inout e: engine) -> void ! tls_error {
         if kind < 20 || kind > 23 || (e.input[at + 1] to int) != 3 {
             return err(fault(tls_kind.protocol, 10, "the other side does not speak TLS"))
         }
-        if length > (kind == 23 || e.readKeys.on ? 16640 : 16384) {
+        if length > (e.readKeys.old ? 18432 : (kind == 23 || e.readKeys.on ? 16640 : 16384)) {
             return err(fault(tls_kind.protocol, 22, "a record is too long"))
         }
         if e.input.len() - at < 5 + length { break }
@@ -2839,7 +3021,9 @@ fn onCertificate(inout e: engine, inout r: reader) -> void ! tls_error {
         }
     }
     /// Every handshake here has the certificate's key sign (RFC 8446 4.4.2.2, RFC 8422 5.3).
-    if chain[0].keyUsage >= 0 && chain[0].keyUsage & 1 == 0 {
+    /// (With RSA key exchange it is encrypted to instead.)
+    const needed = !e.isServer && isRsaKx(e.suite) ? 4 : 1
+    if chain[0].keyUsage >= 0 && chain[0].keyUsage & needed == 0 {
         return err(fault(tls_kind.certificate, 47, "the certificate's key may not sign"))
     }
     e.leaf = [copy chain[0]]
@@ -3306,25 +3490,33 @@ fn joined(a: [byte], b: [byte]) -> [byte] {
     out
 }
 
-/// The record keys of one side, cut from the key block.
+/// The record keys of one side, cut from the key block. CBC suites have MAC keys first and no IVs; what
+/// follows the standard block is ours alone, for the record IVs.
 fn oldKeys(e: engine, server: bool) -> keys {
     const k = keySize(e.suite)
-    const v = isChacha(e.suite) ? 12 : 4
+    const m = isCbc(e.suite) ? macSize(e.suite) : 0
+    const v = isCbc(e.suite) ? 0 : (isChacha(e.suite) ? 12 : 4)
     const block = prf(
         hashSize(e.suite),
         e.masterSecret,
         "key expansion",
         joined(e.serverRandom, e.helloRandom),
-        2 * (k + v),
+        2 * (m + k + v) + 64,
     )
     const side = server ? 1 : 0
+    const keyAt = 2 * m
+    const ivAt = keyAt + 2 * k
+    const extra = ivAt + 2 * v + side * 32
     keys {
         on: true,
         old: true,
         suite: e.suite,
         secret: [],
-        key: cut(block, side * k, side * k + k),
-        iv: cut(block, 2 * k + side * v, 2 * k + side * v + v),
+        key: cut(block, keyAt + side * k, keyAt + side * k + k),
+        iv: cut(block, ivAt + side * v, ivAt + side * v + v),
+        macKey: cut(block, side * m, side * m + m),
+        ivKey: cut(block, extra, extra + 32),
+        etm: e.etm && isCbc(e.suite),
         seq: 0,
     }
 }
@@ -3363,8 +3555,9 @@ fn acceptOldHello(
     if !e.capped && (mark == downgrade || mark == "444f574e47524400") {
         return err(illegal("the server speaks TLS 1.3, so this downgrade was forced by someone in between"))
     }
-    if !forEcdsa(suite) &&
-        !forRsa(suite) { return err(illegal("the server chose a suite that was not offered")) }
+    if !has(oldSuites(e.dhe, e.rsaKx), suite) {
+        return err(illegal("the server chose a suite that was not offered"))
+    }
     /// Echoing the session id is how a server says it took the ticket.
     const resuming = e.oldOffer.len() > 0 && session == e.sessionId
     if session.len() > 32 || (session == e.sessionId && !resuming) {
@@ -3377,6 +3570,8 @@ fn acceptOldHello(
             master = true
         } else if kind == 0xff01 {
             if ext.bodies[i] != [0] { return err(illegal("the server sent renegotiation data")) }
+        } else if kind == 22 && ext.bodies[i].len() == 0 && isCbc(suite) {
+            e.etm = true
         } else if kind == 16 {
             chosenProtocol(e!, ext.bodies[i])?
         } else if kind == 5 && ext.bodies[i].len() == 0 {
@@ -3485,9 +3680,35 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
         e.at = stage.changeCipher
     } else if e.isServer && e.at == stage.clientKeyExchange && kind == 16 {
         if e.clientRoots.len() > 0 && e.leaf.len() == 0 { return err(unexpected()) }
-        const theirs = r.vec!(1)?
-        r.done()?
-        const shared = sharedSecret(e.group, e.share, theirs)?
+        var shared: [byte] = []
+        if isRsaKx(e.suite) {
+            const sealed = r.vec!(2)?
+            r.done()?
+            const unfit = fault(
+                tls_kind.protocol,
+                51,
+                "the client's key exchange does not fit the key",
+            )
+            if e.id.rsaParts.len() == 0 { return err(unfit) }
+            if rsa.decryptPremaster(
+                privateOf(e.id),
+                sealed,
+                [3, 3],
+                e.random.bytes!(32),
+            ) is some(found) {
+                shared = copy found
+            } else {
+                return err(unfit)
+            }
+        } else if isDhe(e.suite) {
+            const theirs = r.vec!(2)?
+            r.done()?
+            shared = dhShared(e.prime, theirs, e.share)?
+        } else {
+            const theirs = r.vec!(1)?
+            r.done()?
+            shared = sharedSecret(e.group, e.share, theirs)?
+        }
         secret.wipe(e.share!)
         append(e.transcript!, message)
         oldMaster(e!, shared)
@@ -3497,8 +3718,11 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
         const rsaKey = e.leaf[0].keyKind == x509.key_kind.rsa
         if rsaKey != forRsa(e.suite) { return err(illegal("the certificate does not fit the suite")) }
         append(e.transcript!, message)
-        e.at = stage.keyExchange
-    } else if !e.isServer && e.at == stage.keyExchange && kind == 22 && e.stapleWanted {
+        e.at = isRsaKx(e.suite) ? stage.helloDone : stage.keyExchange
+    } else if !e.isServer &&
+        (e.at == stage.keyExchange || (e.at == stage.helloDone && isRsaKx(e.suite) && !e.certificateAsked)) &&
+        kind == 22 &&
+        e.stapleWanted {
         e.stapleWanted = false
         checkStaple(e, r.data)?
         append(e.transcript!, message)
@@ -3525,7 +3749,73 @@ fn handleOld(inout e: engine, kind: int, message: [byte], inout r: reader) -> vo
     }
 }
 
+/// The bytes of a number without its leading zeros.
+fn stripped(x: [byte]) -> [byte] {
+    var at = 0
+    while at < x.len() && x[at] == 0 { at += 1 }
+    cut(x, at, x.len())
+}
+
+/// Whether `1 < y < p - 1`, for an odd `p`. All public.
+fn inRange(prime: [byte], y: [byte]) -> bool {
+    const v = stripped(y)
+    if v.len() == 0 || v == [1] || v.len() > prime.len() { return false }
+    const k = (prime.len() + 3) / 4
+    var limit: [byte] = copy prime
+    limit[limit.len() - 1] = limit[limit.len() - 1] ^ 1
+    montgomery.less(montgomery.fromBytes(v, k), montgomery.fromBytes(limit, k)) == 1
+}
+
+/// `base ^ exponent mod prime`, the prime without leading zeros and odd.
+fn dhPower(prime: [byte], base: [byte], exponent: [byte]) -> [byte] {
+    const m = montgomery.new(prime)
+    const x = montgomery.fromBytes(stripped(base), montgomery.size(m))
+    const y = montgomery.leave(m, montgomery.pow(m, montgomery.enter(m, x), exponent))
+    montgomery.toBytes(y, prime.len())
+}
+
+/// TLS 1.2 drops the shared number's leading zeros (RFC 5246, section 8.1.2).
+fn dhShared(prime: [byte], theirs: [byte], mine: [byte]) -> [byte] ! tls_error {
+    if !inRange(
+        prime,
+        theirs,
+    ) { return err(illegal("the other side's Diffie-Hellman value is out of range")) }
+    ok(stripped(dhPower(prime, theirs, mine)))
+}
+
+/// The 2048-bit group of RFC 7919, which a server here uses.
+fn ffdhe2048() -> [byte] = hash.fromHex(
+    "ffffffffffffffffadf85458a2bb4a9aafdc5620273d3cf1d8b9c583ce2d3695a9e13641146433fbcc939dce249b3ef97d2fe363630c75d8f681b202aec4617ad3df1ed5d5fd65612433f51f5f066ed0856365553ded1af3b557135e7f57c935984f0c70e0e68b77e2a689daf3efe8721df158a136ade73530acca4f483a797abc0ab182b324fb61d108a94bb2c8e3fbb96adab760d7f4681d4f42a3de394df4ae56ede76372bb190b07a7c8ee0a6d709e02fce1cdf7e2ecc03404cd28342f619172fe9ce98583ff8e4f1232eef28183c3fe3b1b4c6fad733bb5fcbc2ec22005c58ef1837d1683b2c6f34a26c1b2effa886b423861285c97ffffffffffffffff",
+) ?? []
+
+fn onDhParams(inout e: engine, inout r: reader) -> void ! tls_error {
+    const prime = stripped(r.vec!(2)?)
+    const generator = r.vec!(2)?
+    const theirs = r.vec!(2)?
+    const signedLength = r.at
+    const scheme = r.number!(2)?
+    const signature = r.vec!(2)?
+    r.done()?
+    /// 2048 to 8192 bits: smaller groups can be broken, larger ones only waste time.
+    if prime.len() < 256 ||
+        prime.len() > 1024 ||
+        prime[0] & 0x80 == 0 ||
+        prime[prime.len() - 1] & 1 == 0 {
+        return err(fault(tls_kind.protocol, 71, "the server's Diffie-Hellman group is too weak or not one"))
+    }
+    if !inRange(prime, generator) || !inRange(prime, theirs) {
+        return err(illegal("the server's Diffie-Hellman value is out of range"))
+    }
+    var content = joined(e.helloRandom, e.serverRandom)
+    append(content!, cut(r.data, 0, signedLength))
+    checkOldSignature(e.leaf[0], scheme, content, signature)?
+    e.prime = copy prime
+    e.generator = copy generator
+    e.peerShare = copy theirs
+}
+
 fn onKeyExchange(inout e: engine, inout r: reader) -> void ! tls_error {
+    if isDhe(e.suite) { return onDhParams(e!, r!) }
     const curveType = r.number!(1)?
     const group = r.number!(2)?
     const point = r.vec!(1)?
@@ -3572,9 +3862,27 @@ fn checkOldSignature(
 }
 
 fn sendClientFlight(inout e: engine) -> void ! tls_error {
-    const mine = publicShare(e!)
-    const shared = sharedSecret(e.group, e.share, e.peerShare)?
-    secret.wipe(e.share!)
+    var exchange: [byte] = []
+    var shared: [byte] = []
+    if isRsaKx(e.suite) {
+        shared = [3, 3]
+        append(shared!, e.random.bytes!(46))
+        const entropy = e.random.bytes!(32)
+        if rsa.encryptPkcs1(e.leaf[0].publicKey, e.leaf[0].exponent, shared, entropy) is some(c) {
+            vector(exchange!, 2, c)
+        } else {
+            return err(fault(tls_kind.certificate, 42, "the server's RSA key cannot be used"))
+        }
+    } else if isDhe(e.suite) {
+        const mine = e.random.bytes!(48)
+        vector(exchange!, 2, stripped(dhPower(e.prime, e.generator, mine)))
+        shared = dhShared(e.prime, e.peerShare, mine)?
+    } else {
+        const mine = publicShare(e!)
+        shared = sharedSecret(e.group, e.share, e.peerShare)?
+        secret.wipe(e.share!)
+        vector(exchange!, 1, mine)
+    }
     var scheme = 0
     if e.certificateAsked {
         scheme = chooseScheme(e.id.kind, e.requestSchemes)
@@ -3586,9 +3894,7 @@ fn sendClientFlight(inout e: engine) -> void ! tls_error {
         vector(certificates!, 3, list)
         sendHandshake(e!, 11, certificates)
     }
-    var body: [byte] = []
-    vector(body!, 1, mine)
-    sendHandshake(e!, 16, body)
+    sendHandshake(e!, 16, exchange)
     oldMaster(e!, shared)
     if scheme != 0 {
         const signed = copy e.transcript
@@ -3619,10 +3925,12 @@ fn answerOldHello(
         ext.bodies[reneg] != [0] { return err(illegal("the client sent renegotiation data")) }
     const g = ext.find(10)
     const s = ext.find(13)
-    if g < 0 ||
-        s < 0 { return err(fault(tls_kind.protocol, 109, "the client hello lacks an extension")) }
-    var gr = readerOf(ext.bodies[g])
-    const groups = numbers(gr.vec!(2)?)?
+    if s < 0 { return err(fault(tls_kind.protocol, 109, "the client hello lacks an extension")) }
+    var groups: [int] = []
+    if g >= 0 {
+        var gr = readerOf(ext.bodies[g])
+        groups = numbers(gr.vec!(2)?)?
+    }
     var sr = readerOf(ext.bodies[s])
     const schemes = numbers(sr.vec!(2)?)?
     pickIdentity(e!, schemes)
@@ -3640,12 +3948,18 @@ fn answerOldHello(
     for offered of groups {
         if group == 0 && offered != groupHybrid && has(e.groups, offered) { group = offered }
     }
+    const allowed = oldSuites(e.dhe, e.rsaKx)
     var suite = 0
     for offered of suites {
         const fits = e.id.kind == secret_kind.rsa ? forRsa(offered) : forEcdsa(offered)
-        if suite == 0 && fits { suite = offered }
+        const able = isRsaKx(offered) || (scheme != 0 && (isDhe(offered) || group != 0))
+        if fits && able && has(
+            allowed,
+            offered,
+        ) && (suite == 0 || rank(offered) < rank(suite)) { suite = offered }
     }
-    if scheme == 0 || group == 0 || suite == 0 { return err(refuse) }
+    if suite == 0 { return err(refuse) }
+    e.etm = isCbc(suite) && ext.find(22) >= 0
     e.old = true
     e.suite = suite
     e.group = group
@@ -3657,6 +3971,7 @@ fn answerOldHello(
     var helloExt: [byte] = []
     extension(helloExt!, 0xff01, [0])
     if !e.noMaster { extension(helloExt!, 23, []) }
+    if e.etm { extension(helloExt!, 22, []) }
     e.ticketPromised = tickets && !e.noMaster
     if e.ticketPromised { extension(helloExt!, 35, []) }
     if ext.find(11) >= 0 { extension(helloExt!, 11, [1, 0]) }
@@ -3674,16 +3989,27 @@ fn answerOldHello(
     sendHandshake(e!, 11, certificates)
     if stapling { sendHandshake(e!, 22, certificateStatus(e.id.stapled)) }
 
-    const mine = publicShare(e!)
-    var params: [byte] = [3]
-    put(params!, group, 2)
-    vector(params!, 1, mine)
-    var content = joined(e.helloRandom, e.serverRandom)
-    append(content!, params)
-    const signature = sign(e.id, scheme, content, e.random.bytes!(64))?
-    put(params!, scheme, 2)
-    vector(params!, 2, signature)
-    sendHandshake(e!, 12, params)
+    if !isRsaKx(suite) {
+        var params: [byte] = []
+        if isDhe(suite) {
+            e.prime = ffdhe2048()
+            e.share = e.random.bytes!(48)
+            vector(params!, 2, e.prime)
+            vector(params!, 2, [2])
+            vector(params!, 2, stripped(dhPower(e.prime, [2], e.share)))
+        } else {
+            const mine = publicShare(e!)
+            params.push!(3)
+            put(params!, group, 2)
+            vector(params!, 1, mine)
+        }
+        var content = joined(e.helloRandom, e.serverRandom)
+        append(content!, params)
+        const signature = sign(e.id, scheme, content, e.random.bytes!(64))?
+        put(params!, scheme, 2)
+        vector(params!, 2, signature)
+        sendHandshake(e!, 12, params)
+    }
     if e.clientRoots.len() > 0 {
         /// RSA and ECDSA certificates (Ed25519 goes with the latter), and no list of authorities.
         var request: [byte] = [2, 1, 64]
@@ -3724,6 +4050,7 @@ fn readOldTicket(e: engine, plain: [byte], suites: [int]) -> (int, [byte]) ! tls
     const age = e.now.unixSeconds() - born
     const fits = e.id.kind == secret_kind.rsa ? forRsa(suite) : forEcdsa(suite)
     const good = age >= 0 && age < ticketSeconds && fits && has(suites, suite) &&
+        has(oldSuites(e.dhe, e.rsaKx), suite) &&
         name == e.serverName.bytes().toList()
     ok((good ? suite : 0, copy master))
 }
