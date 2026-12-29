@@ -677,8 +677,8 @@ impl<'a> Lowerer<'a> {
                 if let Some(p) = self.local_place(def) {
                     return Some(p);
                 }
-                if self.globals.contains_key(&def) && self.stored_once(def) {
-                    return self.global_place(def);
+                if self.is_global_var(def) && self.stored_once(def) {
+                    return self.global_place(def, e.span);
                 }
                 None
             }
@@ -703,7 +703,7 @@ impl<'a> Lowerer<'a> {
                 let inner = self.peel_box(bt);
                 let fs = self.struct_fields(inner);
                 let f = fs.get(i)?;
-                Some(self.addr(p, f.off))
+                Some(self.field_at(p, f))
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
@@ -896,9 +896,12 @@ impl<'a> Lowerer<'a> {
             .fields
             .iter()
             .position(|(fd, _)| self.res.def(*fd).name == fname)?;
-        let fs = self.struct_fields(inner);
-        let f = fs.get(idx)?;
-        Some(self.addr(p, f.off))
+        let f = *self.struct_fields(inner).get(idx)?;
+        let at = self.field_at(p, &f);
+        if let Some(bits) = f.bits {
+            self.f.last_bit = Some((at, p, bits));
+        }
+        Some(at)
     }
 
     fn index_place(&mut self, e: &'a Expr, base: &'a Expr, index: &'a Expr) -> Option<Value> {
@@ -951,7 +954,7 @@ impl<'a> Lowerer<'a> {
                     let i: usize = text.parse().ok()?;
                     let fs = self.struct_fields(bt);
                     let f = fs.get(i)?;
-                    return Some(self.addr(p, f.off));
+                    return Some(self.field_at(p, f));
                 }
                 let i = self.scalar(index)?;
                 let n = self.array_len(len);
@@ -1421,12 +1424,38 @@ impl<'a> Lowerer<'a> {
             self.soa_set(h, i, tmp, elem);
             return Res::Unit;
         }
+        self.f.last_bit = None;
         let Some(p) = self.place(lhs) else {
             if self.failed() {
                 return Res::Never;
             }
             return self.unsupported(e.span, "assigning to this kind of place");
         };
+        // A bit field is changed in the temporary that `place` made, then put back.
+        match self.f.last_bit.take() {
+            Some((tmp, base, bits)) if tmp == p => {
+                let done = self.assign_at(e, op, lhs, rhs, lt, p);
+                if !matches!(done, Res::Never) {
+                    if let Repr::Scalar(s) = self.repr(lt) {
+                        let v = self.load_at(p, 0, s);
+                        self.write_bits(base, bits, v, lt);
+                    }
+                }
+                done
+            }
+            _ => self.assign_at(e, op, lhs, rhs, lt, p),
+        }
+    }
+
+    fn assign_at(
+        &mut self,
+        e: &'a Expr,
+        op: Punct,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+        lt: Ty,
+        p: Value,
+    ) -> Res {
         if op == Punct::Eq {
             if let Some(r) = self.append_chain(p, lhs, rhs, lt) {
                 return r;

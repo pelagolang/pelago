@@ -651,9 +651,11 @@ impl Machine<'_> {
             .foreign
             .get(id as usize)
             .map_or("?", |g| g.symbol.as_str());
-        format!(
-            "`{name}` is a foreign function: the interpreter cannot call it (build native code: drop `--interp`)"
-        )
+        let what = match self.m.foreign.get(id as usize) {
+            Some(g) if g.data => "variable: the interpreter cannot reach it",
+            _ => "function: the interpreter cannot call it",
+        };
+        format!("`{name}` is a foreign {what} (build native code: drop `--interp`)")
     }
     /// A debug run reached an instruction at `place`. When it is a new line of the running function the hook
     /// is told; `false` says the debugger ended the run.
@@ -1568,7 +1570,7 @@ impl Machine<'_> {
             }
             OsKind::Fs if (20..=23).contains(&a) => return self.process_op(a, b, c),
             OsKind::Fs if (24..=26).contains(&a) => return self.signal_op(a, b, c),
-            OsKind::Fs if (27..=30).contains(&a) => return self.file_op(a, b, c),
+            OsKind::Fs if (27..=31).contains(&a) => return self.file_op(a, b, c),
             OsKind::Fs => {
                 // The calls that take no path: the current directory (6), the process id (8) and the system's
                 // identification record, whose second field is the host name (9).
@@ -2017,7 +2019,7 @@ impl Machine<'_> {
                 get(env),
             )?,
             Op::Os(k, a, b, c) => self.os_op(vals, *k, [a, b, c])?,
-            Op::CallForeign(id, _) => return Err(self.foreign_refused(*id)),
+            Op::CallForeign(id, _) | Op::ForeignAddr(id) => return Err(self.foreign_refused(*id)),
             Op::CtxSwitch(save, to) => {
                 self.ctx_switch(addr(&get(save))?, addr(&get(to))?)?;
                 Val::Unit
