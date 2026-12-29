@@ -122,6 +122,61 @@ fn loop_counters_become_registers() {
     );
 }
 
+/// An inlined callee's slot sits in its caller's loop, and every turn starts from zero.
+#[test]
+fn a_slot_in_a_loop_is_zero_on_every_turn() {
+    // for i in 0..3 { var s = 0 (the slot); if i == 0 { s = 7 }; t += s }
+    let mut f = Func::new("main", &[], IrTy::I64);
+    let e = f.entry();
+    let head = f.new_block(&[IrTy::I64, IrTy::I64]);
+    let body = f.new_block(&[]);
+    let set = f.new_block(&[]);
+    let add = f.new_block(&[]);
+    let done = f.new_block(&[]);
+    let int = |f: &mut Func, b, n| {
+        f.emit(b, Op::Const(IrTy::I64, Const::Int(n)), Some(IrTy::I64))
+            .unwrap()
+    };
+    let to = |block, args| Target { block, args };
+    let zero = int(&mut f, e, 0);
+    f.terminate(e, Term::Jump(to(head, vec![zero, zero])));
+    let (i, t) = (f.block_params(head)[0], f.block_params(head)[1]);
+    let three = int(&mut f, head, 3);
+    let more = f
+        .emit(head, Op::Cmp(CmpOp::Lt, i, three), Some(IrTy::Bool))
+        .unwrap();
+    f.terminate(
+        head,
+        Term::Branch(more, to(body, vec![]), to(done, vec![])),
+    );
+    let s = f.emit(body, Op::Slot(8, 8), Some(IrTy::Ptr)).unwrap();
+    let none = int(&mut f, body, 0);
+    let first = f
+        .emit(body, Op::Cmp(CmpOp::Eq, i, none), Some(IrTy::Bool))
+        .unwrap();
+    f.terminate(body, Term::Branch(first, to(set, vec![]), to(add, vec![])));
+    let seven = int(&mut f, set, 7);
+    f.emit(set, Op::Store(s, seven), None);
+    f.terminate(set, Term::Jump(to(add, vec![])));
+    let v = f.emit(add, Op::Load(IrTy::I64, s), Some(IrTy::I64)).unwrap();
+    let sum = f
+        .emit(add, Op::Bin(BinOp::Add, t, v), Some(IrTy::I64))
+        .unwrap();
+    let one = int(&mut f, add, 1);
+    let next = f
+        .emit(add, Op::Bin(BinOp::Add, i, one), Some(IrTy::I64))
+        .unwrap();
+    f.terminate(add, Term::Jump(to(head, vec![next, sum])));
+    f.terminate(done, Term::Return(Some(t)));
+    let mut promoted = f.clone();
+    assert!(promote::run(&mut promoted));
+    let m = module_of(promoted);
+    assert!(verify_module(&m).is_empty(), "{}", print_module(&m));
+    assert_eq!(run_full(&m, "main", &[]).result.ok(), Some(Val::int(7)));
+    let (_, before, after) = both(&module_of(f));
+    assert_eq!((before, after), (Val::int(7), Val::int(7)));
+}
+
 #[test]
 fn a_slot_whose_address_escapes_stays() {
     let mut f = Func::new("main", &[], IrTy::I64);
