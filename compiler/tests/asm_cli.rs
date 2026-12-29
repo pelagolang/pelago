@@ -251,7 +251,7 @@ const ARM_OUTPUT: &str = "127\n4.5\n127\n4.5\n127\n4.5\n3660\n1\ntrue\n42\n1234\
 
 #[test]
 fn asm_runs_on_aarch64() {
-    let native = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    let native = cfg!(target_arch = "aarch64");
     let emulated = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && Command::new("qemu-aarch64")
             .arg("-version")
@@ -264,10 +264,15 @@ fn asm_runs_on_aarch64() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("prog.pel");
     std::fs::write(&file, ARM_PROGRAM).unwrap();
-    for level in ["--arch=aarch64", "--no-opt"] {
-        let exe = dir.join("prog");
+    // The native target needs no `--arch`, which macOS does not take.
+    let arch: &[&str] = if native { &[] } else { &["--arch=aarch64"] };
+    for level in [&[] as &[&str], &["--no-opt"]] {
+        let exe = dir.join(format!("prog{}", std::env::consts::EXE_SUFFIX));
         let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
-            .args(["build", "--arch=aarch64", level, "-o"])
+            .arg("build")
+            .args(arch)
+            .args(level)
+            .arg("-o")
             .arg(&exe)
             .arg(&file)
             .output()
@@ -285,7 +290,11 @@ fn asm_runs_on_aarch64() {
             c
         };
         let out = run.output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), ARM_OUTPUT, "{level}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            ARM_OUTPUT,
+            "{level:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
