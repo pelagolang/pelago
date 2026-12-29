@@ -398,10 +398,15 @@ impl<'p> Checker<'p> {
                             .map(|m| self.def(*m).name.clone())
                             .collect();
                         let mut msg = format!("`{tn}` has no field or method `{n}`");
-                        if let Some(s) = self.closest(n, cands.iter().map(|s| s.as_str())) {
+                        let near = self.closest(n, cands.iter().map(|s| s.as_str()));
+                        if let Some(s) = &near {
                             msg.push_str(&format!("; did you mean `{s}`?"));
                         }
+                        let from = self.diags.len();
                         self.err(Code::UnknownMethod, name.span, msg);
+                        if let Some(s) = near {
+                            Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                        }
                     }
                     self.tt.unknown
                 }
@@ -546,6 +551,7 @@ impl<'p> Checker<'p> {
                             if fi.value.is_some() {
                                 self.note_member(fi.name.span, fd);
                             }
+                            let from = self.diags.len();
                             match &fi.value {
                                 Some(v) => {
                                     self.check_coerce(v, ft);
@@ -559,6 +565,10 @@ impl<'p> Checker<'p> {
                                     self.coerce_at(vt, ft, fi.name.span, "this field");
                                 }
                             }
+                            let at = fi.value.as_ref().map_or(fi.name.span, |v| v.span);
+                            self.declared_at(from, fd, fname, |found| {
+                                found.code == Some(Code::TypeMismatch) && found.span() == at
+                            });
                         }
                         None => {
                             if let Some(v) = &fi.value {
@@ -568,10 +578,15 @@ impl<'p> Checker<'p> {
                             let cands: Vec<String> =
                                 all.iter().map(|m| self.def(*m).name.clone()).collect();
                             let mut msg = format!("`{tn}` has no field `{fname}`");
-                            if let Some(s) = self.closest(fname, cands.iter().map(|s| s.as_str())) {
+                            let near = self.closest(fname, cands.iter().map(|s| s.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
+                            let from = self.diags.len();
                             self.err(Code::UnknownField, fi.name.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                         }
                     }
                 }
@@ -624,7 +639,9 @@ impl<'p> Checker<'p> {
         args: &'p [Arg],
         call: Span,
         name: &str,
+        decl: Option<DefId>,
     ) {
+        let from = self.diags.len();
         let ptys: Vec<Ty> = params.iter().map(|p| self.tt.subst(p.ty, map)).collect();
         let mut filled = vec![false; params.len()];
         let mut next = 0usize;
@@ -636,11 +653,15 @@ impl<'p> Checker<'p> {
                         Some(i) => Some(i),
                         None => {
                             let mut msg = format!("`{name}` has no parameter named `{n}`");
-                            if let Some(s) = self.closest(n, params.iter().map(|p| p.name.as_str()))
-                            {
+                            let near = self.closest(n, params.iter().map(|p| p.name.as_str()));
+                            if let Some(s) = &near {
                                 msg.push_str(&format!("; did you mean `{s}`?"));
                             }
+                            let from = self.diags.len();
                             self.err(Code::BadArgumentName, l.span, msg);
+                            if let Some(s) = near {
+                                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+                            }
                             None
                         }
                     }
@@ -726,6 +747,14 @@ impl<'p> Checker<'p> {
                 call,
                 format!("`{name}` is missing {}", missing.join(", ")),
             );
+        }
+        if let Some(d) = decl {
+            let spans: Vec<Span> = args.iter().map(|a| a.value.span).collect();
+            self.declared_at(from, d, name, |found| match found.code {
+                Some(Code::TypeMismatch) => spans.contains(&found.span()),
+                Some(Code::WrongArgumentCount | Code::BadArgumentName) => true,
+                _ => false,
+            });
         }
     }
 
@@ -925,7 +954,7 @@ impl<'p> Checker<'p> {
                 let map = self.generic_map(&sig.generics, explicit, e.span);
                 self.note_call(e.span, def, &map);
                 let name = d.name.clone();
-                self.match_args(&sig.params, &map, args, e.span, &name);
+                self.match_args(&sig.params, &map, args, e.span, &name, Some(def));
                 let ret = self.tt.subst(sig.ret, &map);
                 if let Exp::Is(want) = exp {
                     // Let the expected type help generic results (`const xs: [int] = empty()`).
@@ -1073,7 +1102,7 @@ impl<'p> Checker<'p> {
         let own = self.fresh_map(&sig.generics, e.span);
         map.extend(own);
         self.note_call(e.span, init, &map);
-        self.match_args(&sig.params, &map, args, e.span, &tn);
+        self.match_args(&sig.params, &map, args, e.span, &tn, Some(init));
         // `init` returns `Self`, or `Self ! error`.
         let ret = if self.tt.kind_of(sig.ret) == &TyKind::Void {
             self.own_adt_ty(def)
@@ -1122,7 +1151,7 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let n = self.def(variant).name.clone();
-        self.match_args(&params, &map, args, e.span, &n);
+        self.match_args(&params, &map, args, e.span, &n, Some(variant));
         et
     }
 
@@ -1334,10 +1363,15 @@ impl<'p> Checker<'p> {
                 }
             }
             let cands = self.candidate_methods(recv);
-            if let Some(c) = self.closest(n, cands.iter().map(|s| s.as_str())) {
-                msg.push_str(&format!("; did you mean `{c}`?"));
+            let near = self.closest(n, cands.iter().map(|s| s.as_str()));
+            if let Some(s) = &near {
+                msg.push_str(&format!("; did you mean `{s}`?"));
             }
+            let from = self.diags.len();
             self.err(Code::UnknownMethod, name.span, msg);
+            if let Some(s) = near {
+                Diagnostic::amend(&mut self.diags, from, |d| d.did_you_mean(&s));
+            }
             return self.tt.unknown;
         };
         self.check_unsafe_call(e.span, m.def);
@@ -1384,7 +1418,7 @@ impl<'p> Checker<'p> {
         let own = self.fresh_map(&m.sig.generics, e.span);
         map.extend(own);
         self.note_call(e.span, m.def, &map);
-        self.match_args(&m.sig.params, &map, args, e.span, n);
+        self.match_args(&m.sig.params, &map, args, e.span, n, Some(m.def));
         let ret = self.tt.subst(m.sig.ret, &map);
         self.braid_rules(e, recv, n, args, ret);
         if wrap {

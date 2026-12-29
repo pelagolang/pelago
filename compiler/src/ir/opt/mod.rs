@@ -60,7 +60,7 @@ mod undo;
 mod unroll;
 mod vectorise;
 
-pub use bce::kept_checks;
+pub use bce::{kept_check_places, kept_checks};
 pub use fill::{fill_loops, filled_slots, FillLoop};
 pub use fx::{HashMap as FxHashMap, HashSet as FxHashSet};
 pub use heapcalls::{expand_heap, HEAP_FNS};

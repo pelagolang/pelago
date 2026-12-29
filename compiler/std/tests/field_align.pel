@@ -1,0 +1,30 @@
+import std.ffi
+
+struct plain {
+    x: uint8
+    @align(8) y: uint32
+    z: uint8
+}
+
+struct pair<T> {
+    tag: uint8
+    @align(16) value: T
+}
+
+fn show<T>() -> string = "#(ffi.sizeOf<T>()) #(ffi.alignOf<T>())"
+
+fn main() {
+    print(show<plain>())
+    print(show<pair<uint8>>())
+    print(show<pair<string>>())
+    var xs: [plain] = []
+    for i in 0..100 { xs.push!(plain { x: 1, y: i to uint32, z: 2 }) }
+    var sum: uint32 = 0
+    for p in xs { sum += p.y }
+    print(sum)
+    var ys = [pair<uint64> { tag: 1, value: 7 }, pair<uint64> { tag: 2, value: 9 }]
+    ys[0].value += ys[1].value
+    print(ys[0].tag, ys[0].value, ys[1].value)
+    const q = pair<string> { tag: 3, value: "kept" }
+    print(q.tag, q.value)
+}
