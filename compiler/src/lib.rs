@@ -18,6 +18,7 @@ pub mod driver;
 pub mod editors;
 pub mod embed;
 pub mod fmt;
+mod followon;
 pub mod generator;
 pub mod highlight;
 pub mod ir;
