@@ -2019,6 +2019,8 @@ impl<'a> Lowerer<'a> {
 
     /// `const x = e` / `var x = e` for a single name.
     pub(crate) fn bind_decl(&mut self, def: DefId, init: &'a Expr, vt: Ty, is_var: bool) {
+        let scope = self.f.scopes.len().saturating_sub(1);
+        self.f.decl_scopes.insert(def, scope);
         if self
             .typed
             .owned_views
@@ -2055,6 +2057,7 @@ impl<'a> Lowerer<'a> {
                     return;
                 }
                 let flag = self.own(slot, vt, true);
+                self.move_drop_out(def, slot);
                 self.bind_local(
                     def,
                     Local::Slot {
@@ -2064,6 +2067,32 @@ impl<'a> Lowerer<'a> {
                     },
                 );
             }
+        }
+    }
+
+    /// A view of `def` outlives its block: its drop goes to the scope of the variable holding the view.
+    fn move_drop_out(&mut self, def: DefId, slot: Value) {
+        let Some(holder) = self
+            .typed
+            .kept_alive
+            .lock()
+            .ok()
+            .and_then(|k| k.get(&def).copied())
+        else {
+            return;
+        };
+        let Some(&scope) = self.f.decl_scopes.get(&holder) else {
+            return;
+        };
+        let Some(top) = self.f.scopes.last_mut() else {
+            return;
+        };
+        if let Some(i) = top
+            .iter()
+            .rposition(|x| matches!(x, ScopeItem::Drop { ptr, .. } if *ptr == slot))
+        {
+            let item = top.remove(i);
+            self.f.scopes[scope].insert(0, item);
         }
     }
 

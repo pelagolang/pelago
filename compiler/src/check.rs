@@ -38,7 +38,7 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 22] = [
+const KNOWN_ATTRS: [&str; 24] = [
     "assume",
     "c",
     "longdouble",
@@ -61,11 +61,21 @@ const KNOWN_ATTRS: [&str; 22] = [
     "pure",
     "meta_limit",
     "deprecated",
+    "cases",
+    "replay",
 ];
 
 /// The words `@derive(...)` accepts.
-const DERIVABLE: [&str; 8] = [
-    "clone", "debug", "eq", "hash", "order", "show", "fromJson", "toJson",
+const DERIVABLE: [&str; 9] = [
+    "clone",
+    "debug",
+    "eq",
+    "hash",
+    "order",
+    "show",
+    "fromJson",
+    "toJson",
+    "arbitrary",
 ];
 
 /// The candidate closest to `want`, when it is close enough to be a typo.
@@ -818,6 +828,33 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `@cases(n)` and `@replay("token")` belong on a `test` block with parameters.
+    fn check_property_attrs(&mut self, i: &Item) {
+        for a in &i.attrs {
+            let name = self.name(&a.name);
+            if name != "cases" && name != "replay" {
+                continue;
+            }
+            let property = matches!(&i.kind, ItemKind::Test { params, .. } if !params.is_empty());
+            let arg = match a.args.as_slice() {
+                [e] => Some(&self.src[e.span.start as usize..e.span.end as usize]),
+                _ => None,
+            };
+            let msg = if !property {
+                format!("`@{name}` goes on a `test` block with parameters")
+            } else if name == "cases"
+                && !arg.is_some_and(|n| n.replace('_', "").parse::<u32>().is_ok_and(|n| n > 0))
+            {
+                "`@cases` takes a number above 0".to_string()
+            } else if name == "replay" && arg.and_then(|t| t.strip_prefix('"')).is_none() {
+                "`@replay` takes the token a failure printed, as a string".to_string()
+            } else {
+                continue;
+            };
+            self.error(Code::BadAttributeUse, a.name.span, msg);
+        }
+    }
+
     /// Where `@deprecated` may not be written.
     fn check_deprecated_place(&mut self, i: &Item) {
         let Some(a) = i.attrs.iter().find(|a| self.name(&a.name) == "deprecated") else {
@@ -888,6 +925,7 @@ impl Visitor for Checker<'_> {
         self.check_modifiers(i, outer);
         self.check_attrs(&i.attrs);
         self.check_deprecated_place(i);
+        self.check_property_attrs(i);
         self.check_assume(i);
         match &i.kind {
             ItemKind::Struct(d) | ItemKind::Obj(d) | ItemKind::Interface(d) => {
