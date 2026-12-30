@@ -378,6 +378,9 @@ impl Program {
                     let id = self.add_package(&package.target, &refs);
                     self.packages[id.0 as usize].dependency =
                         !package.target.starts_with("member:");
+                    // Its embeds stay inside its own folder: it never looks further up for a manifest.
+                    self.set_disk(id, &package.dir);
+                    self.packages[id.0 as usize].folder = Some(same.clone());
                     shared.insert(same, id);
                     id
                 }

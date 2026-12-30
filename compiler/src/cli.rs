@@ -10,6 +10,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--heap=",
             "--target=",
             "--arch=",
@@ -21,6 +22,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--leak-check",
             "--symbols",
             "--heap=",
@@ -41,6 +43,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--opt",
             "--no-opt",
             "--timings",
+            "--allow-embed-outside",
             "--leak-check",
             "--symbols",
             "--heap=",
@@ -124,8 +127,9 @@ fn denied(diags: &[Diagnostic]) -> bool {
         .any(|d| d.code == Some(crate::codes::Code::Deprecated))
 }
 
-pub fn check_path(path: &str, deny_deprecated: bool) {
+pub fn check_path(path: &str, embed_outside: bool, deny_deprecated: bool) {
     let mut program = crate::serve::program_with_core();
+    program.embed_outside = embed_outside;
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
         std::process::exit(2);
@@ -242,9 +246,10 @@ pub fn fix_path(path: &str, diff: bool) {
 /// `check` of several projects in one program: what they share is parsed and checked once. After the
 /// diagnostics comes one `checked <path>: ok` or `checked <path>: failed` line per path, in order; a path
 /// fails on an error in its own code or in anything it imports.
-pub fn check_paths(paths: &[String], deny_deprecated: bool) {
+pub fn check_paths(paths: &[String], embed_outside: bool, deny_deprecated: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     let mut program = crate::serve::program_with_core();
+    program.embed_outside = embed_outside;
     let mut shared = BTreeMap::new();
     let mut roots = Vec::new();
     // Every project is added before any dependency, so one that another depends on is loaded once.
@@ -356,6 +361,7 @@ pub fn ir_or_run(
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::serve::program_with_core();
     set_build_target(&mut program, flags);
+    program.embed_outside = flags.contains(&"--allow-embed-outside");
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
         eprintln!("{e}");
@@ -884,13 +890,16 @@ fn native_build(
     } else {
         base.parent().unwrap_or(base)
     };
-    let mut with_static = module.clone();
-    let linking =
-        crate::link::locate(&mut with_static, os, &lib_path(flags), base).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
-    let module = &with_static;
+    // Only a program that names libraries is changed, and a copy of the module holds all its static data.
+    let mut with_static = std::borrow::Cow::Borrowed(module);
+    let linking = module.foreign.iter().any(|f| f.lib.is_some())
+        && crate::link::locate(with_static.to_mut(), os, &lib_path(flags), base).unwrap_or_else(
+            |e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            },
+        );
+    let module: &crate::ir::Module = &with_static;
     // The cache key does not cover the linked files, so such a build is not kept.
     let cached = cached.filter(|_| !linking);
     let mut opts = crate::native::gen::Options {

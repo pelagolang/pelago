@@ -699,9 +699,18 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A window, or an `option` of one.
+    fn only_windows(&self, t: Ty) -> bool {
+        matches!(self.typed.types.kind_of(t), TyKind::Slice(_))
+    }
+
     /// A view that leaves the function may not point into anything the function owns.
     fn check_view_escape(&mut self, e: &Expr) {
         let Some(want) = self.ret else { return };
+        // A returned window was already held to static data by the type checker (`typecheck/statics.rs`).
+        if self.only_windows(want) {
+            return;
+        }
         let found = self.sources(e, want);
         // Inside a closure only what its body owns is gone when it returns.
         let own = |d: DefId| {
@@ -713,10 +722,9 @@ impl<'a> Walker<'a> {
                         .any(|(x, m)| *x == d && *m == Some(Mode::Sink))
             })
         };
-        let local = found
-            .places
-            .iter()
-            .find(|p| self.is_local(p.root) && own(p.root));
+        let local = found.places.iter().find(|p| {
+            self.is_local(p.root) && own(p.root) && !self.typed.static_consts.contains(&p.root)
+        });
         let strand = |t: Ty| matches!(self.typed.types.kind_of(t), TyKind::Adt(d, _) if matches!(self.res.def(*d).name.as_str(), "strand" | "strand_mut"));
         let is_strand = strand(want);
         let what = if is_strand { "strand" } else { "str" };

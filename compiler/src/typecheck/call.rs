@@ -480,7 +480,17 @@ impl<'p> Checker<'p> {
             }
             return self.tt.unknown;
         };
-        let def = path.segments.last().and_then(|l| self.used(l));
+        let mut def = path.segments.last().and_then(|l| self.used(l));
+        // Through a `type` alias: the struct it names, with the type arguments it fixes.
+        let mut fixed: Option<Vec<Ty>> = None;
+        if let Some(alias) = def.filter(|d| self.def(*d).kind == DefKind::TypeAlias) {
+            let written = self.lower_generic_args(args);
+            let t = self.alias_instance(alias, written, e.span);
+            if let TyKind::Adt(d, targs) = self.kind_of(t) {
+                def = Some(d);
+                fixed = Some(targs);
+            }
+        }
         let Some(def) = def.filter(|d| matches!(self.def(*d).kind, DefKind::Struct | DefKind::Obj))
         else {
             for f in fields {
@@ -502,7 +512,9 @@ impl<'p> Checker<'p> {
             );
         }
         let gens = self.adt_generics(def);
-        let map: HashMap<DefId, Ty> = if args.is_empty() {
+        let map: HashMap<DefId, Ty> = if let Some(targs) = fixed {
+            gens.iter().copied().zip(targs).collect()
+        } else if args.is_empty() {
             self.fresh_map(&gens, e.span)
         } else {
             let lowered = self.lower_generic_args(args);
@@ -1054,6 +1066,11 @@ impl<'p> Checker<'p> {
                 format!("`{name}` is a `meta fn`; it can only be called inside `meta`"),
             );
         }
+        if let Some(kind) = crate::embedfile::Kind::of(&name) {
+            if self.is_core_def(def) {
+                self.check_embed(e, &name, kind);
+            }
+        }
         if self.meta_depth == 0 {
             return;
         }
@@ -1077,6 +1094,60 @@ impl<'p> Checker<'p> {
                     "`{name}` is defined outside the language, so it cannot run at compile time"
                 ),
             );
+        }
+    }
+
+    /// An `embed` call: it must be compile-time code and name its path outright; the file is read now.
+    fn check_embed(&mut self, e: &'p Expr, name: &str, kind: crate::embedfile::Kind) {
+        if self.meta_depth == 0 {
+            self.err(
+                Code::NotAtCompileTime,
+                e.span,
+                format!("`{name}` runs while compiling; write `meta {name}(...)`"),
+            );
+            return;
+        }
+        let key = (self.file, e.span.start, e.span.end);
+        if self.embeds.contains_key(&key) {
+            return;
+        }
+        let src = &self.program.module(self.file).src;
+        let path = match &e.kind {
+            ExprKind::Call { args, .. } => match args.first().map(|a| &a.value.kind) {
+                Some(ExprKind::Str(parts)) => match parts.as_slice() {
+                    [] => Some((e.span, String::new())),
+                    [StrPart::Text(s)] => Some((
+                        args[0].value.span,
+                        src[s.start as usize..s.end as usize].to_string(),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((at, path)) = path else {
+            self.err(
+                Code::BadEmbed,
+                e.span,
+                format!("`{name}` takes its path as a plain text literal"),
+            );
+            return;
+        };
+        match crate::embedfile::load(self.program, self.file, kind, &path) {
+            Ok(found) => {
+                self.embedded += found.data.len() as u64;
+                if self.embedded > crate::embedfile::TOTAL_LIMIT {
+                    self.err(
+                        Code::BadEmbed,
+                        at,
+                        "the embedded files are over the 1 GiB limit of one program",
+                    );
+                    return;
+                }
+                self.embeds.insert(key, std::sync::Arc::new(found));
+            }
+            Err(message) => self.err(Code::BadEmbed, at, message),
         }
     }
 

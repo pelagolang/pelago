@@ -1,0 +1,25 @@
+/// A struct or obj literal can be written through a `type` alias.
+
+struct meter { n: int }
+type ruler = meter
+type rod = ruler
+
+struct pair<A, B> { a: A, b: B }
+type tagged<T> = pair<string, T>
+type fixed = pair<int, bool>
+
+obj counter { n: int }
+type tally = counter
+
+fn main() {
+    const r = ruler { n: 1 }
+    const s = rod { n: 2 }
+    const t = rod { n: s.n + 1 }
+    print(r.n + s.n + t.n)
+    const p = tagged { a: "x", b: 4 }
+    const q = tagged<bool> { a: "y", b: true }
+    const f = fixed { a: 7, b: false }
+    print(p.a, p.b, q.a, q.b, f.a, f.b)
+    const c = tally { n: 9 }
+    print(c.n)
+}
