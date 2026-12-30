@@ -1,7 +1,5 @@
 //! C types as the parser builds them.
 
-use super::lex::Token;
-
 /// The integer types, by their C names. `Char` is plain `char`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Int {
@@ -126,8 +124,8 @@ pub enum DeclKind {
     Function {
         ty: Type,
         inline: bool,
-        /// The tokens of the body, braces included, when it has one.
-        body: Option<Vec<Token>>,
+        /// Where the body is in the token stream, braces included, when it has one.
+        body: Option<(usize, usize)>,
     },
     Variable {
         ty: Type,

@@ -1,7 +1,8 @@
 //! `pelbind`: reads C headers with Pelago's own preprocessor and parser and writes `ext "C"` bindings. No C
 //! compiler is involved.
 
-pub mod cond;
+pub mod body;
+mod cond;
 pub mod consteval;
 pub mod ctype;
 pub mod emit;
@@ -14,7 +15,7 @@ pub mod target;
 
 use lex::Token;
 use paths::Search;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use target::{Arch, Os, Target};
 
@@ -132,6 +133,7 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
             })
         })
         .collect();
+    let inlines = inline_functions(&mut parser, &tokens);
     let unit = parser.unit;
     let select = emit::Selection {
         files,
@@ -142,12 +144,57 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
         "Written by pelbind from {}. Changes are lost when it is run again.",
         o.headers.join(", ")
     );
-    let mut out = emit::emit(&unit, &constants, &select, o.resolved(), &banner);
+    let mut out = emit::emit(&unit, &constants, &select, o.resolved(), &banner, &inlines);
     out.source = crate::fmt::format(&out.source)
         .map_err(|e| format!("the bindings do not parse, which is a fault in pelbind: {e}"))?;
     let mut notes = std::mem::take(&mut p.warnings);
     notes.extend(unit.unknown.iter().map(|u| format!("not understood: {u}")));
     Ok((out, notes))
+}
+
+/// The bodies of the functions written in the headers.
+fn inline_functions<'a>(
+    parser: &mut parse::Parser<'a>,
+    tokens: &'a [Token],
+) -> HashMap<String, emit::Inline> {
+    let found: Vec<(String, (usize, usize), ctype::Signature)> = parser
+        .unit
+        .decls
+        .iter()
+        .filter_map(|d| match &d.kind {
+            ctype::DeclKind::Function {
+                ty,
+                body: Some(range),
+                ..
+            } => match ty.resolved() {
+                ctype::Type::Function(s) => Some((d.name.clone(), *range, (**s).clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    found
+        .into_iter()
+        .map(|(name, (from, to), s)| {
+            let params: Option<Vec<(String, ctype::Type)>> = s
+                .params
+                .iter()
+                .map(|p| Some((p.name.clone()?, p.ty.clone())))
+                .collect();
+            let body = match &params {
+                _ if s.variadic => Err("takes any arguments".to_string()),
+                None => Err("a parameter without a name".to_string()),
+                Some(params) => parser.body(&tokens[from..to], params),
+            };
+            let params = params.unwrap_or_default();
+            let inline = emit::Inline {
+                params,
+                result: s.result,
+                body,
+            };
+            (name, inline)
+        })
+        .collect()
 }
 
 /// Parses the headers. Declarations that could not be read are listed in the result, not fatal.

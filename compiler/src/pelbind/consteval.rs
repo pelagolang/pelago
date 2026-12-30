@@ -109,7 +109,7 @@ impl Parser<'_> {
     }
 
     /// The type both sides of an operator are converted to.
-    fn common(&mut self, a: &Type, b: &Type) -> Type {
+    pub(crate) fn common(&mut self, a: &Type, b: &Type) -> Type {
         let (a, b) = (self.promote(a), self.promote(b));
         match (&a, &b) {
             (Type::Float(x), Type::Float(y)) => {
@@ -136,7 +136,7 @@ impl Parser<'_> {
         }
     }
 
-    fn promote(&mut self, t: &Type) -> Type {
+    pub(crate) fn promote(&mut self, t: &Type) -> Type {
         match t.resolved() {
             Type::Bool => Type::Int(Int::Int),
             Type::Int(Int::Char | Int::SChar | Int::UChar | Int::Short | Int::UShort) => {
@@ -320,6 +320,11 @@ impl Parser<'_> {
         )
     }
 
+    /// A unary expression, such as `sizeof x`.
+    pub(crate) fn expression_prefix(&mut self) -> Result<Value, String> {
+        self.unary()
+    }
+
     fn unary(&mut self) -> Result<Value, String> {
         self.enter()?;
         let v = self.unary_inner();
@@ -466,7 +471,7 @@ impl Parser<'_> {
         }
     }
 
-    fn member(&self, ty: &Type, name: &str, depth: u32) -> Option<Type> {
+    pub(crate) fn member(&self, ty: &Type, name: &str, depth: u32) -> Option<Type> {
         let Type::Record(id) = ty.resolved() else {
             return None;
         };

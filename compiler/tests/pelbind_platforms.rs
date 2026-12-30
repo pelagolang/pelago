@@ -55,7 +55,20 @@ fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]
         "{header}: {}",
         String::from_utf8_lossy(&bound.stderr)
     );
-    let checked = run(env!("CARGO_BIN_EXE_pelago"), &["check", out]);
+    // Bindings for another system are compiled for it: `ffi.clong` has that system's width there.
+    let checked = if options.contains(&"--target") {
+        let mut source = std::fs::read_to_string(out).expect("the bindings");
+        source.push_str("\nfn main() {}\n");
+        std::fs::write(out, source).expect("write");
+        let exe = dir.join("bindings.exe");
+        let exe = exe.to_str().expect("a UTF-8 path");
+        run(
+            env!("CARGO_BIN_EXE_pelago"),
+            &["build", "--target=windows", "-o", exe, out],
+        )
+    } else {
+        run(env!("CARGO_BIN_EXE_pelago"), &["check", out])
+    };
     assert!(
         checked.status.success(),
         "{header}: {}",

@@ -3,11 +3,14 @@
 //! What is asked for is what the named headers declare (and any `--allow` prefix), plus the types that needs. A
 //! declaration that Pelago cannot express is left out whole and listed with its reason at the end of the file.
 
+mod translate;
+
 use super::ctype::*;
 use super::layout::{self, RecordLayout};
 use super::target::{Os, Target};
 use crate::keyword::{Keyword, Strength};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+pub use translate::Inline;
 
 /// A `#define` that came to a constant.
 pub struct Constant {
@@ -54,6 +57,15 @@ struct Emitter<'a> {
     checks: Vec<String>,
     uses_ffi: bool,
     skipped: Vec<String>,
+    /// The functions written in headers, by name.
+    inlines: &'a HashMap<String, Inline>,
+    /// Those already translated; `None` while one is being translated.
+    translated: HashMap<String, Option<Mapped<bool>>>,
+    /// The helpers that convert between integer types, by what they are for.
+    conversions: HashMap<String, String>,
+    functions: Vec<String>,
+    /// External functions that translated bodies call.
+    needed: BTreeSet<String>,
 }
 
 /// A C name as a Pelago one, or `None` when it cannot be written.
@@ -730,6 +742,7 @@ pub fn emit(
     select: &Selection,
     target: Target,
     banner: &str,
+    inlines: &HashMap<String, Inline>,
 ) -> Output {
     let mut e = Emitter {
         unit,
@@ -744,6 +757,11 @@ pub fn emit(
         checks: Vec::new(),
         uses_ffi: false,
         skipped: Vec::new(),
+        inlines,
+        translated: HashMap::new(),
+        conversions: HashMap::new(),
+        functions: Vec::new(),
+        needed: BTreeSet::new(),
     };
     let wanted = |name: &str, file: u32| {
         select.files.contains(&file) || select.allow.iter().any(|a| name.starts_with(a.as_str()))
@@ -846,13 +864,20 @@ pub fn emit(
             Literal::Text(t) => format!("pub const {name} = \"{}\"", escape(t)),
         });
     }
-    let mut functions = Vec::new();
+    let mut bound = HashSet::new();
     for (_, d) in &chosen {
+        if e.inlines.contains_key(&d.name) {
+            if let Err(why) = e.inline(&d.name) {
+                e.skipped.push(format!("{}: {why}", d.name));
+            }
+            continue;
+        }
         let built = match &d.kind {
             DeclKind::Typedef(_) => continue,
-            DeclKind::Function { ty, body, .. } => {
-                if d.internal || body.is_some() {
-                    Err("defined in the header (static or inline)".into())
+            DeclKind::Function { ty, .. } => {
+                bound.insert(d.name.as_str());
+                if d.internal {
+                    Err("`static` and without a body".into())
                 } else if let Type::Function(s) = ty.resolved() {
                     e.function(d, s, &select.link)
                 } else {
@@ -870,8 +895,25 @@ pub fn emit(
             }
         };
         match built {
-            Ok(text) => functions.push(text),
+            Ok(text) => e.functions.push(text),
             Err(why) => e.skipped.push(format!("{}: {why}", d.name)),
+        }
+    }
+    // What translated bodies call and was not asked for by name.
+    for name in std::mem::take(&mut e.needed) {
+        if bound.contains(name.as_str()) {
+            continue;
+        }
+        let found = unit.decls.iter().find(|d| d.name == name && !d.internal);
+        if let Some(d) = found {
+            if let DeclKind::Function { ty, .. } = &d.kind {
+                if let Type::Function(s) = ty.resolved() {
+                    match e.function(d, s, &select.link) {
+                        Ok(text) => e.functions.push(text),
+                        Err(why) => e.skipped.push(format!("{name}: {why}")),
+                    }
+                }
+            }
         }
     }
     let mut source = String::new();
@@ -888,7 +930,7 @@ pub fn emit(
         .iter()
         .chain([&constant_lines])
         .chain(&e.helpers)
-        .chain(&functions)
+        .chain(&e.functions)
         .filter(|b| !b.is_empty())
     {
         source.push_str(block);

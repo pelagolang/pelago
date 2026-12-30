@@ -24,7 +24,7 @@ enum Name {
 
 /// Attributes that change how a thing is laid out or found.
 #[derive(Default, Clone)]
-struct Attributes {
+pub(crate) struct Attributes {
     packed: bool,
     aligned: Option<u64>,
     mode: Option<String>,
@@ -289,6 +289,59 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // ----- used by the body reader
+
+    /// Reads from other tokens of the same stream, in a scope of their own.
+    pub(crate) fn enter_tokens(&mut self, tokens: &'a [Token]) -> (&'a [Token], usize, usize) {
+        let saved = (self.tokens, self.at, self.scopes.len());
+        (self.tokens, self.at, self.depth) = (tokens, 0, 0);
+        self.open_scope();
+        saved
+    }
+
+    pub(crate) fn leave_tokens(&mut self, saved: (&'a [Token], usize, usize)) {
+        (self.tokens, self.at) = (saved.0, saved.1);
+        self.scopes.truncate(saved.2);
+        self.depth = 0;
+    }
+
+    pub(crate) fn open_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub(crate) fn close_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub(crate) fn local(&mut self, name: &str, ty: Type) {
+        self.define(name, Name::Object(ty));
+    }
+
+    /// Whether `name` is a parameter or a local: an object declared inside the outermost scope.
+    pub(crate) fn is_local(&self, name: &str) -> bool {
+        self.scopes[1..]
+            .iter()
+            .any(|s| matches!(s.get(name), Some(Name::Object(_))))
+    }
+
+    /// The base type of a declaration inside a function, and whether it is `static` or a `typedef`.
+    pub(crate) fn local_base(&mut self) -> Parsed<((Type, Attributes), bool)> {
+        let spec = self.specifiers()?;
+        let Some(base) = spec.ty.clone() else {
+            return Err(format!("expected a type, found `{}`", self.peek()));
+        };
+        Ok(((base, spec.attributes), spec.internal || spec.typedef))
+    }
+
+    pub(crate) fn local_declarator(&mut self, base: &(Type, Attributes)) -> Parsed<(String, Type)> {
+        let mut d = self.declarator()?;
+        let mut a = base.1.clone();
+        merge(&mut a, &d.attributes);
+        let ty = self.build(base.0.clone(), std::mem::take(&mut d.wraps), &a)?;
+        let name = d.name.clone().ok_or("a declaration without a name")?;
+        Ok((name, ty))
+    }
+
     // ----- used by the expression reader
 
     pub(crate) fn target(&self) -> Target {
@@ -517,12 +570,12 @@ impl<'a> Parser<'a> {
             } else if matches!(ty.resolved(), Type::Function(_)) {
                 let mut body = None;
                 if first && (self.peek() == "{" || self.old_style_parameters()) {
-                    let start = self.at;
                     while !self.done() && self.peek() != "{" {
                         self.at += 1;
                     }
+                    let start = self.at;
                     self.skip_group();
-                    body = Some(self.tokens[start..self.at.min(self.tokens.len())].to_vec());
+                    body = Some((start, self.at.min(self.tokens.len())));
                 }
                 let has_body = body.is_some();
                 self.define(&name, Name::Object(ty.clone()));

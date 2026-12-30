@@ -426,3 +426,45 @@ fn bindings_call_a_c_library() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Functions written in a header do in Pelago what they do in C.
+#[test]
+fn translated_inline_functions_behave_as_in_c() {
+    if Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("skipped: gcc is not installed");
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pelbind");
+    let tmp = scratch("inline");
+    let out = tmp.join("inline.pel");
+    let header = dir.join("inline.h");
+    let bound = pelbind(&[header.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let exe = tmp.join("inline_c");
+    let built = Command::new("gcc")
+        .args(["-w", "-o"])
+        .arg(&exe)
+        .arg(dir.join("inline.c"))
+        .status()
+        .expect("gcc runs");
+    assert!(built.success());
+    let expected = Command::new(&exe).output().expect("the C program runs");
+    let mut program = std::fs::read_to_string(&out).unwrap();
+    program.push_str(&std::fs::read_to_string(dir.join("inline_main.pel")).unwrap());
+    std::fs::write(&out, program).unwrap();
+    let ran = pelago(&["run", "--native", out.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+}
