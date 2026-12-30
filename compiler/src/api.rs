@@ -48,6 +48,101 @@ pub fn summary(dir: &Path) -> Result<Vec<String>, String> {
     Ok(out.into_iter().collect())
 }
 
+/// The public names marked `@deprecated`, one per line: `module.name`, the version (may be empty) and the
+/// message (may be empty), separated by tabs.
+pub fn deprecations(dir: &Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    crate::package::collect_files(dir, dir, &mut files)?;
+    let mut out = BTreeSet::new();
+    for (module, src) in &files {
+        let (parsed, lex_errors) = crate::parser::parse_source(src);
+        if !lex_errors.is_empty() || !parsed.errors.is_empty() {
+            return Err(format!("{module}: does not parse"));
+        }
+        for s in &parsed.file.stmts {
+            if let StmtKind::Item(i) = &s.kind {
+                marked(src, module, i, &mut out);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn mark(src: &str, name: &str, attrs: &[Attr], out: &mut BTreeSet<String>) {
+    if let Some(d) = crate::deprecation::read(attrs, src) {
+        let clean = |s: Option<String>| s.unwrap_or_default().replace(['\t', '\n', '\r'], " ");
+        out.insert(format!("{name}\t{}\t{}", clean(d.since), clean(d.message)));
+    }
+}
+
+/// `item` and what is public inside it, under the dotted name `owner`.
+fn marked(src: &str, owner: &str, item: &Item, out: &mut BTreeSet<String>) {
+    let seen = public(item.mods.vis);
+    let inside = |name: &Ident| format!("{owner}.{}", name.text(src));
+    let members = |owner: &str, list: &[Member], all: bool, out: &mut BTreeSet<String>| {
+        for m in list {
+            match m {
+                Member::Field(f) if all || public(f.vis) => {
+                    mark(src, &format!("{owner}.{}", f.name.text(src)), &f.attrs, out);
+                }
+                Member::Field(_) => {}
+                Member::Item(i) => {
+                    if all || public(i.mods.vis) {
+                        if let ItemKind::Fn(f) = &i.kind {
+                            mark(src, &format!("{owner}.{}", f.name.text(src)), &i.attrs, out);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    match &item.kind {
+        ItemKind::Impl(i) => {
+            let ty = i.for_type.as_ref().unwrap_or(&i.target);
+            let ty = &src[ty.span.start as usize..ty.span.end as usize];
+            members(&format!("{owner}.{ty}"), &i.members, false, out);
+        }
+        _ if !seen => {}
+        ItemKind::Fn(f) => mark(src, &inside(&f.name), &item.attrs, out),
+        ItemKind::Struct(t) | ItemKind::Obj(t) | ItemKind::Interface(t) => {
+            mark(src, &inside(&t.name), &item.attrs, out);
+            let all = matches!(item.kind, ItemKind::Interface(_));
+            members(&inside(&t.name), &t.members, all, out);
+        }
+        ItemKind::Enum(e) => {
+            let name = inside(&e.name);
+            mark(src, &name, &item.attrs, out);
+            for v in &e.variants {
+                mark(src, &format!("{name}.{}", v.name.text(src)), &v.attrs, out);
+            }
+            for i in e.items.iter().filter(|i| public(i.mods.vis)) {
+                marked(src, &name, i, out);
+            }
+        }
+        ItemKind::TypeAlias { name, .. } => mark(src, &inside(name), &item.attrs, out),
+        ItemKind::Decl(d) => {
+            let mut names = Vec::new();
+            crate::resolve::collect_pattern_names(&d.pattern, &mut names);
+            for (name, _) in names {
+                mark(src, &inside(&name), &item.attrs, out);
+            }
+        }
+        ItemKind::Mod {
+            path,
+            body: Some(body),
+        } => {
+            let path: Vec<&str> = path.segments.iter().map(|s| s.text(src)).collect();
+            let inner = format!("{owner}.{}", path.join("."));
+            for s in body {
+                if let StmtKind::Item(i) = &s.kind {
+                    marked(src, &inner, i, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn public(v: Vis) -> bool {
     matches!(v, Vis::Pub | Vis::Export)
 }
@@ -245,6 +340,18 @@ mod tests {
         let out = summary(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         out
+    }
+
+    #[test]
+    fn deprecated_public_names_are_listed() {
+        let dir = std::env::temp_dir().join(format!("pelago-api-dep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "@deprecated(\"use g\", since: \"0.2.0\")\npub fn f() {}\n@deprecated\nfn hidden() {}\npub struct p {\n    @deprecated\n    pub x: int\n}\npub enum e {\n    @deprecated(\"gone\")\n    a\n    b\n}\n";
+        std::fs::write(dir.join("m.pel"), src).unwrap();
+        let out = deprecations(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(out, ["m.e.a\t\tgone", "m.f\t0.2.0\tuse g", "m.p.x\t\t"]);
     }
 
     #[test]
