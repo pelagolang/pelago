@@ -396,7 +396,9 @@ fn tls_streams_work_over_a_socket() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests/system");
     let src = std::fs::read_to_string(dir.join("tls_socket.pel")).unwrap();
     let expected = std::fs::read_to_string(dir.join("tls_socket.out")).unwrap();
-    let (out, err, code) = run_with(&["--native"], &src, &[], "");
+    // Not optimised: the trace test above already builds `std.tls` optimised, and optimising it again
+    // costs far more than this exchange takes.
+    let (out, err, code) = run_with(&["--native", "--no-opt"], &src, &[], "");
     assert_eq!(out, expected, "{err}");
     assert_eq!(code, 0);
 }
@@ -534,6 +536,28 @@ fn main() -> void ! error {{
     judge("refused");
     drop(added);
     judge("refused");
+
+    // A bundled root marked "never trust" is left out of the system's set.
+    let bundle = std::fs::read_to_string("/etc/ssl/cert.pem").unwrap();
+    let end = "-----END CERTIFICATE-----";
+    let start = bundle.find("-----BEGIN CERTIFICATE-----").unwrap();
+    let first = &bundle[start..bundle.find(end).unwrap() + end.len()];
+    let bundled = file("bundled.pem");
+    std::fs::write(&bundled, format!("{first}\n")).unwrap();
+    let count = "import std.x509\n\nfn main() -> void ! error {\n    print((x509.roots.system()?).len())\n}\n";
+    let roots = || {
+        let (out, err, code) = run_with(&["--native"], count, &[], "");
+        assert_eq!(code, 0, "{out}{err}");
+        out.trim().parse::<u32>().unwrap()
+    };
+    let before = roots();
+    #[rustfmt::skip]
+    run("sudo", &["security", "add-trusted-cert", "-d", "-r", "deny", "-k", "/Library/Keychains/System.keychain", &bundled]);
+    let after = roots();
+    let _ = std::process::Command::new("sudo")
+        .args(["security", "remove-trusted-cert", "-d", &bundled])
+        .status();
+    assert_eq!(after, before - 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1898,4 +1922,19 @@ fn an_outcome_is_reported_when_child_signals_are_ignored() {
         "{out:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `security trust-settings-export` writes, read for the certificates never to be trusted.
+#[test]
+fn x509_reads_denied_roots_from_trust_settings() {
+    let src = r#"import std.x509
+
+fn main() {
+    const plist = "<key>trustList</key>\n<dict>\n<key>0123456789ABCDEF0123456789ABCDEF01234567</key>\n<dict>\n<key>kSecTrustSettingsResult</key>\n<integer>3</integer>\n</dict>\n<key>1111111111111111111111111111111111111111</key>\n<dict>\n<key>kSecTrustSettingsResult</key>\n<integer>1</integer>\n</dict>\n</dict>\n"
+    print(x509.deniedInTrustSettings(plist))
+}
+"#;
+    let (out, err, code) = run_with(&["--native"], src, &[], "");
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out, "[\"0123456789abcdef0123456789abcdef01234567\"]\n");
 }

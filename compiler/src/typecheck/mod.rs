@@ -164,6 +164,9 @@ pub struct Typed {
     /// The `const` texts that hold a copy of their own, as their source is changed while they are still
     /// used. Filled by `values::check`; lowering makes the copy.
     pub owned_views: std::sync::Mutex<std::collections::HashSet<DefId>>,
+    /// Text arguments the value checker gives their own copy, because the same call changes or gives away
+    /// what they point into. Filled by `values::check`.
+    pub copied_args: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -891,6 +894,7 @@ impl<'p> Checker<'p> {
             passed_errors: self.passed_errors,
             moved_names: Default::default(),
             owned_views: Default::default(),
+            copied_args: Default::default(),
             linear,
             async_fns: {
                 let inner: Vec<(DefId, Ty)> =
