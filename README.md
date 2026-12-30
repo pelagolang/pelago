@@ -61,6 +61,7 @@ pelago fmt libs apps     # format
 
 - A new package is a folder under `libs/` or `apps/` with an `islet.yaml`. After changing members or dependencies, run `islet lock .` and `islet install .`, and commit `islet.lock`.
 - Import another package's module as `import syntax.lexer`, and list the package under `dependencies`.
+- A module that grows past about 600 lines is split: `assembler.pel` in front, its parts in `assembler/`.
 - Branches for this work start from `self-hosting`, and pull requests target it.
 
 ## License
