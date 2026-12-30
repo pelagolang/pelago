@@ -27,9 +27,6 @@ meta if target.os == macos {
 }
 pub const eInterrupted = 4
 
-/// The most sockets the system tells of in one look.
-const newsAtOnce = 512
-
 /// The most parts one gathered write hands the system.
 const maxParts = 64
 
@@ -388,9 +385,8 @@ meta if target.os == linux {
             rtFree(time)
             rtFree(p)
         }
-        /// Room for many at once: a busy server has hundreds ready. The system writes what is read.
-        const events = rtAlloc(newsAtOnce * eventSize)
-        const n = unsafe { linux.syscall6(sysEpollWait, queue, rtAddrInt(events), newsAtOnce, 0, 0, 8) }
+        const events = zeroed(64 * eventSize)
+        const n = unsafe { linux.syscall6(sysEpollWait, queue, rtAddrInt(events), 64, 0, 0, 8) }
         if n > 0 {
             rtLock()
             for e of 0..n {
@@ -633,12 +629,12 @@ meta if target.os == macos {
 
     //~ Waits up to `nanos` (negative: for good) for news and tells the scheduler.
     pub fn askNews(nanos: int) {
-        const events = rtAlloc(newsAtOnce * 32)
+        const events = zeroed(64 * 32)
         const time = rtAlloc(16)
         rtStoreInt(time, nanos < 0 ? 0 : nanos / 1000000000)
         rtStoreInt(rtOffset(time, 8), nanos < 0 ? 0 : nanos % 1000000000)
         const limit = nanos < 0 ? 0 : rtAddrInt(time)
-        const n = unsafe { macos.syscall6(363, rtPollQueue - 1, 0, 0, rtAddrInt(events), newsAtOnce, limit) }
+        const n = unsafe { macos.syscall6(363, rtPollQueue - 1, 0, 0, rtAddrInt(events), 64, limit) }
         if n > 0 {
             rtLock()
             for e of 0..n {
