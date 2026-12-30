@@ -620,3 +620,52 @@ fn wrappers_need_no_unsafe() {
         let _ = std::fs::remove_dir_all(tmp);
     }
 }
+
+/// Two targets give one file: what differs goes under `meta if`.
+#[test]
+fn several_targets_share_one_file() {
+    let mingw = "/usr/x86_64-w64-mingw32";
+    if !cfg!(target_os = "linux") || !std::path::Path::new(mingw).is_dir() {
+        eprintln!("skipped: needs Linux and MinGW-w64's headers");
+        return;
+    }
+    let tmp = scratch("multi");
+    let header = tmp.join("multi.h");
+    std::fs::write(
+        &header,
+        "#ifdef _WIN32\nint win_only(void);\n#else\nint unix_only(void);\n#endif\nstruct s { long n; };\nint both(struct s *s);\n",
+    )
+    .unwrap();
+    let out = tmp.join("multi.pel");
+    let bound = pelbind(&[
+        header.to_str().unwrap(),
+        "--target",
+        "linux",
+        "--target",
+        "windows",
+        "--sysroot",
+        mingw,
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let mut source = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        source.contains("meta if target.os == windows {")
+            && source.matches("fn both(").count() == 1,
+        "{source}"
+    );
+    source.push_str("\nfn main() {}\n");
+    std::fs::write(&out, source).unwrap();
+    let checked = pelago(&["check", out.to_str().unwrap()]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+}

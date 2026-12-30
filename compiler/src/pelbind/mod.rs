@@ -9,6 +9,7 @@ pub mod emit;
 pub mod hints;
 pub mod layout;
 pub mod lex;
+pub mod merge;
 pub mod parse;
 pub mod paths;
 pub mod pp;
@@ -25,7 +26,8 @@ const USAGE: &str = "usage: pelbind <header>... [-o <file.pel>]
     --link <lib>        the library for `@link`
     --allow <prefix>    also take names with this prefix from any header
     -I <dir>  -D <name[=value]>  -U <name>
-    --target <linux|windows|macos>  --arch <x86_64|aarch64>  --sysroot <dir>
+    --target <linux|windows|macos>  (repeat for one file over several; --arch and --sysroot follow their own)
+     --arch <x86_64|aarch64>  --sysroot <dir>
     --check             fail if the file given with -o is out of date; write nothing
     --preprocess-only   print the preprocessed tokens
     --layouts           print every struct's size and offsets
@@ -465,6 +467,33 @@ fn configure(o: &mut Options, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The bindings for each target, merged when there are several. What else is known of them is the first's.
+fn bind_each(
+    o: &mut Options,
+    targets: &[(Target, String)],
+) -> Result<(emit::Output, Vec<String>), String> {
+    let mut first: Option<emit::Output> = None;
+    let mut sources = Vec::new();
+    let mut resolved = Vec::new();
+    let mut notes = Vec::new();
+    for (target, sysroot) in targets {
+        (o.target, o.sysroot) = (*target, sysroot.clone());
+        let (out, more) = bind(o)?;
+        resolved.push(o.resolved());
+        notes.extend(more);
+        sources.push(out.source.clone());
+        first.get_or_insert(out);
+    }
+    let mut out = first.ok_or("no target")?;
+    if sources.len() > 1 {
+        let merged = merge::merge(&sources, &resolved);
+        out.source = crate::fmt::format(&merged).map_err(|e| {
+            format!("the merged bindings do not parse, which is a fault in pelbind: {e}")
+        })?;
+    }
+    Ok((out, notes))
+}
+
 /// The command line. Returns the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
     let mut o = Options::default();
@@ -474,6 +503,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut check = false;
     let mut config = None;
     let mut wrappers: Option<String> = None;
+    // Each `--target` starts another; `--arch` and `--sysroot` belong to the one before them.
+    let mut others: Vec<(Target, String)> = Vec::new();
+    let mut targeted = false;
     let mut it = args.iter();
     let wrong = |message: String| {
         eprintln!("pelbind: {message}\n{USAGE}");
@@ -514,6 +546,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "-U" => o.defines.push_str(&format!("#undef {}\n", value()?)),
                 "--sysroot" => o.sysroot = value()?,
                 "--target" => {
+                    if targeted {
+                        others.push((o.target, std::mem::take(&mut o.sysroot)));
+                        o.target.arch = Target::host().arch;
+                    }
+                    targeted = true;
+
                     o.target.os = match value()?.as_str() {
                         "linux" => Os::Linux,
                         "windows" => Os::Windows,
@@ -551,10 +589,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         return wrong("no header given".into());
     }
     // Headers of the running system must not stand in for another target's.
+    others.push((o.target, std::mem::take(&mut o.sysroot)));
     let host = Target::host();
-    if (o.target.os, o.target.arch) != (host.os, host.arch) && o.sysroot.is_empty() {
+    if others
+        .iter()
+        .any(|(t, root)| (t.os, t.arch) != (host.os, host.arch) && root.is_empty())
+    {
         return wrong("another target needs its headers: pass --sysroot".into());
     }
+    if others.len() > 1 && (dump || preprocess_only) {
+        return wrong("`--layouts` and `--preprocess-only` take one target".into());
+    }
+    (o.target, o.sysroot) = others[0].clone();
     if wrappers.is_some() && output.is_none() {
         return wrong("`--wrappers` needs `-o`: they import that module".into());
     }
@@ -569,7 +615,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     } else if preprocess_only {
         preprocess(&o).map(|(tokens, warnings)| (render(&tokens), warnings))
     } else {
-        bind(&o).and_then(|(out, mut notes)| {
+        bind_each(&mut o, &others).and_then(|(out, mut notes)| {
             if let (Some(_), Some(raw)) = (&wrappers, &output) {
                 let raw = std::path::Path::new(raw)
                     .file_stem()
