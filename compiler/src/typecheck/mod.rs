@@ -165,6 +165,9 @@ pub struct Typed {
     /// The `const` texts that hold a copy of their own, as their source is changed while they are still
     /// used. Filled by `values::check`; lowering makes the copy.
     pub owned_views: std::sync::Mutex<std::collections::HashSet<DefId>>,
+    /// Variables a view outlives, with the outermost variable holding it: they are dropped with that one's
+    /// scope instead of their own. Filled by `values::check`.
+    pub kept_alive: std::sync::Mutex<std::collections::HashMap<DefId, DefId>>,
     /// Text arguments the value checker gives their own copy, because the same call changes or gives away
     /// what they point into. Filled by `values::check`.
     pub copied_args: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
@@ -190,6 +193,8 @@ pub struct Typed {
     pub static_consts: std::collections::HashSet<DefId>,
     /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
     pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
+    /// Lowering may leave large embedded files on disk, for the writer of the executable to copy.
+    pub stream_embeds: bool,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
@@ -900,6 +905,7 @@ impl<'p> Checker<'p> {
             passed_errors: self.passed_errors,
             moved_names: Default::default(),
             owned_views: Default::default(),
+            kept_alive: Default::default(),
             copied_args: Default::default(),
             linear,
             async_fns: {
@@ -926,6 +932,7 @@ impl<'p> Checker<'p> {
             member_uses: self.member_uses,
             static_consts,
             embeds: self.embeds,
+            stream_embeds: false,
             iface_eq_hash,
             implements: std::mem::take(&mut self.implements),
             tys,

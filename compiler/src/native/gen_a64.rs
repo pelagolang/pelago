@@ -82,11 +82,16 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     if let Some(l) = linked {
         g.foreign_direct = l.entry.iter().map(|e| e.map(|_| g.a.new_label())).collect();
     }
-    let (offs, mut bss) =
-        super::place_module_data(&super::used_data(m), &mut g.data, opts.target == Os::Linux);
+    g.data.hole = m.hole.clone();
+    let (offs, mut bss) = super::place_module_data(
+        &super::used_data(m),
+        &mut g.data,
+        opts.target == Os::Linux,
+        &super::used_files_on_disk(m),
+    );
     g.data_off = offs;
     if let Some(p) = &mut place {
-        bss = p.zeroed(g.data.bytes.len(), bss);
+        bss = p.zeroed(g.data.len(), bss);
     }
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.
@@ -326,7 +331,7 @@ impl<'m> Gen<'m> {
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
     #[allow(dead_code)]
     pub(super) fn place_data(&mut self, bss: bool) -> usize {
-        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss);
+        let (offs, zeroed) = super::place_module_data(&self.m.data, &mut self.data, bss, &[]);
         self.data_off = offs;
         zeroed
     }

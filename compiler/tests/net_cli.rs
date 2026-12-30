@@ -300,7 +300,11 @@ fn main() -> void ! io_error {
         idle.push!(spawn([sink at] () ~> {
             var s = switch tcp.connect(at) {
                 case ok(c): c
-                case err(_): return 0
+                case err(e): {
+                    /// Standard error: the test throws standard output away, and a panic writes there.
+                    io.eprint("no connect, code #(e.code): #e")
+                    panic("no connect")
+                }
             }
             var buf: [byte] = [0, 0, 0, 0]
             switch s.read!(buf[..]!) {
@@ -314,7 +318,7 @@ fn main() -> void ! io_error {
     const echo = spawn([sink at] () ~> {
         var s = switch tcp.connect(at) {
             case ok(c): c
-            case err(_): return 0
+            case err(e): panic("no connect, code #(e.code): #e")
         }
         var buf: [byte] = [0, 0, 0, 0]
         var n = 0
@@ -637,21 +641,14 @@ fn ending_with_workers_is_clean() {
         let marked = format!("    io.eprint(\"{reached}\")\n{before}");
         program = program.replacen(before, &marked, 1);
     }
-    // A mark for each client that connected and each one accepted, and why one did not connect: a client that
-    // gives up leaves `main` waiting for it for good.
-    for (at, marked) in [
-        (
-            "                case err(_): return 0\n            }\n",
-            "                case err(e): {\n                    io.eprint(\"no connect: #e\")\n                    return 0\n                }\n            }\n            io.eprint(\"c\")\n",
-        ),
-        (
-            "{ held.push!(server.accept!()?) }\n",
-            "{\n        held.push!(server.accept!()?)\n        io.eprint(\"a\")\n    }\n",
-        ),
-    ] {
-        assert!(program.contains(at), "{at}");
-        program = program.replacen(at, marked, 1);
-    }
+    // And a mark for each connection accepted.
+    let at = "{ held.push!(server.accept!()?) }\n";
+    assert!(program.contains(at), "{at}");
+    program = program.replacen(
+        at,
+        "{\n        held.push!(server.accept!()?)\n        io.eprint(\"a\")\n    }\n",
+        1,
+    );
     let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prog.pel"), program).unwrap();

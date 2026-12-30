@@ -18,6 +18,7 @@ pub mod deprecation;
 pub mod deps;
 pub mod derive;
 pub mod diag;
+mod draw;
 pub mod driver;
 pub mod editors;
 pub mod embed;

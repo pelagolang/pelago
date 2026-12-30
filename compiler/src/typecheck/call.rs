@@ -1276,7 +1276,7 @@ impl<'p> Checker<'p> {
         };
         match crate::embedfile::load(self.program, self.file, kind, &path) {
             Ok(found) => {
-                self.embedded += found.data.len() as u64;
+                self.embedded += found.data.len();
                 if self.embedded > crate::embedfile::TOTAL_LIMIT {
                     self.err(
                         Code::BadEmbed,

@@ -31,7 +31,7 @@ impl Parser<'_> {
     }
 
     fn error_pattern(&mut self, what: &str) -> Pattern {
-        self.error_expected(what);
+        self.error_name(what);
         let s = self.tok().span.start;
         Pattern {
             kind: PatternKind::Error,

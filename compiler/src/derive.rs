@@ -9,6 +9,7 @@
 
 use crate::ast::*;
 use crate::codes::Code;
+use crate::draw::Drawer;
 use crate::span::Span;
 use std::fmt::Write;
 
@@ -50,6 +51,21 @@ pub fn expand(src: &str, file: &File) -> Expansion {
         tparams: Vec::new(),
     };
     let mut blocks = Vec::new();
+    for stmt in &file.stmts {
+        let StmtKind::Item(item) = &stmt.kind else {
+            continue;
+        };
+        if derives(src, &item.attrs, "arbitrary") {
+            if let Some(attr) = item.attrs.iter().find(|a| a.name.text(src) == "derive") {
+                blocks.push(Block {
+                    start: g.out.len(),
+                    attr: attr.span,
+                    by: "@derive(arbitrary)".to_string(),
+                });
+            }
+            g.arbitrary(item);
+        }
+    }
     for stmt in &file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
             continue;
@@ -123,6 +139,95 @@ struct Slot {
 }
 
 impl<'a> Gen<'a> {
+    /// `<name>Arbitrary`: each part drawn from a `std.gen` tape, so the module imports `std.gen`.
+    fn arbitrary(&mut self, item: &Item) {
+        let (name, generics) = match &item.kind {
+            ItemKind::Struct(d) => (d.name, &d.generics),
+            ItemKind::Enum(d) => (d.name, &d.generics),
+            _ => {
+                let msg = "`arbitrary` can be derived for a struct or an enum";
+                return self.fail(Code::CannotDerive, item.span, msg);
+            }
+        };
+        if !generics.params.is_empty() {
+            let msg = "`arbitrary` cannot be derived for a generic type";
+            return self.fail(Code::CannotDerive, item.span, msg);
+        }
+        let name = name.text(self.src).to_string();
+        let mut drawer = Drawer::new("gen", format!("{name}Arbitrary"));
+        let body = match &item.kind {
+            ItemKind::Struct(d) => {
+                let fields: Vec<String> = d
+                    .members
+                    .iter()
+                    .filter_map(|m| match m {
+                        Member::Field(f) => {
+                            let field = f.name.text(self.src);
+                            Some(format!("{field}: {}", drawer.draw(self.src, &f.ty)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                format!(
+                    "    const made__ = {name} {{ {} }}\n    tp__.leave!()\n    made__\n",
+                    fields.join(", ")
+                )
+            }
+            ItemKind::Enum(d) => {
+                // The variants that hold no value of this type come first: 0 is the simplest, and only
+                // they are picked once values are nested deep.
+                let holds_itself = |v: &Variant| {
+                    v.fields.iter().any(|f| {
+                        self.text(f.ty.span)
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .any(|w| w == name)
+                    })
+                };
+                let mut variants: Vec<&Variant> = d.variants.iter().collect();
+                variants.sort_by_key(|v| holds_itself(v));
+                let flat = variants.iter().filter(|v| !holds_itself(v)).count();
+                let all = variants.len();
+                let flat = if flat == 0 { all } else { flat };
+                let mut body =
+                    format!("    const k__ = tp__.below!(tp__.deep() ? {flat} : {all})\n");
+                for (k, v) in variants.iter().enumerate() {
+                    let values: Vec<String> = v
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let value = drawer.draw(self.src, &f.ty);
+                            match &f.label {
+                                Some(l) => format!("{}: {value}", l.text(self.src)),
+                                None => value,
+                            }
+                        })
+                        .collect();
+                    let mut made = format!(".{}", v.name.text(self.src));
+                    if !values.is_empty() {
+                        made = format!("{made}({})", values.join(", "));
+                    }
+                    let arm = format!("const made__: {name} = {made}\n        tp__.leave!()\n        return made__");
+                    if k + 1 < all {
+                        let _ = writeln!(body, "    if k__ == {k} {{\n        {arm}\n    }}");
+                    } else {
+                        let _ = writeln!(body, "    {arm}");
+                    }
+                }
+                body
+            }
+            _ => return,
+        };
+        let vis = match item.mods.vis {
+            Vis::Pub | Vis::Export => "pub ",
+            _ => "",
+        };
+        let _ = write!(
+            self.out,
+            "{}{vis}fn {name}Arbitrary(inout tp__: gen.tape) -> {name} {{\n    tp__.enter!()\n{body}}}\n",
+            drawer.code
+        );
+    }
+
     fn text(&self, s: Span) -> &'a str {
         &self.src[s.start as usize..s.end as usize]
     }

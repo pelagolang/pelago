@@ -68,6 +68,11 @@ fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagno
                     .lock()
                     .expect("no checker panicked")
                     .extend(owned);
+                typed
+                    .kept_alive
+                    .lock()
+                    .expect("no thread panicked holding the lock")
+                    .extend(w.kept_alive);
                 return w.diags;
             }
             owned.extend(w.wants_copy);
@@ -267,6 +272,10 @@ struct Walker<'a> {
     /// The `const` texts that keep a copy of their own, and those this pass found that need one.
     owned: HashSet<DefId>,
     wants_copy: HashSet<DefId>,
+    /// Variables declared by one name with a value.
+    simple_decls: HashSet<DefId>,
+    /// See `Typed::kept_alive`.
+    kept_alive: std::collections::HashMap<DefId, DefId>,
     /// Braids a `for` loop is changing through a `strand_mut`; the body may not use them.
     lent_braids: Vec<DefId>,
     lending_closures: HashSet<u32>,
@@ -336,6 +345,8 @@ impl<'a> Walker<'a> {
             met_strand_fn: Default::default(),
             owned: HashSet::new(),
             wants_copy: HashSet::new(),
+            simple_decls: HashSet::new(),
+            kept_alive: Default::default(),
             lending_closures: HashSet::new(),
             ret: None,
             strand_views: HashSet::new(),
@@ -935,7 +946,11 @@ impl<'a> Walker<'a> {
             })
             .collect();
         inner.sort_by_key(|d| self.res.def(*d).span.start);
-        if let Some(&d) = inner.first() {
+        if !outside && inner.iter().all(|&d| self.can_keep_alive(d, home)) {
+            for &d in &inner {
+                self.keep_alive(d, root);
+            }
+        } else if let Some(&d) = inner.first() {
             let (n, r) = (self.name_of(d), self.name_of(root));
             self.report(Code::EscapingView,
                 value.span,
@@ -948,6 +963,48 @@ impl<'a> Walker<'a> {
         self.looks_at.entry(root).or_default().extend(into);
         if self.lends(value) {
             self.lending.insert(root);
+        }
+    }
+
+    /// Whether `d` can be dropped with an outer scope (`home`) rather than its own: a plain `string` or
+    /// list, declared by name, with no loop between the two (each pass would need its own).
+    fn can_keep_alive(&self, d: DefId, home: usize) -> bool {
+        let Some(&depth) = self.depths.get(&d) else {
+            return false;
+        };
+        let plain =
+            self.typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| match self.typed.types.kind_of(*t) {
+                    TyKind::String => true,
+                    TyKind::List(e) => matches!(
+                        self.typed.types.kind_of(*e),
+                        TyKind::String
+                            | TyKind::Int(_)
+                            | TyKind::Float(_)
+                            | TyKind::Bool
+                            | TyKind::Char
+                    ),
+                    _ => false,
+                });
+        plain
+            && home > 1
+            && self.simple_decls.contains(&d)
+            && !self
+                .loops
+                .iter()
+                .any(|l| l.scope_depth >= home && l.scope_depth < depth)
+    }
+
+    fn keep_alive(&mut self, d: DefId, holder: DefId) {
+        let depth = |w: &Self, x: DefId| w.depths.get(&x).copied().unwrap_or(usize::MAX);
+        let wider = self
+            .kept_alive
+            .get(&d)
+            .is_none_or(|&old| depth(self, holder) < depth(self, old));
+        if wider {
+            self.kept_alive.insert(d, holder);
         }
     }
 
@@ -1086,6 +1143,7 @@ impl<'a> Walker<'a> {
         }
         if let (PatternKind::Binding { name, .. }, Some(init)) = (&d.pattern.kind, &d.init) {
             if let Some(&def) = self.res.decls.get(&(self.file, name.span.start)) {
+                self.simple_decls.insert(def);
                 self.track_view(def, init);
                 self.met_strand_fn.set(false);
                 let mut into = self.looked_at(init);
@@ -2913,11 +2971,22 @@ impl<'a> Walker<'a> {
                 // The same rules as storing it here: nothing shorter-lived than the container may go in.
                 let home = self.depths.get(&root).copied().unwrap_or(usize::MAX);
                 let outside = self.binds.get(&root) == Some(&Bind::Inout);
-                let short = found.places.iter().map(|p| p.root).find(|d| {
-                    *d != root
-                        && (outside && self.is_local(*d)
-                            || self.depths.get(d).is_some_and(|x| *x > home))
-                });
+                let mut short: Vec<DefId> = found
+                    .places
+                    .iter()
+                    .map(|p| p.root)
+                    .filter(|d| {
+                        *d != root
+                            && (outside && self.is_local(*d)
+                                || self.depths.get(d).is_some_and(|x| *x > home))
+                    })
+                    .collect();
+                if !outside && short.iter().all(|&d| self.can_keep_alive(d, home)) {
+                    for d in short.drain(..) {
+                        self.keep_alive(d, root);
+                    }
+                }
+                let short = short.first().copied();
                 if let Some(d) = short {
                     let (n, r) = (self.name_of(d), self.name_of(root));
                     self.report(
