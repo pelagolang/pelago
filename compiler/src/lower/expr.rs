@@ -2018,6 +2018,15 @@ impl<'a> Lowerer<'a> {
 
     /// `const x = e` / `var x = e` for a single name.
     pub(crate) fn bind_decl(&mut self, def: DefId, init: &'a Expr, vt: Ty, is_var: bool) {
+        if self
+            .typed
+            .owned_views
+            .lock()
+            .is_ok_and(|v| v.contains(&def))
+        {
+            self.bind_own_text(def, init, vt);
+            return;
+        }
         match self.repr(vt) {
             Repr::Zst => {
                 self.push_scope();
@@ -2055,6 +2064,32 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
+    }
+
+    /// A `str` with a copy of its own: the text is built into a `string` that is dropped with the scope,
+    /// and the name reads its pointer and length.
+    fn bind_own_text(&mut self, def: DefId, init: &'a Expr, vt: Ty) {
+        let string = self.types.string;
+        let slot = self.slot_for(string);
+        let zero = self.i64c(0);
+        for off in [0, 8, 16] {
+            self.store_at(slot, off, zero);
+        }
+        self.push_scope();
+        let shown = self.show_expr(init, slot);
+        self.pop_scope();
+        if !shown {
+            return;
+        }
+        self.own(slot, string, true);
+        self.bind_local(
+            def,
+            Local::Slot {
+                ptr: slot,
+                ty: vt,
+                flag: None,
+            },
+        );
     }
 
     // ---- Control flow -----------------------------------------------------------------------------------------------------
