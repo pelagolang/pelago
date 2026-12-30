@@ -31,13 +31,14 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
         owner: None,
         loops: 0,
         in_ext: false,
+        in_body: 0,
     };
     c.visit_file(file);
     c.errors
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 19] = [
+const KNOWN_ATTRS: [&str; 22] = [
     "assume",
     "c",
     "longdouble",
@@ -56,7 +57,10 @@ const KNOWN_ATTRS: [&str; 19] = [
     "inline_always",
     "leaf",
     "noalloc",
+    "nowait",
+    "pure",
     "meta_limit",
+    "deprecated",
 ];
 
 /// The words `@derive(...)` accepts.
@@ -92,6 +96,8 @@ struct Checker<'a> {
     loops: u32,
     /// The declaration being visited is `ext`.
     in_ext: bool,
+    /// How many function bodies enclose the current position.
+    in_body: u32,
 }
 
 /// A name a pattern binds.
@@ -754,6 +760,14 @@ impl<'a> Checker<'a> {
                 self.error(Code::UnknownAttribute, a.name.span, msg);
                 continue;
             }
+            if name == "deprecated" {
+                self.check_deprecated_args(a);
+                continue;
+            }
+            if let Some(l) = a.labels.iter().flatten().next() {
+                let msg = format!("`@{name}` takes no named arguments");
+                self.error(Code::BadAttributeUse, l.span, msg);
+            }
             if name != "derive" {
                 continue;
             }
@@ -774,6 +788,53 @@ impl<'a> Checker<'a> {
                 self.error(Code::CannotDerive, e.span, msg);
             }
         }
+    }
+
+    /// `@deprecated("message", since: "1.2.3")`: both parts are optional plain strings.
+    fn check_deprecated_args(&mut self, a: &Attr) {
+        let (mut message, mut since) = (false, false);
+        for (label, arg) in a.labels.iter().zip(&a.args) {
+            let text = crate::deprecation::plain_string(arg, self.src);
+            match label {
+                None if !message && !since => {
+                    message = true;
+                    if !text.is_some_and(|t| !t.contains('\n')) {
+                        let msg = "the message of `@deprecated` is one plain string on one line";
+                        self.error(Code::BadAttributeUse, arg.span, msg.to_string());
+                    }
+                }
+                Some(l) if self.name(l) == "since" && !since => {
+                    since = true;
+                    if !text.is_some_and(|t| crate::deprecation::is_version(&t)) {
+                        let msg = "`since` is a version such as `\"1.2.0\"`";
+                        self.error(Code::BadAttributeUse, arg.span, msg.to_string());
+                    }
+                }
+                _ => {
+                    let msg = "`@deprecated` takes a message and then `since:`";
+                    self.error(Code::BadAttributeUse, arg.span, msg.to_string());
+                }
+            }
+        }
+    }
+
+    /// Where `@deprecated` may not be written.
+    fn check_deprecated_place(&mut self, i: &Item) {
+        let Some(a) = i.attrs.iter().find(|a| self.name(&a.name) == "deprecated") else {
+            return;
+        };
+        let what = match &i.kind {
+            ItemKind::Impl(_) => "an `impl`",
+            ItemKind::Mod { .. } => "a module",
+            ItemKind::Test { .. } => "a test",
+            ItemKind::Import(_) if !matches!(i.mods.vis, Vis::Pub | Vis::PubPkg | Vis::Export) => {
+                "an import that is not `pub`"
+            }
+            _ if self.in_body > 0 => "a local declaration",
+            _ => return,
+        };
+        let msg = format!("{what} cannot be deprecated");
+        self.error(Code::BadAttributeUse, a.name.span, msg);
     }
 
     /// `@assume(noalloc, nowait)` takes a C function's promise on trust, so it is written where the program
@@ -826,6 +887,7 @@ impl Visitor for Checker<'_> {
         let outer = self.owner;
         self.check_modifiers(i, outer);
         self.check_attrs(&i.attrs);
+        self.check_deprecated_place(i);
         self.check_assume(i);
         match &i.kind {
             ItemKind::Struct(d) | ItemKind::Obj(d) | ItemKind::Interface(d) => {
@@ -855,7 +917,10 @@ impl Visitor for Checker<'_> {
         self.owner = child_owner;
         let saved_loops = self.loops;
         self.loops = 0;
+        let body = u32::from(matches!(i.kind, ItemKind::Fn(_) | ItemKind::Test { .. }));
+        self.in_body += body;
         visit::walk_item(self, i);
+        self.in_body -= body;
         self.loops = saved_loops;
         self.owner = outer;
         self.in_ext = saved_ext;

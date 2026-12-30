@@ -760,6 +760,9 @@ impl<'a> Lowerer<'a> {
             };
             let sp = init.span;
             let p = self.emit(Op::DataAddr(idx), Some(IrTy::Ptr), sp)?;
+            if claimed && self.res.def(def).kind == DefKind::Var {
+                self.mark_dyn(crate::ir::DynCall::ModuleVar);
+            }
             let go = self.new_block(&[]);
             let join = self.new_block(&[]);
             let state = claimed.then(|| self.addr(p, size.next_multiple_of(8) as u32));

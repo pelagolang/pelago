@@ -36,6 +36,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
     ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
+    ("core.embed", include_str!("../core/core/embed.pel")),
     ("core.arena", include_str!("../core/core/arena.pel")),
     ("core.pool", include_str!("../core/core/pool.pel")),
     ("core.heap", include_str!("../core/core/heap.pel")),
@@ -524,6 +525,12 @@ pub struct Package {
     pub dependency: bool,
     /// One of several projects checked together: its name is no import path for the others.
     pub project: bool,
+    /// The folder its embeds must stay inside; `None` for a package not read from disk.
+    pub folder: Option<std::path::PathBuf>,
+    /// `deprecated: allow:` of the package's `pelago.yaml`.
+    pub allow_deprecated: Vec<String>,
+    /// What is wrong with that `pelago.yaml`, if it could not be read.
+    pub settings_error: Option<String>,
 }
 
 /// Everything being compiled: the packages and all their modules.
@@ -535,8 +542,12 @@ pub struct Program {
     pub diagnostics: Vec<Diagnostic>,
     /// What `target` means in a `meta if`.
     pub target: crate::meta::Target,
+    /// `--allow-embed-outside`: the program's own packages may embed files from anywhere.
+    pub embed_outside: bool,
     /// Modules added and not parsed yet.
     pending: Vec<ModuleId>,
+    /// Braid cycle lengths whose methods were added to `core.braid`.
+    long_cycles: std::collections::BTreeSet<usize>,
 }
 
 /// What one source text parses to.
@@ -546,6 +557,7 @@ struct Parsed {
     generated: Vec<crate::derive::Block>,
     file: crate::ast::File,
     problems: Vec<(Code, Span, String, bool)>,
+    long_cycles: Vec<usize>,
 }
 
 /// Text below this many bytes is parsed on the calling thread.
@@ -670,6 +682,7 @@ fn parse_one(src: String) -> Parsed {
         generated,
         file,
         problems,
+        long_cycles: out.long_cycles,
     }
 }
 
@@ -715,6 +728,9 @@ impl Program {
             majors: BTreeMap::new(),
             dependency: false,
             project: false,
+            folder: None,
+            allow_deprecated: Vec::new(),
+            settings_error: None,
         });
         let mut by_path: HashMap<String, ModuleId> = HashMap::new();
         // Real files first, so a front file is never replaced by a made-up parent.
@@ -816,7 +832,9 @@ impl Program {
             .iter()
             .map(|id| std::mem::take(&mut self.modules[id.0 as usize].src))
             .collect();
+        let mut long_cycles = Vec::new();
         for (id, parsed) in ids.into_iter().zip(parse_all(sources)) {
+            long_cycles.extend(parsed.long_cycles);
             let m = &mut self.modules[id.0 as usize];
             m.src = parsed.src;
             m.generated = parsed.generated;
@@ -836,6 +854,30 @@ impl Program {
                 },
             ));
         }
+        self.add_braid_methods(long_cycles);
+    }
+
+    /// Writes the methods of the longer braid cycles that were met into `core.braid`, and reads it again.
+    fn add_braid_methods(&mut self, lengths: Vec<usize>) {
+        let before = self.long_cycles.len();
+        self.long_cycles.extend(lengths);
+        if self.long_cycles.len() == before {
+            return;
+        }
+        let Some((_, base)) = CORE_MODULES.iter().find(|(p, _)| *p == "core.braid") else {
+            return;
+        };
+        let Some(m) = self.modules.iter_mut().find(|m| m.path == "core.braid") else {
+            return;
+        };
+        let mut src = base.to_string();
+        for k in &self.long_cycles {
+            src.push_str(&crate::braidgen::methods(*k));
+        }
+        let parsed = parse_one(src);
+        m.src = parsed.src;
+        m.generated = parsed.generated;
+        m.file = parsed.file;
     }
 
     /// Reads a package from disk. `root` is a directory (every `.pel` file below it is a module)
@@ -857,6 +899,21 @@ impl Program {
     /// Like `add_package_from_path`, leaving `deps/map.yaml` unread.
     pub(crate) fn add_package_alone(&mut self, root: &Path) -> Result<PackageId, String> {
         self.read_package(root, |files| files, false)
+    }
+
+    /// Records where each module of `pid`, read from `root`, is on disk.
+    pub(crate) fn set_disk(&mut self, pid: PackageId, root: &Path) {
+        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
+            let on_disk = if root.is_dir() {
+                let mut path = root.to_path_buf();
+                path.extend(m.path.split('.'));
+                path.set_extension("pel");
+                path
+            } else {
+                root.to_path_buf()
+            };
+            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
+        }
     }
 
     fn read_package(
@@ -894,21 +951,24 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
-        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
-            let on_disk = if root.is_dir() {
-                let mut path = root.to_path_buf();
-                path.extend(m.path.split('.'));
-                path.set_extension("pel");
-                path
-            } else {
-                root.to_path_buf()
-            };
-            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
-        }
+        self.packages[pid.0 as usize].folder = Some(crate::embedfile::package_folder(root));
+        self.set_disk(pid, root);
+        self.read_settings(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;
         }
         Ok(pid)
+    }
+}
+
+impl Program {
+    /// Reads what the `pelago.yaml` above `root` says about the package.
+    pub(crate) fn read_settings(&mut self, pid: PackageId, root: &Path) {
+        let package = &mut self.packages[pid.0 as usize];
+        match crate::config::Config::find(root) {
+            Ok(c) => package.allow_deprecated = c.allow_deprecated,
+            Err(e) => package.settings_error = Some(e),
+        }
     }
 }
 

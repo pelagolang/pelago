@@ -1,0 +1,17 @@
+/// The software forms used on an x86-64 processor without SSE4.1 or FMA3 give what `floor`, `ceil` and `fma` give.
+fn same(a: float, b: float) -> bool = a == b ? (a != 0.0 || 1.0 / a == 1.0 / b) : (a != a && b != b)
+
+fn main() {
+    const values = [0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 2.0, -7.0, 0.1, 10.0, 1.0000000000000002, 134217729.0, 4503599627370495.5, -4503599627370495.5, 4503599627370496.0, 1e300, -1e300, 1e-300, 5e-324, 2.2250738585072014e-308, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0]
+    var wrong = 0
+    for a in values {
+        if !same(softFloor(a), a.floor()) { wrong += 1 }
+        if !same(softCeil(a), a.ceil()) { wrong += 1 }
+        for b in values {
+            for c in values {
+                if !same(softFma(a, b, c), a.fma(b, c)) { wrong += 1 }
+            }
+        }
+    }
+    print("wrong: #wrong")
+}

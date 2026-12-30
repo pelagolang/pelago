@@ -91,6 +91,10 @@ const index = find(names, "Dennis") ?? -1
 
 @inline_always fn square(x: int) -> int = x * x
 
+/// A name on its way out: uses of it warn, and the body says what to write instead.
+@deprecated("use `square`", since: "0.3.0")
+fn squared(x: int) -> int = square(x)
+
 @checkfree
 fn dot(a: [int], b: [int]) -> int {
     var s = 0
@@ -99,7 +103,7 @@ fn dot(a: [int], b: [int]) -> int {
 }
 
 /// A promise the compiler checks: nothing `twice` calls can allocate or free.
-@noalloc fn twice(x: int) -> int = square(x) * 2
+@noalloc @nowait @pure fn twice(x: int) -> int = square(x) * 2
 @assume(noalloc) unsafe ext "C" fn labs(x: int) -> int
 
 meta fn build_table() -> [int; 256] { table }

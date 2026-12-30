@@ -1,0 +1,124 @@
+/// Files baked into the program while it is compiled. Each `embed` call takes a path written as a plain
+/// text literal, relative to the source file, and must be inside `meta`.
+
+//~ A UTF-8 text file, as a view of static data: `meta embedText("page.html")`.
+pub ext fn embedText(path: str) -> str
+
+//~ A file's bytes, as a window of static data: `meta embedBytes("logo.png")`.
+pub ext fn embedBytes(path: str) -> [byte..]
+
+//~ Every file under a folder, except names that start with `.`: `meta embedDir("web")`.
+pub ext fn embedDir(path: str) -> assets
+
+pub ext fn rtStaticStr(p: ptr, n: int) -> str
+pub ext fn rtStaticBytes(p: ptr, n: int) -> [byte..]
+
+//~ The files of an embedded folder, in the byte order of their paths.
+pub struct assets {
+    at: ptr
+}
+
+impl assets {
+    //~ How many files there are.
+    fn len(self) -> int = rtLoadInt(self.at)
+
+    //~ The path of file `i` inside the folder, with `/` between its parts.
+    fn path(self, i: int) -> str {
+        const e = self.entry(i)
+        rtStaticStr(rtOffset(self.at, rtLoadInt(e)), rtLoadInt(rtOffset(e, 8)))
+    }
+
+    //~ The bytes of file `i`.
+    fn bytesAt(self, i: int) -> [byte..] {
+        const e = self.entry(i)
+        rtStaticBytes(rtOffset(self.at, rtLoadInt(rtOffset(e, 16))), rtLoadInt(rtOffset(e, 24)))
+    }
+
+    //~ The bytes of the file at `path`, or `none`.
+    fn bytes(self, path: str) -> [byte..]? {
+        const i = self.find(path)
+        if i < 0 { return none }
+        self.bytesAt(i)
+    }
+
+    //~ The text of the file at `path`; `none` when there is no such file or it is not UTF-8.
+    fn text(self, path: str) -> str? {
+        const i = self.find(path)
+        if i < 0 { return none }
+        const e = self.entry(i)
+        const p = rtOffset(self.at, rtLoadInt(rtOffset(e, 16)))
+        const n = rtLoadInt(rtOffset(e, 24))
+        if !rtUtf8(p, n) { return none }
+        rtStaticStr(p, n)
+    }
+
+    fn entry(self, i: int) -> ptr {
+        if i < 0 || i >= self.len() { panic("assets: index out of range") }
+        rtOffset(self.at, 8 + i * 32)
+    }
+
+    fn find(self, path: str) -> int {
+        var lo = 0
+        var hi = self.len()
+        while lo < hi {
+            const mid = (lo + hi) / 2
+            const found = self.path(mid)
+            if found == path { return mid }
+            if found < path { lo = mid + 1 } else { hi = mid }
+        }
+        -1
+    }
+}
+
+/// Whether `n` bytes at `data` are well-formed UTF-8: no stray or missing continuation bytes, no overlong
+/// forms, no surrogates, nothing above U+10FFFF.
+pub fn rtUtf8(data: ptr, n: int) -> bool {
+    var i = 0
+    while i < n {
+        /// Eight ASCII bytes at a time.
+        while i + 8 <= n && (rtLoadInt(rtOffset(data, i)) & -9187201950435737472) == 0 { i += 8 }
+        if i >= n { break }
+        const b = rtLoadByte(rtOffset(data, i))
+        if b < 128 {
+            i += 1
+        } else {
+            var more = 0
+            var lo = 128
+            var hi = 191
+            if b >= 194 && b <= 223 {
+                more = 1
+            } else if b == 224 {
+                more = 2
+                lo = 160
+            } else if b >= 225 && b <= 236 {
+                more = 2
+            } else if b == 237 {
+                more = 2
+                hi = 159
+            } else if b >= 238 && b <= 239 {
+                more = 2
+            } else if b == 240 {
+                more = 3
+                lo = 144
+            } else if b >= 241 && b <= 243 {
+                more = 3
+            } else if b == 244 {
+                more = 3
+                hi = 143
+            } else {
+                return false
+            }
+            if i + more >= n { return false }
+            const c = rtLoadByte(rtOffset(data, i + 1))
+            if c < lo || c > hi { return false }
+            var k = 2
+            while k <= more {
+                const d = rtLoadByte(rtOffset(data, i + k))
+                if d < 128 || d > 191 { return false }
+                k += 1
+            }
+            i += more + 1
+        }
+    }
+    true
+}

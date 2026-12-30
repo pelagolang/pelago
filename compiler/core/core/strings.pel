@@ -535,7 +535,8 @@ pub fn rtFindSet(text: str, from: int, table: str) -> int {
     const p = rtHdrData(rtAddrOf(text))
     const t = rtHdrData(rtAddrOf(table))
     var i = from
-    while i + 19 <= n {
+    /// The vector scan needs SSSE3 on x86-64; without it the loop below does all the work.
+    while rtCpuHas(cpu_ssse3) && i + 19 <= n {
         const k = rtScanSet(rtOffset(p, i), t)
         if k < 16 { return i + k }
         i += 16

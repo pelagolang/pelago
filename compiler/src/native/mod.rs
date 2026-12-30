@@ -622,7 +622,7 @@ mod x86_golden;
 
 /// The module's data blocks with those no function takes the address of emptied: pruning removes functions after their
 /// strings were added. The numbers of the blocks stay. Only for a whole program; the JIT adds functions later.
-pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
+pub(super) fn used_data(m: &crate::ir::Module) -> Vec<&[u8]> {
     let mut used = vec![false; m.data.len()];
     for f in &m.funcs {
         for b in &f.blocks {
@@ -633,32 +633,35 @@ pub(super) fn used_data(m: &crate::ir::Module) -> Vec<Vec<u8>> {
             }
         }
     }
-    let keep = |(b, &u): (&Vec<u8>, &bool)| if u { b.clone() } else { Vec::new() };
-    m.data.iter().zip(&used).map(keep).collect()
+    m.data
+        .iter()
+        .zip(used)
+        .map(|(b, u)| if u { b.as_slice() } else { &[][..] })
+        .collect()
 }
 
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the
 /// executable is smaller by their size. Gives the offsets and the number of zeroed bytes that follow the blob.
-pub(super) fn place_module_data(
-    blocks: &[Vec<u8>],
+pub(super) fn place_module_data<B: AsRef<[u8]>>(
+    blocks: &[B],
     data: &mut elf::Blob,
     bss: bool,
 ) -> (Vec<u32>, usize) {
     let mut offs = vec![0u32; blocks.len()];
-    let zero = |b: &Vec<u8>| bss && b.iter().all(|&x| x == 0);
+    let zero = |b: &[u8]| bss && b.iter().all(|&x| x == 0);
     for (i, b) in blocks.iter().enumerate() {
-        if !zero(b) {
-            offs[i] = data.add(b, 16);
+        if !zero(b.as_ref()) {
+            offs[i] = data.add(b.as_ref(), 16);
         }
     }
     let start = data.add(&[], 16) as usize;
     let mut end = start;
     for (i, b) in blocks.iter().enumerate() {
-        if zero(b) {
+        if zero(b.as_ref()) {
             end = end.div_ceil(16) * 16;
             offs[i] = end as u32;
-            end += b.len();
+            end += b.as_ref().len();
         }
     }
     (offs, end - start)

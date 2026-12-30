@@ -101,12 +101,22 @@ impl Parser<'_> {
             self.ident("an attribute name")
         };
         let mut args = Vec::new();
+        let mut labels = Vec::new();
         let mut end = name.span;
         if self.at(Punct::LParen) && self.adjacent() {
             self.bump();
             self.enter_brackets();
             while !self.at(Punct::RParen) && !self.at_eof() {
                 let before = self.pos;
+                let labelled = self.kind() == TokenKind::Ident && {
+                    let next = self.peek_sig(1).kind;
+                    next == TokenKind::Punct(Punct::Colon)
+                };
+                labels.push(labelled.then(|| {
+                    let name = self.ident("an argument name");
+                    self.bump(); // `:`
+                    name
+                }));
                 args.push(self.parse_expr());
                 if !self.eat(Punct::Comma) {
                     break;
@@ -121,6 +131,7 @@ impl Parser<'_> {
         Attr {
             name,
             args,
+            labels,
             span: at.to(end),
         }
     }

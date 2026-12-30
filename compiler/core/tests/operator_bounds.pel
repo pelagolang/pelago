@@ -1,0 +1,40 @@
+/// A bound on an operator with type arguments: `T: mul<R, Out>` is `T * R`, giving `Out`.
+
+struct metres { n: int }
+struct area { n: int }
+
+impl mul<int> for metres {
+    fn mul(self, k: int) -> metres = metres { n: self.n * k }
+}
+
+impl mul<metres, area> for metres {
+    fn mul(self, o: metres) -> area = area { n: self.n * o.n }
+}
+
+impl mul<float, area> for metres {
+    fn mul(self, o: float) -> area = area { n: self.n * 100 }
+}
+
+fn scale<T: mul<int, T>>(a: T, k: int) -> T {
+    a * k
+}
+
+fn product<T: mul<R, Out>, R, Out>(a: T, b: R) -> Out {
+    a * b
+}
+
+fn both<T>(a: T) -> area where T: mul<int> + mul<metres, area>, T: mul<float, area> {
+    const b: T = a * 2
+    b * metres { n: 10 }
+}
+
+fn main() {
+    const m = metres { n: 3 }
+    print(scale(m, 4).n)
+    print(scale(7, 6))
+    const sq: area = product(m, m)
+    print(sq.n)
+    const half: area = product(m, 0.5)
+    print(half.n)
+    print(both(m).n)
+}

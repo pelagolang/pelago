@@ -975,6 +975,14 @@ impl Asm {
         self.bytes(&[0x0F, 0x05]);
     }
 
+    pub fn cpuid(&mut self) {
+        self.bytes(&[0x0F, 0xA2]);
+    }
+
+    pub fn xgetbv(&mut self) {
+        self.bytes(&[0x0F, 0x01, 0xD0]);
+    }
+
     pub fn ud2(&mut self) {
         self.bytes(&[0x0F, 0x0B]);
     }

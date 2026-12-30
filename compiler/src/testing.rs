@@ -484,6 +484,7 @@ fn summary(r: &Run) -> String {
 pub fn command(args: &[String]) -> i32 {
     let mut filter: Option<String> = None;
     let (mut list, mut json) = (false, false);
+    let mut outside = false;
     let (mut cache, mut salt) = (None, String::new());
     let mut path: Option<&str> = None;
     let mut asked: Option<Engine> = None;
@@ -499,6 +500,7 @@ pub fn command(args: &[String]) -> i32 {
             "--cache" => cache = it.next().map(std::path::PathBuf::from),
             "--cache-salt" => salt = it.next().cloned().unwrap_or_default(),
             "--json" => json = true,
+            "--allow-embed-outside" => outside = true,
             "--native" | "--interp" | "--compare" => {
                 let engine = match a.as_str() {
                     "--native" => Engine::Native,
@@ -546,6 +548,7 @@ pub fn command(args: &[String]) -> i32 {
     };
     let root = std::path::Path::new(path);
     let mut program = crate::package::Program::with_core();
+    program.embed_outside = outside;
     let mut cases: Vec<TestCase> = Vec::new();
     let loaded = program.add_package_from_path_mapped(root, |files| {
         let (files, found) = rewrite(files);

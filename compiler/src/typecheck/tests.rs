@@ -1649,7 +1649,7 @@ fn window_types_view_part_of_a_list() {
     clean("fn f(w: [int..]) -> [int] = copy w");
     flagged(
         "fn f(w: [int..]) -> [int..] { return w }",
-        "cannot be returned",
+        "must be onto static data",
     );
     flagged("fn f(w!!: [int..]) { }", "cannot be taken with `sink`");
     flagged(
@@ -1851,10 +1851,35 @@ fn operators_with_a_right_hand_type_and_a_result() {
 }
 
 #[test]
-fn an_operator_bound_takes_no_type_arguments_yet() {
+fn an_operator_bound_with_type_arguments() {
+    let base = "struct len { n: int }\nimpl mul<int> for len { fn mul(self, k: int) -> len = len { n: self.n * k } }\nfn scale<T: mul<int, T>>(a: T, k: int) -> T { a * k }\n";
+    clean(&format!(
+        "{base}fn t(a: len) -> len {{ scale(scale(a, 2), 3) }}"
+    ));
+    clean(&format!("{base}fn t() -> int {{ scale(4, 2) }}"));
+    clean(&format!(
+        "{base}fn twice<T: mul<int, T>>(a: T) -> T {{ scale(a, 2) * 2 }}"
+    ));
+    clean(&format!(
+        "{base}fn lit<T>(a: T) -> T where T: mul<int> {{ a * 3 }}"
+    ));
     flagged(
-        "fn scale<T: mul<int, T>>(a: T) -> T { a }",
-        "takes no type arguments yet",
+        &format!("{base}fn t() -> float {{ scale(1.5, 2) }}"),
+        "does not provide `mul<int, float>`",
+    );
+    flagged(
+        &format!("{base}struct v {{ n: int }}\nfn t(a: v) -> v {{ scale(a, 2) }}"),
+        "write `impl mul<int, v> for v`",
+    );
+    // The bound gives that one operator: not `T * T`, and not what `T: mul` asks for.
+    flagged("fn f<T: mul<int, T>>(a: T) -> T { a * a }", "is expected");
+    flagged(
+        "fn sq<T: mul>(a: T) -> T { a * a }\nfn f<T: mul<int, T>>(a: T) -> T { sq(a) }",
+        "does not provide `mul`",
+    );
+    flagged(
+        "fn f<T: mul<int, T, T>>(a: T) -> T { a }",
+        "at most two type arguments",
     );
 }
 
@@ -1940,6 +1965,17 @@ fn packed_and_aligned_c_structs() {
     );
     flagged("@c @align(3)\nstruct s { a: uint8 }", "`@align` takes");
     flagged("@c @align\nstruct s { a: uint8 }", "`@align` takes");
+    for kind in ["@c struct", "struct", "obj"] {
+        flagged(
+            &format!("{kind} s {{ @align(3) a: int32 }}"),
+            "`@align` takes",
+        );
+        flagged(&format!("{kind} s {{ @align a: int32 }}"), "`@align` takes");
+        flagged(
+            &format!("{kind} s {{ @packed a: int32 }}"),
+            "not on one field",
+        );
+    }
 }
 
 #[test]
