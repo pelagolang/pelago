@@ -558,6 +558,11 @@ impl<'a> Lowerer<'a> {
         src: ArgSource<'a>,
         span: Span,
     ) -> Option<Value> {
+        // Found by its address, as other values in memory are, then loaded into the register that carries it.
+        if pass == Pass::Vec {
+            let p = self.lower_arg(Pass::Ptr, ty, mode, src, span)?;
+            return self.emit(Op::Load(IrTy::V2I64, p), Some(IrTy::V2I64), span);
+        }
         let arg = match src {
             ArgSource::Expr(arg) => {
                 if let ExprKind::Closure(_) = &strip_parens(arg).kind {
@@ -589,6 +594,7 @@ impl<'a> Lowerer<'a> {
             ArgSource::Val(v) => return Some(v),
             ArgSource::Addr(p) => {
                 return match pass {
+                    Pass::Vec => unreachable!("handled on entry"),
                     Pass::Skip => None,
                     Pass::Val(t) => self.emit(Op::Load(t, p), Some(t), span),
                     Pass::Ptr => Some(p),
@@ -634,6 +640,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         match pass {
+            Pass::Vec => unreachable!("handled on entry"),
             Pass::Skip => {
                 self.expr(arg);
                 None

@@ -517,6 +517,10 @@ impl Lowerer<'_> {
             match pass {
                 Pass::Skip => {}
                 Pass::Ptr => args.push(value),
+                Pass::Vec => {
+                    let v = self.load_at(value, 0, IrTy::V2I64);
+                    args.push(v);
+                }
                 Pass::Val(t) => {
                     let v = self.load_at(value, 0, *t);
                     args.push(v);

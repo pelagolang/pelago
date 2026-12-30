@@ -153,13 +153,11 @@ fn class_of(t: IrTy) -> Class {
     }
 }
 
-/// Can the selector do this function? A vector stays inside a function (the calling convention has no
-/// place for one), and a select moves integers only.
+/// Can the selector do this function? A vector is passed to a function but not returned by one, and a select
+/// moves integers only.
 fn supported(f: &Func) -> bool {
     let vec = |t: IrTy| t == IrTy::V2I64;
-    // A function that C calls may take vectors; our own convention has none.
-    let entry_vec = f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p)));
-    if vec(f.ret) || f.c_abi.is_none() && entry_vec {
+    if vec(f.ret) {
         return false;
     }
     f.blocks
@@ -168,10 +166,7 @@ fn supported(f: &Func) -> bool {
         .all(|&i| match &f.insts[i].op {
             Op::Select(_, a, _) => class_of(f.ty(*a)) == Class::Int,
             Op::CheckedIf(_, _, Test::Cmp(_, x, _), ..) => !f.ty(*x).is_float(),
-            Op::Call(_, args) => !args.iter().any(|a| vec(f.ty(*a))),
-            Op::CallPtr(tys, ret, _, args) => {
-                !vec(*ret) && !tys.iter().any(|t| vec(*t)) && !args.iter().any(|a| vec(f.ty(*a)))
-            }
+            Op::CallPtr(_, ret, ..) => !vec(*ret),
             _ => true,
         })
 }
@@ -490,8 +485,8 @@ impl<'m> Sel<'m> {
             }
             None => classify(&tys),
         };
-        let slots = locs.iter().fold(0, |n, l| match l {
-            ArgLoc::Stack(k) => n.max(*k as u32 + 1),
+        let slots = locs.iter().zip(&params).fold(0, |n, (l, p)| match l {
+            ArgLoc::Stack(k) => n.max(*k as u32 + if f.ty(*p) == IrTy::V2I64 { 2 } else { 1 }),
             _ => n,
         });
         let incoming = (slots > 0).then(|| self.mf.new_frame(8 * slots, 8, FrameKind::Incoming));
@@ -510,7 +505,9 @@ impl<'m> Sel<'m> {
                         index: None,
                         disp: 8 * *k as i32,
                     };
-                    if class_of(f.ty(*p)) == Class::Float {
+                    if f.ty(*p) == IrTy::V2I64 {
+                        self.emit(MInst::new(op::VLOAD, vec![Operand::def(r), m]));
+                    } else if class_of(f.ty(*p)) == Class::Float {
                         self.emit(MInst::new(
                             op::FLD,
                             vec![Operand::def(r), m, Operand::Imm(1)],
@@ -1658,7 +1655,11 @@ impl<'m> Sel<'m> {
                         index: None,
                         disp: 8 * k as i32,
                     };
-                    if tys[n].is_float() {
+                    if tys[n] == IrTy::V2I64 {
+                        let r = self.vr(*a);
+                        self.emit(MInst::new(op::VSTORE, vec![m, Operand::use_(r)]));
+                        stack = stack.max(k as u32 + 2);
+                    } else if tys[n].is_float() {
                         let r = self.vr(*a);
                         self.emit(MInst::new(
                             op::FST,

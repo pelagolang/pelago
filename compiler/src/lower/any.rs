@@ -264,6 +264,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Some((Pass::Ptr, _, _)) => args.push(data),
+            Some((Pass::Vec, _, _)) => {
+                if let Some(v) = func.emit(entry, Op::Load(IrTy::V2I64, data), Some(IrTy::V2I64)) {
+                    args.push(v);
+                }
+            }
             _ => {}
         }
         args.extend_from_slice(&ps[i..]);

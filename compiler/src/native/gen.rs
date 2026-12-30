@@ -74,7 +74,16 @@ pub(super) fn classify(tys: &[IrTy]) -> Vec<Loc> {
     let (mut i, mut f, mut s) = (0, 0, 0);
     tys.iter()
         .map(|t| {
-            if is_float(*t) {
+            if *t == IrTy::V2I64 {
+                // A vector takes one vector register, or a 16-byte aligned pair of stack slots.
+                if f < MAX_FLOAT_REGS {
+                    f += 1;
+                    return Loc::Float(f - 1);
+                }
+                s = (s + 1) & !1;
+                s += 2;
+                return Loc::Stack(s - 2);
+            } else if is_float(*t) {
                 if f < MAX_FLOAT_REGS {
                     f += 1;
                     return Loc::Float(f - 1);

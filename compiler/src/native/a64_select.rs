@@ -123,9 +123,7 @@ fn class_of(t: IrTy) -> Class {
 /// Can the selector do this function? Not yet: vectors, and a select that moves floats.
 fn supported(f: &Func) -> bool {
     let vec = |t: IrTy| t == IrTy::V2I64;
-    // A function that C calls may take vectors; our own convention has none.
-    let entry_vec = f.block_params(f.entry()).iter().any(|p| vec(f.ty(*p)));
-    if vec(f.ret) || f.c_abi.is_none() && entry_vec {
+    if vec(f.ret) {
         return false;
     }
     f.blocks
@@ -134,10 +132,7 @@ fn supported(f: &Func) -> bool {
         .all(|&i| match &f.insts[i].op {
             Op::Select(_, a, _) => !f.ty(*a).is_float(),
             Op::CheckedIf(_, _, Test::Cmp(_, x, _), ..) => !f.ty(*x).is_float(),
-            Op::Call(_, args) => !args.iter().any(|a| vec(f.ty(*a))),
-            Op::CallPtr(tys, ret, _, args) => {
-                !vec(*ret) && !tys.iter().any(|t| vec(*t)) && !args.iter().any(|a| vec(f.ty(*a)))
-            }
+            Op::CallPtr(_, ret, ..) => !vec(*ret),
             _ => true,
         })
 }
@@ -377,12 +372,13 @@ impl<'m> Sel<'m> {
             Some(c) => c.params.clone(),
             None => classify(&tys)
                 .into_iter()
-                .map(|l| match l {
+                .zip(&tys)
+                .map(|(l, t)| match l {
                     ArgLoc::Int(i) => AbiLoc::Int(i as u8),
                     ArgLoc::Float(i) => AbiLoc::Float(i as u8),
                     ArgLoc::Stack(k) => AbiLoc::Stack {
                         off: 8 * k as u32,
-                        bytes: 8,
+                        bytes: if *t == IrTy::V2I64 { 16 } else { 8 },
                     },
                 })
                 .collect(),
@@ -415,7 +411,10 @@ impl<'m> Sel<'m> {
                         index: None,
                         disp: off as i32,
                     };
-                    if class_of(f.ty(*p)) == Class::Float {
+                    if f.ty(*p) == IrTy::V2I64 {
+                        let width = Operand::Imm(2);
+                        self.emit(MInst::new(op::FLD, vec![Operand::def(r), m, width]));
+                    } else if class_of(f.ty(*p)) == Class::Float {
                         self.emit(MInst::new(
                             op::FLD,
                             vec![
@@ -1320,7 +1319,12 @@ impl<'m> Sel<'m> {
                         index: None,
                         disp: 8 * k as i32,
                     };
-                    if tys[n].is_float() {
+                    if tys[n] == IrTy::V2I64 {
+                        let r = self.vr(*a);
+                        let width = Operand::Imm(2);
+                        self.emit(MInst::new(op::FST, vec![m, Operand::use_(r), width]));
+                        stack = stack.max(k as u32 + 2);
+                    } else if tys[n].is_float() {
                         let r = self.vr(*a);
                         self.emit(MInst::new(
                             op::FST,

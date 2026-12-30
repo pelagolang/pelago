@@ -89,6 +89,7 @@ impl<'a> Lowerer<'a> {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
                 Pass::Ptr => ir_params.push(IrTy::Ptr),
+                Pass::Vec => ir_params.push(IrTy::V2I64),
             }
             params.push((pass, t, p.mode));
         }
@@ -405,6 +406,23 @@ format!(
             let def = param_defs.get(i).copied().flatten();
             match pass {
                 Pass::Skip => {}
+                Pass::Vec => {
+                    let slot = self.vector_param(ty, ps[next]);
+                    next += 1;
+                    if let Some(def) = def {
+                        self.bind_local(
+                            def,
+                            Local::Slot {
+                                ptr: slot,
+                                ty,
+                                flag: None,
+                            },
+                        );
+                    } else if let Some(Some(pat)) = param_pats.get(i).copied() {
+                        let fail = self.stop_block("pattern did not match");
+                        self.pat_test(pat, slot, ty, fail);
+                    }
+                }
                 Pass::Val(_) => {
                     let v = ps[next];
                     next += 1;

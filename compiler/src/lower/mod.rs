@@ -121,6 +121,8 @@ pub(crate) enum Pass {
     Val(IrTy),
     /// The address of the value.
     Ptr,
+    /// A 16-byte `lanes` value: it lives in memory on both sides and travels in a vector register.
+    Vec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -774,6 +776,7 @@ impl<'a> Lowerer<'a> {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
                 Pass::Ptr => ir_params.push(IrTy::Ptr),
+                Pass::Vec => ir_params.push(IrTy::V2I64),
             }
             params.push((pass, t, mode));
         }
@@ -800,7 +803,14 @@ impl<'a> Lowerer<'a> {
                     Pass::Val(s)
                 }
             }
-            Repr::Mem(_) => Pass::Ptr,
+            Repr::Mem(l) => {
+                let lanes = l.size == 16 && self.through_lanes(t) != t;
+                if lanes && mode != Some(Mode::Inout) {
+                    Pass::Vec
+                } else {
+                    Pass::Ptr
+                }
+            }
         }
     }
 
@@ -889,6 +899,47 @@ impl<'a> Lowerer<'a> {
             }
             while let Some(t) = self.any_thunks.pop() {
                 self.lower_any_thunk(t);
+            }
+        }
+        self.load_vector_arguments();
+    }
+
+    /// The code the compiler writes itself (glue for `show`, `==` and the like) hands a value in memory to a
+    /// method by address; where the method takes it in a vector register, load it in front of the call.
+    fn load_vector_arguments(&mut self) {
+        let takes: Vec<Vec<IrTy>> = self.module.funcs.iter().map(|f| f.params.clone()).collect();
+        for f in &mut self.module.funcs {
+            for b in 0..f.blocks.len() {
+                let old = f.blocks[b].insts.clone();
+                let mut new = Vec::with_capacity(old.len());
+                for i in old {
+                    if let Op::Call(callee, args) = &f.insts[i].op {
+                        let want = &takes[callee.0 as usize];
+                        let by_address = |(n, a): (usize, &Value)| {
+                            want.get(n) == Some(&IrTy::V2I64) && f.values[a.0 as usize] == IrTy::Ptr
+                        };
+                        if args.iter().enumerate().any(by_address) {
+                            let mut args = args.clone();
+                            let (callee, span) = (*callee, f.insts[i].span);
+                            for (n, a) in args.iter_mut().enumerate() {
+                                if want.get(n) == Some(&IrTy::V2I64)
+                                    && f.values[a.0 as usize] == IrTy::Ptr
+                                {
+                                    let load = Op::Load(IrTy::V2I64, *a);
+                                    if let Some(v) =
+                                        f.emit_at(BlockId(b as u32), load, Some(IrTy::V2I64), span)
+                                    {
+                                        *a = v;
+                                    }
+                                    new.extend(f.blocks[b].insts.pop());
+                                }
+                            }
+                            f.insts[i].op = Op::Call(callee, args);
+                        }
+                    }
+                    new.push(i);
+                }
+                f.blocks[b].insts = new;
             }
         }
     }
@@ -1203,6 +1254,20 @@ impl<'a> Lowerer<'a> {
             let def = decl_params.get(i).copied().flatten();
             match pass {
                 Pass::Skip => {}
+                Pass::Vec => {
+                    let (Some(v), Some(def)) = (values[i], def) else {
+                        continue;
+                    };
+                    let ptr = self.vector_param(ty, v);
+                    self.bind_local(
+                        def,
+                        Local::Slot {
+                            ptr,
+                            ty,
+                            flag: None,
+                        },
+                    );
+                }
                 Pass::Val(_) => {
                     let Some(v) = values[i] else { continue };
                     let Some(def) = def else { continue };
@@ -1239,6 +1304,13 @@ impl<'a> Lowerer<'a> {
             }
         }
         decl_params
+    }
+
+    /// A parameter that came in a vector register, put in memory where the rest of the code looks for it.
+    pub(crate) fn vector_param(&mut self, ty: Ty, v: Value) -> Value {
+        let slot = self.slot_for(ty);
+        self.emit(Op::Store(slot, v), None, Span::new(0, 0));
+        slot
     }
 
     /// The end of a function: the scope of the parameters ends, then the value is returned.
