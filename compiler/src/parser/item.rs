@@ -64,7 +64,6 @@ impl Parser<'_> {
                 | Keyword::Export
                 | Keyword::Pub
                 | Keyword::Priv
-                | Keyword::Pkg
                 | Keyword::Macro
                 | Keyword::Deinit => true,
                 Keyword::Meta | Keyword::Unsafe | Keyword::Async => {
@@ -164,7 +163,15 @@ impl Parser<'_> {
             match t.kind {
                 TokenKind::Keyword(Keyword::Pub) => {
                     m.vis = Vis::Pub;
-                    if self.peek_sig(1).kind == TokenKind::Keyword(Keyword::Pkg) {
+                    // `pkg` is a soft keyword: `pub pkg: int` is a public field named `pkg`.
+                    let next = self.peek_sig(1);
+                    if next.kind == TokenKind::Ident
+                        && self.text(next) == "pkg"
+                        && matches!(
+                            self.peek_sig(2).kind,
+                            TokenKind::Ident | TokenKind::Keyword(_)
+                        )
+                    {
                         self.bump();
                         m.vis = Vis::PubPkg;
                     }
@@ -242,7 +249,7 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Const | Keyword::Var) => ItemKind::Decl(self.parse_decl()),
             TokenKind::Keyword(Keyword::Mod) => self.parse_mod(),
             TokenKind::Keyword(Keyword::Import | Keyword::Use) => self.parse_import(),
-            TokenKind::Keyword(k @ (Keyword::Pkg | Keyword::Macro)) => {
+            TokenKind::Keyword(k @ Keyword::Macro) => {
                 self.error(
                     Code::ReservedWord,
                     t.span,
@@ -510,7 +517,7 @@ impl Parser<'_> {
         let unnamed = t.kind == TokenKind::Underscore
             && self.peek_sig(1).kind == TokenKind::Punct(Punct::Colon);
         if t.kind != TokenKind::Ident && !unnamed {
-            self.error_expected("a field or a method");
+            self.error_name("a field or a method");
             return;
         }
         if let Some(variants) = variants {
