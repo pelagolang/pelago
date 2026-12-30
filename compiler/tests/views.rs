@@ -139,6 +139,7 @@ fn about_ownership(diagnostics: &str) -> bool {
     .any(|s| diagnostics.contains(s))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge(
     dir: &Dir,
     name: &str,
