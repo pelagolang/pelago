@@ -43,6 +43,38 @@ def trace(path):
     return out
 
 
+# A test key, fixed so that the written file does not change from run to run.
+RSA_KEY = """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDm+X3qv8lWee4+
+vPQOZZ7BPqknH/oGEa38nUatF1Ys3E66gWWvdI/7n8/asg3h3UqtIBptq7Pe0LPo
+3cpgDbJduwv9JXVGDxDTROPO75hc3CJ7dkZc0dL1oqs09EIArdkiP9BH6S9nSun9
+x/EeM+b4H6x6dJjgti+TFYyTlC+/gZ/CHXQ53UB5y//1DnzZfpSI4LyLpZZnY5gX
+AqIXKEb5ouv5d+Hs8h9xplXQU9lJJCPDXxETby80+k2Xuz5FrSZoqhz3FHQg0Cxo
+1QRgY5F4QBQinwLNY9w5EIXHud0+IHC2r+pffIQnQTDsfvEzhyUwDlDUPvdFCeTI
+Qw91gptNAgMBAAECggEAAJv2fwRWCDU5fT2xWXgwsd9WweGdwZ76aHXxMbyA4qQL
+B9hzzXAVImoXucK4j6cuRhug+pSfIlXplzUm63TCKABRKl6LPg3WZEvnW49Uf8eo
+rxRpMbzYfb2lgpjWhQDB16KDACzUa1DUOXIvs2al6y1akvnAB3r60CUYoiVh9lBN
+P7al3GGhVHTbgLOmwYpYQg5wBzinrt+yAu0vMUR8h+7IJbONHTmX54B1Xh+QFkZe
+nY4EAC7SYc8KjEYN6lDkECDW+QBI6IAow/QiRB8+54Vg9h1sCI5utsCiKC4xE1uf
+b00J8JnfSPKUtl8b61TFifmHQK36klVay4vmBkYtEQKBgQD+UsnqvflXYTR4XwYH
+kzYFHMo47EZ46IfDMfexKBmFt5wTOQxbu7vcFWDMCkeo4J4SFobYXAIjfJdUjB1s
+lM4Jz4U+N2T4V4BkwXEfs/sdvaEN+Osz90aWBVyNpaARDRvE9N7WU2zC8YQmBIwh
+j1Z18vamTNkUbw4xxQQBCTGhSQKBgQDof0xb3kBKcLMN/owfOxgwljTzMqfBXZVA
+0pPi3m9hp7+CNYYeHh+n2xhLLxhUusepctOhGQbVEaAsNb0tboQ2nvFKsFw21jQf
+iPpr3hG1+eHTr5AuL9QsamMfhN/dJhaukArh0x80P9UbREzaKe6jf12bRuddfj71
+dvGbICet5QKBgARcnyHriC87d47o8k2G9NI5oC5BvyOruUhbvwfGzElC0OZzgAbC
+vYIUy8g0FO6Mi6l7wWxMh6zcIixNCuQl2TLJ4Fsk0BKCTa1ss+f7Sj9EVVLMBhyq
+DQfdp6y2PnyMYQGLwZajb6YYRk/wnAanUrBLLnfDsaVsEi5AVsU9xyAhAoGAcWFj
+A4onICZFq5VvD+vpqAgYWmFhndLdbndC12hSOPVtVzpy5U0bcuhNuJyG6QsNQ31T
+50QlKNMnoWezkexLXbe1RA8taTCcyqQqO2BYkr4BexIq5ds9RUu8eyp5YYepmAd2
+xxoGJZzbeCieseWxEtqR859oRRfD7EDNIjFUKGECgYEAysMVdQhyVdhrRF0GCqGn
+mM/+u6VYyzdKFSZv703W+ZqwbrdpHJr8U2F8s+LzMK6dwyloms+3z4OGm9X64PBS
+SOkrlvpFhoG5bbOdXFs1dhj84+kgszZWyKYFMmiyt6NpoXbWknDA3EUc37OiWrmo
+n9SfLa9CWgc6DIWNC6gwKMs=
+-----END PRIVATE KEY-----
+"""
+
+
 def certificates():
     start = dt.datetime(2025, 1, 1)
     end = dt.datetime(2035, 1, 1)
@@ -71,7 +103,9 @@ def certificates():
     second = build("other.test", key.public_key(), False, host="other.test").public_bytes(pem).decode()
     sealed = build("pelago.test", key.public_key(), False, may_sign=False).public_bytes(pem).decode()
     private = key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
-    return ca, leaf, private, client, second, sealed
+    rsa_key = serialization.load_pem_private_key(RSA_KEY.encode(), None)
+    rsa_leaf = build("pelago.test", rsa_key.public_key(), False).public_bytes(pem).decode()
+    return ca, leaf, private, client, second, sealed, rsa_leaf
 
 
 def responses():
@@ -136,7 +170,7 @@ def main():
     master = get("server", 'extract secret "master"', "secret")
     keys = t[("server", "derive write traffic keys for handshake data")]
     flight = t[("server", "send handshake record+")]
-    ca, leaf, private, client, second, sealed = certificates()
+    ca, leaf, private, client, second, sealed, rsa_leaf = certificates()
 
     staples = "".join(f'    stapled({lit(n)}, "{r}", {v})?\n' for n, r in responses() for v in (772, 771)).rstrip()
     out = f'''/// Written by `gen_tls.py`; do not edit.
@@ -188,6 +222,8 @@ const keyPem = {lit(private)}
 const clientPem = {lit(client)}
 const secondPem = {lit(second)}
 const sealedPem = {lit(sealed)}
+const rsaPem = {lit(rsa_leaf)}
+const rsaKeyPem = {lit(RSA_KEY)}
 
 fn entropy(n: int) -> [byte] {{
     var out: [byte] = []
@@ -429,6 +465,13 @@ fn resumption() -> int ! error {{
     again("no ticket key", copy first, [], at + 60, 772, false, false)?
     again("certificate wanted", copy first, key, at + 60, 772, true, false)?
     again("forged proof", copy first, key, at + 60, 772, false, true)?
+    const old = again("1.2 first", none, key, at, 771, false, false)?
+    const older = again("1.2 resumed", copy old, key, at + 60, 771, false, false)?
+    again("1.2 resumed again", copy older, key, at + 120, 771, false, false)?
+    again("1.2 ticket, newer client", copy old, key, at + 60, 772, false, false)?
+    again("1.2 other ticket key", copy old, entropy(10), at + 60, 771, false, false)?
+    again("1.2 a day later", copy old, key, at + 90000, 771, false, false)?
+    again("1.2 certificate wanted", copy old, key, at + 60, 771, true, false)?
     ok(0)
 }}
 
@@ -517,6 +560,266 @@ fn noSigning(highest: int) -> int ! error {{
     ok(0)
 }}
 
+/// Both sides draw the same exported key and log the same secrets.
+/// One connection with 0-RTT in play. `replay` is a first flight seen before, given to a new server.
+fn zeroRtt(
+    label: str,
+    kept: tls.session?,
+    memory: tls.early_data?,
+    key: [byte],
+    at: int,
+    clientAt: int,
+    inout flight: [byte],
+    replay: bool,
+) -> tls.session? ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    var config = tls.client_config {{ roots: copy roots, alpn: ["h2"], logKeys: true }}
+    config.session = copy kept
+    config.earlyData = [7, 8, 9, 10]
+    var c = tls.engine.client("pelago.test", config!!, entropy(3), time.fromUnix(clientAt))?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var server = tls.server_config {{ identity: id, alpn: ["h2"], ticketKey: copy key, logKeys: true }}
+    server.earlyData = copy memory
+    var s = tls.engine.server(server!!, entropy(at % 251), time.fromUnix(at))?
+    var taken = 0
+    for i of 0..4 {{
+        var sent = c.takeOutgoing!()
+        if i == 0 {{
+            if replay {{ sent = copy flight }} else {{ flight = copy sent }}
+        }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+        taken += s.takeEarlyData!().len()
+        /// A replayed flight has nobody who can answer the server.
+        if replay {{
+            print("#label: server took #taken early bytes")
+            return ok(none)
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+    }}
+    c.write!([1, 2, 3])?
+    s.received!(c.takeOutgoing!())?
+    var got = [0; 8].toList()
+    const n = s.read!(got[..]!)
+    var shared = false
+    for line of s.keyLog() {{ if line.startsWith("CLIENT_EARLY_TRAFFIC_SECRET") {{ shared = true }} }}
+    print(
+        "#label: #(s.established() && c.established()), resumed #(c.resumed()), taken #(c.earlyDataAccepted()) #taken bytes, logged #shared, #n bytes after",
+    )
+    ok(c.session())
+}}
+
+fn zeroRttAll() -> int ! error {{
+    const key = entropy(9)
+    const at = 1800000000
+    const memory = tls.earlyData(1000, time.fromUnix(at))
+    var flight: [byte] = []
+    const first = zeroRtt("0-rtt first", none, copy memory, key, at, at, flight!, false)?
+    zeroRtt("0-rtt resumed", copy first, copy memory, key, at + 60, at + 60, flight!, false)?
+    zeroRtt("0-rtt replayed", copy first, copy memory, key, at + 61, at + 61, flight!, true)?
+    zeroRtt("0-rtt clocks apart", copy first, copy memory, key, at + 90, at + 130, flight!, false)?
+    zeroRtt("0-rtt not offered by the server", copy first, none, key, at + 60, at + 60, flight!, false)?
+    zeroRtt("0-rtt other ticket key", copy first, copy memory, entropy(10), at + 60, at + 60, flight!, false)?
+    const later = tls.earlyData(1000, time.fromUnix(at + 30))
+    zeroRtt("0-rtt ticket older than the memory", copy first, copy later, key, at + 60, at + 60, flight!, false)?
+    const small = tls.earlyData(2, time.fromUnix(at))
+    const tiny = zeroRtt("0-rtt small limit", none, copy small, key, at, at, flight!, false)?
+    zeroRtt("0-rtt more than the ticket allows", copy tiny, copy small, key, at + 60, at + 60, flight!, false)?
+    ok(0)
+}}
+
+/// One connection with an encrypted client hello. `keys` are the server's, `tamper` changes a byte of the first
+/// flight.
+fn hidden(label: str, list: [byte], keys: [tls.ech_key], certName: str, tamper: int) -> [byte] ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: ["h2"], ech: copy list }}
+    var made: [tls.engine] = []
+    switch tls.engine.client(certName, config!!, entropy(3), at) {{
+        case ok(one): made.push!(copy one)
+        case err(e): {{
+            print("#label: client: #(describe(e))")
+            return ok([])
+        }}
+    }}
+    var c = copy made[0]
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var server = tls.server_config {{ identity: id, alpn: ["h2"] }}
+    server.echKeys = copy keys
+    var s = tls.engine.server(server!!, entropy(4), at)?
+    var shown = false
+    for i of 0..4 {{
+        var sent = c.takeOutgoing!()
+        if i == 0 {{
+            /// Whether the name asked for is anywhere in what goes over the wire.
+            const needle = certName.bytes().toList()
+            for k of 0..sent.len() {{
+                var same = k + needle.len() <= sent.len()
+                for j of 0..needle.len() {{ same = same && sent[k + j] == needle[j] }}
+                shown = shown || same
+            }}
+            if tamper > 0 {{ sent[tamper] = sent[tamper] ^ 1 }}
+        }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok([])
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e)), new configurations #(e.retryConfigs.len() > 0), name in clear #shown")
+                return ok(copy e.retryConfigs)
+            }}
+        }}
+    }}
+    print("#label: #(s.established() && c.established()), taken #(c.echAccepted()) #(s.echAccepted()), name in clear #shown")
+    ok([])
+}}
+
+fn encrypted() -> int ! error {{
+    /// The leaf is for `pelago.test` alone. It is the hidden name where the offer is taken, and the public one
+    /// where it is refused.
+    const key = tls.echKey(7, "public.test", entropy(21))?
+    const list = tls.echConfigList([copy key])
+    const open = tls.echKey(7, "pelago.test", entropy(21))?
+    const old = tls.echKey(7, "pelago.test", entropy(22))?
+    hidden("ech taken", list, [copy key], "pelago.test", 0)?
+    hidden("ech taken, wrong hidden name", list, [copy key], "secret.test", 0)?
+    const given = hidden("ech old key", tls.echConfigList([copy old]), [copy open], "secret.test", 0)?
+    hidden("ech with the new ones", given, [copy open], "secret.test", 0)?
+    hidden("ech no keys at the server", tls.echConfigList([copy old]), [], "secret.test", 0)?
+    hidden("ech changed on the way", list, [copy key], "secret.test", 60)?
+    hidden("ech public name without a certificate", list, [], "secret.test", 0)?
+    hidden("ech junk list", [0, 4, 9, 9, 0, 0], [copy key], "secret.test", 0)?
+    ok(0)
+}}
+
+/// Each side limited to some key exchanges.
+fn agree(label: str, mine: [tls.key_group], theirs: [tls.key_group], highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: [], groups: copy mine }}
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [], groups: copy theirs }}, entropy(4), at)?
+    for i of 0..5 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label #highest: server: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label #highest: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
+    print("#label #highest: #(s.established() && c.established()), group #(c.keyGroup())")
+    ok(0)
+}}
+
+/// TLS 1.2 without a curve in common, where only the older key exchanges, if allowed, are left.
+fn older(label: str, clientDhe: bool, clientRsa: bool, serverDhe: bool, serverRsa: bool) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{
+        roots: copy roots, alpn: [], groups: [.p256], finiteFieldExchange: clientDhe, rsaKeyExchange: clientRsa,
+    }}
+    var c = tls.engine.clientUpTo(771, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(rsaPem, rsaKeyPem)?
+    var server = tls.server_config {{
+        identity: id, alpn: [], groups: [.x25519], finiteFieldExchange: serverDhe, rsaKeyExchange: serverRsa,
+    }}
+    var s = tls.engine.server(server!!, entropy(4), at)?
+    for i of 0..5 {{
+        switch s.received!(c.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e))")
+                return ok(0)
+            }}
+        }}
+    }}
+    print("#label: #(s.established() && c.established()), suite #(c.cipherSuite())")
+    ok(0)
+}}
+
+fn exchanges() -> int ! error {{
+    const none_: [tls.key_group] = []
+    for version of [772, 771] {{
+        agree("x25519", [.x25519], none_, version)?
+        agree("p256", [.p256], none_, version)?
+        agree("p384", [.p384], none_, version)?
+        agree("server wants p384", none_, [.p384], version)?
+        agree("no p256", [.x25519, .p384], [.p256, .p384], version)?
+        agree("nothing shared", [.p256], [.p384], version)?
+    }}
+    agree("hybrid only", [.x25519mlkem768], none_, 772)?
+    older("dhe", true, false, true, false)?
+    older("rsa key exchange", false, true, false, true)?
+    older("dhe before rsa", true, true, true, true)?
+    older("neither asked for", false, false, false, false)?
+    older("only the client asks", true, true, false, false)?
+    older("only the server allows", false, false, true, true)?
+    ok(0)
+}}
+
+fn secrets(highest: int) -> int ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: [], logKeys: true }}
+    var c = tls.engine.clientUpTo(highest, "pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var s = tls.engine.server(tls.server_config {{ identity: id, alpn: [], logKeys: true }}, entropy(4), at)?
+    const early = c.exportKey("label", [], 32) != none
+    for i of 0..4 {{
+        s.received!(c.takeOutgoing!())?
+        c.received!(s.takeOutgoing!())?
+    }}
+    const mine = c.exportKey("label", [1, 2], 40)
+    const theirs = s.exportKey("label", [1, 2], 40)
+    var same = c.keyLog().len() == s.keyLog().len()
+    for line of c.keyLog() {{
+        var found = false
+        for other of s.keyLog() {{ if line == other {{ found = true }} }}
+        same = same && found
+    }}
+    print(
+        "secrets #highest: early #early, exporter #(mine != none && mine == theirs), context matters #(mine != c.exportKey("label", [], 40)), #(c.keyLog().len()) log lines, same #same",
+    )
+    ok(0)
+}}
+
 fn main() -> void ! error {{
     schedule()
     const now = 1800000000
@@ -542,6 +845,9 @@ fn main() -> void ! error {{
     mutual("no client certificate 1.2", false, caPem, 771)?
     mutual("untrusted client certificate", true, otherPem, 772)?
     resumption()?
+    zeroRttAll()?
+    encrypted()?
+    exchanges()?
     for version of [772, 771] {{
         byName("pelago.test", version)?
         byName("other.test", version)?
@@ -550,6 +856,8 @@ fn main() -> void ! error {{
 {staples}
     noSigning(772)?
     noSigning(771)?
+    secrets(772)?
+    secrets(771)?
     downgraded()?
     garbage("http", "474554202f20485454502f312e300d0a0d0a")?
     garbage("huge record", "160303ffff")?

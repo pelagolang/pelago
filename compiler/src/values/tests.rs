@@ -930,22 +930,21 @@ fn views_are_followed_through_calls_copies_and_closures() {
 #[test]
 fn a_view_and_a_change_of_its_owner_do_not_share_a_call() {
     const PRE: &str = "fn f(w: str, inout xs: [string]) { print(w) }\nfn g(w: str, sink xs: [string]) { print(w) }\nfn h(w: str, c: fn()) { c()\n print(w) }\nstruct p { a: [string] }\n";
+    // A plain text argument is copied instead.
     for call in [
         "f(xs[0][0..1], xs!)",
         "const w = xs[0][0..1]\n f(w, xs!)",
         "g(xs[0][0..1], sink xs)",
-        "h(xs[0][0..1], [inout xs] () ~> { xs.clear!() })",
         "var q = p { a: [\"x\"] }\n f(q.a[0][0..1], q.a!)",
     ] {
-        let e = errors(&format!(
+        clean(&format!(
             "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n {call} }}"
         ));
-        assert!(
-            e.iter()
-                .any(|m| m.contains("by this call") || m.contains("moved")),
-            "{call}: {e:?}"
-        );
     }
+    let e = errors(&format!(
+        "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n h(xs[0][0..1], [inout xs] () ~> {{ xs.clear!() }}) }}"
+    ));
+    assert!(e.iter().any(|m| m.contains("by this call")), "{e:?}");
     clean(&format!(
         "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n var ys = [\"c\"]\n f(xs[0][0..1], ys!)\n print(xs) }}"
     ));
@@ -1035,4 +1034,23 @@ fn a_const_text_takes_a_copy_when_its_source_changes() {
         ),
         "gone before",
     );
+}
+
+#[test]
+fn a_text_argument_is_copied_when_the_call_changes_its_source() {
+    const PRE: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+    for call in [
+        "fn f(a: str, inout s: string) {}\nfn t() { var s = mk()\n f(s, s!) }",
+        "fn f(a: str, sink s: string) {}\nfn t() { var s = mk()\n f(s[0..1], s!!) }",
+    ] {
+        clean(&format!("{PRE}{call}"));
+    }
+    // What the callee returns, or keeps somewhere, would still point into the copy.
+    for call in [
+        "fn f(a: str, inout s: string) -> str = a\nfn t() { var s = mk()\n const v = f(s, s!) }",
+        "fn f(a: str, inout s: [str]) { s.push!(a) }\nfn t() { var s: [str] = [\"q\"]\n f(s[0], s!) }",
+        "var kept: str = \"\"\nfn f(a: str, inout s: string) { kept = a }\nfn main() { var s = mk()\n f(s, s!) }",
+    ] {
+        flagged(&format!("{PRE}{call}"), "also used by another argument");
+    }
 }

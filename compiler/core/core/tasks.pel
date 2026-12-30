@@ -153,9 +153,19 @@ pub fn rtStdinUnlock() {
     if rtWorkers > 1 { rtRelease(rtOffset(rtCast<int, ptr>(rtSched), 56)) }
 }
 
+/// How often a lock's word is looked at before its thread sleeps.
+const RT_LOCK_LOOKS = 4000
+
 //~ A futex lock on the word at `l`: 0 free, 1 held, 2 held with a thread asleep on it.
 fn rtAcquire(l: ptr) {
     var c = rtAtomicCas(l, 0, 1)
+    /// It is held for very short stretches, so a thread looks for a while before it sleeps: sleeping and being
+    /// woken costs far more.
+    var looks = 0
+    while c == 1 && looks < RT_LOCK_LOOKS {
+        looks += 1
+        if rtAtomicAdd(l, 0) == 0 { c = rtAtomicCas(l, 0, 1) }
+    }
     while c != 0 {
         if c == 2 || rtAtomicCas(l, 1, 2) != 0 { rtFutexWait(l, 2, -1) }
         c = rtAtomicCas(l, 0, 2)
