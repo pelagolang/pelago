@@ -69,10 +69,10 @@ def archive_name(version, target):
 
 
 def companions(binary):
-    """The programs built beside the driver that travel with it (the compiler, the `build --jit` runner)."""
+    """The programs built beside the driver that travel with it (the compiler, the `build --jit` runner, the bindings tool)."""
     end = ".exe" if binary.endswith(".exe") else ""
     folder = os.path.dirname(os.path.abspath(binary))
-    paths = [os.path.join(folder, name + end) for name in ("pelagoc", "pelago-runner")]
+    paths = [os.path.join(folder, name + end) for name in ("pelagoc", "pelago-runner", "pelbind")]
     return [p for p in paths if os.path.isfile(p)]
 
 
@@ -96,7 +96,7 @@ def package(binary, target, version, out):
                 info = t.gettarinfo(src, arc)
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
-                if arc.endswith(("/pelago", "/pelagoc", "/pelago-runner")):
+                if arc.endswith(("/pelago", "/pelagoc", "/pelago-runner", "/pelbind")):
                     info.mode = 0o755
                 with open(src, "rb") as f:
                     t.addfile(info, f)
@@ -174,7 +174,7 @@ def deb(binary, target, version, out):
         "Section: devel\nPriority: optional\n"
         "Homepage: https://pelagolang.github.io/\n"
         f"Description: {SUMMARY}\n"
-        " Static binaries: the pelago driver (run, format, language server, self update) the pelagoc compiler and the build --jit runner.\n"
+        " Static binaries: the pelago driver (run, format, language server, self update) the pelagoc compiler, the build --jit runner and pelbind, which writes bindings from C headers.\n"
     ).encode()
     entries = [("./usr/bin/pelago", exe, 0o755)]
     for name, data_of in others:

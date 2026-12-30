@@ -116,6 +116,7 @@ jobs:
           install -m 0755 target/${{ inputs.rust }}/release/pelago "$root/pelago"
           install -m 0755 target/${{ inputs.rust }}/release/pelagoc "$root/pelagoc"
           install -m 0755 target/${{ inputs.rust }}/release/pelago-runner "$root/pelago-runner"
+          install -m 0755 target/${{ inputs.rust }}/release/pelbind "$root/pelbind"
           pkgbuild --root "$root" --identifier org.pelagolang.pelago --version "$base" \
             --install-location /usr/local/bin "dist/pelago-$version-${{ inputs.target }}.pkg"
       - name: Install the .pkg and run it
@@ -127,7 +128,7 @@ jobs:
           echo "$out"
           case "$out" in "pelago ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
           /usr/local/bin/pelagoc --version
-          sudo rm /usr/local/bin/pelago /usr/local/bin/pelagoc /usr/local/bin/pelago-runner
+          sudo rm /usr/local/bin/pelago /usr/local/bin/pelagoc /usr/local/bin/pelago-runner /usr/local/bin/pelbind
           sudo pkgutil --forget org.pelagolang.pelago
       - name: Install WiX
         if: contains(inputs.target, 'windows')
@@ -144,9 +145,10 @@ jobs:
           $exe = (Resolve-Path "target/${{ inputs.rust }}/release/pelago.exe").Path
           $cc = (Resolve-Path "target/${{ inputs.rust }}/release/pelagoc.exe").Path
           $runner = (Resolve-Path "target/${{ inputs.rust }}/release/pelago-runner.exe").Path
+          $pelbind = (Resolve-Path "target/${{ inputs.rust }}/release/pelbind.exe").Path
           $comp = if ($arch -eq 'arm64') { '{d8adb53a-3445-454d-af29-ef01c07c2d12}' } else { '{5b4ad019-d84a-47db-912f-767b4ce9629f}' }
           $out = "dist/pelago-$version-${{ inputs.target }}.msi"
-          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "ComponentGuid=$comp" -d "PelagoExe=$exe" -d "PelagocExe=$cc" -d "RunnerExe=$runner" -pdbtype none -o $out tools/release/windows/pelago.wxs
+          wix build -arch $arch -d "Version=$base" -d "UpgradeCode=$code" -d "ComponentGuid=$comp" -d "PelagoExe=$exe" -d "PelagocExe=$cc" -d "RunnerExe=$runner" -d "PelbindExe=$pelbind" -pdbtype none -o $out tools/release/windows/pelago.wxs
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
           Get-Item $out
       - name: Install the .msi and run it

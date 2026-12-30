@@ -167,7 +167,7 @@ try {
     Move-Item -Force $dest "$dest.old"
   }
   Copy-Item $bin $dest
-  foreach ($other in 'pelagoc.exe', 'pelago-runner.exe') {
+  foreach ($other in 'pelagoc.exe', 'pelago-runner.exe', 'pelbind.exe') {
     $from = Join-Path (Split-Path $bin) $other
     if (Test-Path $from) {
       $to = Join-Path $Dir $other

@@ -139,7 +139,7 @@ bin="$tmp/pelago-$name_version-$target/pelago"
 
 mkdir -p "$dir"
 cp "$bin" "$dir/.pelago.new" && chmod 755 "$dir/.pelago.new" && mv -f "$dir/.pelago.new" "$dir/pelago"
-for other in pelagoc pelago-runner; do
+for other in pelagoc pelago-runner pelbind; do
   from="$tmp/pelago-$name_version-$target/$other"
   if [ -x "$from" ]; then
     cp "$from" "$dir/.$other.new" && chmod 755 "$dir/.$other.new" && mv -f "$dir/.$other.new" "$dir/$other"
