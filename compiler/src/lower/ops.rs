@@ -11,7 +11,9 @@ impl<'a> Lowerer<'a> {
         let (def, map) = self.operator_target(e)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
-                let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];
+                let Some(srcs) = self.operator_args(lhs, rhs) else {
+                    return Some(Res::Never);
+                };
                 Some(self.call_with(e, def, &map, srcs, None))
             }
             ExprKind::Unary { operand, .. } => {
@@ -104,11 +106,25 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// The receiver and the argument of a binary operator's method.
+    fn operator_args(&mut self, lhs: &'a Expr, rhs: &'a Expr) -> Option<Vec<ArgSource<'a>>> {
+        // A number on the left of lanes: the lanes are the receiver. The number is still worked out first.
+        let (l, r) = (self.ty_of(lhs)?, self.ty_of(rhs)?);
+        let (l, r) = (self.conc(l), self.conc(r));
+        if matches!(self.kind(l), TyKind::Int(_) | TyKind::Float(_)) && self.through_lanes(r) != r {
+            let x = self.scalar(lhs)?;
+            return Some(vec![ArgSource::Expr(rhs), ArgSource::Val(x)]);
+        }
+        Some(vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)])
+    }
+
     pub(crate) fn user_operator_into(&mut self, e: &'a Expr, dst: Value) -> Option<Res> {
         let (def, map) = self.operator_target(e)?;
         match &e.kind {
             ExprKind::Binary { lhs, rhs, .. } => {
-                let srcs = vec![ArgSource::Expr(lhs), ArgSource::Expr(rhs)];
+                let Some(srcs) = self.operator_args(lhs, rhs) else {
+                    return Some(Res::Never);
+                };
                 Some(self.call_with(e, def, &map, srcs, Some(dst)))
             }
             ExprKind::Unary { operand, .. } => {

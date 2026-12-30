@@ -3159,9 +3159,58 @@ fn float_to_int_saturates() {
     );
 }
 
+/// The interpreter runs the Windows `core` too, where a task's stack is kept differently.
+#[test]
+fn the_interpreter_reuses_task_stacks_of_the_windows_core() {
+    let src = "fn main() {\n for k of 0..3 { print(spawn(~> k).join!!()) }\n}\n";
+    let mut program = Program::with_core();
+    program.target.os = "windows".to_string();
+    program.add_package("app", &[("main", src)]);
+    let res = resolve(&program);
+    let typed = check(&program, &res);
+    let l = lower(&program, &res, &typed);
+    let o = run_full(&l.module, "main", &[]);
+    assert_eq!(o.result.map(|_| ()), Ok(()));
+    assert_eq!(o.output, "0\n1\n2\n");
+}
+
+/// A frame of many pages in a task: a stack that grows as it is used (Windows) must take it page by page.
+#[test]
+fn native_big_frames_in_tasks() {
+    use crate::native::{exec, gen, Os};
+    let src = "fn deep(n: int) -> int {\n var buf = [1; 20000]\n buf[n] = 2\n buf[0] + buf[n]\n}\nfn main() {\n print(spawn(~> deep(9)).join!!())\n print(spawn(~> deep(19999)).join!!())\n}\n";
+    let l = lowered(src);
+    for os in [Os::Linux, Os::Windows] {
+        if !exec::can_run(os) {
+            continue;
+        }
+        let opts = gen::Options {
+            leak_check: false,
+            target: os,
+            symbols: false,
+            base: None,
+            lib_path: Vec::new(),
+            beside: false,
+            lib: None,
+            static_lib: false,
+        };
+        let image = gen::compile(&l.module, "main", &opts).unwrap();
+        let r = exec::run_image(os, &image).unwrap();
+        assert_eq!((r.out.as_str(), r.code), ("3\n3\n", 0), "{os:?}");
+    }
+}
+
 /// Runaway recursion natively: a stop with exit status 1 on both systems, after the output so far. The
 /// second program has frames of 1.6 MB, bigger than the guard zone on Linux: the prologue touches every
 /// page of a big frame so it cannot step over the guard.
+/// What every program carries for its tasks' stacks must not make it one that uses the process: such a
+/// program is not run by the JIT or loaded into the compiler's own process.
+#[test]
+fn a_plain_program_does_not_use_the_process() {
+    let l = lowered("fn main() { print(\"hi\") }");
+    assert!(!crate::native::uses_process(&l.module));
+}
+
 #[test]
 fn native_runaway_recursion_stops_cleanly() {
     use crate::native::{exec, gen, Os};
@@ -3181,10 +3230,6 @@ fn native_runaway_recursion_stops_cleanly() {
             if !exec::can_run(os) {
                 continue;
             }
-            // Windows cannot yet run its handler on a task's stack once that is used up.
-            if os == Os::Windows && src.contains("spawn") {
-                continue;
-            }
             let opts = gen::Options {
                 leak_check: false,
                 target: os,
@@ -3202,10 +3247,6 @@ fn native_runaway_recursion_stops_cleanly() {
                 ("before", "stopped: stack overflow", 1),
                 "{os:?} in {src}"
             );
-        }
-        // Windows, on ARM64 too, cannot yet run its handler on a task's stack once that is used up.
-        if src.contains("spawn") && cfg!(windows) {
-            continue;
         }
         if let Some(r) = exec::build_and_run_a64(&lowered_for(src, "aarch64").module, false) {
             assert_eq!(
@@ -4931,4 +4972,37 @@ fn main() {{
         .max()
         .unwrap_or(0);
     assert!(most < 16, "{most} stores: a table is still built in place");
+}
+
+/// Checked lane `+` and `-` are vector instructions with an overflow test: a single lane that does not fit, the
+/// last one, must stop for every width, signed and unsigned.
+#[test]
+fn one_lane_that_overflows_stops_the_vector_form() {
+    let cases = [
+        ("int8", 16, "127", "-128"),
+        ("uint8", 16, "255", "0"),
+        ("int16", 8, "32767", "-32768"),
+        ("uint16", 8, "65535", "0"),
+        ("int32", 4, "2147483647", "-2147483648"),
+        ("uint32", 4, "4294967295", "0"),
+        ("int", 2, "9223372036854775807", "-9223372036854775808"),
+        ("uint64", 2, "18446744073709551615", "0"),
+    ];
+    for (t, n, top, bottom) in cases {
+        for (edge, op) in [(top, "+"), (bottom, "-")] {
+            let last = n - 1;
+            let src = format!(
+                "import std.simd\nimport {{ lanes }} = std.simd\nfn main() {{\n    var a: lanes<{t}, {n}> = lanes.splat(9)\n    \
+                 a = a.with({last}, {edge})\n    const one: lanes<{t}, {n}> = lanes.splat(1)\n    const zero: lanes<{t}, {n}> = lanes.splat(0)\n    \
+                 print((a {op} zero).at({last}))\n    print(a {op} one)\n}}"
+            );
+            let o = run_main(&src);
+            assert_eq!(o.output, format!("{edge}\n"), "{t} {op}");
+            assert!(
+                format!("{:?}", o.result).contains("arithmetic overflow"),
+                "{t} {op}: {:?}",
+                o.result
+            );
+        }
+    }
 }

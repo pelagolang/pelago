@@ -39,6 +39,9 @@ pub struct Property {
 pub fn find(src: &str) -> Vec<Property> {
     let (parsed, _) = crate::parser::parse_source(src);
     let text = |a: u32, b: u32| src[a as usize..b as usize].to_string();
+    if !parsed.errors.is_empty() {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for stmt in &parsed.file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
@@ -662,25 +665,44 @@ pub fn run(
         }
     }
 
-    let mut all = start(0, count, false, None);
-    let said = read(&all.output);
-    all.output = said.rest;
-    if all.passed {
-        let rejected = said.rejected.unwrap_or(0);
-        if u64::from(rejected) * 10 > u64::from(count) * 9 {
-            all.passed = false;
-            all.message = format!(
-                "`assume` threw away {rejected} of {count} cases; narrow the values with `from`"
-            );
+    // The interpreter's step limit is for a whole process. When the cases before one used it up, the
+    // rest run in a new process, so that the limit stops only a case that runs too long by itself.
+    let (mut first, mut rejected) = (0, 0);
+    let (case, mut best) = loop {
+        let mut all = start(first, count - first, false, None);
+        let said = read(&all.output);
+        all.output = said.rest;
+        if all.passed {
+            rejected += said.rejected.unwrap_or(0);
+            if u64::from(rejected) * 10 > u64::from(count) * 9 {
+                all.passed = false;
+                all.message = format!(
+                    "`assume` threw away {rejected} of {count} cases; narrow the values with `from`"
+                );
+            }
+            all.output.clear();
+            return (all, Report::default());
         }
-        all.output.clear();
-        return (all, Report::default());
-    }
-    // A failure before the first case is not about any value.
-    let Some(case) = said.case else {
-        return (all, Report::default());
-    };
-    let Some(mut best) = alone(case, None) else {
+        // A failure before the first case is not about any value.
+        let Some(case) = said.case else {
+            return (all, Report::default());
+        };
+        if let Some(best) = alone(case, None) {
+            break (case, best);
+        }
+        if case > first && all.message.contains("step limit") {
+            // That case passed by itself. A process that stops reports no count of the cases it
+            // threw away, so those are not counted.
+            first = case + 1;
+            if first < count {
+                continue;
+            }
+            all.passed = true;
+            all.message.clear();
+            all.output.clear();
+            all.at = None;
+            return (all, Report::default());
+        }
         all.message.push_str(
             " (it passed when run alone: it depends on earlier cases, or is not deterministic)",
         );

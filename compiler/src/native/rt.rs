@@ -155,6 +155,10 @@ pub(super) const IMP_CLOSE_HANDLE: usize = 10;
 pub(super) const IMP_MULTI_BYTE: usize = 11;
 pub(super) const IMP_GET_LAST_ERROR: usize = 12;
 
+/// Windows: where the thread block keeps StackBase, StackLimit, DeallocationStack and the guaranteed bytes.
+const TEB_STACK: [u32; 4] = [0x8, 0x10, 0x1478, 0x1748];
+/// What `tasks.pel` reserves below a stack (`RT_GUARD`): the room in which an overflow is reported.
+const STACK_BELOW: i32 = 16384;
 /// Linux: the lowest 1 MiB of our stack is mapped inaccessible, so running into it is a fault.
 const GUARD_LINUX: i64 = 1 << 20;
 /// Windows: a `PAGE_GUARD` page this far above the lowest committed address raises an exception while
@@ -676,6 +680,7 @@ pub fn emit_for(
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
         os_calls[os_index(OsKind::LibraryLeave)] = leave;
     }
+    os_calls[os_index(OsKind::StackSyscall)] = os_calls[os_index(OsKind::Syscall)];
     let mut rt = Runtime {
         os_alloc: a.new_label(),
         os_free: a.new_label(),
@@ -1863,8 +1868,25 @@ pub fn emit_for(
         for r in [RBX, RBP, R12, R13, R14, R15] {
             a.push(r);
         }
+        // Windows: the thread block's words about the stack belong to the context, so the system grows
+        // the stack that is running: StackBase, StackLimit, DeallocationStack and the guarantee.
+        if win {
+            for at in TEB_STACK {
+                a.bytes(&[0x65, 0xFF, 0x34, 0x25]); // push qword gs:[at]
+                a.bytes(&at.to_le_bytes());
+            }
+        }
         a.store(mem(RDI, 0), RSP, 8);
         a.mov_rr(RSP, RSI, 8);
+        if win {
+            a.pop(RAX);
+            a.bytes(&[0x65, 0x89, 0x04, 0x25]); // mov gs:[at], eax: the guarantee is 32 bits
+            a.bytes(&TEB_STACK[3].to_le_bytes());
+            for at in TEB_STACK[..3].iter().rev() {
+                a.bytes(&[0x65, 0x8F, 0x04, 0x25]); // pop qword gs:[at]
+                a.bytes(&at.to_le_bytes());
+            }
+        }
         for r in [R15, R14, R13, R12, RBP, RBX] {
             a.pop(r);
         }
@@ -1874,13 +1896,55 @@ pub fn emit_for(
         a.bind(rt.ctx_init);
         a.mov_rr(RAX, RDI, 8);
         a.alu_rr(Alu::Add, RAX, RSI, 8);
+        if win {
+            // The word 16 bytes below the top: the lowest committed address of a stack that grows, with
+            // the low bit set while it has no guard page yet. Anything else: committed down to `base`.
+            let (whole, known) = (a.new_label(), a.new_label());
+            a.alu_ri(Alu::Sub, RAX, 16, 8);
+            a.load(R9, mem(RAX, 0), 8);
+            a.mov_rr(R8, R9, 8);
+            a.alu_ri(Alu::And, R8, 4094, 8);
+            a.jcc(Cc::Ne, whole);
+            a.alu_rr(Alu::Cmp, R9, RDI, 8);
+            a.jcc(Cc::Be, whole);
+            a.alu_rr(Alu::Cmp, R9, RAX, 8);
+            a.jcc(Cc::Ae, whole);
+            a.mov_rr(R8, R9, 8);
+            a.alu_ri(Alu::And, R8, 1, 8);
+            a.jcc(Cc::E, known);
+            a.alu_ri(Alu::Sub, R9, 1, 8);
+            a.store(mem(RAX, 0), R9, 8);
+            for r in [RAX, RCX, RDX, R9] {
+                a.push(r);
+            }
+            a.lea(RCX, mem(R9, -4096));
+            a.mov_ri(RDX, 4096);
+            a.mov_ri(R8, 0x104); // read and write, guard page
+            state(a, R9, 160);
+            win_call(a, IMP_VIRTUAL_PROTECT, |_| {});
+            for r in [R9, RDX, RCX, RAX] {
+                a.pop(r);
+            }
+            a.jmp(known);
+            a.bind(whole);
+            a.mov_rr(R9, RDI, 8);
+            a.bind(known);
+            // StackBase, StackLimit, DeallocationStack and the guarantee, below the six registers.
+            a.lea(R8, mem(RDI, 0));
+            a.alu_rr(Alu::Add, R8, RSI, 8);
+            a.store(mem(RAX, -64), R8, 8);
+            a.store(mem(RAX, -72), R9, 8);
+            a.lea(R8, mem(RDI, -STACK_BELOW));
+            a.store(mem(RAX, -80), R8, 8);
+            a.store_imm(mem(RAX, -88), STACK_BELOW, 8);
+        }
         a.alu_ri(Alu::And, RAX, -16, 8);
         a.lea_label(R8, tramp);
         a.store(mem(RAX, -8), R8, 8);
         a.store(mem(RAX, -16), RCX, 8); // rbx: the environment
         a.store_imm(mem(RAX, -24), 0, 8); // rbp: 0 ends frame chains
         a.store(mem(RAX, -32), RDX, 8); // r12: the code
-        a.alu_ri(Alu::Sub, RAX, 56, 8);
+        a.alu_ri(Alu::Sub, RAX, if win { 88 } else { 56 }, 8);
         a.ret();
         // The first switch into a context returns here with the stack 16-byte aligned.
         a.bind(tramp);
@@ -2529,7 +2593,9 @@ fn emit_os(
         a.mov_rr(RDX, RDI, 8);
         a.alu_rr(Alu::Xor, RCX, RCX, 4);
         a.mov_ri(R8, 0x2000); // reserve
-        a.mov_ri(R9, 1); // no access
+                              // Read and write, which nothing reserved allows until it is committed: the pages a task's stack
+                              // grows into take the protection of the reservation (under wine at least).
+        a.mov_ri(R9, 4);
         win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
         a.test_rr(RAX, RAX, 8);
         a.jcc(Cc::E, nomem);

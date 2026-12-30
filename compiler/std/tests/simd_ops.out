@@ -1,0 +1,14 @@
+lanes[11, 22, 33, 44] lanes[10, 40, 90, 160] lanes[9, 18, 27, 36] lanes[10, 10, 10, 10] lanes[0, 0, 0, 0] lanes[-1, -2, -3, -4]
+lanes[2, 3, 4, 5] lanes[0, 1, 2, 3] lanes[3, 6, 9, 12] lanes[2, 4, 6, 8]
+lanes[2, 3, 4, 5] lanes[99, 98, 97, 96] lanes[3, 6, 9, 12] lanes[120, 60, 40, 30]
+left
+right
+lanes[6, 5, 4, 3]
+1 4 23
+lanes[0, 0, 2, 0] lanes[11, 22, 31, 44] lanes[11, 22, 29, 44] lanes[4, 8, 12, 16] lanes[5, 10, 15, 20]
+lanes[-2147483648, 2, 3, 4] lanes[1, 4, 9, 16]
+lanes[5, 5, 5, 5]
+lanes[10, 19, 28, 37]
+lanes[false, false, true, false] lanes[true, true, true, true] lanes[true, true, false, true] lanes[true, true, false, false] lanes[true, true, false, true]
+lanes[3, -4] lanes[0.6666666666666666, -0.5] lanes[2, -1.5]
+10 false

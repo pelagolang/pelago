@@ -1,0 +1,46 @@
+/// Properties of sorting and maps.
+
+fn count(xs: [int], v: int) -> int {
+    var n = 0
+    for x of xs {
+        if x == v { n += 1 }
+    }
+    n
+}
+
+test "sort orders and keeps every value" (xs: [int]) {
+    var ys = copy xs
+    ys.sort!()
+    assert(ys.len() == xs.len())
+    for i of 1..ys.len() { assert(ys[i - 1] <= ys[i]) }
+    for x of xs { assert(count(ys, x) == count(xs, x)) }
+}
+
+test "sortUnstable agrees with sort" (xs: [int]) {
+    var ys = copy xs
+    var zs = copy xs
+    ys.sort!()
+    zs.sortUnstable!()
+    assert(ys == zs)
+}
+
+test "a map keeps the last value of each key" (pairs: [(uint8, int)]) {
+    var m: map<int, int> = {:}
+    for p of pairs {
+        const (k, v) = p
+        m.insert!((k % 10) to int, v)
+    }
+    var i = pairs.len()
+    var seen: set<int> = set {}
+    while i > 0 {
+        i -= 1
+        const (raw, v) = pairs[i]
+        const k = (raw % 10) to int
+        if !seen.contains(k) {
+            seen.insert!(k)
+            const want: int? = v
+            assert(m.get(k) == want)
+        }
+    }
+    assert(m.len() == seen.len())
+}

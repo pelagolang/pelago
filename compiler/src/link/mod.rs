@@ -162,6 +162,7 @@ pub fn members(path: &str, os: Os, arch: Arch) -> Result<Vec<crate::native::obj:
         out.push(crate::native::obj::Member {
             name,
             bytes: bytes.to_vec(),
+            hole: None,
             defines,
         });
     }

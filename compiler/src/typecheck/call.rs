@@ -956,6 +956,12 @@ impl<'p> Checker<'p> {
                     self.record(callee, self.tt.unknown);
                     return self.call_def(e, def, args, exp, None);
                 }
+                if !*optional {
+                    if let Some(ty) = self.named_type(base) {
+                        self.record(callee, self.tt.unknown);
+                        return self.type_call(e, ty, name, args, mark, exp);
+                    }
+                }
                 self.method_call(e, callee, base, name, *optional, args, mark)
             }
             ExprKind::Name(id) => match self.used(id) {
@@ -992,6 +998,130 @@ impl<'p> Checker<'p> {
                 self.call_value(e, ft, args)
             }
         }
+    }
+
+    /// The type a base of `T.f(...)` or `T<A>.f(...)` names: a struct, obj, enum, built-in type, alias or type
+    /// parameter. Type arguments left out are left to be inferred. `None` when the base is a value.
+    fn named_type(&mut self, base: &'p Expr) -> Option<Ty> {
+        let (head, gargs): (_, &'p [GenericArg]) = match &base.kind {
+            ExprKind::TypeApply { base, args } => (&**base, &args[..]),
+            _ => (base, &[]),
+        };
+        let name = match &head.kind {
+            ExprKind::Name(id) => id,
+            ExprKind::Field { name, .. } => name,
+            _ => return None,
+        };
+        let def = self.used(name)?;
+        let d = self.def(def);
+        match d.kind {
+            DefKind::Struct | DefKind::Obj | DefKind::Enum => {
+                let generics = self.adt_generics(def);
+                let written = (!gargs.is_empty()).then_some(gargs);
+                let map = self.generic_map(&generics, written, base.span);
+                let targs: Vec<Ty> = generics.iter().map(|g| map[g]).collect();
+                Some(self.tt.mk(TyKind::Adt(def, targs)))
+            }
+            DefKind::BuiltinType => Some(self.builtin_type(&d.name, gargs, base.span)),
+            DefKind::TypeAlias => {
+                let lowered = self.lower_generic_args(gargs);
+                Some(self.alias_instance(def, lowered, base.span))
+            }
+            // Not a `meta N: int`, which is a value.
+            DefKind::GenericParam if !self.meta_params.contains(&def) => {
+                Some(self.tt.mk(TyKind::Param(def)))
+            }
+            _ => None,
+        }
+    }
+
+    /// A call on a type, of a function in its `impl` block that takes no `self`: `point.origin()`,
+    /// `lanes<int32, 4>.load(xs, 0)`. Type arguments left out are inferred from the call and its context.
+    /// The order of a `shuffle` of lanes is a list of constants, each naming a lane there is.
+    fn check_shuffle(&mut self, recv: Ty, name: &str, args: &'p [Arg], span: Span) {
+        let Some(n) = self.lane_count(recv) else {
+            return;
+        };
+        let (at, below) = if name == "shuffle2" {
+            (1, 2 * n)
+        } else {
+            (0, n)
+        };
+        let Some(order) = args.get(at) else {
+            return;
+        };
+        let ok = match &order.value.kind {
+            ExprKind::List(items) => {
+                items.len() as u64 == n
+                    && items.iter().all(|i| {
+                        !i.spread
+                            && matches!(self.len_of(&i.value), ArrayLen::Known(k) if k < below)
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("a shuffle takes {n} constant indices below {below}"),
+            );
+        }
+    }
+
+    fn type_call(
+        &mut self,
+        e: &'p Expr,
+        ty: Ty,
+        name: &'p Ident,
+        args: &'p [Arg],
+        mark: CallMark,
+        exp: Exp,
+    ) -> Ty {
+        let n = self.text(name);
+        self.check_lanes(ty, name.span);
+        let Some(m) = self.lookup_method(ty, n, name.span) else {
+            for a in args {
+                self.check_expr(&a.value, Exp::Any);
+            }
+            let s = self.show(ty);
+            self.err(
+                Code::UnknownMethod,
+                name.span,
+                format!("`{s}` has no function `{n}`"),
+            );
+            return self.tt.unknown;
+        };
+        self.check_unsafe_call(e.span, m.def);
+        self.note_member(name.span, m.def);
+        if m.sig.has_self {
+            self.err(
+                Code::MethodNotCalled,
+                name.span,
+                format!("`{n}` is a method; call it on a value: `value.{n}(...)`"),
+            );
+        }
+        if mark != CallMark::None {
+            self.err(
+                Code::ExtraCallMark,
+                name.span,
+                format!("`{n}` changes no value; remove the mark"),
+            );
+        }
+        let mut map = m.map.clone();
+        let own = self.fresh_map(&m.sig.generics, e.span);
+        map.extend(own);
+        self.note_call(e.span, m.def, &map);
+        let ret = self.tt.subst(m.sig.ret, &map);
+        if let Exp::Is(want) = exp {
+            // Before the arguments, so that literals take their type from the result's.
+            let mark = self.tt.snapshot();
+            if !self.tt.unify(ret, want) {
+                self.tt.rollback(mark);
+            }
+        }
+        self.match_args(&m.sig.params, &map, args, e.span, n, Some(m.def));
+        ret
     }
 
     /// Calls something a name was resolved to.
@@ -1462,6 +1592,9 @@ impl<'p> Checker<'p> {
                 self.check_expr(&a.value, Exp::Any);
             }
             return self.tt.unknown;
+        }
+        if matches!(n, "shuffle" | "shuffle2") {
+            self.check_shuffle(recv, n, args, e.span);
         }
         let Some(m) = self.lookup_method(recv, n, name.span) else {
             // A field that holds a function: `self.callback(x)`.

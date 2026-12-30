@@ -1,0 +1,28 @@
+interface zero {
+    fn zero() -> Self
+    fn twice(x: Self) -> Self
+}
+struct money { n: int }
+impl zero for money {
+    fn zero() -> money = money { n: 0 }
+    fn twice(x: money) -> money = money { n: x.n * 2 }
+}
+impl zero for int {
+    fn zero() -> int = 0
+    fn twice(x: int) -> int = x * 2
+}
+fn start<T: zero>(x: T) -> (T, T) = (T.zero(), T.twice(x))
+struct box<T> { v: T }
+impl<T> box<T> {
+    fn holding(sink x: T) -> box<T> = box { v: x }
+}
+type ints = box<int>
+type boxed<T> = box<T>
+fn main() {
+    const (a, b) = start(money { n: 4 })
+    print(a.n, b.n)
+    const (c, d) = start(21)
+    print(c, d)
+    print(ints.holding(5).v, boxed.holding("s").v, boxed<int8>.holding(7).v)
+    print(money.zero().n, int.twice(8))
+}

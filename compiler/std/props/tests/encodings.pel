@@ -1,0 +1,48 @@
+/// Properties of `std.base64`, `std.url` and `std.json`: what is written reads back the same.
+import std.base64
+import std.json
+import std.url
+
+test "base64 reads back what it wrote" (data: [byte]) {
+    const want: [byte]? = copy data
+    assert(base64.decode(base64.encode(data)) == want)
+    assert(base64.decodeUrl(base64.encodeUrl(data)) == want)
+}
+
+test "base64 decoding any text does not stop" (text: string) {
+    const got = base64.decode(text)
+    assert(got == got)
+}
+
+test "query pairs read back" (pairs: [(string, string)]) {
+    const query = url.encodeQuery(copy pairs)
+    switch url.pairsOf(query) {
+        case ok(back): assert(back == pairs)
+        case err(e): panic("#e")
+    }
+}
+
+test "parsing any text as a URL does not stop" (text: string) {
+    const got = url.parse(text)
+    switch got {
+        case ok(u): assert("#u".len() > 0)
+        case err(e): assert("#e".len() > 0)
+    }
+}
+
+test "JSON text reads back" (s: string) {
+    switch json.parse(json.value.text(copy s).encode()) {
+        case ok(v): {
+            const want: string? = copy s
+            assert(v.asText() == want)
+        }
+        case err(e): panic("JSON does not parse")
+    }
+}
+
+test "parsing any text as JSON does not stop" (text: string) {
+    switch json.parse(text) {
+        case ok(v): assert(v.encode().len() > 0)
+        case err(e): assert(true)
+    }
+}

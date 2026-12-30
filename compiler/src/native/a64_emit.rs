@@ -1087,12 +1087,85 @@ impl Em<'_, '_> {
             op::VALU => {
                 let d = vr(phys(&ops[0]));
                 let (x, y) = (vr(phys(&ops[1])), vr(phys(&ops[2])));
-                match imm(&ops[3]) {
-                    0 => self.a().vadd(d, x, y),
-                    1 => self.a().vsub(d, x, y),
-                    2 => self.a().vand(d, x, y),
-                    3 => self.a().vorr(d, x, y),
-                    _ => self.a().veor(d, x, y),
+                // `VBin` without `Build`: the words with no registers in them.
+                const WORDS: [u32; 34] = [
+                    0x4EE0_8400, // add .2d
+                    0x6EE0_8400, // sub .2d
+                    0x4E20_1C00, // and
+                    0x4EA0_1C00, // orr
+                    0x6E20_1C00, // eor
+                    0x4E20_8400, // add .16b
+                    0x4E60_8400, // add .8h
+                    0x4EA0_8400, // add .4s
+                    0x6E20_8400, // sub .16b
+                    0x6E60_8400, // sub .8h
+                    0x6EA0_8400, // sub .4s
+                    0x4E20_D400, // fadd .4s
+                    0x4EA0_D400, // fsub .4s
+                    0x6E20_DC00, // fmul .4s
+                    0x6E20_FC00, // fdiv .4s
+                    0x4E60_D400, // fadd .2d
+                    0x4EE0_D400, // fsub .2d
+                    0x6E60_DC00, // fmul .2d
+                    0x6E60_FC00, // fdiv .2d
+                    0x4E20_0C00, // sqadd .16b
+                    0x4E60_0C00, // sqadd .8h
+                    0x6E20_0C00, // uqadd .16b
+                    0x6E60_0C00, // uqadd .8h
+                    0x4E20_2C00, // sqsub .16b
+                    0x4E60_2C00, // sqsub .8h
+                    0x6E20_2C00, // uqsub .16b
+                    0x6E60_2C00, // uqsub .8h
+                    0x4E60_9C00, // mul .8h
+                    0x6EA1_F800, // fsqrt .4s
+                    0x6EE1_F800, // fsqrt .2d
+                    0x6E20_6C00, // umin .16b
+                    0x6E20_6400, // umax .16b
+                    0x4E60_6C00, // smin .8h
+                    0x4E60_6400, // smax .8h
+                ];
+                let k = imm(&ops[3]) as usize;
+                // A root has one source, where the others have their first.
+                let (x, y) = if k == 28 || k == 29 {
+                    (y, crate::native::a64::V(0))
+                } else {
+                    (x, y)
+                };
+                // Comparisons, narrowing (`uzp1`) and widening (`zip1`) of masks. "Less" is "greater" with
+                // the operands the other way round.
+                const MASKS: [u32; 16] = [
+                    0x6E20_8C00, // cmeq .16b
+                    0x6E60_8C00, // cmeq .8h
+                    0x6EA0_8C00, // cmeq .4s
+                    0x4E20_3400, // cmgt .16b
+                    0x4E60_3400, // cmgt .8h
+                    0x4EA0_3400, // cmgt .4s
+                    0x4E20_E400, // fcmeq .4s
+                    0x6EA0_E400, // fcmgt .4s
+                    0x6E20_E400, // fcmge .4s
+                    0x4E60_E400, // fcmeq .2d
+                    0x6EE0_E400, // fcmgt .2d
+                    0x6E60_E400, // fcmge .2d
+                    0x4E00_1800, // uzp1 .16b
+                    0x4E40_1800, // uzp1 .8h
+                    0x4E00_3800, // zip1 .16b
+                    0x4E40_3800, // zip1 .8h
+                ];
+                if (38..54).contains(&k) {
+                    let swapped = matches!(k, 45 | 46 | 48 | 49);
+                    let (x, y) = if swapped { (y, x) } else { (x, y) };
+                    self.a().vec3(MASKS[k - 38], d, x, y);
+                } else if let Some(&word) = WORDS.get(k) {
+                    self.a().vec3(word, d, x, y);
+                } else {
+                    // `a < b ? a : b` and `a > b ? a : b`, which `fmin` and `fmax` are not: compare into the
+                    // scratch register and pick (`bsl`).
+                    let scratch = hw::V(31);
+                    let greater = if k >= 36 { 0x6EE0_E400 } else { 0x6EA0_E400 };
+                    let (hi, lo) = if k.is_multiple_of(2) { (y, x) } else { (x, y) };
+                    self.a().vec3(greater, scratch, hi, lo);
+                    self.a().vec3(0x6E60_1C00, scratch, x, y);
+                    self.a().vec3(0x4EA0_1C00, d, scratch, scratch);
                 }
             }
             o => panic!("the AArch64 emitter does not know opcode {o}"),

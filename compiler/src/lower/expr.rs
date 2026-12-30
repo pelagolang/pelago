@@ -919,6 +919,7 @@ impl<'a> Lowerer<'a> {
             bt = t;
             inside = Some(p);
         }
+        bt = self.through_lanes(bt);
         let et = self.ty_of(e)?;
         let size = self.layout(et).size;
         match self.kind(bt) {

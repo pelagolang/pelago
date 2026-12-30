@@ -1,0 +1,17 @@
+struct pt { x: int }
+impl pt { fn zero() -> pt = pt { x: 0 } }
+struct box<T> { v: T }
+impl<T> box<T> {
+    fn holding(sink x: T) -> box<T> = box { v: x }
+}
+struct inside {
+    n: int
+    fn one() -> inside = inside { n: 1 }
+}
+fn main() {
+    print(pt.zero().x, inside.one().n)
+    const b: box<int> = box.holding(3)
+    const c = box<int8>.holding(4)
+    const d = box.holding("s")
+    print(b.v, c.v, d.v)
+}

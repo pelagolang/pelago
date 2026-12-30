@@ -751,31 +751,63 @@ fn signature(hashes: &[u8], limit: usize, text_size: u64, program: bool) -> Vec<
     b
 }
 
-/// SHA-256 (FIPS 180-4).
+/// SHA-256 (FIPS 180-4), with the processor's own instructions where it has them: a large program is hashed page by
+/// page on every build.
 fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let whole = data.len() - data.len() % 64;
+    let compress = compression();
+    compress(&mut h, &data[..whole]);
+    let mut end = [0u8; 128];
+    let rest = data.len() - whole;
+    end[..rest].copy_from_slice(&data[whole..]);
+    end[rest] = 0x80;
+    let len = if rest < 56 { 64 } else { 128 };
+    end[len - 8..len].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    compress(&mut h, &end[..len]);
+    let mut out = [0u8; 32];
+    for (o, x) in out.chunks_mut(4).zip(h) {
+        o.copy_from_slice(&x.to_be_bytes());
     }
-    msg.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in msg.chunks(64) {
+    out
+}
+
+/// Mixes whole 64-byte blocks into the state.
+type Compress = fn(&mut [u32; 8], &[u8]);
+
+fn compression() -> Compress {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: the processor was just asked for each feature the function is compiled with.
+        return |h, blocks| unsafe { compress_x86(h, blocks) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: as above.
+        return |h, blocks| unsafe { compress_a64(h, blocks) };
+    }
+    compress_plain
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn compress_plain(h: &mut [u32; 8], blocks: &[u8]) {
+    for block in blocks.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for (i, c) in block.chunks(4).enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
@@ -813,11 +845,72 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             *x = x.wrapping_add(y);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, x) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn compress_x86(h: &mut [u32; 8], blocks: &[u8]) {
+    use std::arch::x86_64::*;
+    // The instructions want the state as ABEF and CDGH.
+    let abcd = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().cast()), 0xB1);
+    let efgh = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().add(4).cast()), 0x1B);
+    let mut abef = _mm_alignr_epi8(abcd, efgh, 8);
+    let mut cdgh = _mm_blend_epi16(efgh, abcd, 0xF0);
+    let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+    for block in blocks.as_chunks::<64>().0 {
+        let (was_abef, was_cdgh) = (abef, cdgh);
+        let mut w: [__m128i; 4] = std::array::from_fn(|i| {
+            _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(16 * i).cast()), swap)
+        });
+        // Sixteen groups of four rounds; from the fifth on, the four words are made from the last sixteen.
+        for i in 0..16 {
+            if i >= 4 {
+                let mixed = _mm_add_epi32(
+                    _mm_sha256msg1_epu32(w[i % 4], w[(i + 1) % 4]),
+                    _mm_alignr_epi8(w[(i + 3) % 4], w[(i + 2) % 4], 4),
+                );
+                w[i % 4] = _mm_sha256msg2_epu32(mixed, w[(i + 3) % 4]);
+            }
+            let k = _mm_loadu_si128(K.as_ptr().add(4 * i).cast());
+            let sum = _mm_add_epi32(w[i % 4], k);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, sum);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(sum, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, was_abef);
+        cdgh = _mm_add_epi32(cdgh, was_cdgh);
     }
-    out
+    let feba = _mm_shuffle_epi32(abef, 0x1B);
+    let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8(dchg, feba, 8));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_a64(h: &mut [u32; 8], blocks: &[u8]) {
+    use std::arch::aarch64::*;
+    let mut abcd = vld1q_u32(h.as_ptr());
+    let mut efgh = vld1q_u32(h.as_ptr().add(4));
+    for block in blocks.as_chunks::<64>().0 {
+        let (was_abcd, was_efgh) = (abcd, efgh);
+        let mut w: [uint32x4_t; 4] = std::array::from_fn(|i| {
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * i))))
+        });
+        for i in 0..16 {
+            if i >= 4 {
+                let mixed = vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]);
+                w[i % 4] = vsha256su1q_u32(mixed, w[(i + 2) % 4], w[(i + 3) % 4]);
+            }
+            let sum = vaddq_u32(w[i % 4], vld1q_u32(K.as_ptr().add(4 * i)));
+            let before = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, sum);
+            efgh = vsha256h2q_u32(efgh, before, sum);
+        }
+        abcd = vaddq_u32(abcd, was_abcd);
+        efgh = vaddq_u32(efgh, was_efgh);
+    }
+    vst1q_u32(h.as_mut_ptr(), abcd);
+    vst1q_u32(h.as_mut_ptr().add(4), efgh);
 }
 
 #[cfg(test)]
@@ -826,6 +919,19 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The processor's instructions and the plain code agree, at every length around the block boundaries.
+    #[test]
+    fn sha256_is_the_same_with_and_without_instructions() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for blocks in [0, 1, 2, 5, 78] {
+            let start = [1, 2, 3, 4, 5, 6, 7, 8];
+            let (mut a, mut b) = (start, start);
+            compression()(&mut a, &data[..64 * blocks]);
+            compress_plain(&mut b, &data[..64 * blocks]);
+            assert_eq!(a, b, "{blocks} blocks");
+        }
     }
 
     #[test]

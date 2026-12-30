@@ -2543,7 +2543,7 @@ impl<'p> Checker<'p> {
         self.len_of(n)
     }
 
-    fn lower_generic_args(&mut self, args: &'p [GenericArg]) -> Vec<Ty> {
+    pub(crate) fn lower_generic_args(&mut self, args: &'p [GenericArg]) -> Vec<Ty> {
         args.iter()
             .map(|a| match a {
                 GenericArg::Type(t) => self.lower_type(t),
@@ -2582,7 +2582,9 @@ impl<'p> Checker<'p> {
                 }
                 let gens = self.adt_generics(def);
                 self.queue_bounds(&gens, &lowered, t.span);
-                self.tt.mk(TyKind::Adt(def, lowered))
+                let made = self.tt.mk(TyKind::Adt(def, lowered));
+                self.check_lanes(made, t.span);
+                made
             }
             DefKind::Interface => {
                 let name = d.name.clone();
@@ -2646,7 +2648,7 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn builtin_type(&mut self, name: &str, args: &'p [GenericArg], span: Span) -> Ty {
+    pub(crate) fn builtin_type(&mut self, name: &str, args: &'p [GenericArg], span: Span) -> Ty {
         let lowered = self.lower_generic_args(args);
         let want = |c: &mut Self, n: usize| -> bool {
             if lowered.len() == n {

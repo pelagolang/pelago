@@ -1,0 +1,2 @@
+lanes[2, 3, 4, 5]
+simd: 4 elements from index 2 of 5

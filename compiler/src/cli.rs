@@ -417,9 +417,12 @@ pub fn ir_or_run(
             std::process::exit(2);
         }
     }
-    // A plain build of an executable copies large embedded files straight into it.
-    typed.stream_embeds =
-        cmd == "build" && !flags.contains(&"--jit") && library_flag(flags).is_none();
+    // Whatever ends as a file on disk copies large embedded files straight into it. What compiles into this process
+    // (a tier, `--outcome`) reads them instead.
+    typed.stream_embeds = native
+        && !["--outcome", "--tier=1", "--tier=auto"]
+            .iter()
+            .any(|f| flags.contains(f));
     let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap, concurrent);
     timer.lap("lower to IR");
     crate::diag::emit(&program, &lowered.diagnostics);
@@ -781,7 +784,7 @@ fn build_jit(
             stem
         }
     });
-    let size = crate::embed::write_executable(&program, std::path::Path::new(&out))
+    let size = crate::embed::write_executable(&program, module, std::path::Path::new(&out))
         .unwrap_or_else(|e| fail(e));
     println!("wrote {out} ({size} bytes)");
 }
@@ -842,7 +845,7 @@ pub(crate) fn test_image(
 }
 
 /// Writes the executable, putting the embedded files that code generation left out where they belong.
-fn write_image(
+pub(crate) fn write_image(
     target: &std::path::Path,
     image: &[u8],
     module: &crate::ir::Module,
@@ -986,6 +989,8 @@ fn native_build(
         && out_name.is_none()
         && cached.is_none()
         && !flags.contains(&"--spawn")
+        // An image with files left out is not whole until it is written.
+        && module.on_disk.is_empty()
         && !crate::native::uses_process(module)
         && !crate::native::uses_foreign(module);
     #[cfg(any(
@@ -1137,7 +1142,7 @@ fn native_build(
         }
     }
     if let Some(entry) = &cached {
-        match entry.store(&image) {
+        match entry.store(|file| write_image(file, &image, module)) {
             Ok(()) => {
                 timer.lap("write cache entry");
                 timer.report();

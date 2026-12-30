@@ -1,0 +1,50 @@
+/// Properties of `std.compress`: every format gives back what it took, and no input stops a decoder.
+import std.compress.gzip
+import std.compress.lz4
+import std.compress.zlib
+import std.compress.zstd
+import { level } = std.compress
+
+/// Lengths lean small on their own, so each value is repeated to make runs worth compressing.
+fn repeated(data: [byte], times: int) -> [byte] {
+    var out: [byte] = []
+    for i of 0..times {
+        for b of data { out.push!(b) }
+    }
+    out
+}
+
+@cases(12)
+test "gzip, zlib and lz4 give back what they took" (data: [byte], times: int from 1..=20) {
+    const xs = repeated(data, times)
+    const limit = xs.len() + 1
+    for l of [level.fast, level.best] {
+        switch gzip.decompress(gzip.compress(xs, l), limit) {
+            case ok(back): assert(back == xs)
+            case err(e): panic("gzip")
+        }
+        switch zlib.decompress(zlib.compress(xs, l), limit) {
+            case ok(back): assert(back == xs)
+            case err(e): panic("zlib")
+        }
+        switch lz4.decompress(lz4.compress(xs, l), limit) {
+            case ok(back): assert(back == xs)
+            case err(e): panic("lz4")
+        }
+    }
+}
+
+test "decoding any bytes does not stop" (data: [byte]) {
+    switch gzip.decompress(data, 100000) {
+        case ok(back): assert(back.len() <= 100000)
+        case err(e): assert(true)
+    }
+    switch zstd.decompress(data, 100000) {
+        case ok(back): assert(back.len() <= 100000)
+        case err(e): assert(true)
+    }
+    switch lz4.decompress(data, 100000) {
+        case ok(back): assert(back.len() <= 100000)
+        case err(e): assert(true)
+    }
+}

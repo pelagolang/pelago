@@ -28,6 +28,15 @@ fn assertions(header: &str, facts: &str) -> String {
     let mut c = format!("#include <{header}>\n#include <stddef.h>\n");
     for line in facts.lines() {
         let f: Vec<&str> = line.split('\t').collect();
+        // Types of the Microsoft compiler's own intrinsic headers on ARM64. Clang brings its own versions of
+        // those headers, so it cannot say what MSVC makes of them.
+        if f.get(1).is_some_and(|name| {
+            ["__n8", "__n16", "__n32", "data512_t"]
+                .iter()
+                .any(|own| name.split([' ', '.']).any(|word| word == *own))
+        }) {
+            continue;
+        }
         match f[0] {
             "S" => c.push_str(&format!(
                 "_Static_assert(sizeof({0}) == {1} && _Alignof({0}) == {2}, \"{0}\");\n",
@@ -83,6 +92,10 @@ fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]
     )
     .expect("write");
     let mut args = compiler_args.to_vec();
+    // Every mismatch at once, not the first twenty.
+    if compiler == "clang" {
+        args.push("-ferror-limit=0");
+    }
     args.extend(["-fsyntax-only", "-w", c.to_str().expect("a UTF-8 path")]);
     let compiled = run(compiler, &args);
     if !compiled.status.success() {

@@ -321,6 +321,8 @@
   (import fmt = std.io)
   (import (...) = std.math)
   (import (helper) = .util)
+  (import std.simd)
+  (import (lanes) = std.simd)
   (import ..shared.strings)
   (import pub (read) = std.io)
   (use std.io)
@@ -348,6 +350,7 @@
         (= (. self lo) lo)
         (tail (= (. self hi) hi))))
     (deinit () (block)))
+  (impl (generics T) (stack T) (fn empty () -> (stack T) = (call (apply stack T))))
   (impl
     add
     for
@@ -369,6 +372,22 @@
     (where (T ordered) (T eq))
     (block (tail none)))
   (fn sized (generics (meta N int)) () -> (array int N) (block (tail (repeat 0 N))))
+  (fn
+    brighten
+    ((px : (lanes uint8 16)) (by : uint8))
+    ->
+    (lanes uint8 16)
+    (block
+      (const more (call (. px addSat) (call (. (apply lanes uint8 16) splat) by)))
+      (const dark (call (. px isLt) (call (. (apply lanes uint8 16) splat) 128)))
+      (tail (call (. dark choose) more px))))
+  (fn
+    corners
+    ((v : (lanes float32 4)))
+    ->
+    float32
+    =
+    (call (. (call (. (paren (* v 2.0)) shuffle) (list 3 2 1 0)) sum)))
   (fn
     evens
     ((limit : int))

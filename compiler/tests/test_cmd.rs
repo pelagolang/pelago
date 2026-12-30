@@ -212,3 +212,27 @@ fn types_make_their_own_values_with_derive_or_a_function() {
     assert!(out.contains("xs = [0, 0, 0, 0]"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn std_properties_hold() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/props");
+    let (out, code) = pelago(&[], &dir);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("0 failed"), "{out}");
+}
+
+#[test]
+fn cases_that_are_each_within_the_step_limit_pass_together() {
+    let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-steps", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    // Each case is well within the interpreter's limit and the cases together are far past it.
+    std::fs::write(
+        dir.join("tests/slow.pel"),
+        "@cases(30)\ntest \"slow\" (n: int from 0..=9) {\n    var sum = 0\n    for i of 0..3_000_000 { sum += n }\n    assert(sum == n * 3_000_000)\n}\n",
+    )
+    .unwrap();
+    let (out, code) = pelago(&["--interp"], &dir);
+    assert_eq!(code, 0, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
