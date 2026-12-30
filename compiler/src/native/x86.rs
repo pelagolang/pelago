@@ -181,6 +181,9 @@ pub enum VAlu {
     ZipH = 0x61,
 }
 
+/// The `66 0F 38` opcodes of `VBin::MulS` to `VBin::UMaxS`.
+const SSE41: [u8; 9] = [0x40, 0x38, 0x3C, 0x3A, 0x3E, 0x39, 0x3D, 0x3B, 0x3F];
+
 /// Scalar floating-point arithmetic.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sse {
@@ -1226,18 +1229,29 @@ impl Asm {
         self.bytes(&[order]);
     }
 
+    /// `pmulld` and the minima and maxima SSE4.1 adds, in the order of `VBin` from `MulS`.
+    pub fn vsse41(&mut self, k: usize, dst: Xmm, src: Xmm) {
+        let op = SSE41[k];
+        self.sse(Some(0x66), false, &[0x0F, 0x38, op], dst.0, Rm::Reg(src.0));
+    }
+
     // ---- AVX2 (`--cpu=x86-64-v3`) ------------------------------------------------------------------
 
     /// A 256-bit VEX instruction of the `0F` map: `dst = src1 op rm`. `pp` 0 none, 1 `66`, 2 `F3`. An
     /// instruction with one source names register 0 as `src1`.
     fn vex(&mut self, pp: u8, opcode: u8, dst: u8, src1: u8, rm: Rm) {
+        self.vex_map(1, pp, opcode, dst, src1, rm);
+    }
+
+    /// The same in map `0F` (1) or `0F 38` (2).
+    fn vex_map(&mut self, map: u8, pp: u8, opcode: u8, dst: u8, src1: u8, rm: Rm) {
         let (x, b) = match &rm {
             Rm::Reg(r) => (0, *r >> 3),
             Rm::Mem(m) => (m.index.map_or(0, |(i, _)| i.0 >> 3), m.base.0 >> 3),
             _ => (0, 0),
         };
         self.byte(0xC4);
-        self.byte(((dst >> 3) ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | 1);
+        self.byte(((dst >> 3) ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | map);
         self.byte((!src1 & 15) << 3 | 1 << 2 | pp);
         self.byte(opcode);
         self.modrm(dst, rm, 0);
@@ -1302,6 +1316,7 @@ impl Asm {
                     };
                     self.vex(u8::from(k >= 36), op as u8, R, X, Rm::Reg(Y));
                 }
+                54..=62 => self.vex_map(2, 1, SSE41[n - 54], R, X, Rm::Reg(Y)),
                 _ => panic!("no AVX2 form of vector operation {k}"),
             }
             self.vex(2, 0x7F, R, 0, Rm::Mem(mem(out, 0)));

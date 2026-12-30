@@ -212,7 +212,7 @@ impl<'a> Lowerer<'a> {
                     if checked {
                         *k < 16
                     } else {
-                        *k < 38
+                        *k < 38 || (54..63).contains(k)
                     }
                 };
                 let Some(k) = k.filter(valid) else {
@@ -1285,7 +1285,8 @@ fn vector_op(k: i64) -> Option<crate::ir::VBin> {
         Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS, FAddS, FSubS, FMulS, FDivS,
         FAddD, FSubD, FMulD, FDivD, QAddSB, QAddSH, QAddUB, QAddUH, QSubSB, QSubSH, QSubUB, QSubUH,
         MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD, FMaxD, EqB, EqH,
-        EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB, ZipH,
+        EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB, ZipH, MulS,
+        SMinB, SMaxB, UMinH, UMaxH, SMinS, SMaxS, UMinS, UMaxS,
     ];
     ops.get(usize::try_from(k).ok()?).copied()
 }

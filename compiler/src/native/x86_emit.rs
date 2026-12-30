@@ -1072,6 +1072,7 @@ impl Em<'_, '_> {
                         self.env.a.valu(MOVES[k - 50], d, s);
                     }
                     // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
+                    54..=62 => self.env.a.vsse41(k - 54, d, s),
                     _ => {
                         let op = if k.is_multiple_of(2) {
                             Sse::Min

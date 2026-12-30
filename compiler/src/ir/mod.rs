@@ -367,6 +367,16 @@ pub enum VBin {
     PackS,
     ZipB,
     ZipH,
+    /// The product of each 32-bit lane, cut to 32 bits. This and the rest below need SSE4.1 on x86-64.
+    MulS,
+    SMinB,
+    SMaxB,
+    UMinH,
+    UMaxH,
+    SMinS,
+    SMaxS,
+    UMinS,
+    UMaxS,
 }
 
 impl VBin {
@@ -427,6 +437,15 @@ impl VBin {
             VBin::PackS => "vpacks",
             VBin::ZipB => "vzipb",
             VBin::ZipH => "vziph",
+            VBin::MulS => "vmuls",
+            VBin::SMinB => "vsminb",
+            VBin::SMaxB => "vsmaxb",
+            VBin::UMinH => "vuminh",
+            VBin::UMaxH => "vumaxh",
+            VBin::SMinS => "vsmins",
+            VBin::SMaxS => "vsmaxs",
+            VBin::UMinS => "vumins",
+            VBin::UMaxS => "vumaxs",
         }
     }
 
@@ -555,6 +574,15 @@ impl VBin {
             VBin::PackS => pack(32),
             VBin::ZipB => zip(8),
             VBin::ZipH => zip(16),
+            VBin::MulS => each(&|a, b| int(a, b, 32, u64::wrapping_mul)),
+            VBin::SMinB => each(&|a, b| int(a, b, 8, |a, b| (a as i8).min(b as i8) as u64)),
+            VBin::SMaxB => each(&|a, b| int(a, b, 8, |a, b| (a as i8).max(b as i8) as u64)),
+            VBin::UMinH => each(&|a, b| int(a, b, 16, |a, b| (a as u16).min(b as u16) as u64)),
+            VBin::UMaxH => each(&|a, b| int(a, b, 16, |a, b| (a as u16).max(b as u16) as u64)),
+            VBin::SMinS => each(&|a, b| int(a, b, 32, |a, b| (a as i32).min(b as i32) as u64)),
+            VBin::SMaxS => each(&|a, b| int(a, b, 32, |a, b| (a as i32).max(b as i32) as u64)),
+            VBin::UMinS => each(&|a, b| int(a, b, 32, |a, b| (a as u32).min(b as u32) as u64)),
+            VBin::UMaxS => each(&|a, b| int(a, b, 32, |a, b| (a as u32).max(b as u32) as u64)),
             VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
             VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
             VBin::FSqrtD => [

@@ -1164,6 +1164,19 @@ impl Em<'_, '_> {
                     self.a().vec3(MASKS[k - 38], d, x, y);
                 } else if let Some(&word) = WORDS.get(k) {
                     self.a().vec3(word, d, x, y);
+                } else if k >= 54 {
+                    const MORE: [u32; 9] = [
+                        0x4EA0_9C00, // mul .4s
+                        0x4E20_6C00, // smin .16b
+                        0x4E20_6400, // smax .16b
+                        0x6E60_6C00, // umin .8h
+                        0x6E60_6400, // umax .8h
+                        0x4EA0_6C00, // smin .4s
+                        0x4EA0_6400, // smax .4s
+                        0x6EA0_6C00, // umin .4s
+                        0x6EA0_6400, // umax .4s
+                    ];
+                    self.a().vec3(MORE[k - 54], d, x, y);
                 } else {
                     // `a < b ? a : b` and `a > b ? a : b`, which `fmin` and `fmax` are not: compare into the
                     // scratch register and pick (`bsl`).

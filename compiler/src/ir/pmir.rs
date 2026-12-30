@@ -90,7 +90,7 @@ unit_enum!(
     FAddS, FSubS, FMulS, FDivS, FAddD, FSubD, FMulD, FDivD, QAddSB, QAddSH, QAddUB, QAddUH, QSubSB,
     QSubSH, QSubUB, QSubUH, MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD,
     FMaxD, EqB, EqH, EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB,
-    ZipH
+    ZipH, MulS, SMinB, SMaxB, UMinH, UMaxH, SMinS, SMaxS, UMinS, UMaxS
 );
 unit_enum!(put_scan, get_scan, Scan, Text, Space);
 unit_enum!(put_fun, get_fun, FUn, Sqrt, Floor, Ceil);

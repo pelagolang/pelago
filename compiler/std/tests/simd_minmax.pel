@@ -1,0 +1,137 @@
+//~ Minima, maxima and wrapping products, in vectors where the level has them.
+use std.simd.lanes
+
+fn f_int8_16() {
+    const a: [int8; 16] = [-51, 0, -128, 127, -98, -65, -128, 127, -128, -32, 1, 90, 127, -36, 125, -128]
+    const b: [int8; 16] = [127, 87, 32, -128, 10, -97, 17, 0, -128, 19, 72, 1, -58, 0, -128, -51]
+    const x: lanes<int8, 16> = lanes<int8, 16>.load(a, 0)
+    const y: lanes<int8, 16> = lanes<int8, 16>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_int8_32() {
+    const a: [int8; 32] = [120, -128, -54, 1, 1, -128, 1, -45, -102, -51, -115, 0, -128, 1, -128, 117, -46, -115, 24, 54, -14, -6, 0, 1, 1, 127, 127, 44, 48, 70, 1, 1]
+    const b: [int8; 32] = [127, -63, -54, -128, 1, 0, -5, 86, 1, 87, -119, 127, 0, 127, -107, -114, -96, -26, 116, 1, 0, -128, -66, 0, 111, 127, -14, 127, 35, 59, 1, -128]
+    const x: lanes<int8, 32> = lanes<int8, 32>.load(a, 0)
+    const y: lanes<int8, 32> = lanes<int8, 32>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint8_16() {
+    const a: [uint8; 16] = [0, 0, 1, 0, 1, 137, 45, 135, 0, 0, 0, 0, 1, 177, 0, 255]
+    const b: [uint8; 16] = [54, 201, 255, 0, 7, 0, 43, 1, 1, 0, 0, 0, 1, 142, 135, 45]
+    const x: lanes<uint8, 16> = lanes<uint8, 16>.load(a, 0)
+    const y: lanes<uint8, 16> = lanes<uint8, 16>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint8_32() {
+    const a: [uint8; 32] = [0, 155, 199, 76, 22, 0, 21, 192, 25, 0, 35, 129, 135, 1, 39, 0, 169, 1, 248, 0, 1, 0, 1, 1, 107, 0, 143, 1, 0, 0, 1, 0]
+    const b: [uint8; 32] = [0, 0, 1, 219, 0, 255, 255, 14, 0, 230, 146, 1, 0, 0, 255, 82, 0, 230, 255, 255, 0, 196, 0, 31, 0, 1, 159, 1, 0, 255, 255, 55]
+    const x: lanes<uint8, 32> = lanes<uint8, 32>.load(a, 0)
+    const y: lanes<uint8, 32> = lanes<uint8, 32>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_int16_8() {
+    const a: [int16; 8] = [32767, 7049, -32768, 1, -32768, 0, -1002, -28931]
+    const b: [int16; 8] = [32767, 0, 32767, -28299, 32767, 32767, 8089, 32767]
+    const x: lanes<int16, 8> = lanes<int16, 8>.load(a, 0)
+    const y: lanes<int16, 8> = lanes<int16, 8>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_int16_16() {
+    const a: [int16; 16] = [1968, 1, 1, -25644, 21677, 1, 32767, -7775, -28588, 1, -32768, 1, 0, -32768, 29289, 0]
+    const b: [int16; 16] = [32767, -32768, 0, 0, 0, -32768, -32768, 17893, 32767, -31627, 0, 14661, 18570, -32768, 32767, 0]
+    const x: lanes<int16, 16> = lanes<int16, 16>.load(a, 0)
+    const y: lanes<int16, 16> = lanes<int16, 16>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint16_8() {
+    const a: [uint16; 8] = [1, 65535, 17423, 0, 0, 65535, 65535, 0]
+    const b: [uint16; 8] = [51913, 0, 62228, 0, 0, 0, 34071, 65535]
+    const x: lanes<uint16, 8> = lanes<uint16, 8>.load(a, 0)
+    const y: lanes<uint16, 8> = lanes<uint16, 8>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint16_16() {
+    const a: [uint16; 16] = [65535, 0, 1, 0, 26661, 0, 20257, 1, 0, 1, 1, 1, 14881, 1, 0, 18677]
+    const b: [uint16; 16] = [0, 0, 64292, 16600, 0, 11310, 25704, 0, 0, 19590, 5386, 42493, 0, 55802, 65535, 1]
+    const x: lanes<uint16, 16> = lanes<uint16, 16>.load(a, 0)
+    const y: lanes<uint16, 16> = lanes<uint16, 16>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_int32_4() {
+    const a: [int32; 4] = [2147483647, -607415440, 1002789939, -2147483648]
+    const b: [int32; 4] = [1, 1266911739, 2147483647, 0]
+    const x: lanes<int32, 4> = lanes<int32, 4>.load(a, 0)
+    const y: lanes<int32, 4> = lanes<int32, 4>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_int32_8() {
+    const a: [int32; 8] = [-1365385613, 1538839403, 1, -600215714, 0, -1058054462, 539525206, -2147483648]
+    const b: [int32; 8] = [0, -2147483648, -2147483648, -2147483648, -1463653454, -1696864973, -818695954, 2147483647]
+    const x: lanes<int32, 8> = lanes<int32, 8>.load(a, 0)
+    const y: lanes<int32, 8> = lanes<int32, 8>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint32_4() {
+    const a: [uint32; 4] = [166720180, 0, 4294967295, 1027217666]
+    const b: [uint32; 4] = [1, 3800009704, 0, 0]
+    const x: lanes<uint32, 4> = lanes<uint32, 4>.load(a, 0)
+    const y: lanes<uint32, 4> = lanes<uint32, 4>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn f_uint32_8() {
+    const a: [uint32; 8] = [2722485848, 2852560339, 0, 0, 0, 2163535320, 3202563402, 3320120897]
+    const b: [uint32; 8] = [1, 1, 410981165, 0, 1, 0, 1130415722, 2240822679]
+    const x: lanes<uint32, 8> = lanes<uint32, 8>.load(a, 0)
+    const y: lanes<uint32, 8> = lanes<uint32, 8>.load(b, 0)
+    print(x.min(y))
+    print(x.max(y))
+    print(x.wrappingMul(y))
+}
+
+fn main() {
+    f_int8_16()
+    f_int8_32()
+    f_uint8_16()
+    f_uint8_32()
+    f_int16_8()
+    f_int16_16()
+    f_uint16_8()
+    f_uint16_16()
+    f_int32_4()
+    f_int32_8()
+    f_uint32_4()
+    f_uint32_8()
+}

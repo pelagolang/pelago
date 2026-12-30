@@ -108,6 +108,17 @@ impl lanenumber for int8 {
             rtVecCheckedW(3, out, b, n == 32)
             return true
         }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 13 {
+                rtVecBinW(55, out, b, n == 32)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(56, out, b, n == 32)
+                return true
+            }
+        }
         false
     }
 
@@ -315,6 +326,21 @@ impl lanenumber for int32 {
         if op == 1 {
             rtVecCheckedW(11, out, b, n == 8)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 11 {
+                rtVecBinW(54, out, b, n == 8)
+                return true
+            }
+            if op == 13 {
+                rtVecBinW(59, out, b, n == 8)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(60, out, b, n == 8)
+                return true
+            }
         }
         false
     }
@@ -599,6 +625,17 @@ impl lanenumber for uint16 {
             rtVecCheckedW(5, out, b, n == 16)
             return true
         }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 13 {
+                rtVecBinW(57, out, b, n == 16)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(58, out, b, n == 16)
+                return true
+            }
+        }
         false
     }
 
@@ -692,6 +729,21 @@ impl lanenumber for uint32 {
         if op == 1 {
             rtVecCheckedW(9, out, b, n == 8)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 11 {
+                rtVecBinW(54, out, b, n == 8)
+                return true
+            }
+            if op == 13 {
+                rtVecBinW(61, out, b, n == 8)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(62, out, b, n == 8)
+                return true
+            }
         }
         false
     }
