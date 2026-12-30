@@ -467,11 +467,11 @@ meta if target.os == linux {
         rtStoreInt(rtOffset(call, 40), -1)
         rtStoreInt(rtOffset(call, 48), 0)
         const r = rtSyscall(call)
-        if r == -3 {
+        /// An error: no calls (the interpreter) or no memory. The other way says which.
+        if r < 0 && r > -4096 {
             rtFree(call)
             return rtStackReserved(size)
         }
-        if r < 0 && r > -4096 { panic("out of memory for a stack") }
         rtStoreInt(call, RT_MADVISE)
         rtStoreInt(rtOffset(call, 8), r)
         rtStoreInt(rtOffset(call, 16), RT_GUARD)
