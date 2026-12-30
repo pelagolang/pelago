@@ -1247,7 +1247,7 @@ impl Machine<'_> {
             OsKind::State => 0,
             OsKind::CpuBits => -1,
             // The interpreter has no system calls of its own to make.
-            OsKind::Syscall => OS_FAIL,
+            OsKind::Syscall | OsKind::StackSyscall => OS_FAIL,
             // Only a shared library has the lock.
             OsKind::LibraryEnter | OsKind::LibraryLeave | OsKind::CallbackLeave => 0,
             // The one thread's two words: a block made on the first call.

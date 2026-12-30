@@ -114,12 +114,18 @@ pub fn listenWith(at: ip.endpoint, options: listen_options) -> listener ! io_err
 fn dial(at: ip.endpoint, deadline: int) -> stream ! io_error {
     const up = sys.startUp()
     if up < 0 { return err(failed(up, "connecting to", "#at")) }
-    const fd = sys.open(at, false)
-    if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
-    const made = stream(fd)
-    const rc = sys.dial(fd, at, deadline)
-    if rc < 0 { return err(failed(rc, "connecting to", "#at")) }
-    ok(sink made)
+    var tries = 16
+    while true {
+        const fd = sys.open(at, false)
+        if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
+        const made = stream(fd)
+        const rc = tries == 16 ? sys.dial(fd, at, deadline) : sys.dialElsewhere(fd, at, deadline)
+        if rc >= 0 { return ok(sink made) }
+        tries -= 1
+        /// Another socket gets another local port.
+        if tries == 0 || !sys.portWasTaken(rc) { return err(failed(rc, "connecting to", "#at")) }
+    }
+    unreachable()
 }
 
 //~ Connects to a listener, waiting as long as the system does.
