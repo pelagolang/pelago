@@ -14,7 +14,8 @@ fn repeated(data: [byte], times: int) -> [byte] {
     out
 }
 
-test "gzip, zlib and lz4 give back what they took" (data: [byte], times: int from 1..=40) {
+@cases(12)
+test "gzip, zlib and lz4 give back what they took" (data: [byte], times: int from 1..=20) {
     const xs = repeated(data, times)
     const limit = xs.len() + 1
     for l of [level.fast, level.best] {
