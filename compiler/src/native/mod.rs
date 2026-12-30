@@ -245,6 +245,25 @@ fn check_concurrent(m: &crate::ir::Module) -> Result<(), String> {
 }
 
 /// Whether the module calls a foreign function.
+/// A program with C code in it (a library's or one linked in) gives its tasks bigger stacks: the word
+/// `rtCallsC` reads (`core/tasks.pel`) is set in a copy of the module. `None`: nothing to change.
+pub fn mark_calls_c(m: &crate::ir::Module) -> Option<crate::ir::Module> {
+    use crate::ir::Op;
+    let words = m.words? as usize;
+    let calls = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.insts)
+        .any(|i| matches!(&i.op, Op::CallForeign(..)));
+    calls.then(|| {
+        let mut m = m.clone();
+        m.data[words][CALLS_C_WORD * 8] = 1;
+        m
+    })
+}
+
+const CALLS_C_WORD: usize = 3;
+
 pub fn uses_foreign(m: &crate::ir::Module) -> bool {
     use crate::ir::Op;
     // A function that is linked into the program asks nothing of the system's loader.

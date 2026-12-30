@@ -423,6 +423,16 @@ fn rtCoSet(v: int) {
 }
 
 const RT_TASK_STACK = 262144
+const RT_C_STACK = 2097152
+
+//~ Does the program call C? The native build sets the word; the interpreter, which cannot, leaves it 0.
+fn rtCallsC() -> bool = rtLoadInt(rtDataWord(3)) != 0
+
+//~ The stack of a task that asks for no size. C code is built for the megabytes a system thread has, so a
+//~ program that calls it gets 2 MiB; only the pages a task touches cost memory.
+fn rtUsualStack() -> int = if rtCallsC() { RT_C_STACK } else { RT_TASK_STACK }
+
+fn rtCoStack() -> int = if rtCallsC() { RT_C_STACK } else { RT_CO_STACK }
 
 //~ Stacks of finished tasks, kept for the next `spawn` (no mapping, no unmapping). At most `RT_STACK_POOL` of them.
 pub var rtStackPool: [int] = []
@@ -509,7 +519,7 @@ meta if target.os == windows {
 fn rtStackDone(z: ptr) {
     const p = rtLoadPtr(rtOffset(z, 24))
     const size = rtLoadInt(rtOffset(z, 120))
-    if size != RT_TASK_STACK {
+    if size != rtUsualStack() {
         rtStackFree(p, size)
         return
     }
@@ -531,7 +541,7 @@ fn rtStackFree(p: ptr, size: int) {
 
 fn rtStackTake() -> ptr {
     const n = rtStackPool.len()
-    if n == 0 { return rtStackNew(RT_TASK_STACK) }
+    if n == 0 { return rtStackNew(rtUsualStack()) }
     const p = rtStackPool[n - 1]
     rtStackPool.pop!()
     rtCast<int, ptr>(p)
@@ -541,7 +551,7 @@ fn rtStackGive(p: ptr) {
     if rtStackPool.len() < RT_STACK_POOL {
         rtStackPool.push!(rtAddrInt(p))
     } else {
-        rtStackFree(p, RT_TASK_STACK)
+        rtStackFree(p, rtUsualStack())
     }
 }
 
@@ -587,7 +597,7 @@ fn rtPrepare(t: int) {
     const b = rtCast<int, ptr>(t)
     if rtAddrInt(rtLoadPtr(rtOffset(b, 8))) != 0 { return }
     const size = rtLoadInt(rtOffset(b, 120))
-    const stack = if size == RT_TASK_STACK { rtStackTake() } else { rtStackNew(size) }
+    const stack = if size == rtUsualStack() { rtStackTake() } else { rtStackNew(size) }
     rtStorePtr(rtOffset(b, 24), stack)
     rtStorePtr(rtOffset(b, 8), rtCtxInit(stack, size, rtFnAddr(rtTaskEntry), rtNull()))
 }
@@ -1155,7 +1165,7 @@ fn rtRunPendingM() {
         rtTasks = []
         rtClearQueues()
         while rtStackPool.len() > 0 {
-            rtStackFree(rtStackTake(), RT_TASK_STACK)
+            rtStackFree(rtStackTake(), rtUsualStack())
         }
         rtStackPool = []
         rtPollFree()
@@ -1449,7 +1459,7 @@ fn rtReleaseAll() {
     rtPollFree()
     rtFree(rtCast<int, ptr>(rtTasks[0]))
     while rtStackPool.len() > 0 {
-        rtStackFree(rtStackTake(), RT_TASK_STACK)
+        rtStackFree(rtStackTake(), rtUsualStack())
     }
     rtStackPool = []
     rtClearQueues()
@@ -1575,10 +1585,10 @@ pub fn rtForgetTask<T>(sink t: task<T>) {
 
 //~ Starts `f` as a task. What the closure uses must be copied or moved in (`sink x ~> ...`).
 //~ `stack` is the size of the task's stack in bytes, rounded up to 64 KiB; 0 is the usual 256 KiB. Only memory
-//~ the task touches is used.
+//~ the task touches is used. In a program that calls C the usual stack is 2 MiB.
 pub fn spawn<T>(sink f: once fn() -> T, stack: int = 0) -> task<T> {
     if stack < 0 || stack > 1 << 40 { panic("a task's stack size is out of range") }
-    const size = if stack == 0 { RT_TASK_STACK } else { (stack + 65535) / 65536 * 65536 }
+    const size = if stack == 0 { rtUsualStack() } else { (stack + 65535) / 65536 * 65536 }
     rtLock()
     rtMainInit()
     const s = rtAlloc(128 + rtSizeOf<T>())
@@ -2227,11 +2237,12 @@ pub struct coroutine<T> {
 
     init(sink f: once fn(yielder<T>)) {
         const p = rtAlloc(72 + rtSizeOf<T>())
-        const stack = rtStackNew(RT_CO_STACK)
+        const size = rtCoStack()
+        const stack = rtStackNew(size)
         rtStorePtr(rtOffset(p, 24), stack)
         const runner = [sink f, sink p] () ~> rtCoBody<T>(p, sink f)
         rtWrite<once fn()>(rtOffset(p, 32), sink runner)
-        rtStorePtr(rtOffset(p, 8), rtCtxInit(stack, RT_CO_STACK, rtFnAddr(rtCoEntry), rtNull()))
+        rtStorePtr(rtOffset(p, 8), rtCtxInit(stack, size, rtFnAddr(rtCoEntry), rtNull()))
         self.p = p
     }
 
@@ -2244,7 +2255,7 @@ pub struct coroutine<T> {
             rtStoreInt(rtOffset(p, 56 + 8), 1)
             if rtCoResume(p) { rtDropAt<T>(rtOffset(p, 72)) }
         }
-        rtStackFree(rtLoadPtr(rtOffset(p, 24)), RT_CO_STACK)
+        rtStackFree(rtLoadPtr(rtOffset(p, 24)), rtCoStack())
         rtFree(p)
     }
 }

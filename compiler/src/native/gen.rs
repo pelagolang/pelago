@@ -107,6 +107,8 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
         m
     });
     let m = program.as_ref().unwrap_or(m);
+    let marked = super::mark_calls_c(m);
+    let m = marked.as_ref().unwrap_or(m);
     // A static library does not link its C inputs: it carries them along.
     let plain = opts.static_lib.then(|| super::without_static(m)).flatten();
     let inputs = plain.as_ref().map_or(&[][..], |p| &p.1[..]);
