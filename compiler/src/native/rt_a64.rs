@@ -3182,7 +3182,7 @@ fn emit_os(
         a.mov_rr(X1, X0);
         a.mov_ri(X0, 0);
         a.mov_ri(X2, 0x2000); // reserve
-        a.mov_ri(X3, 1); // no access
+        a.mov_ri(X3, 4); // read and write, for the pages a stack grows into (see `rt.rs`)
         win_call(a, IMP_VIRTUAL_ALLOC);
         a.cbz(X0, nomem);
         finish(a);

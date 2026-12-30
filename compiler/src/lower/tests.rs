@@ -3153,6 +3153,32 @@ fn float_to_int_saturates() {
     );
 }
 
+/// A frame of many pages in a task: a stack that grows as it is used (Windows) must take it page by page.
+#[test]
+fn native_big_frames_in_tasks() {
+    use crate::native::{exec, gen, Os};
+    let src = "fn deep(n: int) -> int {\n var buf = [1; 20000]\n buf[n] = 2\n buf[0] + buf[n]\n}\nfn main() {\n print(spawn(~> deep(9)).join!!())\n print(spawn(~> deep(19999)).join!!())\n}\n";
+    let l = lowered(src);
+    for os in [Os::Linux, Os::Windows] {
+        if !exec::can_run(os) {
+            continue;
+        }
+        let opts = gen::Options {
+            leak_check: false,
+            target: os,
+            symbols: false,
+            base: None,
+            lib_path: Vec::new(),
+            beside: false,
+            lib: None,
+            static_lib: false,
+        };
+        let image = gen::compile(&l.module, "main", &opts).unwrap();
+        let r = exec::run_image(os, &image).unwrap();
+        assert_eq!((r.out.as_str(), r.code), ("3\n3\n", 0), "{os:?}");
+    }
+}
+
 /// Runaway recursion natively: a stop with exit status 1 on both systems, after the output so far. The
 /// second program has frames of 1.6 MB, bigger than the guard zone on Linux: the prologue touches every
 /// page of a big frame so it cannot step over the guard.

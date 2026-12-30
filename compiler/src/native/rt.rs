@@ -2592,7 +2592,9 @@ fn emit_os(
         a.mov_rr(RDX, RDI, 8);
         a.alu_rr(Alu::Xor, RCX, RCX, 4);
         a.mov_ri(R8, 0x2000); // reserve
-        a.mov_ri(R9, 1); // no access
+                              // Read and write, which nothing reserved allows until it is committed: the pages a task's stack
+                              // grows into take the protection of the reservation (under wine at least).
+        a.mov_ri(R9, 4);
         win_call(a, IMP_VIRTUAL_ALLOC, |_| {});
         a.test_rr(RAX, RAX, 8);
         a.jcc(Cc::E, nomem);
