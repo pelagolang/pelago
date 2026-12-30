@@ -305,6 +305,14 @@ impl<'a> Parser<'a> {
         self.depth = 0;
     }
 
+    pub(crate) fn seek(&mut self, at: usize) {
+        self.at = at;
+    }
+
+    pub(crate) fn position_index(&self) -> usize {
+        self.at
+    }
+
     pub(crate) fn open_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }

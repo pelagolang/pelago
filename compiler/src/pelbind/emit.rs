@@ -31,6 +31,8 @@ pub struct Selection {
     pub files: HashSet<u32>,
     pub allow: Vec<String>,
     pub link: Vec<String>,
+    /// The function-like macros to translate.
+    pub macros: Vec<String>,
 }
 
 pub struct Output {
@@ -897,6 +899,11 @@ pub fn emit(
         match built {
             Ok(text) => e.functions.push(text),
             Err(why) => e.skipped.push(format!("{}: {why}", d.name)),
+        }
+    }
+    for name in &select.macros {
+        if let Err(why) = e.inline(name) {
+            e.skipped.push(format!("{name}: {why}"));
         }
     }
     // What translated bodies call and was not asked for by name.

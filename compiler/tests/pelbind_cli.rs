@@ -468,3 +468,37 @@ fn translated_inline_functions_behave_as_in_c() {
     );
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+/// Function-like macros become functions, typed by their casts or by `pelbind.yaml`.
+#[test]
+fn macros_are_translated_with_hints() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pelbind");
+    let tmp = scratch("macros");
+    let out = tmp.join("macros.pel");
+    std::fs::copy(dir.join("macros.yaml"), tmp.join("pelbind.yaml")).unwrap();
+    let header = dir.join("macros.h");
+    let bound = pelbind(&[header.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let mut program = std::fs::read_to_string(&out).unwrap();
+    program.push_str(
+        "\nfn main() {\n    var a: int32 = 1\n    var b: int32 = 2\n    SWAP(inout a, inout b)\n    \
+         var c: int32 = 5\n    print(HTONS(4660), SQUARE(-7), MAKE_ID(1, 2), a, b, INC(inout c), c, \
+         CLAMP(12, 0, 10))\n}\n",
+    );
+    std::fs::write(&out, program).unwrap();
+    let ran = pelago(&["run", "--native", out.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "13330 49 65538 2 1 5 6 10\n"
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+}

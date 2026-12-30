@@ -14,6 +14,8 @@ pub struct Inline {
     pub params: Vec<(String, Type)>,
     pub result: Type,
     pub body: Result<Vec<Stmt>, String>,
+    /// A macro changes its caller's variable, so such a parameter is `inout`; a function changes a copy.
+    pub is_macro: bool,
 }
 
 /// What a C type is in the output.
@@ -1101,7 +1103,9 @@ impl Emitter<'_> {
             let type_name = self.type_text(k)?;
             let local = f.fresh(&spell(c_name).ok_or("a parameter name Pelago cannot write")?);
             f.names.insert(c_name.clone(), local.clone());
-            if changed.contains(c_name) {
+            if changed.contains(c_name) && inline.is_macro {
+                signature.push(format!("inout {local}: {type_name}"));
+            } else if changed.contains(c_name) {
                 let given = f.fresh(&format!("{local}_in"));
                 signature.push(format!("{given}: {type_name}"));
                 f.line(format!("var {local} = {given}"));

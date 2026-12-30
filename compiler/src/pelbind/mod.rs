@@ -6,6 +6,7 @@ mod cond;
 pub mod consteval;
 pub mod ctype;
 pub mod emit;
+pub mod hints;
 pub mod layout;
 pub mod lex;
 pub mod parse;
@@ -15,7 +16,7 @@ pub mod target;
 
 use lex::Token;
 use paths::Search;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use target::{Arch, Os, Target};
 
@@ -26,7 +27,8 @@ const USAGE: &str = "usage: pelbind <header>... [-o <file.pel>]
     --target <linux|windows|macos>  --arch <x86_64|aarch64>  --sysroot <dir>
     --check             fail if the file given with -o is out of date; write nothing
     --preprocess-only   print the preprocessed tokens
-    --layouts           print every struct's size and offsets";
+    --layouts           print every struct's size and offsets
+    --config <file>     hints (default: pelbind.yaml beside the output)";
 
 /// What to preprocess and for which machine.
 #[derive(Debug)]
@@ -40,6 +42,8 @@ pub struct Options {
     pub link: Vec<String>,
     /// Name prefixes to take from any header.
     pub allow: Vec<String>,
+    /// Signatures for function-like macros, from `pelbind.yaml`.
+    pub types: Vec<(String, hints::Signature)>,
 }
 
 impl Options {
@@ -60,6 +64,7 @@ impl Default for Options {
             defines: String::new(),
             link: Vec::new(),
             allow: Vec::new(),
+            types: Vec::new(),
         }
     }
 }
@@ -122,6 +127,7 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
         .filter_map(|n| p.expand_name(&n).ok().map(|t| (n, t)))
         .filter(|(_, t)| !t.is_empty())
         .collect();
+    let macro_functions = function_macros(&mut p, &files, o)?;
     let mut parser = parse::Parser::new(&tokens, o.resolved());
     parser.run();
     let constants: Vec<emit::Constant> = macros
@@ -133,12 +139,22 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
             })
         })
         .collect();
-    let inlines = inline_functions(&mut parser, &tokens);
+    let mut inlines = inline_functions(&mut parser, &tokens);
+    let mut translated_macros = Vec::new();
+    for m in &macro_functions {
+        // A function or variable of the same name is the better definition.
+        if inlines.contains_key(&m.name) || parser.unit.decls.iter().any(|d| d.name == m.name) {
+            continue;
+        }
+        inlines.insert(m.name.clone(), macro_inline(&mut parser, m));
+        translated_macros.push(m.name.clone());
+    }
     let unit = parser.unit;
     let select = emit::Selection {
         files,
         allow: o.allow.clone(),
         link: o.link.clone(),
+        macros: translated_macros,
     };
     let banner = format!(
         "Written by pelbind from {}. Changes are lost when it is run again.",
@@ -150,6 +166,148 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
     let mut notes = std::mem::take(&mut p.warnings);
     notes.extend(unit.unknown.iter().map(|u| format!("not understood: {u}")));
     Ok((out, notes))
+}
+
+/// A function-like macro, expanded with its parameters standing for themselves.
+struct FunctionMacro {
+    name: String,
+    params: Vec<String>,
+    expansion: Vec<Token>,
+    hint: Option<hints::Signature>,
+}
+
+fn function_macros(
+    p: &mut pp::Preprocessor,
+    files: &HashSet<u32>,
+    o: &Options,
+) -> Result<Vec<FunctionMacro>, String> {
+    // The last definition of each name is the one that holds.
+    let mut defined = BTreeMap::new();
+    for d in &p.history {
+        defined.insert(d.name.clone(), (d.mac.clone(), d.file));
+    }
+    for (name, _) in &o.types {
+        if !matches!(defined.get(name.as_str()), Some((Some(m), _)) if m.params.is_some()) {
+            return Err(format!(
+                "`types` names `{name}`, which is not a function-like macro"
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    for (name, (mac, file)) in defined {
+        let hint = o.types.iter().find(|t| *t.0 == *name).map(|t| t.1.clone());
+        let chosen = hint.is_some()
+            || files.contains(&file)
+            || o.allow.iter().any(|a| name.starts_with(a.as_str()));
+        let Some(mac) = mac.filter(|_| chosen && !name.starts_with("__")) else {
+            continue;
+        };
+        let Some(params) = pp::Preprocessor::parameters(&mac) else {
+            continue;
+        };
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        let call = format!("{name}({})", params.join(", "));
+        let Ok(mut expansion) = p.expand_text(&call) else {
+            continue;
+        };
+        // A macro that expands to nothing has nothing to call.
+        if expansion.is_empty() {
+            continue;
+        }
+        for t in &mut expansion {
+            t.bol = false;
+        }
+        out.push(FunctionMacro {
+            name: name.to_string(),
+            params,
+            expansion,
+            hint,
+        });
+    }
+    Ok(out)
+}
+
+/// The type every use of `param` is cast to, when the macro's own text says it.
+fn cast_type(parser: &mut parse::Parser<'_>, tokens: &[Token], param: &str) -> Option<ctype::Type> {
+    let mut found: Option<ctype::Type> = None;
+    for (at, _) in tokens.iter().enumerate().filter(|t| &*t.1.text == param) {
+        // Back over the parentheses around the use, to the `)` that closes a cast.
+        let mut close = at.checked_sub(1)?;
+        while tokens[close].is("(") {
+            close = close.checked_sub(1)?;
+        }
+        if !tokens[close].is(")") {
+            return None;
+        }
+        let mut open = close.checked_sub(1)?;
+        while !tokens[open].is("(") {
+            open = open.checked_sub(1)?;
+        }
+        let ty = parser.cast_text(open + 1, close)?;
+        if found.as_ref().is_some_and(|f| *f != ty) {
+            return None;
+        }
+        found = Some(ty);
+    }
+    found
+}
+
+fn macro_inline<'a>(parser: &mut parse::Parser<'a>, m: &'a FunctionMacro) -> emit::Inline {
+    let fail = |why: &str| emit::Inline {
+        params: Vec::new(),
+        result: ctype::Type::Void,
+        body: Err(why.to_string()),
+        is_macro: true,
+    };
+    let params: Option<Vec<ctype::Type>> = match &m.hint {
+        Some(h) if h.params.len() != m.params.len() => {
+            return fail("its hint has another number of parameters")
+        }
+        Some(h) => Some(h.params.clone()),
+        None => {
+            let saved = parser.enter_tokens(&m.expansion);
+            let types = m
+                .params
+                .iter()
+                .map(|p| cast_type(parser, &m.expansion, p))
+                .collect();
+            parser.leave_tokens(saved);
+            types
+        }
+    };
+    let Some(params) = params else {
+        return fail(
+            "a macro whose parameters have no types; give them under `types` in pelbind.yaml",
+        );
+    };
+    let params: Vec<(String, ctype::Type)> = m.params.iter().cloned().zip(params).collect();
+    let statements = matches!(&*m.expansion[0].text, "{" | "do");
+    let (result, body) = if statements {
+        let body = parser.statements(&m.expansion, &params);
+        (ctype::Type::Void, body)
+    } else {
+        match parser.whole_expression(&m.expansion, &params) {
+            Ok(e) => {
+                let ty = m
+                    .hint
+                    .as_ref()
+                    .map_or_else(|| e.ty.clone(), |h| h.result.clone());
+                let stmt = if ty == ctype::Type::Void {
+                    body::Stmt::Expr(e)
+                } else {
+                    body::Stmt::Return(Some(e))
+                };
+                (ty, Ok(vec![stmt]))
+            }
+            Err(why) => (ctype::Type::Void, Err(why)),
+        }
+    };
+    emit::Inline {
+        params,
+        result,
+        body,
+        is_macro: true,
+    }
 }
 
 /// The bodies of the functions written in the headers.
@@ -191,6 +349,7 @@ fn inline_functions<'a>(
                 params,
                 result: s.result,
                 body,
+                is_macro: false,
             };
             (name, inline)
         })
@@ -278,6 +437,25 @@ pub fn render(tokens: &[Token]) -> String {
     out
 }
 
+/// Adds what a `pelbind.yaml` says to what the command line says, which wins.
+fn configure(o: &mut Options, path: &str) -> Result<(), String> {
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let hints = hints::parse(&source)?;
+    if o.headers.is_empty() {
+        o.headers = hints.headers;
+    }
+    o.link.extend(hints.link);
+    o.allow.extend(hints.allow);
+    let mut defines = String::new();
+    for d in &hints.defines {
+        let (name, body) = d.split_once('=').unwrap_or((d, "1"));
+        defines.push_str(&format!("#define {name} {body}\n"));
+    }
+    o.defines.insert_str(0, &defines);
+    o.types = hints.types;
+    Ok(())
+}
+
 /// The command line. Returns the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
     let mut o = Options::default();
@@ -285,6 +463,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut preprocess_only = false;
     let mut dump = false;
     let mut check = false;
+    let mut config = None;
     let mut it = args.iter();
     let wrong = |message: String| {
         eprintln!("pelbind: {message}\n{USAGE}");
@@ -312,6 +491,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "--link" => o.link.push(value()?),
                 "--allow" => o.allow.push(value()?),
                 "--check" => check = true,
+                "--config" => config = Some(value()?),
                 "--layouts" => dump = true,
                 "-o" => output = Some(value()?),
                 "-I" => o.include.push(value()?),
@@ -344,6 +524,16 @@ pub fn run_cli(args: &[String]) -> i32 {
         })();
         if let Err(e) = step {
             return wrong(e);
+        }
+    }
+    let beside = output.as_ref().and_then(|out| {
+        let path = std::path::Path::new(out).with_file_name("pelbind.yaml");
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    });
+    if let Some(path) = config.or(beside) {
+        if let Err(e) = configure(&mut o, &path) {
+            eprintln!("pelbind: {path}: {e}");
+            return 1;
         }
     }
     if o.headers.is_empty() {

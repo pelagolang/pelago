@@ -160,6 +160,17 @@ impl Preprocessor {
         self.expand_list(&[at])
     }
 
+    /// The names of a function-like macro's parameters; `None` for anything else or for a variadic one.
+    pub fn parameters(mac: &Macro) -> Option<&[Rc<str>]> {
+        mac.params.as_deref().filter(|_| mac.variadic.is_none())
+    }
+
+    /// What `text`, such as a call of a macro, expands to.
+    pub fn expand_text(&mut self, text: &str) -> Result<Vec<Token>, String> {
+        let tokens = super::lex::lex(text, 0);
+        self.expand_list(&tokens)
+    }
+
     /// What has been produced so far.
     pub fn take_output(&mut self) -> Vec<Token> {
         std::mem::take(&mut self.out)

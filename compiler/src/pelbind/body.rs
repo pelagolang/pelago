@@ -96,6 +96,45 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Statements without braces around them, such as a macro's `do { } while (0)`.
+    pub fn statements(
+        &mut self,
+        tokens: &'a [Token],
+        params: &[(String, Type)],
+    ) -> Result<Vec<Stmt>, String> {
+        self.within(tokens, params, |p| {
+            let mut out = Vec::new();
+            while p.peek() != "" {
+                // The `;` after a macro's use is not part of its text.
+                if p.peek() == "do" {
+                    out.push(p.do_without_semicolon()?);
+                } else {
+                    p.statement(&mut out)?;
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn do_without_semicolon(&mut self) -> Result<Stmt, String> {
+        self.expect("do")?;
+        let body = self.one_statement()?;
+        self.expect("while")?;
+        let c = self.condition()?;
+        self.eat(";");
+        Ok(Stmt::DoWhile(body, c))
+    }
+
+    /// The type named by the tokens from `from` up to `to` of the text being read, if they name one.
+    pub fn cast_text(&mut self, from: usize, to: usize) -> Option<Type> {
+        self.seek(from);
+        if !self.starts_type(self.peek()) {
+            return None;
+        }
+        let ty = self.type_name().ok()?;
+        (self.position_index() == to).then_some(ty)
+    }
+
     /// The whole of `tokens` as one expression, such as a macro's expansion.
     pub fn whole_expression(
         &mut self,

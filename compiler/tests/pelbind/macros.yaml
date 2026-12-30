@@ -1,0 +1,6 @@
+types:
+  SQUARE: (int32) -> int32
+  MAKE_ID: (uint32, uint32) -> uint32
+  SWAP: (int32, int32)
+  INC: (int32) -> int32
+  CLAMP: (int32, int32, int32) -> int32
