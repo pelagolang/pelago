@@ -951,9 +951,9 @@ impl<'p> Checker<'p> {
                     return self.call_def(e, def, args, exp, None);
                 }
                 if !*optional {
-                    if let Some((def, gargs)) = self.named_type(base) {
+                    if let Some(ty) = self.named_type(base) {
                         self.record(callee, self.tt.unknown);
-                        return self.type_call(e, base.span, def, gargs, name, args, mark, exp);
+                        return self.type_call(e, ty, name, args, mark, exp);
                     }
                 }
                 self.method_call(e, callee, base, name, *optional, args, mark)
@@ -994,44 +994,52 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// The type a base of `T.f(...)` or `T<A>.f(...)` names, with its written arguments. `None` when the base
-    /// is a value.
-    fn named_type(&mut self, base: &'p Expr) -> Option<(DefId, Option<&'p [GenericArg]>)> {
-        let (base, gargs) = match &base.kind {
-            ExprKind::TypeApply { base, args } => (&**base, Some(&args[..])),
-            _ => (base, None),
+    /// The type a base of `T.f(...)` or `T<A>.f(...)` names: a struct, obj, enum, built-in type, alias or type
+    /// parameter. Type arguments left out are left to be inferred. `None` when the base is a value.
+    fn named_type(&mut self, base: &'p Expr) -> Option<Ty> {
+        let (head, gargs): (_, &'p [GenericArg]) = match &base.kind {
+            ExprKind::TypeApply { base, args } => (&**base, &args[..]),
+            _ => (base, &[]),
         };
-        let name = match &base.kind {
+        let name = match &head.kind {
             ExprKind::Name(id) => id,
             ExprKind::Field { name, .. } => name,
             _ => return None,
         };
         let def = self.used(name)?;
-        matches!(
-            self.def(def).kind,
-            DefKind::Struct | DefKind::Obj | DefKind::Enum
-        )
-        .then_some((def, gargs))
+        let d = self.def(def);
+        match d.kind {
+            DefKind::Struct | DefKind::Obj | DefKind::Enum => {
+                let generics = self.adt_generics(def);
+                let written = (!gargs.is_empty()).then_some(gargs);
+                let map = self.generic_map(&generics, written, base.span);
+                let targs: Vec<Ty> = generics.iter().map(|g| map[g]).collect();
+                Some(self.tt.mk(TyKind::Adt(def, targs)))
+            }
+            DefKind::BuiltinType => Some(self.builtin_type(&d.name, gargs, base.span)),
+            DefKind::TypeAlias => {
+                let lowered = self.lower_generic_args(gargs);
+                Some(self.alias_instance(def, lowered, base.span))
+            }
+            // Not a `meta N: int`, which is a value.
+            DefKind::GenericParam if !self.meta_params.contains(&def) => {
+                Some(self.tt.mk(TyKind::Param(def)))
+            }
+            _ => None,
+        }
     }
 
     /// A call on a type, of a function in its `impl` block that takes no `self`: `point.origin()`,
     /// `lanes<int32, 4>.load(xs, 0)`. Type arguments left out are inferred from the call and its context.
-    #[allow(clippy::too_many_arguments)]
     fn type_call(
         &mut self,
         e: &'p Expr,
-        base: Span,
-        def: DefId,
-        gargs: Option<&'p [GenericArg]>,
+        ty: Ty,
         name: &'p Ident,
         args: &'p [Arg],
         mark: CallMark,
         exp: Exp,
     ) -> Ty {
-        let generics = self.adt_generics(def);
-        let map = self.generic_map(&generics, gargs, base);
-        let targs: Vec<Ty> = generics.iter().map(|g| map[g]).collect();
-        let ty = self.tt.mk(TyKind::Adt(def, targs));
         let n = self.text(name);
         let Some(m) = self.lookup_method(ty, n, name.span) else {
             for a in args {

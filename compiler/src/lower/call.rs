@@ -203,7 +203,13 @@ impl<'a> Lowerer<'a> {
             .is_some_and(|d| {
                 matches!(
                     self.res.def(d).kind,
-                    DefKind::Struct | DefKind::Obj | DefKind::Enum
+                    DefKind::Struct
+                    | DefKind::Obj
+                    | DefKind::Enum
+                    | DefKind::BuiltinType
+                    | DefKind::TypeAlias
+                    // A `meta` parameter is a value, but no call starts at one.
+                    | DefKind::GenericParam
                 )
             })
     }
