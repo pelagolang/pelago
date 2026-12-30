@@ -140,6 +140,7 @@ codes! {
     InfiniteType = "E0341", "a type that contains itself without a `box`";
     CannotInferType = "E0342", "a type that cannot be worked out";
     BadTypeForm = "E0343", "a built-in or generic type written wrongly";
+    BadEmbed = "E0344", "a file that cannot be embedded";
 
     MissingCases = "E0401", "a `switch` or pattern that does not cover everything";
     ImpossiblePattern = "E0402", "a pattern that can never match this value";
@@ -177,6 +178,8 @@ codes! {
     CheckfreeBroken = "E0602", "a `@checkfree` function that keeps an index test";
     InlineAlwaysBroken = "E0603", "an `@inline_always` function with a call left to it";
     NoallocBroken = "E0604", "a `@noalloc` function that can allocate or free";
+    NowaitBroken = "E0605", "a `@nowait` function that can sleep, block or yield";
+    PureBroken = "E0606", "a `@pure` function that reaches the outside world or shared state";
 
     MetaCondition = "E0701", "a `meta if` condition that cannot be decided";
     MetaError = "E0702", "an error raised by compile-time code";

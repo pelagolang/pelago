@@ -483,9 +483,9 @@ impl<'a> Lowerer<'a> {
                     e.span,
                 );
                 if let Some(key) = self.method_key(def, slot) {
-                    let promised = self.promises_noalloc(def);
-                    self.mark_dyn(if promised {
-                        crate::ir::DynCall::Promised(key)
+                    let promised = self.promised_bits(def);
+                    self.mark_dyn(if promised != 0 {
+                        crate::ir::DynCall::Promised(key, promised)
                     } else {
                         crate::ir::DynCall::Any(key)
                     });

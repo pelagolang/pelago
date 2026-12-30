@@ -20,6 +20,7 @@ pub mod diag;
 pub mod driver;
 pub mod editors;
 pub mod embed;
+pub mod embedfile;
 pub mod fmt;
 mod followon;
 pub mod generator;

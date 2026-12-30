@@ -892,16 +892,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Whether the function is written `@noalloc`, or stands for a method that is: one of an interface its
-    /// type provides, or one it overrides.
-    pub(crate) fn promises_noalloc(&mut self, def: DefId) -> bool {
+    /// The promises (bits) a function makes: written on it, or on a method it stands for (one of an
+    /// interface its type provides, or one it overrides).
+    pub(crate) fn promised_bits(&mut self, def: DefId) -> u8 {
         // Nothing to look for in a program that makes no promise.
         if !self.columns {
-            return false;
+            return 0;
         }
-        if self.written_noalloc(def) {
-            return true;
-        }
+        let mut bits = self.written_bits(def);
         let from_iface: Vec<DefId> = self
             .typed
             .implements
@@ -909,45 +907,54 @@ impl<'a> Lowerer<'a> {
             .filter(|(own, _)| *own == def)
             .map(|(_, m)| *m)
             .collect();
-        if from_iface.into_iter().any(|m| self.written_noalloc(m)) {
-            return true;
+        for m in from_iface {
+            bits |= self.written_bits(m);
         }
         let Some(owner) = self.res.def(def).parent else {
-            return false;
+            return bits;
         };
         if self.res.def(owner).kind != DefKind::Obj {
-            return false;
+            return bits;
         }
         let ty = self.types.mk(TyKind::Adt(owner, vec![]));
         let name = self.res.def(def).name.clone();
         for base in self.obj_chain(ty) {
             if let Some(m) = self.obj_def(base).and_then(|d| self.res.member(d, &name)) {
-                if self.written_noalloc(m) {
-                    return true;
-                }
+                bits |= self.written_bits(m);
             }
         }
-        false
+        bits
     }
 
-    /// Whether a C function is declared `@assume(noalloc)`.
-    pub(crate) fn assumes_noalloc(&self, def: DefId) -> bool {
-        self.fns.get(&def).is_some_and(|e| {
-            let src = &self.program.module(e.file).src;
+    fn written_bits(&self, def: DefId) -> u8 {
+        let Some(e) = self.fns.get(&def) else {
+            return 0;
+        };
+        let src = &self.program.module(e.file).src;
+        crate::ir::Promise::ALL
+            .iter()
+            .filter(|p| e.attrs.iter().any(|a| a.name.text(src) == p.word()))
+            .fold(0, |bits, p| bits | p.bit())
+    }
+
+    /// The promises (bits) a C function is taken to keep: `@assume(noalloc, nowait)`.
+    pub(crate) fn assumed_bits(&self, def: DefId) -> u8 {
+        let Some(e) = self.fns.get(&def) else {
+            return 0;
+        };
+        let src = &self.program.module(e.file).src;
+        let said = |word: &str| {
             e.attrs.iter().any(|a| {
                 a.name.text(src) == "assume"
-                    && a.args.iter().any(|w| {
-                        src[w.span.start as usize..w.span.end as usize].trim() == "noalloc"
-                    })
+                    && a.args
+                        .iter()
+                        .any(|w| src[w.span.start as usize..w.span.end as usize].trim() == word)
             })
-        })
-    }
-
-    fn written_noalloc(&self, def: DefId) -> bool {
-        self.fns.get(&def).is_some_and(|e| {
-            let src = &self.program.module(e.file).src;
-            e.attrs.iter().any(|a| a.name.text(src) == "noalloc")
-        })
+        };
+        crate::ir::Promise::ALL
+            .iter()
+            .filter(|p| said(p.word()))
+            .fold(0, |bits, p| bits | p.bit())
     }
 
     /// Marks the call just emitted as one through a method table.
@@ -998,9 +1005,19 @@ impl<'a> Lowerer<'a> {
                 if attrs.iter().any(|a| a.name.text(src) == "leaf") {
                     func.leaf = Some((file.0, decl.name.span));
                 }
-                if self.promises_noalloc(def) {
-                    func.noalloc = Some((file.0, decl.name.span));
+                let bits = self.promised_bits(def);
+                for (i, p) in crate::ir::Promise::ALL.iter().enumerate() {
+                    if bits & p.bit() != 0 {
+                        func.promises[i] = Some((file.0, decl.name.span));
+                    }
                 }
+                let package = &self.program.package(self.program.module(file).package).name;
+                let name = &self.res.def(def).name;
+                func.boundary = package == "core"
+                    && matches!(
+                        name.as_str(),
+                        "rtGlobalClaim" | "rtGlobalReady" | "rtNextEpoch"
+                    );
                 self.module.funcs[id.0 as usize] = func;
             }
             (_, fail) => {

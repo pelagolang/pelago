@@ -1,0 +1,30 @@
+import std.time
+var hits = 0
+@pure
+fn a() { print(1) }
+@pure
+fn b() -> int { hits += 1
+    hits }
+@pure
+fn c() { const t = spawn(() ~> 1)
+    const x = t.join!!() }
+@nowait
+fn d() { print(1) }
+@nowait
+fn e() { const (tx, rx) = chan<int>(1)
+    const r = tx.send(1) }
+@nowait
+fn f() { const t = spawn(() ~> 1)
+    const x = t.join!!() }
+@nowait
+fn g() { yield_now() }
+@nowait
+fn h() { time.sleep(time.millis(1)) }
+@pure
+fn i() -> int { time.now()
+    1 }
+@pure
+@noalloc
+fn ok(x: int) -> int = x * 2
+fn main() { a()
+    print(b()) }
