@@ -271,7 +271,8 @@ pub enum VUn {
 /// Two-operand vector operations on 128 bits, all lane by lane. `Add` and `Sub` are on two 64-bit
 /// lanes; a `B`, `H` or `S` suffix means 8, 16 or 32-bit lanes. Integer ones wrap; `F..S` and `F..D` are
 /// IEEE on four `f32` or two `f64`. `Q..` saturates, signed (`S`) or unsigned (`U`). `FSqrt..` is the root of
-/// the second operand; the first is not read.
+/// the second operand; the first is not read. `..Min` is `a < b ? a : b` and `..Max` is `a > b ? a : b` in each
+/// lane, so a NaN or two zeros give the second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VBin {
     /// Two `i64`s, the first in lane 0 and the second in lane 1.
@@ -306,6 +307,14 @@ pub enum VBin {
     MulH,
     FSqrtS,
     FSqrtD,
+    UMinB,
+    UMaxB,
+    SMinH,
+    SMaxH,
+    FMinS,
+    FMaxS,
+    FMinD,
+    FMaxD,
 }
 
 impl VBin {
@@ -342,6 +351,14 @@ impl VBin {
             VBin::MulH => "vmulh",
             VBin::FSqrtS => "vfsqrts",
             VBin::FSqrtD => "vfsqrtd",
+            VBin::UMinB => "vuminb",
+            VBin::UMaxB => "vumaxb",
+            VBin::SMinH => "vsminh",
+            VBin::SMaxH => "vsmaxh",
+            VBin::FMinS => "vfmins",
+            VBin::FMaxS => "vfmaxs",
+            VBin::FMinD => "vfmind",
+            VBin::FMaxD => "vfmaxd",
         }
     }
 
@@ -417,6 +434,14 @@ impl VBin {
                     u64::from((a as u16).saturating_sub(b as u16))
                 })
             }),
+            VBin::UMinB => each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).min(b as u8)))),
+            VBin::UMaxB => each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).max(b as u8)))),
+            VBin::SMinH => each(&|a, b| int(a, b, 16, |a, b| (a as i16).min(b as i16) as u64)),
+            VBin::SMaxH => each(&|a, b| int(a, b, 16, |a, b| (a as i16).max(b as i16) as u64)),
+            VBin::FMinS => each(&|a, b| single(a, b, |a, b| if a < b { a } else { b })),
+            VBin::FMaxS => each(&|a, b| single(a, b, |a, b| if a > b { a } else { b })),
+            VBin::FMinD => each(&|a, b| double(a, b, |a, b| if a < b { a } else { b })),
+            VBin::FMaxD => each(&|a, b| double(a, b, |a, b| if a > b { a } else { b })),
             VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
             VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
             VBin::FSqrtD => [

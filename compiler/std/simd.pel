@@ -5,7 +5,8 @@
 //~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
 //~
 //~ 128-bit `+ - * /` on floats, wrapping and saturating
-//~ `+ -`, 16-bit wrapping `*`, `sqrt` and bit operations are one vector instruction on x86-64
+//~ `+ -`, 16-bit wrapping `*`, `sqrt`, `min` and `max` (floats, `uint8`,
+//~ `int16`) and bit operations are one vector instruction on x86-64
 //~ and ARM64; the rest runs lane by lane, with the same results.
 
 @derive(clone, eq, hash)
@@ -19,7 +20,8 @@ pub interface lanenumber {
     fn laneProduct(self, items: [Self..]) -> Self
     //~ Does `*out = *out op *b` with vector instructions when this element type and `n` lanes have one, else
     //~ says `false` and leaves `out` alone. `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 wrapping `+`, 5 wrapping `-`,
-    //~ 6 `&`, 7 `|`, 8 `^`, 9 saturating `+`, 10 saturating `-`, 11 wrapping `*`, 12 the root of `b`.
+    //~ 6 `&`, 7 `|`, 8 `^`, 9 saturating `+`, 10 saturating `-`, 11 wrapping `*`, 12 the root of `b`,
+    //~ 13 the smaller, 14 the larger.
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool
 }
 
@@ -133,6 +135,14 @@ impl lanenumber for int16 {
         }
         if op == 11 {
             rtVecBin(27, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(32, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(33, out, b)
             return true
         }
         false
@@ -270,6 +280,14 @@ impl lanenumber for uint8 {
         }
         if op == 10 {
             rtVecBin(25, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(30, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(31, out, b)
             return true
         }
         false
@@ -461,6 +479,14 @@ impl lanenumber for float32 {
             rtVecBin(28, out, b)
             return true
         }
+        if op == 13 {
+            rtVecBin(34, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(35, out, b)
+            return true
+        }
         false
     }
 }
@@ -507,6 +533,14 @@ impl lanenumber for float {
         }
         if op == 12 {
             rtVecBin(29, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(36, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(37, out, b)
             return true
         }
         false
@@ -729,7 +763,7 @@ impl<T: eq + clone, meta N: int> lanes<T, N> {
     }
 }
 
-impl<T: order + clone, meta N: int> lanes<T, N> {
+impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
     fn isLt(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
         for i in 0..N { out[i] = self.items[i] < b.items[i] }
@@ -753,12 +787,16 @@ impl<T: order + clone, meta N: int> lanes<T, N> {
     //~ The smaller of each pair, as the scalar `min`.
     fn min(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        if !self.items[0].laneVector(13, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
         lanes { items: out }
     }
     fn max(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        if !self.items[0].laneVector(14, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
         lanes { items: out }
     }
     fn minWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {

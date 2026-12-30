@@ -929,7 +929,7 @@ fn vector_op(k: i64) -> Option<crate::ir::VBin> {
     let ops = [
         Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS, FAddS, FSubS, FMulS, FDivS,
         FAddD, FSubD, FMulD, FDivD, QAddSB, QAddSH, QAddUB, QAddUH, QSubSB, QSubSH, QSubUB, QSubUH,
-        MulH, FSqrtS, FSqrtD,
+        MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD, FMaxD,
     ];
     ops.get(usize::try_from(k).ok()?).copied()
 }

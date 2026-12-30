@@ -1042,7 +1042,7 @@ impl Em<'_, '_> {
                 let d = vr(phys(&ops[0]));
                 let (x, y) = (vr(phys(&ops[1])), vr(phys(&ops[2])));
                 // `VBin` without `Build`: the words with no registers in them.
-                const WORDS: [u32; 30] = [
+                const WORDS: [u32; 34] = [
                     0x4EE0_8400, // add .2d
                     0x6EE0_8400, // sub .2d
                     0x4E20_1C00, // and
@@ -1073,15 +1073,30 @@ impl Em<'_, '_> {
                     0x4E60_9C00, // mul .8h
                     0x6EA1_F800, // fsqrt .4s
                     0x6EE1_F800, // fsqrt .2d
+                    0x6E20_6C00, // umin .16b
+                    0x6E20_6400, // umax .16b
+                    0x4E60_6C00, // smin .8h
+                    0x4E60_6400, // smax .8h
                 ];
                 let k = imm(&ops[3]) as usize;
                 // A root has one source, where the others have their first.
-                let (x, y) = if k >= 28 {
+                let (x, y) = if k == 28 || k == 29 {
                     (y, crate::native::a64::V(0))
                 } else {
                     (x, y)
                 };
-                self.a().vec3(WORDS[k], d, x, y);
+                if let Some(&word) = WORDS.get(k) {
+                    self.a().vec3(word, d, x, y);
+                } else {
+                    // `a < b ? a : b` and `a > b ? a : b`, which `fmin` and `fmax` are not: compare into the
+                    // scratch register and pick (`bsl`).
+                    let scratch = hw::V(31);
+                    let greater = if k >= 36 { 0x6EE0_E400 } else { 0x6EA0_E400 };
+                    let (hi, lo) = if k % 2 == 0 { (y, x) } else { (x, y) };
+                    self.a().vec3(greater, scratch, hi, lo);
+                    self.a().vec3(0x6E60_1C00, scratch, x, y);
+                    self.a().vec3(0x4EA0_1C00, d, scratch, scratch);
+                }
             }
             o => panic!("the AArch64 emitter does not know opcode {o}"),
         }

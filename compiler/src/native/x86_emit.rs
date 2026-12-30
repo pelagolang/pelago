@@ -999,7 +999,17 @@ impl Em<'_, '_> {
                     }
                     19..=27 => self.env.a.valu(SATURATING[k - 19], d, s),
                     // The root of the source; the destination's old value is not read.
-                    _ => self.env.a.vfloat(Sse::Sqrt, k == 29, d, s),
+                    28 | 29 => self.env.a.vfloat(Sse::Sqrt, k == 29, d, s),
+                    30..=33 => {
+                        const INTS: [VAlu; 4] =
+                            [VAlu::UMinB, VAlu::UMaxB, VAlu::SMinH, VAlu::SMaxH];
+                        self.env.a.valu(INTS[k - 30], d, s);
+                    }
+                    // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
+                    _ => {
+                        let op = if k % 2 == 0 { Sse::Min } else { Sse::Max };
+                        self.env.a.vfloat(op, k >= 36, d, s);
+                    }
                 }
             }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),
