@@ -167,7 +167,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
     }
     let mut bss = g.place_data(opts.target == Os::Linux);
     if let Some(p) = &mut place {
-        bss = p.zeroed(g.data.bytes.len(), bss);
+        bss = p.zeroed(g.data.len(), bss);
     }
     // Callees are selected and allocated first, so that a call can be told what its callee writes;
     // the code is laid out in the order of the module.
@@ -223,6 +223,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             code,
             refs,
             rodata: g.ro.bytes,
+            data_tail: g.data.tail,
             data: g.data.bytes,
             bss: bss as u64,
             exports: exported,
@@ -472,8 +473,13 @@ impl<'m> Gen<'m> {
 
     /// All static data goes into `.data` (the lowering writes to some tables at run time).
     pub(super) fn place_data(&mut self, bss: bool) -> usize {
-        let (offs, zeroed) =
-            super::place_module_data(&super::used_data(self.m), &mut self.data, bss);
+        self.data.hole = self.m.hole.clone();
+        let (offs, zeroed) = super::place_module_data(
+            &super::used_data(self.m),
+            &mut self.data,
+            bss,
+            &super::used_files_on_disk(self.m),
+        );
         self.data_off = offs;
         zeroed
     }

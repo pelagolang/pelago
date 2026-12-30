@@ -34,11 +34,34 @@ pub struct Blob {
     pub bytes: Vec<u8>,
     /// How many of the first bytes are the runtime's state, which starts as zeros and needs no room in the file.
     pub front: usize,
+    /// Bytes that follow `bytes` in memory and in the file, but are not held here: the image is written without
+    /// them and the writer says where they belong in `hole`.
+    pub tail: u64,
+    pub hole: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Blob {
     /// Appends bytes (aligned to `align`, a power of two) and gives their offset.
+    pub fn len(&self) -> usize {
+        self.bytes.len() + self.tail as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Makes room for `len` bytes of the tail and gives their offset. Nothing may be `add`ed after.
+    pub fn leave_out(&mut self, len: u64) -> u32 {
+        if self.tail == 0 {
+            self.add(&[], 16);
+        }
+        let at = self.len();
+        self.tail += len.next_multiple_of(16);
+        at as u32
+    }
+
     pub fn add(&mut self, b: &[u8], align: usize) -> u32 {
+        debug_assert_eq!(self.tail, 0, "nothing follows what was left out");
         while !self.bytes.len().is_multiple_of(align.max(1)) {
             self.bytes.push(0);
         }
@@ -198,7 +221,7 @@ fn dyn_blobs(
     // find nothing, as they should.
     // One bucket: every lookup walks the chain of the exported names (the imported ones are not looked up).
     let total = 1 + n + exports.len();
-    let mut hash = W(Vec::new());
+    let mut hash = W(Vec::new(), 0);
     hash.u32(1);
     hash.u32(total as u32);
     hash.u32(if exports.is_empty() { 0 } else { 1 + n as u32 });
@@ -206,7 +229,7 @@ fn dyn_blobs(
         let next = if i > n && i + 1 < total { i + 1 } else { 0 };
         hash.u32(next as u32);
     }
-    let mut symtab = W(vec![0; 24]);
+    let mut symtab = W(vec![0; 24], 0);
     for &nm in &sym_names {
         symtab.u32(nm);
         symtab.0.push(0x12); // global function (undefined)
@@ -247,7 +270,7 @@ fn dyn_blobs(
         Arch::X86_64 => 6,
         Arch::Aarch64 => 1025,
     };
-    let mut rela = W(Vec::new());
+    let mut rela = W(Vec::new(), 0);
     let relative_type: u64 = match arch {
         Arch::X86_64 => 8,
         Arch::Aarch64 => 1027,
@@ -263,7 +286,7 @@ fn dyn_blobs(
         rela.u64(0);
     }
     ro.extend_from_slice(&rela.0);
-    let mut dynamic = W(Vec::new());
+    let mut dynamic = W(Vec::new(), 0);
     let mut tag = |t: u64, v: u64| {
         dynamic.u64(t);
         dynamic.u64(v);
@@ -310,7 +333,7 @@ fn dyn_blobs(
 /// word's link-time address, 4 bytes), then jumps to `entry`. It is placed at `at`; all are link-time addresses
 /// of an image linked at 0. It runs before the program's start code, which only reads the stack pointer.
 fn relocate_stub(arch: Arch, at: u64, table: u64, count: u32, entry: u64) -> Vec<u8> {
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     match arch {
         Arch::X86_64 => {
             let rel = |to: u64, end: u64| (to.wrapping_sub(end) as u32).to_le_bytes();
@@ -352,7 +375,7 @@ fn relocate_stub(arch: Arch, at: u64, table: u64, count: u32, entry: u64) -> Vec
     w.0
 }
 
-struct W(Vec<u8>);
+struct W(Vec<u8>, usize);
 
 impl W {
     fn u16(&mut self, v: u16) {
@@ -364,8 +387,23 @@ impl W {
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    /// How long the file is so far, with what was left out of it.
+    fn len(&self) -> usize {
+        self.0.len() + self.1
+    }
+
+    /// Writes a blob of data, noting where its tail goes.
+    fn blob(&mut self, b: &Blob) {
+        self.0.extend_from_slice(&b.bytes);
+        if b.tail > 0 {
+            b.hole
+                .store(self.0.len(), std::sync::atomic::Ordering::Relaxed);
+            self.1 += b.tail as usize;
+        }
+    }
+
     fn pad_to(&mut self, n: usize) {
-        while self.0.len() < n {
+        while self.len() < n {
             self.0.push(0);
         }
     }
@@ -405,10 +443,10 @@ fn section_headers(w: &mut W, b: &DynBlobs, p: &DynPlaces, shoff_at: usize, shnu
             at
         })
         .collect();
-    let strings_off = w.0.len() as u64;
+    let strings_off = w.len() as u64;
     w.0.extend_from_slice(&strings);
-    w.pad_to(align_up(w.0.len() as u64, 8) as usize);
-    let off = w.0.len() as u64;
+    w.pad_to(align_up(w.len() as u64, 8) as usize);
+    let off = w.len() as u64;
     let table = |part: (usize, usize)| {
         (
             p.tables.0 + part.0 as u64,
@@ -634,10 +672,14 @@ fn write_with(
     );
     let rest = &data.bytes[front..];
     let kept = rest.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    let mut bss = bss + (rest.len() - kept);
+    let mut bss = bss + if data.tail > 0 { 0 } else { rest.len() - kept };
+    // What was left out follows the bytes, so their zeros stay.
+    let kept = if data.tail > 0 { rest.len() } else { kept };
     let data = &Blob {
         bytes: rest[..kept].to_vec(),
         front: 0,
+        tail: data.tail,
+        hole: data.hole.clone(),
     };
     // A static program adjusts its own addresses: a stub after the code, and the list of words after the constants.
     let stub_at = code_len.next_multiple_of(4);
@@ -662,13 +704,13 @@ fn write_with(
         probe.0.ro.len() as u64
     });
     let ro_total = ro_len + tables.map_or(0, |n| (dyn_ro_at - ro_len as u64 + n) as usize);
-    let lay = layout_at(arch, base, text_off, code_len, ro_total, data.bytes.len());
-    let state = (lay.data + (data.bytes.len() + bss) as u64).next_multiple_of(16);
+    let lay = layout_at(arch, base, text_off, code_len, ro_total, data.len());
+    let state = (lay.data + (data.len() + bss) as u64).next_multiple_of(16);
     if front > 0 {
-        bss = (state + front as u64 - lay.data) as usize - data.bytes.len();
+        bss = (state + front as u64 - lay.data) as usize - data.len();
     }
     // The writable tables (dynamic array, then the bound addresses) get a segment after the zeroed data.
-    let rw_at = align_up(lay.data + data.bytes.len() as u64 + bss as u64, align);
+    let rw_at = align_up(lay.data + data.len() as u64 + bss as u64, align);
     // The linked words with the link-time values they hold (zero bytes at the end of the data are not stored).
     let words: Vec<(u64, u64)> = relative
         .iter()
@@ -715,7 +757,7 @@ fn write_with(
     let seg1_size = ro_off + ro_total as u64;
     let data_off = align_up(seg1_size, 16);
 
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     // ELF header
     w.0.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     w.0.extend_from_slice(&[0; 8]);
@@ -760,7 +802,7 @@ fn write_with(
     let interp = interp_path(arch);
     let interp_off = EHDR + phnum * PHDR;
     // Where the writable segment sits in the file: after the data, a page boundary.
-    let rw_off = align_up(data_off + data.bytes.len() as u64, align);
+    let rw_off = align_up(data_off + data.len() as u64, align);
     if let (Some((b, _)), None) = (&built, shared) {
         if own_phdr {
             w.u32(6);
@@ -789,8 +831,8 @@ fn write_with(
         6,
         data_off,
         lay.data,
-        data.bytes.len() as u64,
-        data.bytes.len() as u64 + bss as u64,
+        data.len() as u64,
+        data.len() as u64 + bss as u64,
         align,
     );
     if let Some((b, _)) = &built {
@@ -843,7 +885,7 @@ fn write_with(
         w.0.extend_from_slice(&b.ro);
     }
     w.pad_to(data_off as usize);
-    w.0.extend_from_slice(&data.bytes);
+    w.blob(data);
     if let Some((_, rw)) = &built {
         w.pad_to(rw_off as usize);
         w.0.extend_from_slice(rw);
@@ -883,7 +925,7 @@ fn write_with(
     let n_shstr = name(".shstrtab", &mut shstr);
 
     let mut strtab: Vec<u8> = vec![0];
-    let mut symtab = W(Vec::new());
+    let mut symtab = W(Vec::new(), 0);
     symtab.0.extend_from_slice(&[0; 24]);
     for s in syms {
         let n = name(&s.name, &mut strtab);
@@ -895,15 +937,15 @@ fn write_with(
         symtab.u64(s.size);
     }
 
-    w.pad_to(align_up(w.0.len() as u64, 8) as usize);
-    let symtab_off = w.0.len() as u64;
+    w.pad_to(align_up(w.len() as u64, 8) as usize);
+    let symtab_off = w.len() as u64;
     w.0.extend_from_slice(&symtab.0);
-    let strtab_off = w.0.len() as u64;
+    let strtab_off = w.len() as u64;
     w.0.extend_from_slice(&strtab);
-    let shstr_off = w.0.len() as u64;
+    let shstr_off = w.len() as u64;
     w.0.extend_from_slice(&shstr);
-    w.pad_to(align_up(w.0.len() as u64, 8) as usize);
-    let sh_off = w.0.len() as u64;
+    w.pad_to(align_up(w.len() as u64, 8) as usize);
+    let sh_off = w.len() as u64;
 
     let sh = |w: &mut W,
               name: u32,
@@ -948,7 +990,7 @@ fn write_with(
         2,
         lay.rodata,
         ro_off,
-        rodata.bytes.len() as u64,
+        rodata.len() as u64,
         0,
         0,
         16,
@@ -961,7 +1003,7 @@ fn write_with(
         3,
         lay.data,
         data_off,
-        data.bytes.len() as u64,
+        data.len() as u64,
         0,
         0,
         16,
@@ -973,7 +1015,7 @@ fn write_with(
         8,
         3,
         lay.bss,
-        data_off + data.bytes.len() as u64,
+        data_off + data.len() as u64,
         bss as u64,
         0,
         0,

@@ -399,10 +399,13 @@ fn type_position(
         )
     {
         j += 1;
+        // `pub pkg name: type`
+        if j + 1 < p && &src[toks[j].span.start as usize..toks[j].span.end as usize] == "pkg" {
+            j += 1;
+        }
     }
     let starts_fn = (line_start..i).any(|k| toks[k].kind == TokenKind::Keyword(Keyword::Fn));
     let field = j + 1 == p && toks[j].kind == TokenKind::Ident;
-    let _ = src;
     starts_fn || field
 }
 
@@ -448,6 +451,10 @@ fn soft_keyword_here(
         });
     let line_has = |p: Punct| (line_start..i).any(|j| toks[j].kind == TokenKind::Punct(p));
     match w {
+        "pkg" => {
+            prev.is_some_and(|p| toks[p].kind == TokenKind::Keyword(Keyword::Pub))
+                && matches!(nk, Some(TokenKind::Ident | TokenKind::Keyword(_)))
+        }
         "to" => {
             !dot && prev.is_some_and(|p| {
                 matches!(

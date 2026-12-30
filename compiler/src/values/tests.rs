@@ -607,10 +607,9 @@ fn a_type_parameter_is_copied_only_when_the_code_says_so() {
 #[test]
 fn a_closure_or_view_does_not_outlive_what_it_points_into() {
     const N: &str = "const n = \"a\" + \"b\"";
-    flagged(
-        &format!("fn t() {{ var fs: [fn(int) -> string] = []\n {{ {N}\n fs.push!(x ~> n + \"#x\") }}\n print(fs.len()) }}"),
-        "gone before `fs`",
-    );
+    clean(&format!(
+        "fn t() {{ var fs: [fn(int) -> string] = []\n {{ {N}\n fs.push!(x ~> n + \"#x\") }}\n print(fs.len()) }}"
+    ));
     flagged(
         &format!("fn make() -> [fn(int) -> string] {{ {N}\n [x ~> n + \"#x\"] }}"),
         "gone when the function ends",
@@ -619,10 +618,10 @@ fn a_closure_or_view_does_not_outlive_what_it_points_into() {
         &format!("fn fill(inout out: [fn(int) -> string]) {{ {N}\n out.push!(x ~> n + \"#x\") }}"),
         "gone before `out`",
     );
-    flagged(
-        &format!("fn t() {{ var s: str = \"x\"\n {{ {N}\n s = n[0..] }}\n print(s) }}"),
-        "gone before `s`",
-    );
+    // A plain string is kept as long as the view of it.
+    clean(&format!(
+        "fn t() {{ var s: str = \"x\"\n {{ {N}\n s = n[0..] }}\n print(s) }}"
+    ));
     // Moved in, plain data, or all in one block.
     clean(&format!(
         "fn make() -> [fn(int) -> string] {{ {N}\n [[sink n] x ~> n + \"#x\"] }}"
@@ -836,7 +835,7 @@ fn views_follow_the_value_that_holds_them() {
     let flag = |body: &str, needle: &str| flagged(&format!("{MK}{body}"), needle);
     flag("fn t() -> str { const s = mk()\n s }", "points into `s`");
     flag(
-        "fn t() { var v: str = \"\"\n { const s = mk()\n v = s }\n print(v) }",
+        "fn t() { var v: str = \"\"\n for i in 0..2 { const s = mk()\n v = s }\n print(v) }",
         "points into `s`",
     );
     for body in [
@@ -1052,5 +1051,24 @@ fn a_text_argument_is_copied_when_the_call_changes_its_source() {
         "var kept: str = \"\"\nfn f(a: str, inout s: string) { kept = a }\nfn main() { var s = mk()\n f(s, s!) }",
     ] {
         flagged(&format!("{PRE}{call}"), "also used by another argument");
+    }
+}
+
+#[test]
+fn a_source_in_an_inner_block_lives_as_long_as_its_view() {
+    const PRE: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+    for body in [
+        "var h: str = \"\"\n { var s = mk()\n h = s[0..] }\n print(h)",
+        "var l: [str] = []\n { const s = mk()\n l.push!(s[0..]) }\n print(l)",
+    ] {
+        clean(&format!("{PRE}fn t() {{ {body} }}"));
+    }
+    // Each pass of a loop would need its own, and a parameter cannot be kept longer.
+    for body in [
+        "var h: str = \"\"\n for i in 0..2 { var s = mk()\n h = s[0..] }\n print(h)",
+        "var h: str = \"\"\n { var s = mk()\n h = s[0..]\n s = mk() }\n print(h)",
+    ] {
+        let e = errors(&format!("{PRE}fn t() {{ {body} }}"));
+        assert!(!e.is_empty(), "{body}");
     }
 }

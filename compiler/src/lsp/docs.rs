@@ -37,7 +37,7 @@ pub fn keyword(k: Keyword) -> Option<Doc> {
         K::Obj => doc("A heap object with inheritance, written with a colon.", "obj dog : animal {\n    override fn speak(self) -> string = \"Woof\"\n}"),
         K::Type => doc("Gives another name to an existing type.", "type id = int64"),
         K::Mod => doc("Names a module, usually one file.", "mod shapes"),
-        K::Pkg => doc("Reserved for a bundle of modules that is built and shared together.", ""),
+        K::Pkg => doc("In `pub pkg`: visible everywhere in the package, but not to packages that depend on it.", "pub pkg fn helper() -> int = 1"),
         K::Import | K::Use => doc("Brings a module or some of its names into scope. `use` is another spelling of `import`.", "import std.io\nimport { sqrt } = std.math"),
         K::Export => doc("Another spelling of `pub` for re-exports.", ""),
         K::Pub => doc("Makes a declaration visible outside its module.", "pub fn area(r: float) -> float = 3.14 * r * r"),

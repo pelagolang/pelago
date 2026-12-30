@@ -299,6 +299,23 @@ impl<'a> Lowerer<'a> {
         gens.into_iter().zip(args.iter().copied()).collect()
     }
 
+    /// For `std.simd.lanes<T, N>`, the `[T; N]` it holds, at offset 0; any other type as it is.
+    pub(crate) fn through_lanes(&mut self, t: Ty) -> Ty {
+        let t = self.types.shallow(t);
+        let TyKind::Adt(d, _) = self.kind(t) else {
+            return t;
+        };
+        let def = self.res.def(d);
+        let lanes = def.name == "lanes"
+            && def.file.is_some_and(|f| {
+                self.program.package(self.program.module(f).package).name == "std"
+            });
+        match self.struct_fields(t).first() {
+            Some(f) if lanes => f.ty,
+            _ => t,
+        }
+    }
+
     /// The fields of a struct, tuple or built-in record type, with their offsets.
     pub(crate) fn struct_fields(&mut self, t: Ty) -> Vec<Field> {
         let t = self.types.shallow(t);

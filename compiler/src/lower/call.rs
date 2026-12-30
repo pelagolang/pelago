@@ -183,7 +183,35 @@ impl<'a> Lowerer<'a> {
             }
             return self.unsupported(e.span, "calling a field that holds a function");
         };
-        self.emit_call(e, target, map, Some(base), args, mark, dst)
+        // `T.f(...)` names a type: there is no receiver.
+        let recv = (!self.names_type(base)).then_some(base);
+        self.emit_call(e, target, map, recv, args, mark, dst)
+    }
+
+    fn names_type(&self, base: &Expr) -> bool {
+        let base = match &base.kind {
+            ExprKind::TypeApply { base, .. } => base,
+            _ => base,
+        };
+        let name = match &base.kind {
+            ExprKind::Name(id) => id,
+            ExprKind::Field { name, .. } => name,
+            _ => return false,
+        };
+        self.res
+            .use_at(self.f.file, name.span.start)
+            .is_some_and(|d| {
+                matches!(
+                    self.res.def(d).kind,
+                    DefKind::Struct
+                    | DefKind::Obj
+                    | DefKind::Enum
+                    | DefKind::BuiltinType
+                    | DefKind::TypeAlias
+                    // A `meta` parameter is a value, but no call starts at one.
+                    | DefKind::GenericParam
+                )
+            })
     }
 
     /// `text.pushStr!("a#(x)b")` on a `string` variable: the pieces are appended straight to the variable's

@@ -1,0 +1,33 @@
+import std.simd
+import { lanes } = std.simd
+
+fn check<T: order + show + simd.lanenumber + clone, meta N: int>(a: lanes<T, N>, b: lanes<T, N>) {
+    print(
+        a.isEq(b).bits(),
+        a.isNe(b).bits(),
+        a.isLt(b).bits(),
+        a.isLe(b).bits(),
+        a.isGt(b).bits(),
+        a.isGe(b).bits(),
+    )
+    print(a.isLt(b).choose(a, b), a.isLt(b).choose(b, a))
+}
+
+fn main() {
+    const a: lanes<int8, 16> = lanes.counting(-128, 17)
+    check(a, lanes.splat(8))
+    const b: lanes<uint8, 16> = lanes.counting(0, 17)
+    check(b, lanes.splat(136))
+    const c: lanes<int16, 8> = lanes.counting(-32768, 9000)
+    check(c, lanes.splat(-5768))
+    const d: lanes<uint16, 8> = lanes.counting(0, 9000)
+    check(d, lanes.splat(36000))
+    const e: lanes<int32, 4> = lanes.fromArray([-2147483648, -1, 1, 2147483647])
+    check(e, lanes.splat(1))
+    const f: lanes<uint32, 4> = lanes.fromArray([0, 1, 2147483648, 4294967295])
+    check(f, lanes.splat(2147483648))
+    const g: lanes<float32, 4> = lanes.fromArray([0.0 / 0.0, -0.0, 1.5, 3.0])
+    check(g, lanes.fromArray([1.0, 0.0, 1.5, 2.0]))
+    const h: lanes<int, 2> = lanes.counting(-1, 2)
+    check(h, lanes.splat(1))
+}

@@ -433,12 +433,17 @@ fn run_inner(
     };
     let mut mem = vec![0u8; 16];
     let mut data_at = Vec::new();
-    for d in &m.data {
+    for (i, block) in m.data.iter().enumerate() {
+        // Only a module lowered for a build leaves files on disk, and nothing interprets one; read them all the same.
+        let d = match m.on_disk.get(&(i as u32)).map(|f| f.read()) {
+            Some(Ok(bytes)) => bytes,
+            _ => std::borrow::Cow::Borrowed(block.as_slice()),
+        };
         while !mem.len().is_multiple_of(16) {
             mem.push(0);
         }
         data_at.push(mem.len());
-        mem.extend_from_slice(d);
+        mem.extend_from_slice(&d);
     }
     while !mem.len().is_multiple_of(16) {
         mem.push(0);
@@ -1241,7 +1246,7 @@ impl Machine<'_> {
             OsKind::State => 0,
             OsKind::CpuBits => -1,
             // The interpreter has no system calls of its own to make.
-            OsKind::Syscall => OS_FAIL,
+            OsKind::Syscall | OsKind::StackSyscall => OS_FAIL,
             // Only a shared library has the lock.
             OsKind::LibraryEnter | OsKind::LibraryLeave | OsKind::CallbackLeave => 0,
             // The one thread's two words: a block made on the first call.
@@ -1928,15 +1933,7 @@ impl Machine<'_> {
                             "a vector operation read a value that is not a vector".to_string()
                         );
                     };
-                    let lane = |f: fn(u64, u64) -> u64| Val::Vec([f(x[0], y[0]), f(x[1], y[1])]);
-                    match o {
-                        VBin::Add => lane(u64::wrapping_add),
-                        VBin::Sub => lane(u64::wrapping_sub),
-                        VBin::And => lane(|a, b| a & b),
-                        VBin::Or => lane(|a, b| a | b),
-                        VBin::Xor => lane(|a, b| a ^ b),
-                        VBin::Build => unreachable!(),
-                    }
+                    Val::Vec(o.eval(x, y))
                 }
             }
             Op::Cast(k, a, to) => cast(*k, get(a), bits_of(ty(a)), *to),

@@ -44,7 +44,7 @@ fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
 }
 
-struct W(Vec<u8>);
+struct W(Vec<u8>, usize);
 
 impl W {
     fn u32(&mut self, v: u32) {
@@ -53,8 +53,20 @@ impl W {
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn len(&self) -> usize {
+        self.0.len() + self.1
+    }
+    /// Writes a blob of data, noting where its tail goes.
+    fn blob(&mut self, b: &Blob) {
+        self.0.extend_from_slice(&b.bytes);
+        if b.tail > 0 {
+            b.hole
+                .store(self.0.len(), std::sync::atomic::Ordering::Relaxed);
+            self.1 += b.tail as usize;
+        }
+    }
     fn pad_to(&mut self, n: usize) {
-        while self.0.len() < n {
+        while self.len() < n {
             self.0.push(0);
         }
     }
@@ -152,15 +164,15 @@ fn write_image(
     let base = if dylib.is_some() { 0 } else { IMAGE_BASE };
     let ro_at = align_up(CODE_AT + asm.code.len() as u64, 16);
     // A library's one initialiser offset follows the constants.
-    let init_at = align_up(ro_at + rodata.bytes.len() as u64, 4);
+    let init_at = align_up(ro_at + rodata.len() as u64, 4);
     let text_end = match dylib {
         Some(_) => init_at + 4,
-        None => ro_at + rodata.bytes.len() as u64,
+        None => ro_at + rodata.len() as u64,
     };
     let text_size = align_up(text_end, PAGE);
     let data_vm = text_size;
-    let data_file = align_up(data.bytes.len() as u64, PAGE);
-    let data_mem = align_up(data.bytes.len() as u64 + bss as u64, PAGE).max(PAGE);
+    let data_file = align_up(data.len() as u64, PAGE);
+    let data_mem = align_up(data.len() as u64 + bss as u64, PAGE).max(PAGE);
     // Foreign functions: the loader fills one word per import in a segment of its own, after `__DATA`, and
     // the libraries are loaded by `LC_LOAD_DYLIB` (ordinals from 1, in order of first use).
     let mut libs: Vec<&str> = Vec::new();
@@ -236,7 +248,7 @@ fn write_image(
     let linked = fixups_size + (trie.len() + symbols.len() + strings.len()) as u64;
 
     // The file up to the signature.
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     w.u32(0xFEED_FACF); // MH_MAGIC_64
     w.u32(0x0100_000C); // CPU_TYPE_ARM64
     w.u32(0); // CPU_SUBTYPE_ARM64_ALL
@@ -368,7 +380,7 @@ fn write_image(
         w.u32(CODE_AT as u32);
     }
     w.pad_to(text_size as usize);
-    w.0.extend_from_slice(&data.bytes);
+    w.blob(data);
     // Each rebased word becomes a link of its page's chain: the address, and the step to the next one.
     for (i, &r) in rebases.iter().enumerate() {
         let next = rebases
@@ -393,7 +405,13 @@ fn write_image(
     w.0.extend_from_slice(&symbols);
     w.0.extend_from_slice(&strings);
     w.pad_to(sig_off as usize);
-    let sig = signature(&w.0, text_size, dylib.is_none());
+    // With bytes left out, the file is signed once it is whole ([`sign_file`]).
+    let sig = if data.tail > 0 {
+        vec![0; sig_len as usize]
+    } else {
+        let pages = w.0.chunks(HASH_PAGE).flat_map(sha256).collect::<Vec<u8>>();
+        signature(&pages, w.0.len(), text_size, dylib.is_none())
+    };
     debug_assert_eq!(sig.len() as u64, sig_len);
     w.0.extend_from_slice(&sig);
     Ok(w.0)
@@ -471,7 +489,7 @@ fn fixups_with(
         names.extend_from_slice(sym.as_bytes());
         names.push(0);
     }
-    let mut b = W(Vec::new());
+    let mut b = W(Vec::new(), 0);
     for v in [0, starts_at, imports_at, symbols_at, n as u32, 1, 0] {
         // version, starts offset, imports offset, symbols offset, import count, format (32-bit imports), symbol format
         b.u32(v);
@@ -515,7 +533,7 @@ fn export_tables(d: &Dylib) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut trie = Vec::new();
     trie_node(&mut trie, &entries);
     trie.resize(trie.len().div_ceil(8) * 8, 0);
-    let mut symbols = W(Vec::new());
+    let mut symbols = W(Vec::new(), 0);
     let mut strings = vec![b' ', 0];
     for (name, address) in &list {
         symbols.u32(strings.len() as u32);
@@ -603,7 +621,7 @@ fn uleb(out: &mut Vec<u8>, mut v: u64) {
 /// A chained-fixups table (`dyld_chained_fixups_header`) for `segments` segments with no fixups and no
 /// imports.
 fn fixups(segments: u32) -> Vec<u8> {
-    let mut b = W(Vec::new());
+    let mut b = W(Vec::new(), 0);
     for v in [0, 32, 56, 56, 0, 1, 0] {
         // version, starts offset, imports offset, symbols offset, import count, format, symbol format
         b.u32(v);
@@ -628,10 +646,73 @@ fn signature_len(code_limit: u64) -> u64 {
     (20 + CD_HEADER + IDENT.len() + 32 * pages) as u64
 }
 
-/// A signature blob (all numbers big-endian) with one `CodeDirectory` for `file`, the bytes before it;
-/// `text_size` is the size of the `__TEXT` segment.
-fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
-    let pages = file.len().div_ceil(HASH_PAGE);
+/// How much of a file one thread of [`sign_file`] holds at a time.
+const SIGN_CHUNK: usize = 1 << 20;
+
+/// Signs a Mach-O file that was written with room for its signature: the pages are read back and hashed on every
+/// processor, a piece at a time, so a large embedded file takes no memory.
+pub fn sign_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, Read, Seek, SeekFrom, Write};
+    let bad = || Error::other("not an image this compiler wrote");
+    let mut file = std::fs::File::options().read(true).write(true).open(path)?;
+    let mut head = vec![0; CODE_AT as usize];
+    file.read_exact(&mut head)?;
+    let word = |at: usize| -> std::io::Result<u32> {
+        let b = head.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes(b.try_into().map_err(|_| bad())?))
+    };
+    let (mut at, mut text_size, mut signed) = (32, 0, None);
+    for _ in 0..word(16)? {
+        let (command, size) = (word(at)?, word(at + 4)? as usize);
+        // LC_SEGMENT_64 of `__TEXT`: its size in memory. LC_CODE_SIGNATURE: where the signature goes.
+        if command == 0x19 && head.get(at + 8..at + 14) == Some(b"__TEXT") {
+            text_size = u64::from(word(at + 32)?) | u64::from(word(at + 36)?) << 32;
+        }
+        if command == 0x1D {
+            signed = Some(word(at + 8)? as usize);
+        }
+        at += size;
+    }
+    let limit = signed.ok_or_else(bad)?;
+    let program = word(12)? == 2; // MH_EXECUTE
+    let mut hashes = vec![0; limit.div_ceil(HASH_PAGE) * 32];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = hashes.len().div_ceil(32).div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = hashes
+            .chunks_mut(share * 32)
+            .enumerate()
+            .map(|(k, out)| {
+                scope.spawn(move || -> std::io::Result<()> {
+                    let from = k * share * HASH_PAGE;
+                    let mut file = std::fs::File::open(path)?;
+                    file.seek(SeekFrom::Start(from as u64))?;
+                    let mut buf = vec![0; SIGN_CHUNK];
+                    let mut left = (out.len() / 32 * HASH_PAGE).min(limit - from);
+                    for out in out.chunks_mut(SIGN_CHUNK / HASH_PAGE * 32) {
+                        let n = left.min(SIGN_CHUNK);
+                        file.read_exact(&mut buf[..n])?;
+                        for (page, hash) in buf[..n].chunks(HASH_PAGE).zip(out.chunks_mut(32)) {
+                            hash.copy_from_slice(&sha256(page));
+                        }
+                        left -= n;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|w| w.join().map_err(|_| bad())?)
+    })?;
+    file.seek(SeekFrom::Start(limit as u64))?;
+    file.write_all(&signature(&hashes, limit, text_size, program))
+}
+
+/// A signature blob (all numbers big-endian) with one `CodeDirectory` for the `limit` bytes before it, whose
+/// pages hash to `hashes`; `text_size` is the size of the `__TEXT` segment.
+fn signature(hashes: &[u8], limit: usize, text_size: u64, program: bool) -> Vec<u8> {
+    let pages = hashes.len() / 32;
     let cd_len = CD_HEADER + IDENT.len() + 32 * pages;
     let mut b: Vec<u8> = Vec::new();
     let be32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
@@ -651,7 +732,7 @@ fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
     be32(&mut b, CD_HEADER as u32); // identifier offset
     be32(&mut b, 0); // special slots
     be32(&mut b, pages as u32);
-    be32(&mut b, file.len() as u32); // code limit
+    be32(&mut b, limit as u32); // code limit
     b.push(32); // hash size
     b.push(2); // SHA-256
     b.push(0); // platform
@@ -666,37 +747,67 @@ fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
     be64(&mut b, u64::from(program)); // CS_EXECSEG_MAIN_BINARY
     debug_assert_eq!(b.len(), 20 + CD_HEADER);
     b.extend_from_slice(IDENT);
-    for page in file.chunks(HASH_PAGE) {
-        b.extend_from_slice(&sha256(page));
-    }
+    b.extend_from_slice(hashes);
     b
 }
 
-/// SHA-256 (FIPS 180-4).
+/// SHA-256 (FIPS 180-4), with the processor's own instructions where it has them: a large program is hashed page by
+/// page on every build.
 fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let whole = data.len() - data.len() % 64;
+    let compress = compression();
+    compress(&mut h, &data[..whole]);
+    let mut end = [0u8; 128];
+    let rest = data.len() - whole;
+    end[..rest].copy_from_slice(&data[whole..]);
+    end[rest] = 0x80;
+    let len = if rest < 56 { 64 } else { 128 };
+    end[len - 8..len].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    compress(&mut h, &end[..len]);
+    let mut out = [0u8; 32];
+    for (o, x) in out.chunks_mut(4).zip(h) {
+        o.copy_from_slice(&x.to_be_bytes());
     }
-    msg.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in msg.chunks(64) {
+    out
+}
+
+/// Mixes whole 64-byte blocks into the state.
+type Compress = fn(&mut [u32; 8], &[u8]);
+
+fn compression() -> Compress {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: the processor was just asked for each feature the function is compiled with.
+        return |h, blocks| unsafe { compress_x86(h, blocks) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: as above.
+        return |h, blocks| unsafe { compress_a64(h, blocks) };
+    }
+    compress_plain
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn compress_plain(h: &mut [u32; 8], blocks: &[u8]) {
+    for block in blocks.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for (i, c) in block.chunks(4).enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
@@ -734,11 +845,72 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             *x = x.wrapping_add(y);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, x) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn compress_x86(h: &mut [u32; 8], blocks: &[u8]) {
+    use std::arch::x86_64::*;
+    // The instructions want the state as ABEF and CDGH.
+    let abcd = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().cast()), 0xB1);
+    let efgh = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().add(4).cast()), 0x1B);
+    let mut abef = _mm_alignr_epi8(abcd, efgh, 8);
+    let mut cdgh = _mm_blend_epi16(efgh, abcd, 0xF0);
+    let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+    for block in blocks.as_chunks::<64>().0 {
+        let (was_abef, was_cdgh) = (abef, cdgh);
+        let mut w: [__m128i; 4] = std::array::from_fn(|i| {
+            _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(16 * i).cast()), swap)
+        });
+        // Sixteen groups of four rounds; from the fifth on, the four words are made from the last sixteen.
+        for i in 0..16 {
+            if i >= 4 {
+                let mixed = _mm_add_epi32(
+                    _mm_sha256msg1_epu32(w[i % 4], w[(i + 1) % 4]),
+                    _mm_alignr_epi8(w[(i + 3) % 4], w[(i + 2) % 4], 4),
+                );
+                w[i % 4] = _mm_sha256msg2_epu32(mixed, w[(i + 3) % 4]);
+            }
+            let k = _mm_loadu_si128(K.as_ptr().add(4 * i).cast());
+            let sum = _mm_add_epi32(w[i % 4], k);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, sum);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(sum, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, was_abef);
+        cdgh = _mm_add_epi32(cdgh, was_cdgh);
     }
-    out
+    let feba = _mm_shuffle_epi32(abef, 0x1B);
+    let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8(dchg, feba, 8));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_a64(h: &mut [u32; 8], blocks: &[u8]) {
+    use std::arch::aarch64::*;
+    let mut abcd = vld1q_u32(h.as_ptr());
+    let mut efgh = vld1q_u32(h.as_ptr().add(4));
+    for block in blocks.as_chunks::<64>().0 {
+        let (was_abcd, was_efgh) = (abcd, efgh);
+        let mut w: [uint32x4_t; 4] = std::array::from_fn(|i| {
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16 * i))))
+        });
+        for i in 0..16 {
+            if i >= 4 {
+                let mixed = vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]);
+                w[i % 4] = vsha256su1q_u32(mixed, w[(i + 2) % 4], w[(i + 3) % 4]);
+            }
+            let sum = vaddq_u32(w[i % 4], vld1q_u32(K.as_ptr().add(4 * i)));
+            let before = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, sum);
+            efgh = vsha256h2q_u32(efgh, before, sum);
+        }
+        abcd = vaddq_u32(abcd, was_abcd);
+        efgh = vaddq_u32(efgh, was_efgh);
+    }
+    vst1q_u32(h.as_mut_ptr(), abcd);
+    vst1q_u32(h.as_mut_ptr().add(4), efgh);
 }
 
 #[cfg(test)]
@@ -747,6 +919,19 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The processor's instructions and the plain code agree, at every length around the block boundaries.
+    #[test]
+    fn sha256_is_the_same_with_and_without_instructions() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for blocks in [0, 1, 2, 5, 78] {
+            let start = [1, 2, 3, 4, 5, 6, 7, 8];
+            let (mut a, mut b) = (start, start);
+            compression()(&mut a, &data[..64 * blocks]);
+            compress_plain(&mut b, &data[..64 * blocks]);
+            assert_eq!(a, b, "{blocks} blocks");
+        }
     }
 
     #[test]

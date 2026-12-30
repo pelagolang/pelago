@@ -752,7 +752,13 @@ impl Em<'_, '_> {
             }
             op::MEMCOPY => {
                 let (to, from) = (self.mem(&ops[0]), self.mem(&ops[1]));
-                self.copy_bytes(to, from, imm(&ops[2]) as i32);
+                let n = imm(&ops[2]) as i32;
+                if n == 16 {
+                    self.env.a.movups_load(x86::Xmm(15), from);
+                    self.env.a.movups_store(to, x86::Xmm(15));
+                } else {
+                    self.copy_bytes(to, from, n);
+                }
             }
             op::REP_MOVSB => self.env.a.rep_movsb(),
             op::DATAADDR => {
@@ -1003,9 +1009,74 @@ impl Em<'_, '_> {
                 self.env.a.punpcklqdq(d, t);
             }
             op::VALU => {
-                let k =
-                    [VAlu::Add, VAlu::Sub, VAlu::And, VAlu::Or, VAlu::Xor][imm(&ops[2]) as usize];
-                self.env.a.valu(k, xr(phys(&ops[0])), xr(phys(&ops[1])));
+                let (d, s) = (xr(phys(&ops[0])), xr(phys(&ops[1])));
+                // `VBin` without `Build`: see the selector.
+                const INT: [VAlu; 11] = [
+                    VAlu::Add,
+                    VAlu::Sub,
+                    VAlu::And,
+                    VAlu::Or,
+                    VAlu::Xor,
+                    VAlu::AddB,
+                    VAlu::AddH,
+                    VAlu::AddS,
+                    VAlu::SubB,
+                    VAlu::SubH,
+                    VAlu::SubS,
+                ];
+                const FLOAT: [Sse; 4] = [Sse::Add, Sse::Sub, Sse::Mul, Sse::Div];
+                const SATURATING: [VAlu; 9] = [
+                    VAlu::QAddSB,
+                    VAlu::QAddSH,
+                    VAlu::QAddUB,
+                    VAlu::QAddUH,
+                    VAlu::QSubSB,
+                    VAlu::QSubSH,
+                    VAlu::QSubUB,
+                    VAlu::QSubUH,
+                    VAlu::MulH,
+                ];
+                let k = imm(&ops[2]) as usize;
+                match k {
+                    0..=10 => self.env.a.valu(INT[k], d, s),
+                    11..=18 => {
+                        let f = k - INT.len();
+                        self.env.a.vfloat(FLOAT[f % 4], f >= 4, d, s);
+                    }
+                    19..=27 => self.env.a.valu(SATURATING[k - 19], d, s),
+                    // The root of the source; the destination's old value is not read.
+                    28 | 29 => self.env.a.vfloat(Sse::Sqrt, k == 29, d, s),
+                    30..=33 => {
+                        const INTS: [VAlu; 4] =
+                            [VAlu::UMinB, VAlu::UMaxB, VAlu::SMinH, VAlu::SMaxH];
+                        self.env.a.valu(INTS[k - 30], d, s);
+                    }
+                    38..=43 => {
+                        const CMP: [VAlu; 6] = [
+                            VAlu::EqB,
+                            VAlu::EqH,
+                            VAlu::EqS,
+                            VAlu::GtB,
+                            VAlu::GtH,
+                            VAlu::GtS,
+                        ];
+                        self.env.a.valu(CMP[k - 38], d, s);
+                    }
+                    44..=49 => self.env.a.vfcmp((k - 44) as u8 % 3, k >= 47, d, s),
+                    50..=53 => {
+                        const MOVES: [VAlu; 4] = [VAlu::PackH, VAlu::PackS, VAlu::ZipB, VAlu::ZipH];
+                        self.env.a.valu(MOVES[k - 50], d, s);
+                    }
+                    // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
+                    _ => {
+                        let op = if k.is_multiple_of(2) {
+                            Sse::Min
+                        } else {
+                            Sse::Max
+                        };
+                        self.env.a.vfloat(op, k >= 36, d, s);
+                    }
+                }
             }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),
             o => panic!("the x86-64 emitter does not know opcode {o}"),

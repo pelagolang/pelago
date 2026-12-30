@@ -182,7 +182,11 @@ fn static_library(
     for path in inputs {
         members.extend(crate::link::members(path, os, arch)?);
     }
-    Ok(obj::archive(os, &members))
+    let (archive, hole) = obj::archive(os, &members);
+    if let Some(at) = hole {
+        m.hole.store(at, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(archive)
 }
 
 /// What a shared library cannot yet be.
@@ -640,6 +644,24 @@ pub(super) fn used_data(m: &crate::ir::Module) -> Vec<&[u8]> {
         .collect()
 }
 
+/// The files still on disk that some function takes the address of: number and length, in the order they are written.
+pub(crate) fn used_files_on_disk(m: &crate::ir::Module) -> Vec<(u32, u64)> {
+    let used = |d: u32| {
+        m.funcs.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|&i| matches!(f.insts[i].op, crate::ir::Op::DataAddr(x) if x == d))
+            })
+        })
+    };
+    m.on_disk
+        .iter()
+        .filter(|(&i, _)| used(i))
+        .map(|(&i, f)| (i, f.len()))
+        .collect()
+}
+
 /// Places the module's static data in the `.data` blob and gives the offset of each block. With `bss`, the blocks that are
 /// all zero go last and are left out of the blob (the loader gives zeroed memory right after it, ELF `.bss`): the
 /// executable is smaller by their size. Gives the offsets and the number of zeroed bytes that follow the blob.
@@ -647,6 +669,7 @@ pub(super) fn place_module_data<B: AsRef<[u8]>>(
     blocks: &[B],
     data: &mut elf::Blob,
     bss: bool,
+    files: &[(u32, u64)],
 ) -> (Vec<u32>, usize) {
     let mut offs = vec![0u32; blocks.len()];
     let zero = |b: &[u8]| bss && b.iter().all(|&x| x == 0);
@@ -655,10 +678,16 @@ pub(super) fn place_module_data<B: AsRef<[u8]>>(
             offs[i] = data.add(b.as_ref(), 16);
         }
     }
-    let start = data.add(&[], 16) as usize;
+    for &(i, len) in files {
+        offs[i as usize] = data.leave_out(len);
+    }
+    let start = data.len().next_multiple_of(16);
+    if data.tail == 0 {
+        data.add(&[], 16);
+    }
     let mut end = start;
     for (i, b) in blocks.iter().enumerate() {
-        if zero(b.as_ref()) {
+        if zero(b.as_ref()) && !files.iter().any(|f| f.0 as usize == i) {
             end = end.div_ceil(16) * 16;
             offs[i] = end as u32;
             end += b.as_ref().len();

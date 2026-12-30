@@ -188,3 +188,35 @@ fn a_block_with_parameters_runs_with_generated_values_and_replays() {
     assert_eq!(code, 1, "{none}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn types_make_their_own_values_with_derive_or_a_function() {
+    let dir = std::env::temp_dir().join(format!("pelago-test-cmd-{}-derive", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(
+        dir.join("geo.pel"),
+        "import std.gen\n\n@derive(arbitrary)\npub struct point { pub x: int8, pub y: int8 }\n\n@derive(arbitrary)\npub enum shape {\n    many([shape])\n    empty\n    dot(point)\n    tagged(at: point?, name: string, ids: set<int>, sizes: map<string, int>, r: int ! string)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tests/props.pel"),
+        "import std.gen\nimport { point, shape } = ..geo\n\nfn digit(inout t: gen.tape) -> int = t.between!(0, 9)\n\nfn digits(inout t: gen.tape) -> [int] = t.list!(0, 20, digit)\n\n@cases(300)\ntest \"near\" (p: point) {\n    assert(p.x < 100)\n}\n\ntest \"small shapes\" (s: shape) {\n    const big = switch s {\n        case .many(xs): xs.len() > 1\n        default: false\n    }\n    assert(!big)\n}\n\n@replay(\"nonsense\")\ntest \"kept\" (n: int) {\n    assert(n == n)\n}\n\ntest \"generator\" (xs: [int] from digits) {\n    assert(xs.len() < 4)\n}\n",
+    )
+    .unwrap();
+    let (out, code) = pelago(&["--compare"], &dir);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("p = point { x: 100, y: 0 }"), "{out}");
+    assert!(out.contains("s = many([empty, empty])"), "{out}");
+    assert!(out.contains("is not a token of this test"), "{out}");
+    assert!(out.contains("xs = [0, 0, 0, 0]"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_properties_hold() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/props");
+    let (out, code) = pelago(&[], &dir);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("0 failed"), "{out}");
+}

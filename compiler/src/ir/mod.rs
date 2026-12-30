@@ -268,7 +268,13 @@ pub enum VUn {
     ReduceAdd,
 }
 
-/// Two-operand vector operations, all lane by lane and wrapping.
+/// Two-operand vector operations on 128 bits, all lane by lane. `Add` and `Sub` are on two 64-bit
+/// lanes; a `B`, `H` or `S` suffix means 8, 16 or 32-bit lanes. Integer ones wrap; `F..S` and `F..D` are
+/// IEEE on four `f32` or two `f64`. `Q..` saturates, signed (`S`) or unsigned (`U`). `FSqrt..` is the root of
+/// the second operand; the first is not read. `..Min` is `a < b ? a : b` and `..Max` is `a > b ? a : b` in each
+/// lane, so a NaN or two zeros give the second. Comparisons give all ones or all zeros per lane (`Gt` is signed).
+/// `Pack..` narrows the 16-bit (`H`) or 32-bit (`S`) masks of the two operands to half as wide; `Zip..` puts the
+/// lanes of the low halves of the two side by side: with a mask twice, a mask twice as wide.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VBin {
     /// Two `i64`s, the first in lane 0 and the second in lane 1.
@@ -278,6 +284,55 @@ pub enum VBin {
     And,
     Or,
     Xor,
+    AddB,
+    AddH,
+    AddS,
+    SubB,
+    SubH,
+    SubS,
+    FAddS,
+    FSubS,
+    FMulS,
+    FDivS,
+    FAddD,
+    FSubD,
+    FMulD,
+    FDivD,
+    QAddSB,
+    QAddSH,
+    QAddUB,
+    QAddUH,
+    QSubSB,
+    QSubSH,
+    QSubUB,
+    QSubUH,
+    MulH,
+    FSqrtS,
+    FSqrtD,
+    UMinB,
+    UMaxB,
+    SMinH,
+    SMaxH,
+    FMinS,
+    FMaxS,
+    FMinD,
+    FMaxD,
+    EqB,
+    EqH,
+    EqS,
+    GtB,
+    GtH,
+    GtS,
+    FEqS,
+    FLtS,
+    FLeS,
+    FEqD,
+    FLtD,
+    FLeD,
+    PackH,
+    PackS,
+    ZipB,
+    ZipH,
 }
 
 impl VBin {
@@ -289,6 +344,189 @@ impl VBin {
             VBin::And => "vand",
             VBin::Or => "vor",
             VBin::Xor => "vxor",
+            VBin::AddB => "vaddb",
+            VBin::AddH => "vaddh",
+            VBin::AddS => "vadds",
+            VBin::SubB => "vsubb",
+            VBin::SubH => "vsubh",
+            VBin::SubS => "vsubs",
+            VBin::FAddS => "vfadds",
+            VBin::FSubS => "vfsubs",
+            VBin::FMulS => "vfmuls",
+            VBin::FDivS => "vfdivs",
+            VBin::FAddD => "vfaddd",
+            VBin::FSubD => "vfsubd",
+            VBin::FMulD => "vfmuld",
+            VBin::FDivD => "vfdivd",
+            VBin::QAddSB => "vqaddsb",
+            VBin::QAddSH => "vqaddsh",
+            VBin::QAddUB => "vqaddub",
+            VBin::QAddUH => "vqadduh",
+            VBin::QSubSB => "vqsubsb",
+            VBin::QSubSH => "vqsubsh",
+            VBin::QSubUB => "vqsubub",
+            VBin::QSubUH => "vqsubuh",
+            VBin::MulH => "vmulh",
+            VBin::FSqrtS => "vfsqrts",
+            VBin::FSqrtD => "vfsqrtd",
+            VBin::UMinB => "vuminb",
+            VBin::UMaxB => "vumaxb",
+            VBin::SMinH => "vsminh",
+            VBin::SMaxH => "vsmaxh",
+            VBin::FMinS => "vfmins",
+            VBin::FMaxS => "vfmaxs",
+            VBin::FMinD => "vfmind",
+            VBin::FMaxD => "vfmaxd",
+            VBin::EqB => "veqb",
+            VBin::EqH => "veqh",
+            VBin::EqS => "veqs",
+            VBin::GtB => "vgtb",
+            VBin::GtH => "vgth",
+            VBin::GtS => "vgts",
+            VBin::FEqS => "vfeqs",
+            VBin::FLtS => "vflts",
+            VBin::FLeS => "vfles",
+            VBin::FEqD => "vfeqd",
+            VBin::FLtD => "vfltd",
+            VBin::FLeD => "vfled",
+            VBin::PackH => "vpackh",
+            VBin::PackS => "vpacks",
+            VBin::ZipB => "vzipb",
+            VBin::ZipH => "vziph",
+        }
+    }
+
+    /// The result on two registers as lane pairs (`[0]` holds the low 8 bytes). `Build` is not lane-wise.
+    pub fn eval(self, x: [u64; 2], y: [u64; 2]) -> [u64; 2] {
+        fn int(x: u64, y: u64, bits: u32, f: fn(u64, u64) -> u64) -> u64 {
+            let mask = u64::MAX >> (64 - bits);
+            (0..64 / bits).fold(0, |out, i| {
+                let at = i * bits;
+                out | (f(x >> at, y >> at) & mask) << at
+            })
+        }
+        fn single(x: u64, y: u64, f: fn(f32, f32) -> f32) -> u64 {
+            let lane = |at: u32| {
+                let (a, b) = (
+                    f32::from_bits((x >> at) as u32),
+                    f32::from_bits((y >> at) as u32),
+                );
+                u64::from(f(a, b).to_bits()) << at
+            };
+            lane(0) | lane(32)
+        }
+        fn double(x: u64, y: u64, f: fn(f64, f64) -> f64) -> u64 {
+            f(f64::from_bits(x), f64::from_bits(y)).to_bits()
+        }
+        let each = |g: &dyn Fn(u64, u64) -> u64| [g(x[0], y[0]), g(x[1], y[1])];
+        fn all(yes: bool) -> u64 {
+            if yes {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        // Each `from`-bit lane of `x` then `y`, cut to half as wide.
+        let pack = |from: u32| {
+            let half = from / 2;
+            let one = |v: [u64; 2]| {
+                (0..128 / from).fold(0u64, |out, i| {
+                    let lane = v[(i * from / 64) as usize] >> (i * from % 64);
+                    out | (lane & (u64::MAX >> (64 - half))) << (i * half)
+                })
+            };
+            [one(x), one(y)]
+        };
+        // The lanes of `x[0]` and `y[0]` in turn.
+        let zip = |bits: u32| {
+            let mask = u64::MAX >> (64 - bits);
+            let mut out = [0u64; 2];
+            for i in 0..64 / bits {
+                let pair = (x[0] >> (i * bits) & mask) | (y[0] >> (i * bits) & mask) << bits;
+                let at = i * 2 * bits;
+                out[(at / 64) as usize] |= pair << (at % 64);
+            }
+            out
+        };
+        match self {
+            VBin::Build => unreachable!("`vbuild` takes two scalars"),
+            VBin::Add => each(&u64::wrapping_add),
+            VBin::Sub => each(&u64::wrapping_sub),
+            VBin::And => each(&|a, b| a & b),
+            VBin::Or => each(&|a, b| a | b),
+            VBin::Xor => each(&|a, b| a ^ b),
+            VBin::AddB => each(&|a, b| int(a, b, 8, u64::wrapping_add)),
+            VBin::AddH => each(&|a, b| int(a, b, 16, u64::wrapping_add)),
+            VBin::AddS => each(&|a, b| int(a, b, 32, u64::wrapping_add)),
+            VBin::SubB => each(&|a, b| int(a, b, 8, u64::wrapping_sub)),
+            VBin::SubH => each(&|a, b| int(a, b, 16, u64::wrapping_sub)),
+            VBin::SubS => each(&|a, b| int(a, b, 32, u64::wrapping_sub)),
+            VBin::FAddS => each(&|a, b| single(a, b, |a, b| a + b)),
+            VBin::FSubS => each(&|a, b| single(a, b, |a, b| a - b)),
+            VBin::FMulS => each(&|a, b| single(a, b, |a, b| a * b)),
+            VBin::FDivS => each(&|a, b| single(a, b, |a, b| a / b)),
+            VBin::FAddD => each(&|a, b| double(a, b, |a, b| a + b)),
+            VBin::FSubD => each(&|a, b| double(a, b, |a, b| a - b)),
+            VBin::FMulD => each(&|a, b| double(a, b, |a, b| a * b)),
+            VBin::FDivD => each(&|a, b| double(a, b, |a, b| a / b)),
+            VBin::QAddSB => {
+                each(&|a, b| int(a, b, 8, |a, b| (a as i8).saturating_add(b as i8) as u64))
+            }
+            VBin::QAddSH => {
+                each(&|a, b| int(a, b, 16, |a, b| (a as i16).saturating_add(b as i16) as u64))
+            }
+            VBin::QAddUB => {
+                each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).saturating_add(b as u8))))
+            }
+            VBin::QAddUH => each(&|a, b| {
+                int(a, b, 16, |a, b| {
+                    u64::from((a as u16).saturating_add(b as u16))
+                })
+            }),
+            VBin::QSubSB => {
+                each(&|a, b| int(a, b, 8, |a, b| (a as i8).saturating_sub(b as i8) as u64))
+            }
+            VBin::QSubSH => {
+                each(&|a, b| int(a, b, 16, |a, b| (a as i16).saturating_sub(b as i16) as u64))
+            }
+            VBin::QSubUB => {
+                each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).saturating_sub(b as u8))))
+            }
+            VBin::QSubUH => each(&|a, b| {
+                int(a, b, 16, |a, b| {
+                    u64::from((a as u16).saturating_sub(b as u16))
+                })
+            }),
+            VBin::UMinB => each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).min(b as u8)))),
+            VBin::UMaxB => each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).max(b as u8)))),
+            VBin::SMinH => each(&|a, b| int(a, b, 16, |a, b| (a as i16).min(b as i16) as u64)),
+            VBin::SMaxH => each(&|a, b| int(a, b, 16, |a, b| (a as i16).max(b as i16) as u64)),
+            VBin::FMinS => each(&|a, b| single(a, b, |a, b| if a < b { a } else { b })),
+            VBin::FMaxS => each(&|a, b| single(a, b, |a, b| if a > b { a } else { b })),
+            VBin::FMinD => each(&|a, b| double(a, b, |a, b| if a < b { a } else { b })),
+            VBin::FMaxD => each(&|a, b| double(a, b, |a, b| if a > b { a } else { b })),
+            VBin::EqB => each(&|a, b| int(a, b, 8, |a, b| all(a as u8 == b as u8))),
+            VBin::EqH => each(&|a, b| int(a, b, 16, |a, b| all(a as u16 == b as u16))),
+            VBin::EqS => each(&|a, b| int(a, b, 32, |a, b| all(a as u32 == b as u32))),
+            VBin::GtB => each(&|a, b| int(a, b, 8, |a, b| all(a as i8 > b as i8))),
+            VBin::GtH => each(&|a, b| int(a, b, 16, |a, b| all(a as i16 > b as i16))),
+            VBin::GtS => each(&|a, b| int(a, b, 32, |a, b| all(a as i32 > b as i32))),
+            VBin::FEqS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a == b) as u32))),
+            VBin::FLtS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a < b) as u32))),
+            VBin::FLeS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a <= b) as u32))),
+            VBin::FEqD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a == b)))),
+            VBin::FLtD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a < b)))),
+            VBin::FLeD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a <= b)))),
+            VBin::PackH => pack(16),
+            VBin::PackS => pack(32),
+            VBin::ZipB => zip(8),
+            VBin::ZipH => zip(16),
+            VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
+            VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
+            VBin::FSqrtD => [
+                double(y[0], y[0], |a, _| a.sqrt()),
+                double(y[1], y[1], |a, _| a.sqrt()),
+            ],
         }
     }
 }
@@ -462,10 +700,13 @@ pub enum OsKind {
     /// does not save the AVX registers, and bit 62 set so the answer is never 0. All ones elsewhere. Only `core`
     /// reads it (`rtCpuHas`).
     CpuBits,
+    /// The system call that maps a task's stack (`core`'s `rtStackNew`): the same code as `Syscall`, but it reaches
+    /// memory only, as `Reserve` does, so it does not make a program one that uses the process.
+    StackSyscall,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 32] = [
+    pub const ALL: [OsKind; 33] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -498,6 +739,7 @@ impl OsKind {
         OsKind::LibraryLeave,
         OsKind::CallbackLeave,
         OsKind::CpuBits,
+        OsKind::StackSyscall,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -550,6 +792,7 @@ impl OsKind {
             OsKind::ThreadWord => "os_thread_word",
             OsKind::AdviseHuge => "os_advise_huge",
             OsKind::Syscall => "os_syscall",
+            OsKind::StackSyscall => "os_stack_syscall",
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
             OsKind::CallbackLeave => "callback_leave",
@@ -567,7 +810,11 @@ impl OsKind {
             | OsKind::LibraryLeave
             | OsKind::CallbackLeave
             | OsKind::CpuBits => 0,
-            OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
+            OsKind::Reserve
+            | OsKind::Exit
+            | OsKind::Close
+            | OsKind::Syscall
+            | OsKind::StackSyscall => 1,
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge
@@ -956,6 +1203,10 @@ pub struct Module {
     pub c_types: Vec<String>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
+    /// The blocks of `data` that are embedded files still on disk; their entry there is empty.
+    pub on_disk: std::collections::BTreeMap<u32, std::sync::Arc<crate::embedfile::Data>>,
+    /// Where in the built image the writer left those files out (0: it did not).
+    pub hole: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.
     pub words: Option<u32>,
     /// The source files that locations (`Span::at`) name: file number `n` is `files[n - 1]`, written as a
@@ -992,7 +1243,9 @@ impl Module {
 
     /// Adds static data and gives its number (equal data is shared).
     pub fn add_data(&mut self, bytes: &[u8]) -> u32 {
-        if let Some(i) = self.data.iter().position(|d| d == bytes) {
+        let same =
+            |(i, d): (usize, &Vec<u8>)| d == bytes && !self.on_disk.contains_key(&(i as u32));
+        if let Some(i) = self.data.iter().enumerate().position(same) {
             return i as u32;
         }
         self.data.push(bytes.to_vec());
@@ -1006,6 +1259,17 @@ impl Module {
         }
         let i = self.add_zeroed_data(DATA_WORDS * 8);
         self.words = Some(i);
+        i
+    }
+
+    /// Adds an embedded file as static data without reading it.
+    pub fn add_file(&mut self, file: std::sync::Arc<crate::embedfile::Data>) -> u32 {
+        if let Some((i, _)) = self.on_disk.iter().find(|(_, f)| **f == file) {
+            return *i;
+        }
+        let i = self.data.len() as u32;
+        self.data.push(Vec::new());
+        self.on_disk.insert(i, file);
         i
     }
 
