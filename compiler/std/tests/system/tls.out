@@ -67,6 +67,11 @@ ech no keys at the server: client: the server did not take the encrypted client 
 ech changed on the way: client: the server hello is wrong [47], new configurations false, name in clear false
 ech public name without a certificate: client: public.test: the certificate is for another name (CN=pelago.test) [42], new configurations false, name in clear false
 ech junk list: client: no usable configuration for Encrypted Client Hello [-1]
+ech first: true, ech true true, resumed false false, early false 0, shared secrets 0, hellos 1
+ech resumed: true, ech true true, resumed true true, early true 4, shared secrets 1, hellos 1
+ech resumed after a retry: true, ech true true, resumed true true, early false 0, shared secrets 0, hellos 2
+ech refused with a ticket: client: the server did not take the encrypted client hello [121], server resumed false, early bytes 0
+ech refused after a retry: client: the server did not take the encrypted client hello [121], server resumed false, early bytes 0
 x25519 772: true, group 29
 p256 772: true, group 23
 p384 772: true, group 24

@@ -522,6 +522,14 @@ fn main() -> void ! error {{
     let allowed = within_a_minute(std::process::Command::new("sudo")
         .args(["-n", "security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"]));
     if !allowed.status.success() {
+        // A skip in a passing test is not seen in the log, so on GitHub's own Mac, where the change is expected
+        // to work, a refusal fails instead: a green run there means the trusted and denied roots were checked.
+        assert_ne!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted"),
+            "GitHub's Mac refused to change trust settings: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
         eprintln!(
             "keychain test: SKIPPED the trusted and denied roots, this machine does not let trust settings change: {}",
             String::from_utf8_lossy(&allowed.stderr)

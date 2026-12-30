@@ -692,6 +692,77 @@ fn hidden(label: str, list: [byte], keys: [tls.ech_key], certName: str, tamper: 
     ok([])
 }}
 
+/// A connection that offers both an encrypted hello and, when `kept` holds one, a ticket with early data. A server
+/// that wants `p256` asks for a second hello.
+fn hiddenAgain(
+    label: str,
+    list: [byte],
+    keys: [tls.ech_key],
+    kept: tls.session?,
+    memory: tls.early_data,
+    retry: bool,
+) -> tls.session? ! error {{
+    var roots = x509.roots.empty()
+    roots.addPem!(caPem)?
+    const at = time.fromUnix(1800000000)
+    var config = tls.client_config {{ roots: copy roots, alpn: ["h2"], ech: copy list, logKeys: true }}
+    config.session = copy kept
+    config.earlyData = [7, 8, 9, 10]
+    var c = tls.engine.client("pelago.test", config!!, entropy(3), at)?
+    const id = tls.identity.fromPem(leafPem, keyPem)?
+    var server = tls.server_config {{ identity: id, alpn: ["h2"], ticketKey: entropy(9), logKeys: true }}
+    server.echKeys = copy keys
+    server.earlyData = copy memory
+    if retry {{ server.groups = [.p256] }}
+    var s = tls.engine.server(server!!, entropy(4), at)?
+    var taken = 0
+    var hellos = 0
+    for i of 0..5 {{
+        const sent = c.takeOutgoing!()
+        if sent.len() > 5 && sent[0] == 22 && sent[5] == 1 {{ hellos += 1 }}
+        if sent.len() > 11 && sent[0] == 20 && sent[6] == 22 && sent[11] == 1 {{ hellos += 1 }}
+        switch s.received!(sent) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: server: #(describe(e))")
+                return ok(none)
+            }}
+        }}
+        taken += s.takeEarlyData!().len()
+        switch c.received!(s.takeOutgoing!()) {{
+            case ok(_): {{}}
+            case err(e): {{
+                print("#label: client: #(describe(e)), server resumed #(s.resumed()), early bytes #taken")
+                return ok(none)
+            }}
+        }}
+    }}
+    var secrets = 0
+    for line of s.keyLog() {{
+        for other of c.keyLog() {{
+            if line == other && line.startsWith("CLIENT_EARLY_TRAFFIC_SECRET") {{ secrets += 1 }}
+        }}
+    }}
+    print(
+        "#label: #(s.established() && c.established()), ech #(c.echAccepted()) #(s.echAccepted()), resumed #(c.resumed()) #(s.resumed()), early #(c.earlyDataAccepted()) #taken, shared secrets #secrets, hellos #hellos",
+    )
+    ok(c.session())
+}}
+
+fn hiddenResumption() -> int ! error {{
+    const key = tls.echKey(7, "public.test", entropy(21))?
+    const list = tls.echConfigList([copy key])
+    const open = tls.echKey(7, "pelago.test", entropy(21))?
+    const old = tls.echKey(7, "pelago.test", entropy(22))?
+    const memory = tls.earlyData(1000, time.fromUnix(1800000000))
+    const first = hiddenAgain("ech first", list, [copy key], none, copy memory, false)?
+    hiddenAgain("ech resumed", list, [copy key], copy first, copy memory, false)?
+    hiddenAgain("ech resumed after a retry", list, [copy key], copy first, copy memory, true)?
+    hiddenAgain("ech refused with a ticket", tls.echConfigList([copy old]), [copy open], copy first, copy memory, false)?
+    hiddenAgain("ech refused after a retry", tls.echConfigList([copy old]), [copy open], copy first, copy memory, true)?
+    ok(0)
+}}
+
 fn encrypted() -> int ! error {{
     /// The leaf is for `pelago.test` alone. It is the hidden name where the offer is taken, and the public one
     /// where it is refused.
@@ -847,6 +918,7 @@ fn main() -> void ! error {{
     resumption()?
     zeroRttAll()?
     encrypted()?
+    hiddenResumption()?
     exchanges()?
     for version of [772, 771] {{
         byName("pelago.test", version)?
