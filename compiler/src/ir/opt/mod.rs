@@ -330,6 +330,7 @@ impl Op {
             | Op::DataAddr(_)
             | Op::ForeignAddr(_)
             | Op::FuncAddr(_) => {}
+            Op::Asm(_, p) => f(*p),
             Op::Bin(_, a, b)
             | Op::Checked(_, _, a, b)
             | Op::Cmp(_, a, b)
@@ -389,6 +390,7 @@ impl Op {
             | Op::DataAddr(_)
             | Op::ForeignAddr(_)
             | Op::FuncAddr(_) => {}
+            Op::Asm(_, p) => *p = f(*p),
             Op::Bin(_, a, b)
             | Op::Checked(_, _, a, b)
             | Op::Cmp(_, a, b)

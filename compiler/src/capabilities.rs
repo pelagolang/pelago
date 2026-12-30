@@ -304,6 +304,8 @@ mod tests {
             ("net.dns", "random"),
             ("net.tcp", "time"),
             ("net.udp", "time"),
+            // Only the seeded generator, which asks the system for nothing.
+            ("gen", "random"),
         ];
         let gives = |m: &str| -> Vec<&str> {
             MODULES

@@ -260,8 +260,21 @@ impl<'p> Resolver<'p> {
                 self.resolve_type(ty);
                 self.pop_frame();
             }
-            ItemKind::Test { body, .. } => {
+            ItemKind::Test {
+                params, from, body, ..
+            } => {
+                for t in params.iter().filter_map(|p| p.ty.as_ref()) {
+                    self.resolve_type(t);
+                }
+                for e in from.iter().flatten() {
+                    self.resolve_expr(e);
+                }
+                self.push_frame(true);
+                for p in params {
+                    self.define_local(&p.name, DefKind::Param, false);
+                }
                 self.resolve_block(body);
+                self.pop_frame();
             }
         }
     }
@@ -836,6 +849,12 @@ impl<'p> Resolver<'p> {
     /// Resolves an expression; for a name or a module path it returns what it names.
     fn resolve_expr_res(&mut self, e: &'p Expr) -> Option<DefId> {
         match &e.kind {
+            ExprKind::Asm(a) => {
+                for o in &a.operands {
+                    self.resolve_expr(&o.value);
+                }
+                None
+            }
             ExprKind::Int
             | ExprKind::Float
             | ExprKind::Char

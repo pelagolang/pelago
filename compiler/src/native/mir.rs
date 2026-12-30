@@ -261,6 +261,8 @@ pub struct MFunc {
     /// The `Sym` numbers of functions that are rarely called (a `Slow` path): a call of one weighs
     /// nothing in the allocator's choices, so values may live across it in caller-saved registers.
     pub cold_syms: Vec<u32>,
+    /// The `asm` blocks the code runs, by the number their instruction carries.
+    pub asm: Vec<crate::ir::AsmBlock>,
 }
 
 impl MFunc {

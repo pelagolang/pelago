@@ -141,6 +141,7 @@ codes! {
     CannotInferType = "E0342", "a type that cannot be worked out";
     BadTypeForm = "E0343", "a built-in or generic type written wrongly";
     BadEmbed = "E0344", "a file that cannot be embedded";
+    BadAsm = "E0345", "a mistake in an `asm` block";
 
     MissingCases = "E0401", "a `switch` or pattern that does not cover everything";
     ImpossiblePattern = "E0402", "a pattern that can never match this value";
