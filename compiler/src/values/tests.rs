@@ -540,28 +540,28 @@ fn a_kept_str_view_stops_being_usable_when_its_text_changes() {
     let stale = "points into `s`";
     // Reassigning, changing in place and moving the source all end the view.
     flagged(
-        "fn t() { var s = \"a\" + \"b\"\n const w = s[0..1]\n s = \"x\"\n print(w) }",
+        "fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n s = \"x\"\n print(w) }",
         stale,
     );
     flagged(
-        "fn t() { var s = \"a\" + \"b\"\n const w = s[0..1]\n s.clear!()\n print(w) }",
+        "fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n s.clear!()\n print(w) }",
         stale,
     );
-    flagged("fn take(sink s: string) { }\nfn t() { var s = \"ab\" + \"c\"\n const w = s.trim()\n take(sink s)\n print(w) }", stale);
+    flagged("fn take(sink s: string) { }\nfn t() { var s = \"ab\" + \"c\"\n var w = s.trim()\n take(sink s)\n print(w) }", stale);
     // A view of a view follows the same text.
-    flagged("fn t() { var s = \"a\" + \"b\"\n const w = s[0..1]\n const v = w[0..1]\n s = \"x\"\n print(v) }", stale);
+    flagged("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n var v = w[0..1]\n s = \"x\"\n print(v) }", stale);
     // A loop carries the change to the next round.
-    flagged("fn t() { var s = \"a\" + \"b\"\n const w = s[0..1]\n for i of 0..2 { print(w)\n s = \"x\" } }", stale);
+    flagged("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n for i of 0..2 { print(w)\n s = \"x\" } }", stale);
     // Using the view before the change, rebinding it, or changing other text is fine.
     clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n print(w)\n s = \"x\"\n w = s[0..1]\n print(w) }");
-    clean("fn t() { var s = \"a\" + \"b\"\n var o = \"c\"\n const w = s[0..1]\n o = \"d\"\n print(w, o) }");
-    clean("struct p { a: string\n b: string }\nfn t() { var x = p { a: \"a\", b: \"b\" }\n const w = x.a[0..1]\n x.b = \"z\"\n print(w) }");
+    clean("fn t() { var s = \"a\" + \"b\"\n var o = \"c\"\n var w = s[0..1]\n o = \"d\"\n print(w, o) }");
+    clean("struct p { a: string\n b: string }\nfn t() { var x = p { a: \"a\", b: \"b\" }\n var w = x.a[0..1]\n x.b = \"z\"\n print(w) }");
     // `copy` of a `str` is another `str` on the same text; `to string` makes a text of its own.
     flagged(
-        "fn t() { var s = \"a\" + \"b\"\n const w = copy s[0..1]\n s = \"x\"\n print(w) }",
+        "fn t() { var s = \"a\" + \"b\"\n var w = copy s[0..1]\n s = \"x\"\n print(w) }",
         stale,
     );
-    clean("fn t() { var s = \"a\" + \"b\"\n const w = s[0..1] to string\n s = \"x\"\n print(w) }");
+    clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1] to string\n s = \"x\"\n print(w) }");
 }
 
 #[test]
@@ -814,7 +814,7 @@ fn a_call_cannot_change_a_module_var_that_is_in_use() {
         "can change `g`",
     );
     flagged(
-        "var s = \"\"\nfn w() { s.clear!() }\nfn t() { const v = s[0..1]\n w()\n print(v) }",
+        "var s = \"\"\nfn w() { s.clear!() }\nfn t() { var v = s[0..1]\n w()\n print(v) }",
         "points into `s`",
     );
     flagged(
@@ -841,19 +841,19 @@ fn views_follow_the_value_that_holds_them() {
     );
     for body in [
         "var v: str = s\n s = mk()\n print(v)",
-        "const v = same(s)\n s = mk()\n print(v)",
+        "var v = same(s)\n s = mk()\n print(v)",
         "var l: [str] = []\n l.push!(s[0..])\n s = mk()\n print(l)",
         "const p = (s[0..], 1)\n s = mk()\n print(p.0)",
-        "const v = s[0..]\n const f = [inout s] () ~> { s = mk() }\n f()\n print(v)",
+        "var v = s[0..]\n const f = [inout s] () ~> { s = mk() }\n f()\n print(v)",
     ] {
         flag(
             &format!("fn same(x: str) -> str = x\nfn t() {{ var s = mk()\n {body} }}"),
             "points into `s`",
         );
     }
-    flag("fn t() { const v: str = mk()\n print(v) }", "temporary");
+    flag("fn t() { var v: str = mk()\n print(v) }", "temporary");
     flag(
-        "fn same(x: str) -> str = x\nfn t() { const v = same(mk())\n print(v) }",
+        "fn same(x: str) -> str = x\nfn t() { var v = same(mk())\n print(v) }",
         "temporary",
     );
 }
@@ -906,11 +906,11 @@ fn views_are_followed_through_calls_copies_and_closures() {
     for body in [
         "const a = [s[0..]]\n var h: [[str]] = []\n h.push!(copy a)",
         "var h: [str] = []\n keep(h!, s)",
-        "const f = () ~> s[0..]\n const h = f()",
+        "const f = () ~> s[0..]\n var h = f()",
         "var h: [str] = []\n const f = [inout h] (x: str) ~> h.push!(x)\n f(s)",
-        "const h: str? = s",
-        "const h: str ! int = ok(s)",
-        "const h = loop { break s[0..] }",
+        "var h: str? = s",
+        "var h: str ! int = ok(s)",
+        "var h = loop { break s[0..] }",
     ] {
         flagged(
             &format!("{PRE}fn t() {{ var s = mk()\n {body}\n s = mk()\n print(h) }}"),
@@ -930,22 +930,21 @@ fn views_are_followed_through_calls_copies_and_closures() {
 #[test]
 fn a_view_and_a_change_of_its_owner_do_not_share_a_call() {
     const PRE: &str = "fn f(w: str, inout xs: [string]) { print(w) }\nfn g(w: str, sink xs: [string]) { print(w) }\nfn h(w: str, c: fn()) { c()\n print(w) }\nstruct p { a: [string] }\n";
+    // A plain text argument is copied instead.
     for call in [
         "f(xs[0][0..1], xs!)",
         "const w = xs[0][0..1]\n f(w, xs!)",
         "g(xs[0][0..1], sink xs)",
-        "h(xs[0][0..1], [inout xs] () ~> { xs.clear!() })",
         "var q = p { a: [\"x\"] }\n f(q.a[0][0..1], q.a!)",
     ] {
-        let e = errors(&format!(
+        clean(&format!(
             "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n {call} }}"
         ));
-        assert!(
-            e.iter()
-                .any(|m| m.contains("by this call") || m.contains("moved")),
-            "{call}: {e:?}"
-        );
     }
+    let e = errors(&format!(
+        "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n h(xs[0][0..1], [inout xs] () ~> {{ xs.clear!() }}) }}"
+    ));
+    assert!(e.iter().any(|m| m.contains("by this call")), "{e:?}");
     clean(&format!(
         "{PRE}fn t() {{ var xs = [\"a\" + \"b\"]\n var ys = [\"c\"]\n f(xs[0][0..1], ys!)\n print(xs) }}"
     ));
@@ -1000,22 +999,58 @@ fn a_view_of_a_slot_cannot_outlive_a_write_through_the_strand() {
     let both = "cannot be passed to a call that is also given its `strand_mut`";
     // A view taken from the braid ends the strand, also through a closure that holds it.
     for held in [
-        "const v: str = b[1][0..1]\n s.set(0, v.toString())",
-        "const h = () ~> s.set(0, \"z\")\n const v: str = b[1][0..1]\n h()",
-        "const h = () ~> s.set(0, \"z\")\n const p = (h, 1)\n const v: str = b[1][0..1]\n p.0()",
+        "var v: str = b[1][0..1]\n s.set(0, v.toString())",
+        "var h = () ~> s.set(0, \"z\")\n var v: str = b[1][0..1]\n h()",
+        "var h = () ~> s.set(0, \"z\")\n const p = (h, 1)\n var v: str = b[1][0..1]\n p.0()",
     ] {
         flagged(&format!("{head}{held} }}"), used);
     }
     for call in [
         "f(b[1][0..1], s)",
         "f(b[1][0..1], b.secondStrandMut!())",
-        "const v: str = b[1][0..1]\n f(v, b.secondStrandMut!())",
+        "var v: str = b[1][0..1]\n f(v, b.secondStrandMut!())",
     ] {
         flagged(&format!("{head}{call} }}"), both);
     }
     // Writing the slot in place ends the view, as for any other value.
     flagged(
-        &format!("{head}const v: str = b[1][0..1]\n b[1] = \"z\"\n print(v) }}"),
+        &format!("{head}var v: str = b[1][0..1]\n b[1] = \"z\"\n print(v) }}"),
         "`v` points into `b`",
     );
+}
+
+#[test]
+fn a_const_text_takes_a_copy_when_its_source_changes() {
+    const PRE: &str = "fn mk() -> string = \"a\" + \"b\"\nfn eat(sink x: string) {}\n";
+    for end in ["s = mk()", "s += \"c\"", "eat(sink s)"] {
+        clean(&format!(
+            "{PRE}fn t() {{ var s = mk()\n const v = s[0..1]\n {end}\n print(v) }}"
+        ));
+    }
+    // The copy is dropped with its block, so it cannot be kept longer than that.
+    flagged(
+        &format!(
+            "{PRE}fn t() {{ var h = \"\"\n {{ var s = mk()\n const v = s[0..]\n s = mk()\n h = v }}\n print(h) }}"
+        ),
+        "gone before",
+    );
+}
+
+#[test]
+fn a_text_argument_is_copied_when_the_call_changes_its_source() {
+    const PRE: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+    for call in [
+        "fn f(a: str, inout s: string) {}\nfn t() { var s = mk()\n f(s, s!) }",
+        "fn f(a: str, sink s: string) {}\nfn t() { var s = mk()\n f(s[0..1], s!!) }",
+    ] {
+        clean(&format!("{PRE}{call}"));
+    }
+    // What the callee returns, or keeps somewhere, would still point into the copy.
+    for call in [
+        "fn f(a: str, inout s: string) -> str = a\nfn t() { var s = mk()\n const v = f(s, s!) }",
+        "fn f(a: str, inout s: [str]) { s.push!(a) }\nfn t() { var s: [str] = [\"q\"]\n f(s[0], s!) }",
+        "var kept: str = \"\"\nfn f(a: str, inout s: string) { kept = a }\nfn main() { var s = mk()\n f(s, s!) }",
+    ] {
+        flagged(&format!("{PRE}{call}"), "also used by another argument");
+    }
 }

@@ -16,6 +16,7 @@
 //! `const` depth (stage 5). Types it cannot model yet become the quiet `Unknown` type, which
 //! unifies with everything, so one gap does not cause a flood of errors.
 
+mod asm;
 mod call;
 mod exhaust;
 mod expr;
@@ -24,6 +25,7 @@ mod inherit;
 mod once;
 mod pat;
 mod plain;
+mod statics;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -143,6 +145,8 @@ pub struct Typed {
     /// The members of the `@c struct`s that have bit fields.
     pub c_bits: HashMap<DefId, Vec<BitMember>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The assembled `asm` blocks, by file and the span of the block.
+    pub asm: HashMap<(ModuleId, u32, u32), crate::asm::Assembled>,
     /// The structs, enums and objs that own something (so they move instead of copying).
     pub owning: std::collections::HashSet<DefId>,
     /// Structs and enums that hold a value whose copy runs code: a type with a `deinit` and `impl clone`.
@@ -157,6 +161,12 @@ pub struct Typed {
     /// Names the value checker saw give their value away. Filled by `values::check`; empty is safe, since
     /// lowering then copies where it could have moved.
     pub moved_names: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
+    /// The `const` texts that hold a copy of their own, as their source is changed while they are still
+    /// used. Filled by `values::check`; lowering makes the copy.
+    pub owned_views: std::sync::Mutex<std::collections::HashSet<DefId>>,
+    /// Text arguments the value checker gives their own copy, because the same call changes or gives away
+    /// what they point into. Filled by `values::check`.
+    pub copied_args: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
     /// The types declared `linear`: they must be consumed exactly once.
     pub linear: std::collections::HashSet<DefId>,
     /// The `async fn` functions and what their bodies give: a call returns a `future` of it, started as a task.
@@ -175,6 +185,10 @@ pub struct Typed {
     /// pattern, refers to, keyed by the file and the start of the name (the resolver cannot know:
     /// it needs the type of the value).
     pub member_uses: HashMap<(ModuleId, u32), DefId>,
+    /// The module constants whose windows are onto static data: returning one is no escape.
+    pub static_consts: std::collections::HashSet<DefId>,
+    /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
+    pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
@@ -521,6 +535,9 @@ pub(crate) struct Checker<'p> {
     pub(crate) local_tys: HashMap<DefId, Ty>,
     global_busy: Vec<DefId>,
     expr_tys: Vec<(ModuleId, u32, u32, Ty)>,
+    asm_blocks: Vec<(ModuleId, u32, u32, crate::asm::Assembled)>,
+    /// `asm` blocks waiting to be assembled, with the types of their operands.
+    pending_asm: Vec<(ModuleId, &'p Expr, &'p crate::ast::AsmExpr, Vec<Ty>)>,
     // Where we are.
     file: ModuleId,
     scope: usize,
@@ -534,7 +551,7 @@ pub(crate) struct Checker<'p> {
     done: Vec<DefId>,
     var_floor: u32,
     /// Top-level statements and constants of modules, checked as one pseudo-function each.
-    tests: Vec<(ModuleId, usize, &'p Block)>,
+    tests: Vec<(ModuleId, usize, &'p [Param], &'p Block)>,
     top_stmts: Vec<(ModuleId, usize, &'p [Stmt])>,
     /// The `meta N: int` parameters.
     meta_params: std::collections::HashSet<DefId>,
@@ -586,6 +603,11 @@ pub(crate) struct Checker<'p> {
     implicit_moves: std::collections::HashSet<(ModuleId, u32, u32)>,
     /// Which function each call, operator or conversion runs, with its type arguments.
     calls: Vec<RawCall>,
+    /// How many closure bodies the code being checked is inside.
+    closure_depth: u32,
+    embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
+    /// The bytes embedded so far, towards the program's limit.
+    embedded: u64,
     member_uses: HashMap<(ModuleId, u32), DefId>,
     owning_cache: Option<std::collections::HashSet<DefId>>,
     linear: std::collections::HashSet<DefId>,
@@ -657,6 +679,8 @@ impl<'p> Checker<'p> {
             local_tys: HashMap::new(),
             global_busy: Vec::new(),
             expr_tys: Vec::new(),
+            asm_blocks: Vec::new(),
+            pending_asm: Vec::new(),
             file: ModuleId(0),
             scope: 0,
             self_ty: Vec::new(),
@@ -703,6 +727,9 @@ impl<'p> Checker<'p> {
             passed_errors: Default::default(),
             calls: Vec::new(),
             member_uses: HashMap::new(),
+            embeds: HashMap::new(),
+            closure_depth: 0,
+            embedded: 0,
             owning_cache: None,
             linear: std::collections::HashSet::new(),
             pending_nonlinear: Vec::new(),
@@ -714,6 +741,7 @@ impl<'p> Checker<'p> {
         self.flush_matches();
         self.flush_sinks();
         self.flush_formats();
+        self.flush_asm();
         let mut tys = HashMap::new();
         let entries = std::mem::take(&mut self.expr_tys);
         for (f, s, e, t) in entries {
@@ -822,6 +850,7 @@ impl<'p> Checker<'p> {
                 }
             })
             .collect();
+        let static_consts = self.static_consts();
         let raw_calls = std::mem::take(&mut self.calls);
         let mut calls = HashMap::new();
         for (file, span, def, subst) in raw_calls {
@@ -851,13 +880,21 @@ impl<'p> Checker<'p> {
         let implicit_moves = std::mem::take(&mut self.implicit_moves);
         let mut diagnostics = self.res.diagnostics.clone();
         diagnostics.extend(self.diags);
+        let asm = self
+            .asm_blocks
+            .drain(..)
+            .map(|(f, s, e, a)| ((f, s, e), a))
+            .collect();
         Typed {
+            asm,
             owning,
             hooked,
             implicit_moves,
             given: self.given,
             passed_errors: self.passed_errors,
             moved_names: Default::default(),
+            owned_views: Default::default(),
+            copied_args: Default::default(),
             linear,
             async_fns: {
                 let inner: Vec<(DefId, Ty)> =
@@ -881,6 +918,8 @@ impl<'p> Checker<'p> {
             impls,
             calls,
             member_uses: self.member_uses,
+            static_consts,
+            embeds: self.embeds,
             iface_eq_hash,
             implements: std::mem::take(&mut self.implements),
             tys,
@@ -1400,7 +1439,7 @@ impl<'p> Checker<'p> {
                     }
                 }
             }
-            ItemKind::Test { body, .. } => self.tests.push((file, scope, body)),
+            ItemKind::Test { params, body, .. } => self.tests.push((file, scope, params, body)),
             ItemKind::Mod { .. } | ItemKind::Import(_) => {}
         }
     }
@@ -2085,6 +2124,7 @@ impl<'p> Checker<'p> {
     /// A call to an `unsafe fn` or a foreign function needs an `unsafe` block around it (the library
     /// packages `core` and `std` are trusted: they are the ones that write the wrappers).
     pub(crate) fn check_unsafe_call(&mut self, span: Span, def: DefId) {
+        self.check_core_internal(span, def);
         if self.unsafe_depth > 0 || !self.unsafe_fns.contains(&def) {
             return;
         }
@@ -2107,6 +2147,35 @@ impl<'p> Checker<'p> {
             span,
             format!(
                 "`{name}` is {kind}: call it inside `unsafe {{ ... }}`, or from an `unsafe fn`"
+            ),
+        );
+    }
+
+    /// The `rt*` functions of `core` are what the library is built from, and they check nothing: outside
+    /// `core` and `std`, using one needs `unsafe`. `rtBoxNew` is what `box(value)` calls, and only boxes.
+    pub(crate) fn check_core_internal(&mut self, span: Span, def: DefId) {
+        // Code an attribute writes (`@regex`) is the compiler's own, and follows the text of the module.
+        let generated = &self.program.module(self.file).generated;
+        if self.unsafe_depth > 0 || generated.iter().any(|b| b.start <= span.start as usize) {
+            return;
+        }
+        let name = &self.def(def).name;
+        let internal = name
+            .strip_prefix("rt")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()));
+        if !internal || name == "rtBoxNew" || !self.is_core_def(def) {
+            return;
+        }
+        let pkg = self.program.package(self.program.module(self.file).package);
+        if pkg.name == "core" || pkg.name == "std" {
+            return;
+        }
+        let name = self.def(def).name.clone();
+        self.err(
+            Code::UnsafeNeeded,
+            span,
+            format!(
+                "`{name}` is internal to the core library: use it inside `unsafe {{ ... }}`, or in an `unsafe fn`"
             ),
         );
     }
@@ -2177,7 +2246,11 @@ impl<'p> Checker<'p> {
                 Some(t) => c.lower_type(t),
                 None => c.tt.void,
             };
-            if matches!(c.kind_of(ret), TyKind::Slice(_)) {
+            // A body is held to the static-window rule (`statics.rs`); code outside the language cannot be.
+            if matches!(c.kind_of(ret), TyKind::Slice(_))
+                && matches!(f.body, FnBody::None)
+                && c.foreign_fns.contains(&def)
+            {
                 if let Some(t) = &f.ret {
                     c.err(Code::ViewNotStorable,
                         t.span,
@@ -2530,6 +2603,17 @@ impl<'p> Checker<'p> {
         self.tt.subst(t, &map)
     }
 
+    /// The type an alias stands for, where parameters left unwritten are to be inferred.
+    pub(crate) fn alias_instance(&mut self, def: DefId, mut args: Vec<Ty>, span: Span) -> Ty {
+        let t = self.alias_ty(def, &args);
+        let gens = self.alias_tys.get(&def).map_or(0, |a| a.0.len());
+        if !args.is_empty() || gens == 0 {
+            return t;
+        }
+        args.extend((0..gens).map(|_| self.var(span)));
+        self.alias_ty(def, &args)
+    }
+
     /// `soa<T>` needs a struct: one column per field.
     pub(crate) fn soa_elem_ok(&mut self, elem: Ty, span: Span) {
         let ok = match self.kind_of(elem) {
@@ -2651,8 +2735,8 @@ impl<'p> Checker<'p> {
         for (file, scope, stmts) in tops {
             self.check_top_statements(file, scope, stmts);
         }
-        for (file, scope, body) in tests {
-            self.check_test(file, scope, body);
+        for (file, scope, params, body) in tests {
+            self.check_test(file, scope, params, body);
         }
         // Local items found while checking.
         while let Some(d) = self.queue.pop() {
@@ -2900,6 +2984,15 @@ impl<'p> Checker<'p> {
         let from = self.diags.len();
         if let Exp::Is(t) = exp {
             self.coerce_at(found, t, span, "this function's value");
+            match &f.body {
+                FnBody::Block(b) => {
+                    if let Some(tail) = &b.tail {
+                        self.check_static_result(tail, t);
+                    }
+                }
+                FnBody::Expr(x) => self.check_static_result(x, t),
+                FnBody::None => {}
+            }
         } else if void_ok {
             // Falling off the end is `ok`; a tail value must still be a `void ! E`.
             match &f.body {
@@ -2970,8 +3063,15 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn check_test(&mut self, file: ModuleId, scope: usize, body: &'p Block) {
+    fn check_test(&mut self, file: ModuleId, scope: usize, params: &'p [Param], body: &'p Block) {
         let st = self.begin_unit(file, scope, None);
+        for p in params {
+            let (Some(def), Some(ty)) = (self.declared(&p.name), &p.ty) else {
+                continue;
+            };
+            let ty = self.lower_type(ty);
+            self.local_tys.insert(def, ty);
+        }
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,

@@ -483,9 +483,9 @@ impl<'a> Lowerer<'a> {
                     e.span,
                 );
                 if let Some(key) = self.method_key(def, slot) {
-                    let promised = self.promises_noalloc(def);
-                    self.mark_dyn(if promised {
-                        crate::ir::DynCall::Promised(key)
+                    let promised = self.promised_bits(def);
+                    self.mark_dyn(if promised != 0 {
+                        crate::ir::DynCall::Promised(key, promised)
                     } else {
                         crate::ir::DynCall::Any(key)
                     });
@@ -539,6 +539,15 @@ impl<'a> Lowerer<'a> {
                     } else if self.f.free_call {
                         self.f.no_ref = Some((sp.start, sp.end));
                     }
+                }
+                let key = (self.f.file, arg.span.start, arg.span.end);
+                let copied = self
+                    .typed
+                    .copied_args
+                    .lock()
+                    .is_ok_and(|c| c.contains(&key));
+                if copied && matches!(pass, Pass::Ptr) {
+                    return self.copied_text(arg);
                 }
                 arg
             }
@@ -657,6 +666,24 @@ impl<'a> Lowerer<'a> {
                 }
             },
         }
+    }
+
+    /// A temporary copy of a text argument; a `str` reads the front of it.
+    fn copied_text(&mut self, arg: &'a Expr) -> Option<Value> {
+        let string = self.types.string;
+        let slot = self.slot_for(string);
+        let zero = self.i64c(0);
+        for off in [0, 8, 16] {
+            self.store_at(slot, off, zero);
+        }
+        self.push_scope();
+        let shown = self.show_expr(arg, slot);
+        self.pop_scope();
+        if !shown {
+            return None;
+        }
+        self.own(slot, string, false);
+        Some(slot)
     }
 
     fn same_scalar(&mut self, a: Option<Ty>, b: Ty) -> bool {

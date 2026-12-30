@@ -4,6 +4,7 @@
 //! compile speed should start with a compiler that builds fast.
 
 pub mod api;
+pub mod asm;
 pub mod ast;
 pub mod ast_print;
 mod braidgen;
@@ -20,6 +21,7 @@ pub mod diag;
 pub mod driver;
 pub mod editors;
 pub mod embed;
+pub mod embedfile;
 pub mod fmt;
 mod followon;
 pub mod generator;

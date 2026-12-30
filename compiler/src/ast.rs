@@ -368,6 +368,25 @@ impl FmtSpec {
     }
 }
 
+/// Inline assembly (see `asm/mod.rs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsmExpr {
+    pub arch: Ident,
+    pub operands: Vec<AsmArg>,
+    pub clobbers: Vec<Ident>,
+    /// Each line's decoded text and where its string literal is.
+    pub lines: Vec<(Span, String)>,
+}
+
+/// One operand of an `asm` block: `x`, `x!`, `name = value`, each optionally `in register`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsmArg {
+    pub name: Option<Ident>,
+    pub value: Expr,
+    pub changed: bool,
+    pub register: Option<Ident>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arg {
     pub mode: Option<Mode>,
@@ -633,6 +652,8 @@ pub enum ExprKind {
     },
     Block(Block),
     Unsafe(Block),
+    /// `asm x86_64 (operands) clobbers (registers) { "line" ... }`
+    Asm(Box<AsmExpr>),
     Loop(Block),
     While {
         cond: Box<Expr>,
@@ -745,9 +766,12 @@ pub enum ItemKind {
         generics: Generics,
         ty: Type,
     },
-    /// `test "name" { ... }`
+    /// `test "name" { ... }` or, run with generated values, `test "name" (n: int from 0..10) { ... }`
     Test {
         name: Option<Expr>,
+        params: Vec<Param>,
+        /// For each parameter, what `from` narrows its values to.
+        from: Vec<Option<Expr>>,
         body: Block,
     },
 }

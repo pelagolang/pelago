@@ -84,6 +84,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
                         | Op::Alloc(_)
                         | Op::Realloc(..)
                         | Op::Os(..)
+                        | Op::Asm(..)
                         | Op::Free(..)
                         | Op::CtxInit(..)
                         | Op::CtxSwitch(..)

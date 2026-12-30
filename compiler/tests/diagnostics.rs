@@ -4,6 +4,34 @@
 use std::path::Path;
 use std::process::Command;
 
+/// `text` without what moves when `core` or `std` is edited: the line, column and source of a place
+/// inside them, and the width of the line-number gutter, which follows the largest number shown.
+fn stable(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_library = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let after_number = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let snippet = t.starts_with('|') || (after_number != t && after_number.starts_with(" |"));
+        if let Some(place) = t.strip_prefix("--> ") {
+            in_library = place.starts_with('<');
+            let place = match place.split_once(':') {
+                Some((file, _)) if in_library => file,
+                _ => place,
+            };
+            out += &format!("--> {place}\n");
+        } else if !snippet {
+            in_library = false;
+            out += line;
+            out.push('\n');
+        } else if !in_library {
+            out += t;
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn pelago(args: &[&str], file: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/diagnostics");
     let out = Command::new(env!("CARGO_BIN_EXE_pelago"))
@@ -34,7 +62,7 @@ fn every_program_prints_its_golden_text() {
             std::fs::write(&golden, &got).unwrap();
         }
         let want = std::fs::read_to_string(&golden).unwrap_or_default();
-        assert_eq!(got, want.replace("\r\n", "\n"), "{file}");
+        assert_eq!(stable(&got), stable(&want), "{file}");
     }
     assert!(seen >= 5);
 }

@@ -1649,7 +1649,7 @@ fn window_types_view_part_of_a_list() {
     clean("fn f(w: [int..]) -> [int] = copy w");
     flagged(
         "fn f(w: [int..]) -> [int..] { return w }",
-        "cannot be returned",
+        "must be onto static data",
     );
     flagged("fn f(w!!: [int..]) { }", "cannot be taken with `sink`");
     flagged(
@@ -2028,4 +2028,15 @@ fn pointer_arithmetic_needs_unsafe() {
         "by a number of bytes",
     );
     flagged("unsafe fn f(p: ptr) { const q = p * 2 }", "cannot use `*`");
+}
+
+#[test]
+fn the_internal_functions_of_core_need_unsafe() {
+    let needle = "is internal to the core library";
+    flagged("fn main() { const p = rtAlloc(8)\n }", needle);
+    flagged("fn main() { const f = rtFree\n }", needle);
+    clean("fn main() { unsafe { rtFree(rtAlloc(8)) } }");
+    clean("unsafe fn f() { rtFree(rtAlloc(8)) }");
+    clean("fn rtMine() {}\nfn main() { rtMine() }");
+    clean("fn main() { const b = box(1)\n print(b) }");
 }

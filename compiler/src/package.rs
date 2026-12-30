@@ -36,6 +36,7 @@ pub const CORE_MODULES: &[(&str, &str)] = &[
     ("core.unicode", include_str!("../core/core/unicode.pel")),
     ("core.tasks", include_str!("../core/core/tasks.pel")),
     ("core.boxes", include_str!("../core/core/boxes.pel")),
+    ("core.embed", include_str!("../core/core/embed.pel")),
     ("core.arena", include_str!("../core/core/arena.pel")),
     ("core.pool", include_str!("../core/core/pool.pel")),
     ("core.heap", include_str!("../core/core/heap.pel")),
@@ -87,6 +88,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("zone", include_str!("../std/zone.pel")),
     ("timefmt", include_str!("../std/timefmt.pel")),
     ("random", include_str!("../std/random.pel")),
+    ("gen", include_str!("../std/gen.pel")),
     ("hash", include_str!("../std/hash.pel")),
     ("sha2", include_str!("../std/sha2.pel")),
     ("mac", include_str!("../std/mac.pel")),
@@ -239,7 +241,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "random",
         "Random numbers",
         "seeded generators and the secure random generator",
-        &["random", "csprng"],
+        &["random", "csprng", "gen"],
     ),
     (
         "system",
@@ -523,6 +525,8 @@ pub struct Package {
     pub dependency: bool,
     /// One of several projects checked together: its name is no import path for the others.
     pub project: bool,
+    /// The folder its embeds must stay inside; `None` for a package not read from disk.
+    pub folder: Option<std::path::PathBuf>,
     /// `deprecated: allow:` of the package's `pelago.yaml`.
     pub allow_deprecated: Vec<String>,
     /// What is wrong with that `pelago.yaml`, if it could not be read.
@@ -538,6 +542,8 @@ pub struct Program {
     pub diagnostics: Vec<Diagnostic>,
     /// What `target` means in a `meta if`.
     pub target: crate::meta::Target,
+    /// `--allow-embed-outside`: the program's own packages may embed files from anywhere.
+    pub embed_outside: bool,
     /// Modules added and not parsed yet.
     pending: Vec<ModuleId>,
     /// Braid cycle lengths whose methods were added to `core.braid`.
@@ -722,6 +728,7 @@ impl Program {
             majors: BTreeMap::new(),
             dependency: false,
             project: false,
+            folder: None,
             allow_deprecated: Vec::new(),
             settings_error: None,
         });
@@ -894,6 +901,21 @@ impl Program {
         self.read_package(root, |files| files, false)
     }
 
+    /// Records where each module of `pid`, read from `root`, is on disk.
+    pub(crate) fn set_disk(&mut self, pid: PackageId, root: &Path) {
+        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
+            let on_disk = if root.is_dir() {
+                let mut path = root.to_path_buf();
+                path.extend(m.path.split('.'));
+                path.set_extension("pel");
+                path
+            } else {
+                root.to_path_buf()
+            };
+            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
+        }
+    }
+
     fn read_package(
         &mut self,
         root: &Path,
@@ -929,17 +951,8 @@ impl Program {
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         let pid = self.add_package(&name, &refs);
-        for m in self.modules.iter_mut().filter(|m| m.package == pid) {
-            let on_disk = if root.is_dir() {
-                let mut path = root.to_path_buf();
-                path.extend(m.path.split('.'));
-                path.set_extension("pel");
-                path
-            } else {
-                root.to_path_buf()
-            };
-            m.disk = (!m.synthetic && on_disk.is_file()).then_some(on_disk);
-        }
+        self.packages[pid.0 as usize].folder = Some(crate::embedfile::package_folder(root));
+        self.set_disk(pid, root);
         self.read_settings(pid, root);
         if with_dependencies {
             self.add_dependencies(root, pid)?;

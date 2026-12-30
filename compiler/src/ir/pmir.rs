@@ -351,6 +351,19 @@ impl W<'_> {
                 self.num(u64::from(*n));
                 self.vals(args);
             }
+            Op::Asm(a, p) => {
+                tag(self, 33);
+                self.bytes(&a.code);
+                self.num(a.operands.len() as u64);
+                for o in &a.operands {
+                    self.num(
+                        u64::from(o.reg) | u64::from(o.float) << 8 | u64::from(o.changed) << 9,
+                    );
+                }
+                self.num(u64::from(a.int_used));
+                self.num(u64::from(a.float_used));
+                self.vals(&[*p]);
+            }
             Op::ForeignAddr(n) => {
                 tag(self, 32);
                 self.num(u64::from(*n));
@@ -422,7 +435,8 @@ pub(crate) fn write_with(f: &Func, spans: &mut Spans) -> Vec<u8> {
     w.mark(f.checkfree);
     w.mark(f.inline_always);
     w.mark(f.leaf);
-    w.mark(f.noalloc);
+    f.promises.iter().for_each(|&p| w.mark(p));
+    w.flag(f.boundary);
     w.flag(f.c_callback);
     w.vals(&f.let_ptrs);
     let mut frozen: Vec<usize> = f.frozen.iter().copied().collect();
@@ -605,6 +619,29 @@ impl<'a> R<'a> {
             }
             30 => Op::CallForeign(self.u32()?, self.vals()?),
             32 => Op::ForeignAddr(self.u32()?),
+            33 => {
+                let n = self.index()?;
+                let code = self.take(n)?.to_vec();
+                let operands = self.list(|r| {
+                    let v = r.num()?;
+                    Some(AsmReg {
+                        reg: v as u8,
+                        float: v & 0x100 != 0,
+                        changed: v & 0x200 != 0,
+                    })
+                })?;
+                let (int_used, float_used) = (self.u32()?, self.u32()?);
+                let [p] = self.some()?;
+                Op::Asm(
+                    Box::new(AsmBlock {
+                        code,
+                        operands,
+                        int_used,
+                        float_used,
+                    }),
+                    p,
+                )
+            }
             _ => return None,
         })
     }
@@ -655,7 +692,8 @@ pub(crate) fn read(bytes: &[u8], spans: &Spans) -> Option<Func> {
         checkfree: r.mark()?,
         inline_always: r.mark()?,
         leaf: r.mark()?,
-        noalloc: r.mark()?,
+        promises: [r.mark()?, r.mark()?, r.mark()?],
+        boundary: r.flag()?,
         dyn_calls: Default::default(),
         c_callback: r.flag()?,
         c_abi: None,
@@ -692,7 +730,8 @@ mod tests {
             checkfree: None,
             inline_always: Some((2, at(9))),
             leaf: None,
-            noalloc: None,
+            promises: [None; 3],
+            boundary: false,
             dyn_calls: Default::default(),
             c_abi: None,
             c_callback: false,

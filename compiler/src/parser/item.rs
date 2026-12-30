@@ -252,6 +252,8 @@ impl Parser<'_> {
                 self.sync_stmt();
                 ItemKind::Test {
                     name: None,
+                    params: Vec::new(),
+                    from: Vec::new(),
                     body: Block {
                         stmts: Vec::new(),
                         tail: None,
@@ -269,6 +271,8 @@ impl Parser<'_> {
                 self.sync_stmt();
                 ItemKind::Test {
                     name: None,
+                    params: Vec::new(),
+                    from: Vec::new(),
                     body: Block {
                         stmts: Vec::new(),
                         tail: None,
@@ -725,7 +729,34 @@ impl Parser<'_> {
         } else {
             None
         };
+        let (mut params, mut from) = (Vec::new(), Vec::new());
+        if name.is_some() && self.at(Punct::LParen) {
+            self.bump();
+            self.enter_brackets();
+            while !self.at(Punct::RParen) && !self.at_eof() {
+                let before = self.pos;
+                params.push(self.parse_param());
+                let narrowed = self.kind() == TokenKind::Ident && self.text(self.tok()) == "from";
+                from.push(narrowed.then(|| {
+                    self.bump();
+                    self.parse_expr()
+                }));
+                if !self.eat(Punct::Comma) {
+                    break;
+                }
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            self.leave_brackets();
+            self.expect(Punct::RParen);
+        }
         let body = self.parse_block();
-        ItemKind::Test { name, body }
+        ItemKind::Test {
+            name,
+            params,
+            from,
+            body,
+        }
     }
 }

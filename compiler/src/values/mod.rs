@@ -55,9 +55,23 @@ fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagno
     let effects = modvars::Effects::new(program, res, typed);
     let module = |i: usize| {
         let m = &program.modules[i];
-        let mut w = Walker::new(program, res, typed, m.id, &effects);
-        w.top(&m.file.stmts);
-        w.diags
+        // A `str` found stale is given its own copy of the text and the module is checked again, as the
+        // copy is then an owner like any other.
+        let mut owned = HashSet::new();
+        loop {
+            let mut w = Walker::new(program, res, typed, m.id, &effects);
+            w.owned = owned.clone();
+            w.top(&m.file.stmts);
+            if w.wants_copy.is_empty() {
+                typed
+                    .owned_views
+                    .lock()
+                    .expect("no checker panicked")
+                    .extend(owned);
+                return w.diags;
+            }
+            owned.extend(w.wants_copy);
+        }
     };
     // Each module is checked on its own, so several threads may take them; the results keep module order.
     let count = program.modules.len();
@@ -250,6 +264,9 @@ struct Walker<'a> {
     strand_fns: HashSet<DefId>,
     /// Set while gathering what is looked at when one of those names is met.
     met_strand_fn: std::cell::Cell<bool>,
+    /// The `const` texts that keep a copy of their own, and those this pass found that need one.
+    owned: HashSet<DefId>,
+    wants_copy: HashSet<DefId>,
     /// Braids a `for` loop is changing through a `strand_mut`; the body may not use them.
     lent_braids: Vec<DefId>,
     lending_closures: HashSet<u32>,
@@ -317,6 +334,8 @@ impl<'a> Walker<'a> {
             strand_closures: HashSet::new(),
             strand_fns: HashSet::new(),
             met_strand_fn: Default::default(),
+            owned: HashSet::new(),
+            wants_copy: HashSet::new(),
             lending_closures: HashSet::new(),
             ret: None,
             strand_views: HashSet::new(),
@@ -699,9 +718,18 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A window, or an `option` of one.
+    fn only_windows(&self, t: Ty) -> bool {
+        matches!(self.typed.types.kind_of(t), TyKind::Slice(_))
+    }
+
     /// A view that leaves the function may not point into anything the function owns.
     fn check_view_escape(&mut self, e: &Expr) {
         let Some(want) = self.ret else { return };
+        // A returned window was already held to static data by the type checker (`typecheck/statics.rs`).
+        if self.only_windows(want) {
+            return;
+        }
         let found = self.sources(e, want);
         // Inside a closure only what its body owns is gone when it returns.
         let own = |d: DefId| {
@@ -713,10 +741,9 @@ impl<'a> Walker<'a> {
                         .any(|(x, m)| *x == d && *m == Some(Mode::Sink))
             })
         };
-        let local = found
-            .places
-            .iter()
-            .find(|p| self.is_local(p.root) && own(p.root));
+        let local = found.places.iter().find(|p| {
+            self.is_local(p.root) && own(p.root) && !self.typed.static_consts.contains(&p.root)
+        });
         let strand = |t: Ty| matches!(self.typed.types.kind_of(t), TyKind::Adt(d, _) if matches!(self.res.def(*d).name.as_str(), "strand" | "strand_mut"));
         let is_strand = strand(want);
         let what = if is_strand { "strand" } else { "str" };
@@ -744,11 +771,25 @@ impl<'a> Walker<'a> {
         )
     }
 
+    /// A `const` text declared inside a function: it can be given a copy of its own.
+    fn can_copy(&self, d: DefId) -> bool {
+        self.binds.get(&d) == Some(&Bind::Const)
+            && self.depths.get(&d).is_some_and(|x| *x > 1)
+            && !self.strand_views.contains(&d)
+            && self
+                .typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Str))
+    }
+
     fn local_owns(&self, d: DefId) -> bool {
-        self.typed
-            .local_tys
-            .get(&d)
-            .is_some_and(|t| self.typed.may_own(*t))
+        self.owned.contains(&d)
+            || self
+                .typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| self.typed.may_own(*t))
     }
 
     fn holds_closure(&self, e: &Expr) -> bool {
@@ -847,6 +888,9 @@ impl<'a> Walker<'a> {
             ExprKind::Name(id) => {
                 if let Some(d) = self.def_at_use(id.span.start) {
                     out.extend(self.looks_at.get(&d).into_iter().flatten().copied());
+                    if self.owned.contains(&d) {
+                        out.insert(d);
+                    }
                     if self.strand_fns.contains(&d) {
                         self.met_strand_fn.set(true);
                     }
@@ -1054,6 +1098,9 @@ impl<'a> Walker<'a> {
                         .map(|p| p.root)
                         .filter(|d| self.is_local(*d)),
                 );
+                if self.owned.contains(&def) {
+                    into.clear();
+                }
                 self.looks_at.insert(def, into);
                 if self.lends(init) {
                     self.lending.insert(def);
@@ -1239,6 +1286,10 @@ impl<'a> Walker<'a> {
             return;
         }
         if let Some(&at) = self.state.stale.get(&d) {
+            if self.can_copy(d) && !self.owned.contains(&d) {
+                self.wants_copy.insert(d);
+                return;
+            }
             let (n, line) = (self.name_of(d), self.line_of(at));
             let src = self
                 .stale_roots
@@ -1315,6 +1366,9 @@ impl<'a> Walker<'a> {
         self.state.stale.remove(&name);
         self.strand_views.remove(&name);
         self.braid_reused.remove(&name);
+        if self.owned.contains(&name) {
+            return;
+        }
         let Some(&ty) = self.typed.local_tys.get(&name) else {
             return;
         };
@@ -1773,6 +1827,16 @@ impl<'a> Walker<'a> {
                 }
             }
             ExprKind::Paren(i) => self.expr(i, ctx),
+            // `x!` changes a variable, as an `inout` argument does.
+            ExprKind::Asm(a) => {
+                for o in &a.operands {
+                    if o.changed {
+                        self.change_place(&o.value);
+                    } else {
+                        self.expr(&o.value, Ctx::Read);
+                    }
+                }
+            }
             ExprKind::Copy(i) => self.place_read(i),
             ExprKind::Try(i) => {
                 self.expr(i, ctx);
@@ -2794,6 +2858,7 @@ impl<'a> Walker<'a> {
         {
             self.access_views(e, &mut accesses);
         }
+        self.copy_views(e, receiver, args, &mut accesses);
         self.exclusive(&accesses);
         self.closure_aliases(receiver, args);
         self.strand_aliases(receiver, args);
@@ -3366,6 +3431,94 @@ impl<'a> Walker<'a> {
             changes: false,
             span: Self::strip(e).span,
         }));
+    }
+
+    /// A `str` argument pointing into what the same call changes or gives away gets its own copy, when the
+    /// callee has nowhere to keep it: nothing it returns holds a view, and what it may change is plain text
+    /// or a list of plain values.
+    fn copy_views(
+        &mut self,
+        call: &Expr,
+        receiver: Option<&Expr>,
+        args: &[Arg],
+        accesses: &mut Vec<Access>,
+    ) {
+        let key = (self.file, call.span.start, call.span.end);
+        let Some(info) = self
+            .typed
+            .calls
+            .get(&key)
+            .and_then(|c| self.typed.fn_infos.get(&c.def))
+        else {
+            return;
+        };
+        if self
+            .expr_ty(call)
+            .is_some_and(|t| self.holds_view(t) || self.typed.holds_sync(self.res, self.program, t))
+        {
+            return;
+        }
+        let plain = |t: Ty| match self.typed.types.kind_of(t) {
+            TyKind::String => true,
+            TyKind::List(e) => matches!(
+                self.typed.types.kind_of(*e),
+                TyKind::String | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+            ),
+            _ => false,
+        };
+        let changed = receiver.into_iter().chain(
+            args.iter()
+                .filter(|a| matches!(a.mode, Some(Mode::Inout | Mode::Sink)))
+                .map(|a| &a.value),
+        );
+        for e in changed {
+            if !self.expr_ty(e).is_some_and(plain) {
+                return;
+            }
+        }
+        // A callee can also keep its argument in a module value.
+        let module_keeps = self.res.defs.iter().enumerate().any(|(i, d)| {
+            d.module.is_some()
+                && matches!(d.kind, DefKind::Var | DefKind::Const)
+                && self.typed.local_tys.get(&DefId(i as u32)).is_some_and(|t| {
+                    self.typed.holds_sync(self.res, self.program, *t)
+                        || (d.kind == DefKind::Var && self.holds_view(*t))
+                })
+        });
+        if module_keeps {
+            return;
+        }
+        for a in args {
+            if self.expr_ty(&a.value).is_some_and(|t| {
+                self.typed.holds_sync(self.res, self.program, t)
+                    || matches!(self.typed.types.kind_of(t), TyKind::Fn(..))
+            }) {
+                return;
+            }
+        }
+        for (p, a) in info.params.iter().zip(args) {
+            if a.mode.is_some()
+                || a.label.is_some()
+                || a.spread
+                || p.variadic
+                || !matches!(self.typed.types.kind_of(p.ty), TyKind::Str)
+            {
+                continue;
+            }
+            let span = Self::strip(&a.value).span;
+            let clashes = accesses.iter().any(|x| {
+                x.span == span
+                    && accesses
+                        .iter()
+                        .any(|y| y.changes && overlap(&x.place, &y.place))
+            });
+            if clashes {
+                accesses.retain(|x| x.span != span);
+                if let Ok(mut copied) = self.typed.copied_args.lock() {
+                    copied.insert((self.file, a.value.span.start, a.value.span.end));
+                }
+            }
+        }
     }
 
     fn exclusive(&mut self, accesses: &[Access]) {

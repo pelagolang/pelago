@@ -13,7 +13,10 @@
 /// `verify` builds a path from the server's certificate to a trusted root, in whatever order the other
 /// certificates come, and checks each step: signature, dates, that the issuer is a certificate authority
 /// allowed this depth and use, name constraints, and unknown critical extensions (refused). Names come only
-/// from the subject alternative names. Revocation is **not** checked.
+/// from the subject alternative names. Revocation is checked only against revocation lists added to the roots;
+/// nothing is fetched.
+///
+/// **Unaudited and experimental. Do not use it in production.**
 ///
 /// Signatures: RSA (PKCS #1 v1.5 and PSS, 2048 bits and more), ECDSA on P-256 and P-384, and Ed25519, over
 /// SHA-256, SHA-384 or SHA-512. Anything else, SHA-1 included, gives `unsupported`.
@@ -26,6 +29,7 @@ import std.p384
 import std.rsa
 import std.hash
 import std.sha2
+import { sha1 } = std.legacy
 import { sha256, sha512 } = std.sha2
 import std.time
 import std.fs
@@ -655,8 +659,8 @@ pub struct roots {
 
     //~ What this computer trusts: `SSL_CERT_FILE` when set, else on Linux and macOS the system's certificate
     //~ bundle. On macOS a server chain it does not cover is put to `security verify-cert`, which knows the
-    //~ keychain's additions (distrust set there of a bundled root is not seen). On Windows, `verify` hands the chain to the system's
-    //~ own checker, which applies its distrust rules; certificates you `add!` are trusted as well.
+    //~ keychain's additions, and roots that the keychain says never to trust are left out of the bundle. On
+    //~ Windows, `verify` hands the chain to the system's own checker, which applies its distrust rules; certificates you `add!` are trusted as well.
     fn system() -> roots ! io_error {
         var out = roots.empty()
         if env.get("SSL_CERT_FILE") is some(path) {
@@ -674,7 +678,10 @@ pub struct roots {
                 for path of places {
                     if out.list.len() == 0 && fs.exists(path) { out.addBundle!(fs.readText(path)?) }
                 }
-                meta if target.os == macos { out.keychain = true }
+                meta if target.os == macos {
+                    out.keychain = true
+                    out.distrust!(keychainDenied())
+                }
             }
         }
         if out.list.len() == 0 {
@@ -684,6 +691,19 @@ pub struct roots {
     }
 
     fn len(self) -> int = self.list.len()
+
+    //~ Takes out the certificates with these SHA-1 fingerprints.
+    priv fn distrust(inout self, fingerprints: [string]) {
+        if fingerprints.len() == 0 { return }
+        var kept: [certificate] = []
+        for c of self.list {
+            const print_ = hash.hex(hash.digest(sha1.new(), c.raw[..]))
+            var denied = false
+            for bad of fingerprints { denied = denied || bad == print_ }
+            if !denied { kept.push!(copy c) }
+        }
+        self.list = copy kept
+    }
 
     //~ The certificate that signed `c`, among those sent with it and those trusted.
     fn issuerOf(self, c: certificate, sent: [certificate]) -> certificate? {
@@ -1628,7 +1648,59 @@ fn checkAgainstLists(chain: [certificate], trusted: roots, now: int) -> void ! x
     }
 }
 
+//~ The SHA-1 fingerprints, in lower case, of the certificates that exported keychain trust settings (the property
+//~ list that `security trust-settings-export` writes) say never to trust, for whatever purpose.
+pub fn deniedInTrustSettings(plist: str) -> [string] {
+    var out: [string] = []
+    var current = ""
+    var verdict = false
+    for raw of plist.split("\n") {
+        const line = raw.trim()
+        if line.startsWith("<key>") && line.endsWith("</key>") {
+            const name = line[5..line.len() - 6]
+            if name.len() == 40 && hash.fromHex(name) != none {
+                current = name.toLower()
+            }
+            verdict = name == "kSecTrustSettingsResult"
+        } else {
+            /// `kSecTrustSettingsResultDeny` is 3.
+            if verdict &&
+                line == "<integer>3</integer>" &&
+                !current.isEmpty() { out.push!("#current") }
+            verdict = false
+        }
+    }
+    out
+}
+
 meta if target.os == macos {
+    /// What the user and this computer's administrator have marked as never to be trusted. With no settings,
+    /// or no `security` tool, there is nothing to take out.
+    fn keychainDenied() -> [string] {
+        var out: [string] = []
+        for domain of ["", "-d"] {
+            switch exportTrust(domain) {
+                case ok(found): {
+                    for one of found { out.push!("#one") }
+                }
+                case err(_): {}
+            }
+        }
+        out
+    }
+
+    fn exportTrust(domain: str) -> [string] ! io_error {
+        const folder = fs.tempDir("pelago-trust")?
+        const at = "#(folder.path)/trust.plist"
+        var args: [string] = ["trust-settings-export"]
+        if !domain.isEmpty() { args.push!("#domain") }
+        args.push!(copy at)
+        const status = process.command("/usr/bin/security").args(args)
+            .stdout(process.stream.discard).stderr(process.stream.discard).run()?
+        if !status.success() { return ok([]) }
+        ok(deniedInTrustSettings(fs.readText(at)?))
+    }
+
     /// Asks macOS, through its `security` tool, whether it trusts the chain for a server of this name. The
     /// tool is used rather than the framework, which cannot run on this program's threads. Any trouble
     /// running it means no.
