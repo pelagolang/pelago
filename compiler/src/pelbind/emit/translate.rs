@@ -211,9 +211,14 @@ fn generic(name: &str, inline: &Inline, to: &str) -> Mapped<String> {
     };
     let mut names = HashMap::new();
     let mut signature = Vec::new();
+    // The type's name must not be one of the parameters'.
+    let mut t = "T".to_string();
+    while inline.params.iter().any(|p| p.0 == t) {
+        t.push('_');
+    }
     for (c_name, _) in &inline.params {
         let spelled = spell(c_name).ok_or("a parameter name Pelago cannot write")?;
-        signature.push(format!("{spelled}: T"));
+        signature.push(format!("{spelled}: {t}"));
         names.insert(c_name.as_str(), spelled);
     }
     let spelled = spell(name).ok_or("a name Pelago cannot write")?;
@@ -221,7 +226,9 @@ fn generic(name: &str, inline: &Inline, to: &str) -> Mapped<String> {
     if matches!(e.kind, E::Local(_)) {
         return Err(NO_TYPE.into());
     }
-    let (text, truth) = generic_expr(e, &names, to)?;
+    // `to` is followed by the type's name wherever it converts a constant.
+    let to = format!("{to}<{t}, int>");
+    let (text, truth) = generic_expr(e, &names, &to)?;
     // A comparison of constants alone would have no `T` in it.
     let uses = |p: &String| {
         text.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -230,9 +237,9 @@ fn generic(name: &str, inline: &Inline, to: &str) -> Mapped<String> {
     if names.is_empty() || !names.values().all(uses) {
         return Err(NO_TYPE.into());
     }
-    let result = if truth { "bool" } else { "T" };
+    let result = if truth { "bool" } else { t.as_str() };
     Ok(format!(
-        "pub fn {spelled}<T: integer>({}) -> {result} = {text}",
+        "pub fn {spelled}<{t}: integer>({}) -> {result} = {text}",
         signature.join(", ")
     ))
 }
@@ -256,7 +263,7 @@ fn generic_expr(e: &Expr, names: &HashMap<&str, String>, to: &str) -> Mapped<(St
         E::Local(n) => (names.get(n.as_str()).ok_or_else(no)?.clone(), false),
         // A generic literal must fit every width; a larger one is converted, which stops if `T` is too small.
         E::Int(i) if (0..128).contains(i) => (i.to_string(), false),
-        E::Int(i) if *i > 0 && *i <= i128::from(i64::MAX) => (format!("{to}<T, int>({i})"), false),
+        E::Int(i) if *i > 0 && *i <= i128::from(i64::MAX) => (format!("{to}({i})"), false),
         E::Unary("!", a) => (format!("!{}", truth(a)?), true),
         E::Binary(op @ ("==" | "!=" | "<" | ">" | "<=" | ">="), a, b) => {
             (format!("({} {op} {})", number(a)?, number(b)?), true)
