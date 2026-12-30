@@ -345,7 +345,8 @@ impl Lowerer<'_> {
     /// function gets another name and a new `main` builds the list from the start-up block
     /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are not owned).
     fn add_entry(&mut self) {
-        if !self.main_takes_args && self.main_result.is_none() {
+        let checks_cpu = self.program.target.cpu_level > 1;
+        if !self.main_takes_args && self.main_result.is_none() && !checks_cpu {
             return;
         }
         // The user's `main`: the result place comes first when there is one, then the argument list.
@@ -395,6 +396,9 @@ impl Lowerer<'_> {
             };
             call_args.push(slot);
             result = Some((slot, off));
+        }
+        if self.program.target.cpu_level > 1 {
+            self.call_core("rtCheckCpu", Vec::new());
         }
         let mut args_slot = None;
         if self.main_takes_args {
