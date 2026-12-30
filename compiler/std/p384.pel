@@ -1,6 +1,7 @@
-/// Checking ECDSA signatures on the curve P-384 (secp384r1), which many certificate chains use: FIPS 186-5.
+/// The curve P-384 (secp384r1): checking ECDSA signatures (FIPS 186-5), which many certificate chains use, and
+/// Diffie-Hellman key agreement.
 ///
-/// A public key is 97 bytes, `04 || x || y`, and a signature 96 bytes, `r || s`. Only verification is offered.
+/// A secret key is 48 bytes, a public key 97 (`04 || x || y`) and a signature 96 (`r || s`). Signing is not offered.
 
 import std.weierstrass
 
@@ -10,6 +11,16 @@ fn curve() -> weierstrass.curve = weierstrass.new(
     "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
     "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
     "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+)
+
+//~ The public key for `secretKey`; `none` when the secret is not a number from 1 to the order.
+pub fn publicKey(secretKey: [byte]) -> [byte]? = weierstrass.publicKey(curve(), secretKey)
+
+//~ The 48 bytes shared with the owner of `theirPublic`; `none` when either key is not valid.
+pub fn shared(secretKey: [byte], theirPublic: [byte]) -> [byte]? = weierstrass.shared(
+    curve(),
+    secretKey,
+    theirPublic,
 )
 
 //~ Whether `signature` signs `digest` under `publicKey`.
