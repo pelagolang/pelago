@@ -1288,6 +1288,11 @@ meta if target.os == windows {
         made
     }
 
+    //~ Whether a connect failed only because of the local port it was given. `ConnectEx` wants the socket bound first,
+    //~ so the port is picked before Windows knows where it leads, and it can be one that a closing connection to the
+    //~ same place still holds.
+    pub fn portWasTaken(rc: int) -> bool = rc == -98
+
     //~ Connects a TCP socket to `at`: 0, or a negative error.
     pub fn dial(fd: int, at: ip.endpoint, deadline: int) -> int {
         /// `ConnectEx` is asked for by its number, and wants the socket bound.
@@ -1311,10 +1316,6 @@ meta if target.os == windows {
         rtFree(found)
         rtFree(id)
         if r < 0 { return r }
-        /// `SO_REUSE_UNICASTPORT`: the bind below leaves the port to be chosen by the connect, which knows where to.
-        /// A port chosen by the bind may be one that a closing connection to the same place still holds, and then the
-        /// connect fails with "address in use". Windows before 10 lacks the option and refuses it, which is ignored.
-        setOption(fd, 65535, 12295, 1)
         r = bind(
             fd,
             ip.endpoint { address: at.address.bits() == 32 ? ip.any() : ip.any6(), port: 0 },
@@ -1520,6 +1521,9 @@ meta if target.os != windows {
     ) -> int = receiveFrom(fd, data, n, inout from)
 
     pub fn takeNext(fd: int, deadline: int) -> int = accept(fd)
+
+    //~ Here the system picks the local port in the connect itself, so another socket would not do better.
+    pub fn portWasTaken(rc: int) -> bool = false
 
     //~ Connects a TCP socket to `at`: 0, or a negative error.
     pub fn dial(fd: int, at: ip.endpoint, deadline: int) -> int {
