@@ -643,7 +643,7 @@ fn ending_with_workers_is_clean() {
     for (at, marked) in [
         (
             "                case err(_): return 0\n            }\n",
-            "                case err(e): {\n                    io.eprint(\"no connect: #e\")\n                    return 0\n                }\n            }\n            io.eprint(\"c\")\n",
+            "                case err(e): {\n                    io.eprint(\"no connect, code #(e.code): #e\")\n                    return 0\n                }\n            }\n            io.eprint(\"c\")\n",
         ),
         (
             "{ held.push!(server.accept!()?) }\n",
