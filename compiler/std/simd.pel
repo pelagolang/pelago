@@ -4,7 +4,8 @@
 //~ `+ - *` stop when any lane overflows, `wrappingAdd` and its like wrap, and `...Where` forms never stop on the lanes
 //~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
 //~
-//~ This version runs lane by lane on every target; vector instructions come next, with the same results.
+//~ 128-bit `+ - * /` on floats, wrapping `+ -` and bit operations on integers are one vector instruction on x86-64
+//~ and ARM64; the rest runs lane by lane, with the same results.
 
 @derive(clone, eq, hash)
 pub struct lanes<T, meta N: int> {
@@ -15,6 +16,10 @@ pub struct lanes<T, meta N: int> {
 pub interface lanenumber {
     fn laneSum(self, items: [Self..]) -> Self
     fn laneProduct(self, items: [Self..]) -> Self
+    //~ Does `*out = *out op *b` with vector instructions when this element type and `n` lanes have one, else
+    //~ says `false` and leaves `out` alone. `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 wrapping `+`, 5 wrapping `-`,
+    //~ 6 `&`, 7 `|`, 8 `^`.
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool
 }
 
 //~ What float lanes need of their element.
@@ -43,6 +48,31 @@ impl lanenumber for int8 {
         for x in items { total *= x to int256 }
         narrow(total)
     }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if op == 4 {
+            rtVecBin(5, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(8, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
+    }
 }
 
 impl lanenumber for int16 {
@@ -60,6 +90,31 @@ impl lanenumber for int16 {
         var total: int256 = 1
         for x in items { total *= x to int256 }
         narrow(total)
+    }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if op == 4 {
+            rtVecBin(6, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(9, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
     }
 }
 
@@ -79,6 +134,31 @@ impl lanenumber for int32 {
         for x in items { total *= x to int256 }
         narrow(total)
     }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 4 {
+            rtVecBin(7, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(10, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
+    }
 }
 
 impl lanenumber for int {
@@ -96,6 +176,31 @@ impl lanenumber for int {
         var total: int256 = 1
         for x in items { total *= x to int256 }
         narrow(total)
+    }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 4 {
+            rtVecBin(0, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(1, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
     }
 }
 
@@ -115,6 +220,31 @@ impl lanenumber for uint8 {
         for x in items { total *= x to int256 }
         narrow(total)
     }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if op == 4 {
+            rtVecBin(5, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(8, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
+    }
 }
 
 impl lanenumber for uint16 {
@@ -132,6 +262,31 @@ impl lanenumber for uint16 {
         var total: int256 = 1
         for x in items { total *= x to int256 }
         narrow(total)
+    }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if op == 4 {
+            rtVecBin(6, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(9, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
     }
 }
 
@@ -151,6 +306,31 @@ impl lanenumber for uint32 {
         for x in items { total *= x to int256 }
         narrow(total)
     }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 4 {
+            rtVecBin(7, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(10, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
+    }
 }
 
 impl lanenumber for uint64 {
@@ -168,6 +348,31 @@ impl lanenumber for uint64 {
         var total: int256 = 1
         for x in items { total *= x to int256 }
         narrow(total)
+    }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 4 {
+            rtVecBin(0, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(1, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        false
     }
 }
 
@@ -192,6 +397,27 @@ impl lanenumber for float32 {
         }
         part[0]
     }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 0 {
+            rtVecBin(11, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecBin(12, out, b)
+            return true
+        }
+        if op == 2 {
+            rtVecBin(13, out, b)
+            return true
+        }
+        if op == 3 {
+            rtVecBin(14, out, b)
+            return true
+        }
+        false
+    }
 }
 
 impl lanenumber for float {
@@ -214,6 +440,27 @@ impl lanenumber for float {
             for i in 0..n { part[i] *= part[i + n] }
         }
         part[0]
+    }
+
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 0 {
+            rtVecBin(15, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecBin(16, out, b)
+            return true
+        }
+        if op == 2 {
+            rtVecBin(17, out, b)
+            return true
+        }
+        if op == 3 {
+            rtVecBin(18, out, b)
+            return true
+        }
+        false
     }
 }
 
@@ -485,7 +732,9 @@ impl<T: order + clone, meta N: int> lanes<T, N> {
 impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T, N> {
     fn add(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] + b.items[i] }
+        if !self.items[0].laneVector(0, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] + b.items[i] }
+        }
         lanes { items: out }
     }
     fn addWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
@@ -497,7 +746,9 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
     }
     fn sub(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] - b.items[i] }
+        if !self.items[0].laneVector(1, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] - b.items[i] }
+        }
         lanes { items: out }
     }
     fn subWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
@@ -509,7 +760,9 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
     }
     fn mul(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] * b.items[i] }
+        if !self.items[0].laneVector(2, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] * b.items[i] }
+        }
         lanes { items: out }
     }
     fn mulWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
@@ -521,7 +774,9 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
     }
     fn div(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] / b.items[i] }
+        if !self.items[0].laneVector(3, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] / b.items[i] }
+        }
         lanes { items: out }
     }
     fn divWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
@@ -576,15 +831,19 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
     }
 }
 
-impl<T: integer + clone, meta N: int> lanes<T, N> {
+impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     fn wrappingAdd(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] +% b.items[i] }
+        if !self.items[0].laneVector(4, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] +% b.items[i] }
+        }
         lanes { items: out }
     }
     fn wrappingSub(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] -% b.items[i] }
+        if !self.items[0].laneVector(5, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] -% b.items[i] }
+        }
         lanes { items: out }
     }
     fn wrappingMul(self, b: lanes<T, N>) -> lanes<T, N> {
@@ -594,17 +853,23 @@ impl<T: integer + clone, meta N: int> lanes<T, N> {
     }
     fn bitAnd(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] & b.items[i] }
+        if !self.items[0].laneVector(6, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] & b.items[i] }
+        }
         lanes { items: out }
     }
     fn bitOr(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] | b.items[i] }
+        if !self.items[0].laneVector(7, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] | b.items[i] }
+        }
         lanes { items: out }
     }
     fn bitXor(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] ^ b.items[i] }
+        if !self.items[0].laneVector(8, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] ^ b.items[i] }
+        }
         lanes { items: out }
     }
     fn rem(self, b: lanes<T, N>) -> lanes<T, N> {

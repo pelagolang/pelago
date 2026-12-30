@@ -150,6 +150,12 @@ pub enum VAlu {
     And = 0xDB,
     Or = 0xEB,
     Xor = 0xEF,
+    AddB = 0xFC,
+    AddH = 0xFD,
+    AddS = 0xFE,
+    SubB = 0xF8,
+    SubH = 0xF9,
+    SubS = 0xFA,
 }
 
 /// Scalar floating-point arithmetic.
@@ -1141,6 +1147,12 @@ impl Asm {
     /// Lane-wise 64-bit integer operation on two SSE registers (two lanes of an `i64`).
     pub fn valu(&mut self, op: VAlu, dst: Xmm, src: Xmm) {
         self.sse(Some(0x66), false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
+    }
+
+    /// `addps`, `mulpd` and the like: four `f32`, or with `double` two `f64`.
+    pub fn vfloat(&mut self, op: Sse, double: bool, dst: Xmm, src: Xmm) {
+        let prefix = double.then_some(0x66);
+        self.sse(prefix, false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
     }
 
     /// Both 64-bit lanes shifted by a constant: left, or logically right.

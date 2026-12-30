@@ -1041,13 +1041,29 @@ impl Em<'_, '_> {
             op::VALU => {
                 let d = vr(phys(&ops[0]));
                 let (x, y) = (vr(phys(&ops[1])), vr(phys(&ops[2])));
-                match imm(&ops[3]) {
-                    0 => self.a().vadd(d, x, y),
-                    1 => self.a().vsub(d, x, y),
-                    2 => self.a().vand(d, x, y),
-                    3 => self.a().vorr(d, x, y),
-                    _ => self.a().veor(d, x, y),
-                }
+                // `VBin` without `Build`: the words with no registers in them.
+                const WORDS: [u32; 19] = [
+                    0x4EE0_8400, // add .2d
+                    0x6EE0_8400, // sub .2d
+                    0x4E20_1C00, // and
+                    0x4EA0_1C00, // orr
+                    0x6E20_1C00, // eor
+                    0x4E20_8400, // add .16b
+                    0x4E60_8400, // add .8h
+                    0x4EA0_8400, // add .4s
+                    0x6E20_8400, // sub .16b
+                    0x6E60_8400, // sub .8h
+                    0x6EA0_8400, // sub .4s
+                    0x4E20_D400, // fadd .4s
+                    0x4EA0_D400, // fsub .4s
+                    0x6E20_DC00, // fmul .4s
+                    0x6E20_FC00, // fdiv .4s
+                    0x4E60_D400, // fadd .2d
+                    0x4EE0_D400, // fsub .2d
+                    0x6E60_DC00, // fmul .2d
+                    0x6E60_FC00, // fdiv .2d
+                ];
+                self.a().vec3(WORDS[imm(&ops[3]) as usize], d, x, y);
             }
             o => panic!("the AArch64 emitter does not know opcode {o}"),
         }

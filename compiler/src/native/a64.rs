@@ -943,7 +943,7 @@ impl Asm {
 
     // ---- Vectors (two 64-bit lanes) --------------------------------------------------------------
 
-    fn vec3(&mut self, base: u32, vd: V, vn: V, vm: V) {
+    pub fn vec3(&mut self, base: u32, vd: V, vn: V, vm: V) {
         self.word(base | (vm.0 as u32) << 16 | (vn.0 as u32) << 5 | vd.0 as u32);
     }
 

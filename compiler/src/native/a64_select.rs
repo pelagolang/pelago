@@ -1205,13 +1205,8 @@ impl<'m> Sel<'m> {
                     ));
                     return;
                 }
-                let kind = match o {
-                    VBin::Add => 0,
-                    VBin::Sub => 1,
-                    VBin::And => 2,
-                    VBin::Or => 3,
-                    _ => 4,
-                };
+                // The position of the operation in `VBin`, without `Build`.
+                let kind = *o as i64 - 1;
                 self.emit(MInst::new(
                     op::VALU,
                     vec![

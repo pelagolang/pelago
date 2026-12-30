@@ -177,11 +177,6 @@ pub mod op {
     pub const VBUILD: u16 = B + 59;
     /// `d = d op s`: `[d UseDef, s Use, Imm kind]` with the kinds below.
     pub const VALU: u16 = B + 60;
-    pub const VALU_ADD: i64 = 0;
-    pub const VALU_SUB: i64 = 1;
-    pub const VALU_AND: i64 = 2;
-    pub const VALU_OR: i64 = 3;
-    pub const VALU_XOR: i64 = 4;
     /// `rep stos` of `Imm` bytes per element: `[rdi UseDef, rax Use, rcx UseDef, Imm width]`.
     pub const REP_STOS: u16 = B + 61;
     /// `d = sqrt / floor / ceil of s`: `[d Def, s Use, Imm kind (0, 1, 2), Imm double]`.

@@ -1928,15 +1928,7 @@ impl Machine<'_> {
                             "a vector operation read a value that is not a vector".to_string()
                         );
                     };
-                    let lane = |f: fn(u64, u64) -> u64| Val::Vec([f(x[0], y[0]), f(x[1], y[1])]);
-                    match o {
-                        VBin::Add => lane(u64::wrapping_add),
-                        VBin::Sub => lane(u64::wrapping_sub),
-                        VBin::And => lane(|a, b| a & b),
-                        VBin::Or => lane(|a, b| a | b),
-                        VBin::Xor => lane(|a, b| a ^ b),
-                        VBin::Build => unreachable!(),
-                    }
+                    Val::Vec(o.eval(x, y))
                 }
             }
             Op::Cast(k, a, to) => cast(*k, get(a), bits_of(ty(a)), *to),

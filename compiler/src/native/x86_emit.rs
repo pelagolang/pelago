@@ -963,9 +963,30 @@ impl Em<'_, '_> {
                 self.env.a.punpcklqdq(d, t);
             }
             op::VALU => {
-                let k =
-                    [VAlu::Add, VAlu::Sub, VAlu::And, VAlu::Or, VAlu::Xor][imm(&ops[2]) as usize];
-                self.env.a.valu(k, xr(phys(&ops[0])), xr(phys(&ops[1])));
+                let (d, s) = (xr(phys(&ops[0])), xr(phys(&ops[1])));
+                // `VBin` without `Build`: see the selector.
+                const INT: [VAlu; 11] = [
+                    VAlu::Add,
+                    VAlu::Sub,
+                    VAlu::And,
+                    VAlu::Or,
+                    VAlu::Xor,
+                    VAlu::AddB,
+                    VAlu::AddH,
+                    VAlu::AddS,
+                    VAlu::SubB,
+                    VAlu::SubH,
+                    VAlu::SubS,
+                ];
+                const FLOAT: [Sse; 4] = [Sse::Add, Sse::Sub, Sse::Mul, Sse::Div];
+                let k = imm(&ops[2]) as usize;
+                match INT.get(k) {
+                    Some(&o) => self.env.a.valu(o, d, s),
+                    None => {
+                        let f = k - INT.len();
+                        self.env.a.vfloat(FLOAT[f % 4], f >= 4, d, s);
+                    }
+                }
             }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),
             o => panic!("the x86-64 emitter does not know opcode {o}"),

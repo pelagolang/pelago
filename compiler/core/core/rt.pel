@@ -127,6 +127,9 @@ pub ext fn rtPow5Table() -> ptr
 //~ The number of the first of the 16 bytes at `p` that ends plain string text (a quote, a backslash, a control
 //~ character) or that is not white space; 16 when none is. One vector instruction sequence on every target.
 pub ext fn rtScanText(p: ptr) -> int
+//~ `*out = *out op *b` on the 16 bytes at each address, one vector instruction. `op` is a number literal: see
+//~ `vector_op` in `lower/intr.rs`.
+pub ext fn rtVecBin(op: int, out: ptr, b: ptr)
 //~ The number of the first of the 16 places from `p` whose next four bytes match one of the groups of `table`
 //~ (for each of the four positions, 16 bytes by the low half of a byte and 16 by the high half, one bit for
 //~ each group), or 16. Reads 19 bytes.

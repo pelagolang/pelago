@@ -177,6 +177,30 @@ impl<'a> Lowerer<'a> {
                 };
                 self.wrap(Op::Scan(kind, p), IrTy::I64, sp)
             }
+            "rtVecBin" => {
+                let k = args.first().and_then(|a| match a.value.kind {
+                    ExprKind::Int => crate::typecheck::literal_value(self.src_text(a.value.span)),
+                    _ => None,
+                });
+                let Some(op) = k.and_then(|k| vector_op(k as i64)) else {
+                    return self.unsupported(sp, "`rtVecBin` needs the number of an operation");
+                };
+                let (Some(out), Some(b)) = (self.arg_scalar(args, 1), self.arg_scalar(args, 2))
+                else {
+                    return Res::Never;
+                };
+                let v = IrTy::V2I64;
+                let x = self.emit(Op::Load(v, out), Some(v), sp);
+                let y = self.emit(Op::Load(v, b), Some(v), sp);
+                let (Some(x), Some(y)) = (x, y) else {
+                    return Res::Never;
+                };
+                let Some(r) = self.emit(Op::VBin(op, x, y), Some(v), sp) else {
+                    return Res::Never;
+                };
+                self.emit(Op::Store(out, r), None, sp);
+                Res::Unit
+            }
             "rtScanSet" => {
                 let (Some(p), Some(table)) = (self.arg_scalar(args, 0), self.arg_scalar(args, 1))
                 else {
@@ -897,4 +921,14 @@ pub(crate) fn is_rt_name(name: &str) -> bool {
     name.strip_prefix("rt")
         .and_then(|rest| rest.chars().next())
         .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// The operation `rtVecBin` names by number; `std.simd` writes these numbers.
+fn vector_op(k: i64) -> Option<crate::ir::VBin> {
+    use crate::ir::VBin::*;
+    let ops = [
+        Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS, FAddS, FSubS, FMulS, FDivS,
+        FAddD, FSubD, FMulD, FDivD,
+    ];
+    ops.get(usize::try_from(k).ok()?).copied()
 }

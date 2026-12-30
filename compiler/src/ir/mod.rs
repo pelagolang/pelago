@@ -268,7 +268,9 @@ pub enum VUn {
     ReduceAdd,
 }
 
-/// Two-operand vector operations, all lane by lane and wrapping.
+/// Two-operand vector operations on 128 bits, all lane by lane. `Add` and `Sub` are on two 64-bit
+/// lanes; a `B`, `H` or `S` suffix means 8, 16 or 32-bit lanes. Integer ones wrap; `F..S` and `F..D` are
+/// IEEE on four `f32` or two `f64`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VBin {
     /// Two `i64`s, the first in lane 0 and the second in lane 1.
@@ -278,6 +280,20 @@ pub enum VBin {
     And,
     Or,
     Xor,
+    AddB,
+    AddH,
+    AddS,
+    SubB,
+    SubH,
+    SubS,
+    FAddS,
+    FSubS,
+    FMulS,
+    FDivS,
+    FAddD,
+    FSubD,
+    FMulD,
+    FDivD,
 }
 
 impl VBin {
@@ -289,6 +305,67 @@ impl VBin {
             VBin::And => "vand",
             VBin::Or => "vor",
             VBin::Xor => "vxor",
+            VBin::AddB => "vaddb",
+            VBin::AddH => "vaddh",
+            VBin::AddS => "vadds",
+            VBin::SubB => "vsubb",
+            VBin::SubH => "vsubh",
+            VBin::SubS => "vsubs",
+            VBin::FAddS => "vfadds",
+            VBin::FSubS => "vfsubs",
+            VBin::FMulS => "vfmuls",
+            VBin::FDivS => "vfdivs",
+            VBin::FAddD => "vfaddd",
+            VBin::FSubD => "vfsubd",
+            VBin::FMulD => "vfmuld",
+            VBin::FDivD => "vfdivd",
+        }
+    }
+
+    /// The result on two registers as lane pairs (`[0]` holds the low 8 bytes). `Build` is not lane-wise.
+    pub fn eval(self, x: [u64; 2], y: [u64; 2]) -> [u64; 2] {
+        fn int(x: u64, y: u64, bits: u32, f: fn(u64, u64) -> u64) -> u64 {
+            let mask = u64::MAX >> (64 - bits);
+            (0..64 / bits).fold(0, |out, i| {
+                let at = i * bits;
+                out | (f(x >> at, y >> at) & mask) << at
+            })
+        }
+        fn single(x: u64, y: u64, f: fn(f32, f32) -> f32) -> u64 {
+            let lane = |at: u32| {
+                let (a, b) = (
+                    f32::from_bits((x >> at) as u32),
+                    f32::from_bits((y >> at) as u32),
+                );
+                u64::from(f(a, b).to_bits()) << at
+            };
+            lane(0) | lane(32)
+        }
+        fn double(x: u64, y: u64, f: fn(f64, f64) -> f64) -> u64 {
+            f(f64::from_bits(x), f64::from_bits(y)).to_bits()
+        }
+        let each = |g: &dyn Fn(u64, u64) -> u64| [g(x[0], y[0]), g(x[1], y[1])];
+        match self {
+            VBin::Build => unreachable!("`vbuild` takes two scalars"),
+            VBin::Add => each(&u64::wrapping_add),
+            VBin::Sub => each(&u64::wrapping_sub),
+            VBin::And => each(&|a, b| a & b),
+            VBin::Or => each(&|a, b| a | b),
+            VBin::Xor => each(&|a, b| a ^ b),
+            VBin::AddB => each(&|a, b| int(a, b, 8, u64::wrapping_add)),
+            VBin::AddH => each(&|a, b| int(a, b, 16, u64::wrapping_add)),
+            VBin::AddS => each(&|a, b| int(a, b, 32, u64::wrapping_add)),
+            VBin::SubB => each(&|a, b| int(a, b, 8, u64::wrapping_sub)),
+            VBin::SubH => each(&|a, b| int(a, b, 16, u64::wrapping_sub)),
+            VBin::SubS => each(&|a, b| int(a, b, 32, u64::wrapping_sub)),
+            VBin::FAddS => each(&|a, b| single(a, b, |a, b| a + b)),
+            VBin::FSubS => each(&|a, b| single(a, b, |a, b| a - b)),
+            VBin::FMulS => each(&|a, b| single(a, b, |a, b| a * b)),
+            VBin::FDivS => each(&|a, b| single(a, b, |a, b| a / b)),
+            VBin::FAddD => each(&|a, b| double(a, b, |a, b| a + b)),
+            VBin::FSubD => each(&|a, b| double(a, b, |a, b| a - b)),
+            VBin::FMulD => each(&|a, b| double(a, b, |a, b| a * b)),
+            VBin::FDivD => each(&|a, b| double(a, b, |a, b| a / b)),
         }
     }
 }

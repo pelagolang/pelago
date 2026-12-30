@@ -85,7 +85,10 @@ unit_enum!(
     PtrToInt,
     IntToPtr
 );
-unit_enum!(put_vbin, get_vbin, VBin, Build, Add, Sub, And, Or, Xor);
+unit_enum!(
+    put_vbin, get_vbin, VBin, Build, Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS,
+    FAddS, FSubS, FMulS, FDivS, FAddD, FSubD, FMulD, FDivD
+);
 unit_enum!(put_scan, get_scan, Scan, Text, Space);
 unit_enum!(put_fun, get_fun, FUn, Sqrt, Floor, Ceil);
 

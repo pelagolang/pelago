@@ -1,0 +1,31 @@
+import std.simd
+import { lanes } = std.simd
+
+fn check<T: integer + simd.lanenumber + clone, meta N: int>(a: lanes<T, N>, b: lanes<T, N>) {
+    print(a.wrappingAdd(b), a.wrappingSub(b))
+    print(a.bitAnd(b), a.bitOr(b), a.bitXor(b))
+}
+
+fn main() {
+    const a8: lanes<uint8, 16> = simd.counting(240, 1)
+    const b8: lanes<uint8, 16> = simd.splat(3)
+    check(a8, b8)
+    const a16: lanes<int16, 8> = simd.counting(32760, 1)
+    const b16: lanes<int16, 8> = simd.splat(5)
+    check(a16, b16)
+    const a32: lanes<int32, 4> = simd.counting(2147483644, 1)
+    const b32: lanes<int32, 4> = simd.splat(-7)
+    check(a32, b32)
+    const a64: lanes<int, 2> = simd.counting(9223372036854775806, 1)
+    const b64: lanes<int, 2> = simd.splat(9)
+    check(a64, b64)
+    const f: lanes<float32, 4> = simd.counting(1.5, 2.25)
+    const g: lanes<float32, 4> = simd.fromArray([0.0, -0.0, 3.0, 1.0e38])
+    print(f + g, f - g, f * g, f / g)
+    const x: lanes<float, 2> = simd.counting(0.1, 1.0e308)
+    const y: lanes<float, 2> = simd.splat(10.0)
+    print(x + y, x - y, x * y, x / y)
+    /// Eight lanes are wider than one register.
+    const w: lanes<float32, 8> = simd.counting(0.5, 1.0)
+    print(w + w)
+}
