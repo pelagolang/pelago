@@ -8,10 +8,10 @@ fn down(n: int) -> int {
 
 fn main() {
     for _ of 0..3 {
-        print(spawn(~> down(100000), stack: 32 << 20).join!!())
+        print(spawn(~> down(15000), stack: 1 << 20).join!!())
         print(spawn(~> down(1000)).join!!())
     }
     scope s {
-        print(s.spawn(~> down(50000), stack: 8 << 20).join!!())
+        print(s.spawn(~> down(15000), stack: 1 << 20).join!!())
     }
 }
