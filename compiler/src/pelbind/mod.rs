@@ -1,8 +1,12 @@
 //! `pelbind`: reads C headers with Pelago's own preprocessor and writes `ext "C"` bindings. No C compiler is
-//! involved. This is stage B1: preprocessing only.
+//! involved. Stages B1 and B2: preprocessing, declarations and layout.
 
 pub mod cond;
+pub mod consteval;
+pub mod ctype;
+pub mod layout;
 pub mod lex;
+pub mod parse;
 pub mod paths;
 pub mod pp;
 pub mod target;
@@ -12,6 +16,7 @@ use paths::Search;
 use target::{Arch, Os, Target};
 
 const USAGE: &str = "usage: pelbind <header>... --preprocess-only [-o <file>]
+    --layouts           print every struct's size and offsets
     -I <dir>  -D <name[=value]>  -U <name>
     --target <linux|windows|macos>  --arch <x86_64|aarch64>  --sysroot <dir>
 
@@ -67,6 +72,68 @@ pub fn preprocess(o: &Options) -> Result<(Vec<Token>, Vec<String>), String> {
     Ok((p.take_output(), std::mem::take(&mut p.warnings)))
 }
 
+/// Parses the headers. Declarations that could not be read are listed in the result, not fatal.
+pub fn read(o: &Options) -> Result<(ctype::Unit, Vec<String>), String> {
+    let (tokens, warnings) = preprocess(o)?;
+    Ok((parse::Parser::new(&tokens, o.target).parse(), warnings))
+}
+
+/// Every named struct and union with its layout, one fact per line, for checking against a C compiler:
+/// `S name size align`, `F name field byte`, `B name field bit width`.
+pub fn layouts(unit: &ctype::Unit, t: Target) -> String {
+    let mut out = String::new();
+    for r in unit.records.iter().filter(|r| r.complete) {
+        let kind = if r.union { "union" } else { "struct" };
+        let name = match (&r.tag, &r.alias) {
+            (Some(tag), _) => format!("{kind} {tag}"),
+            (None, Some(a)) => a.clone(),
+            (None, None) => continue,
+        };
+        let Ok(l) = layout::record(unit, r, t) else {
+            continue;
+        };
+        let align = match &r.tag {
+            Some(_) => l.layout.align,
+            None => r
+                .alias_align
+                .map_or(l.layout.align, |a| a.max(l.layout.align)),
+        };
+        out.push_str(&format!("S\t{name}\t{}\t{align}\n", l.layout.size));
+        fields(unit, t, &name, r, 0, &mut out, 0);
+    }
+    out
+}
+
+/// The fields of `r`, which starts `base` bits into `name`; anonymous members are looked into.
+fn fields(
+    unit: &ctype::Unit,
+    t: Target,
+    name: &str,
+    r: &ctype::Record,
+    base: u64,
+    out: &mut String,
+    depth: u32,
+) {
+    let Ok(l) = layout::record(unit, r, t) else {
+        return;
+    };
+    for (f, place) in r.fields.iter().zip(&l.places) {
+        let bit = base + place.bit;
+        match (&f.name, f.bits) {
+            (Some(n), Some(w)) => out.push_str(&format!("B\t{name}\t{n}\t{bit}\t{w}\n")),
+            (Some(n), None) => out.push_str(&format!("F\t{name}\t{n}\t{}\n", bit / 8)),
+            (None, None) => {
+                if let ctype::Type::Record(id) = f.ty.resolved() {
+                    if depth < 32 {
+                        fields(unit, t, name, &unit.records[*id], bit, out, depth + 1);
+                    }
+                }
+            }
+            (None, Some(_)) => {}
+        }
+    }
+}
+
 /// The tokens as C text: a new line where the source had one.
 pub fn render(tokens: &[Token]) -> String {
     let mut out = String::new();
@@ -89,6 +156,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut o = Options::default();
     let mut output = None;
     let mut preprocess_only = false;
+    let mut dump = false;
     let mut it = args.iter();
     let wrong = |message: String| {
         eprintln!("pelbind: {message}\n{USAGE}");
@@ -113,6 +181,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                     std::process::exit(0);
                 }
                 "--preprocess-only" => preprocess_only = true,
+                "--layouts" => dump = true,
                 "-o" => output = Some(value()?),
                 "-I" => o.include.push(value()?),
                 "-D" => {
@@ -149,7 +218,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     if o.headers.is_empty() {
         return wrong("no header given".into());
     }
-    if !preprocess_only {
+    if !preprocess_only && !dump {
         return wrong("writing bindings is not built yet; pass --preprocess-only".into());
     }
     // Headers of the running system must not stand in for another target's.
@@ -157,7 +226,17 @@ pub fn run_cli(args: &[String]) -> i32 {
     if o.target != host && o.sysroot.is_empty() {
         return wrong("another target needs its headers: pass --sysroot".into());
     }
-    let (tokens, warnings) = match preprocess(&o) {
+    let done = if dump {
+        read(&o).map(|(unit, warnings)| {
+            for u in &unit.unknown {
+                eprintln!("pelbind: not understood: {u}");
+            }
+            (layouts(&unit, o.target), warnings)
+        })
+    } else {
+        preprocess(&o).map(|(tokens, warnings)| (render(&tokens), warnings))
+    };
+    let (text, warnings) = match done {
         Ok(r) => r,
         Err(e) => {
             eprintln!("pelbind: {e}");
@@ -167,7 +246,6 @@ pub fn run_cli(args: &[String]) -> i32 {
     for w in warnings {
         eprintln!("pelbind: {w}");
     }
-    let text = render(&tokens);
     match output {
         Some(path) => {
             if let Err(e) = std::fs::write(&path, text) {
