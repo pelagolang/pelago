@@ -6,6 +6,7 @@
 use super::cond;
 use super::consteval::{Scalar, Value};
 use super::ctype::*;
+use super::emit::Literal;
 use super::layout;
 use super::lex::{Kind, Token};
 use super::target::{Os, Target};
@@ -339,7 +340,7 @@ impl<'a> Parser<'a> {
     // ----- top level
 
     /// Reads all declarations. What cannot be read is listed in `unit.unknown`.
-    pub fn parse(mut self) -> Unit {
+    pub fn run(&mut self) {
         while !self.done() {
             if self.pragma() || self.eat(";") {
                 continue;
@@ -353,7 +354,46 @@ impl<'a> Parser<'a> {
             self.scopes.truncate(1);
             self.depth = 0;
         }
+    }
+
+    /// Reads all declarations and gives what was found.
+    pub fn parse(mut self) -> Unit {
+        self.run();
         self.unit
+    }
+
+    /// The constant a macro's expansion is, if the whole of it is one. Call after `run`.
+    pub fn literal(&mut self, tokens: &'a [Token]) -> Option<Literal> {
+        let (saved, at) = (self.tokens, self.at);
+        let unknown = self.unit.unknown.len();
+        (self.tokens, self.at, self.depth) = (tokens, 0, 0);
+        let result = self.literal_here();
+        (self.tokens, self.at) = (saved, at);
+        self.unit.unknown.truncate(unknown);
+        result
+    }
+
+    fn literal_here(&mut self) -> Option<Literal> {
+        // Adjacent strings, perhaps in parentheses.
+        let strings: Vec<&Token> = self
+            .tokens
+            .iter()
+            .filter(|t| !(t.is("(") || t.is(")")))
+            .collect();
+        if !strings.is_empty() && strings.iter().all(|t| t.kind == Kind::Str) {
+            let mut text = Vec::new();
+            for t in strings {
+                text.extend(cond::string(&t.text)?);
+            }
+            return String::from_utf8(text).ok().map(Literal::Text);
+        }
+        let v = self.expression().ok().filter(|_| self.done())?;
+        match (v.ty.resolved(), v.value?) {
+            (Type::Int(k), Scalar::Int(i)) => Some(Literal::Int(*k, i)),
+            (Type::Float(f), Scalar::Float(x)) => Some(Literal::Float(*f, x)),
+            (Type::Enum(_), Scalar::Int(i)) => Some(Literal::Int(Int::Int, i)),
+            _ => None,
+        }
     }
 
     /// Past the next `;` or function body at the top level.

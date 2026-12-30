@@ -140,6 +140,23 @@ impl Preprocessor {
         Ok(())
     }
 
+    /// What the name of an object-like macro comes to now.
+    pub fn expand_name(&mut self, name: &str) -> Result<Vec<Token>, String> {
+        if !self.macros.contains_key(name) {
+            return Ok(Vec::new());
+        }
+        let at = Token {
+            kind: Kind::Ident,
+            text: name.into(),
+            space: false,
+            bol: false,
+            file: 0,
+            line: 0,
+            hide: Hide::default(),
+        };
+        self.expand_list(&[at])
+    }
+
     /// What has been produced so far.
     pub fn take_output(&mut self) -> Vec<Token> {
         std::mem::take(&mut self.out)

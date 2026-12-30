@@ -1,9 +1,10 @@
-//! `pelbind`: reads C headers with Pelago's own preprocessor and writes `ext "C"` bindings. No C compiler is
-//! involved. Stages B1 and B2: preprocessing, declarations and layout.
+//! `pelbind`: reads C headers with Pelago's own preprocessor and parser and writes `ext "C"` bindings. No C
+//! compiler is involved.
 
 pub mod cond;
 pub mod consteval;
 pub mod ctype;
+pub mod emit;
 pub mod layout;
 pub mod lex;
 pub mod parse;
@@ -13,14 +14,18 @@ pub mod target;
 
 use lex::Token;
 use paths::Search;
+use std::collections::HashSet;
+use std::rc::Rc;
 use target::{Arch, Os, Target};
 
-const USAGE: &str = "usage: pelbind <header>... --preprocess-only [-o <file>]
-    --layouts           print every struct's size and offsets
+const USAGE: &str = "usage: pelbind <header>... [-o <file.pel>]
+    --link <lib>        the library for `@link`
+    --allow <prefix>    also take names with this prefix from any header
     -I <dir>  -D <name[=value]>  -U <name>
     --target <linux|windows|macos>  --arch <x86_64|aarch64>  --sysroot <dir>
-
-This build reads and preprocesses headers. Writing bindings is not built yet.";
+    --check             fail if the file given with -o is out of date; write nothing
+    --preprocess-only   print the preprocessed tokens
+    --layouts           print every struct's size and offsets";
 
 /// What to preprocess and for which machine.
 #[derive(Debug)]
@@ -31,6 +36,9 @@ pub struct Options {
     pub include: Vec<String>,
     /// `#define` and `#undef` lines from the command line, in order.
     pub defines: String,
+    pub link: Vec<String>,
+    /// Name prefixes to take from any header.
+    pub allow: Vec<String>,
 }
 
 impl Default for Options {
@@ -41,12 +49,14 @@ impl Default for Options {
             sysroot: String::new(),
             include: Vec::new(),
             defines: String::new(),
+            link: Vec::new(),
+            allow: Vec::new(),
         }
     }
 }
 
-/// Preprocesses the headers as one translation unit.
-pub fn preprocess(o: &Options) -> Result<(Vec<Token>, Vec<String>), String> {
+/// The preprocessor after the headers, and the files the headers named on the command line are.
+fn run_preprocessor(o: &Options) -> Result<(pp::Preprocessor, Vec<Token>, HashSet<u32>), String> {
     let search = Search {
         user: o.include.clone(),
         system: o.target.system_dirs(&o.sysroot),
@@ -59,23 +69,85 @@ pub fn preprocess(o: &Options) -> Result<(Vec<Token>, Vec<String>), String> {
         "<start>",
         "#if __has_include(<stdc-predef.h>)\n#include <stdc-predef.h>\n#endif\n",
     )?;
-    let mut main = String::new();
+    let mut tokens = p.take_output();
+    let mut named = HashSet::new();
     for h in &o.headers {
-        if std::path::Path::new(h).is_file() {
+        let line = if std::path::Path::new(h).is_file() {
             let full = std::path::absolute(h).map_err(|e| format!("{h}: {e}"))?;
-            main.push_str(&format!("#include \"{}\"\n", full.display()));
+            format!("#include \"{}\"\n", full.display())
         } else {
-            main.push_str(&format!("#include <{h}>\n"));
+            format!("#include <{h}>\n")
+        };
+        // The header is the next file read after the one that includes it.
+        named.insert(p.files.len() as u32 + 1);
+        p.run("<headers>", &line)?;
+        tokens.extend(p.take_output());
+    }
+    Ok((p, tokens, named))
+}
+
+/// Preprocesses the headers as one translation unit.
+pub fn preprocess(o: &Options) -> Result<(Vec<Token>, Vec<String>), String> {
+    let (mut p, tokens, _) = run_preprocessor(o)?;
+    Ok((tokens, std::mem::take(&mut p.warnings)))
+}
+
+/// The bindings for the headers, and what to tell the user.
+pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
+    let (mut p, tokens, files) = run_preprocessor(o)?;
+    // The object-like macros the headers define, expanded as their users would see them.
+    let mut wanted: Vec<Rc<str>> = Vec::new();
+    let mut seen = HashSet::new();
+    for d in &p.history {
+        let chosen =
+            files.contains(&d.file) || o.allow.iter().any(|a| d.name.starts_with(a.as_str()));
+        if chosen
+            && d.mac.as_ref().is_some_and(|m| m.params.is_none())
+            && seen.insert(d.name.clone())
+        {
+            wanted.push(d.name.clone());
         }
     }
-    p.run("<headers>", &main)?;
-    Ok((p.take_output(), std::mem::take(&mut p.warnings)))
+    let macros: Vec<(Rc<str>, Vec<Token>)> = wanted
+        .into_iter()
+        .filter_map(|n| p.expand_name(&n).ok().map(|t| (n, t)))
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+    let mut parser = parse::Parser::new(&tokens, o.target);
+    parser.run();
+    let constants: Vec<emit::Constant> = macros
+        .iter()
+        .filter_map(|(name, tokens)| {
+            Some(emit::Constant {
+                name: name.to_string(),
+                value: parser.literal(tokens)?,
+            })
+        })
+        .collect();
+    let unit = parser.unit;
+    let select = emit::Selection {
+        files,
+        allow: o.allow.clone(),
+        link: o.link.clone(),
+    };
+    let banner = format!(
+        "Written by pelbind from {}. Changes are lost when it is run again.",
+        o.headers.join(", ")
+    );
+    let mut out = emit::emit(&unit, &constants, &select, o.target, &banner);
+    out.source = crate::fmt::format(&out.source)
+        .map_err(|e| format!("the bindings do not parse, which is a fault in pelbind: {e}"))?;
+    let mut notes = std::mem::take(&mut p.warnings);
+    notes.extend(unit.unknown.iter().map(|u| format!("not understood: {u}")));
+    Ok((out, notes))
 }
 
 /// Parses the headers. Declarations that could not be read are listed in the result, not fatal.
 pub fn read(o: &Options) -> Result<(ctype::Unit, Vec<String>), String> {
     let (tokens, warnings) = preprocess(o)?;
-    Ok((parse::Parser::new(&tokens, o.target).parse(), warnings))
+    let mut parser = parse::Parser::new(&tokens, o.target);
+    parser.run();
+    Ok((parser.unit, warnings))
 }
 
 /// Every named struct and union with its layout, one fact per line, for checking against a C compiler:
@@ -157,6 +229,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut output = None;
     let mut preprocess_only = false;
     let mut dump = false;
+    let mut check = false;
     let mut it = args.iter();
     let wrong = |message: String| {
         eprintln!("pelbind: {message}\n{USAGE}");
@@ -181,6 +254,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                     std::process::exit(0);
                 }
                 "--preprocess-only" => preprocess_only = true,
+                "--link" => o.link.push(value()?),
+                "--allow" => o.allow.push(value()?),
+                "--check" => check = true,
                 "--layouts" => dump = true,
                 "-o" => output = Some(value()?),
                 "-I" => o.include.push(value()?),
@@ -218,9 +294,6 @@ pub fn run_cli(args: &[String]) -> i32 {
     if o.headers.is_empty() {
         return wrong("no header given".into());
     }
-    if !preprocess_only && !dump {
-        return wrong("writing bindings is not built yet; pass --preprocess-only".into());
-    }
     // Headers of the running system must not stand in for another target's.
     let host = Target::host();
     if o.target != host && o.sysroot.is_empty() {
@@ -233,8 +306,18 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             (layouts(&unit, o.target), warnings)
         })
-    } else {
+    } else if preprocess_only {
         preprocess(&o).map(|(tokens, warnings)| (render(&tokens), warnings))
+    } else {
+        bind(&o).map(|(out, mut notes)| {
+            if !out.skipped.is_empty() {
+                notes.push(format!(
+                    "{} declarations left out; the output lists them",
+                    out.skipped.len()
+                ));
+            }
+            (out.source, notes)
+        })
     };
     let (text, warnings) = match done {
         Ok(r) => r,
@@ -245,6 +328,16 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     for w in warnings {
         eprintln!("pelbind: {w}");
+    }
+    if check {
+        let Some(path) = output else {
+            return wrong("`--check` needs `-o`".into());
+        };
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return 0;
+        }
+        eprintln!("pelbind: {path} is out of date");
+        return 1;
     }
     match output {
         Some(path) => {

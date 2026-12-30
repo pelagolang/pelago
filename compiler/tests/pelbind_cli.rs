@@ -311,3 +311,118 @@ fn random_structs_are_laid_out_as_gcc_does() {
         let _ = std::fs::remove_file(&file);
     }
 }
+
+/// Runs the `pelago` built beside `pelbind`.
+fn pelago(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pelago"))
+        .args(args)
+        .output()
+        .expect("pelago runs")
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pelbind-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    dir
+}
+
+#[test]
+fn bindings_for_system_headers_type_check() {
+    if Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("skipped: gcc is not installed");
+        return;
+    }
+    let dir = scratch("headers");
+    for header in HEADERS {
+        let out = dir.join(format!("{}.pel", header.replace(['/', '.'], "_")));
+        let made = pelbind(&[header, "-o", out.to_str().unwrap()]);
+        // A header whose package is not installed here.
+        if !made.status.success() {
+            assert!(
+                String::from_utf8_lossy(&made.stderr).contains("cannot find the header"),
+                "{header}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            continue;
+        }
+        let mut text = std::fs::read_to_string(&out).unwrap();
+        text.push_str("\nfn main() {}\n");
+        std::fs::write(&out, text).unwrap();
+        let checked = pelago(&["check", out.to_str().unwrap()]);
+        assert!(
+            checked.status.success(),
+            "{header}: {}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bindings_call_a_c_library() {
+    if Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("skipped: gcc is not installed");
+        return;
+    }
+    let dir = scratch("calls");
+    let library = dir.join("libfeatures.so");
+    let built = Command::new("gcc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg("tests/pelbind/features.c")
+        .output()
+        .expect("gcc runs");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let out = dir.join("app.pel");
+    let made = pelbind(&[
+        "tests/pelbind/features.h",
+        "--link",
+        "features",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    // `--check` agrees with what was just written.
+    let again = pelbind(&[
+        "tests/pelbind/features.h",
+        "--link",
+        "features",
+        "--check",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(again.status.code(), Some(0));
+    let mut text = std::fs::read_to_string(&out).unwrap();
+    // The layout test becomes a function the program calls.
+    text = text.replace(
+        "test \"structs are laid out as C lays them out\" {",
+        "fn layouts() {",
+    );
+    let program = std::fs::read_to_string("tests/pelbind/main.pel").unwrap();
+    text.push_str(&program.replace("fn main() {", "fn main() {\n    layouts()"));
+    std::fs::write(&out, text).unwrap();
+    let ran = pelago(&[
+        "run",
+        "--native",
+        &format!("--lib-path={}", dir.display()),
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        std::fs::read_to_string("tests/pelbind/main.out").unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

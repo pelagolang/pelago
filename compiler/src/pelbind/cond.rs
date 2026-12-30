@@ -296,6 +296,44 @@ pub fn character(text: &str) -> i64 {
     }
 }
 
+/// The bytes of a narrow string literal (`"..."` or `u8"..."`).
+pub fn string(text: &str) -> Option<Vec<u8>> {
+    let inner = text
+        .strip_prefix("u8")
+        .unwrap_or(text)
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    let mut out = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let e = chars.next()?;
+        let mut digits = |radix: u32, limit: usize, mut v: u32| {
+            for _ in 0..limit {
+                let Some(d) = chars.peek().and_then(|d| d.to_digit(radix)) else {
+                    break;
+                };
+                v = v.wrapping_mul(radix).wrapping_add(d);
+                chars.next();
+            }
+            v
+        };
+        match e {
+            'x' => out.push(digits(16, usize::MAX, 0) as u8),
+            '0'..='7' => out.push(digits(8, 2, e.to_digit(8)?) as u8),
+            'u' | 'U' => {
+                let v = char::from_u32(digits(16, if e == 'u' { 4 } else { 8 }, 0))?;
+                out.extend_from_slice(v.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            other => out.push(character(&format!("'\\{other}'")) as u8),
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
