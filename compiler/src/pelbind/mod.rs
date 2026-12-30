@@ -68,6 +68,7 @@ fn run_preprocessor(o: &Options) -> Result<(pp::Preprocessor, Vec<Token>, HashSe
     let search = Search {
         user: o.include.clone(),
         system: o.resolved().system_dirs(&o.sysroot),
+        system_first: o.resolved().os == Os::Windows && !o.resolved().gnu,
     };
     let mut p = pp::Preprocessor::new(search);
     p.run("<predefined>", &o.resolved().predefined())?;
