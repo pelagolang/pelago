@@ -2858,6 +2858,7 @@ impl<'a> Walker<'a> {
         {
             self.access_views(e, &mut accesses);
         }
+        self.copy_views(e, receiver, args, &mut accesses);
         self.exclusive(&accesses);
         self.closure_aliases(receiver, args);
         self.strand_aliases(receiver, args);
@@ -3430,6 +3431,94 @@ impl<'a> Walker<'a> {
             changes: false,
             span: Self::strip(e).span,
         }));
+    }
+
+    /// A `str` argument pointing into what the same call changes or gives away gets its own copy, when the
+    /// callee has nowhere to keep it: nothing it returns holds a view, and what it may change is plain text
+    /// or a list of plain values.
+    fn copy_views(
+        &mut self,
+        call: &Expr,
+        receiver: Option<&Expr>,
+        args: &[Arg],
+        accesses: &mut Vec<Access>,
+    ) {
+        let key = (self.file, call.span.start, call.span.end);
+        let Some(info) = self
+            .typed
+            .calls
+            .get(&key)
+            .and_then(|c| self.typed.fn_infos.get(&c.def))
+        else {
+            return;
+        };
+        if self
+            .expr_ty(call)
+            .is_some_and(|t| self.holds_view(t) || self.typed.holds_sync(self.res, self.program, t))
+        {
+            return;
+        }
+        let plain = |t: Ty| match self.typed.types.kind_of(t) {
+            TyKind::String => true,
+            TyKind::List(e) => matches!(
+                self.typed.types.kind_of(*e),
+                TyKind::String | TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+            ),
+            _ => false,
+        };
+        let changed = receiver.into_iter().chain(
+            args.iter()
+                .filter(|a| matches!(a.mode, Some(Mode::Inout | Mode::Sink)))
+                .map(|a| &a.value),
+        );
+        for e in changed {
+            if !self.expr_ty(e).is_some_and(plain) {
+                return;
+            }
+        }
+        // A callee can also keep its argument in a module value.
+        let module_keeps = self.res.defs.iter().enumerate().any(|(i, d)| {
+            d.module.is_some()
+                && matches!(d.kind, DefKind::Var | DefKind::Const)
+                && self.typed.local_tys.get(&DefId(i as u32)).is_some_and(|t| {
+                    self.typed.holds_sync(self.res, self.program, *t)
+                        || (d.kind == DefKind::Var && self.holds_view(*t))
+                })
+        });
+        if module_keeps {
+            return;
+        }
+        for a in args {
+            if self.expr_ty(&a.value).is_some_and(|t| {
+                self.typed.holds_sync(self.res, self.program, t)
+                    || matches!(self.typed.types.kind_of(t), TyKind::Fn(..))
+            }) {
+                return;
+            }
+        }
+        for (p, a) in info.params.iter().zip(args) {
+            if a.mode.is_some()
+                || a.label.is_some()
+                || a.spread
+                || p.variadic
+                || !matches!(self.typed.types.kind_of(p.ty), TyKind::Str)
+            {
+                continue;
+            }
+            let span = Self::strip(&a.value).span;
+            let clashes = accesses.iter().any(|x| {
+                x.span == span
+                    && accesses
+                        .iter()
+                        .any(|y| y.changes && overlap(&x.place, &y.place))
+            });
+            if clashes {
+                accesses.retain(|x| x.span != span);
+                if let Ok(mut copied) = self.typed.copied_args.lock() {
+                    copied.insert((self.file, a.value.span.start, a.value.span.end));
+                }
+            }
+        }
     }
 
     fn exclusive(&mut self, accesses: &[Access]) {
