@@ -988,6 +988,14 @@ impl<'p> Checker<'p> {
         // A literal where lanes are expected is those lanes.
         if let Some(t) = exp.ty() {
             if let Some(array) = self.lanes_array(t) {
+                if self.is_scalable(t) {
+                    let s = self.show(t);
+                    self.err(
+                        Code::BadLanes,
+                        e.span,
+                        format!("`{s}` has no literal, since its number of lanes is the machine's: make it with `splat`, `counting` or a load"),
+                    );
+                }
                 if !items.iter().any(|i| i.spread) {
                     self.list_expr(e, items, Exp::Is(array));
                     return t;

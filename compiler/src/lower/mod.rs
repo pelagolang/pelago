@@ -239,7 +239,9 @@ fn lower_inner(
     concurrent: bool,
     debug: bool,
 ) -> Lowered {
-    let types = typed.types.clone();
+    let mut types = typed.types.clone();
+    // A scalable vector is as wide as the baseline CPUs' registers.
+    types.scalable_bytes = 16;
     let void = types.void;
     let mut lw = Lowerer {
         program,

@@ -1,0 +1,53 @@
+/// `lanes<T>`: as many lanes as a vector of this machine holds. The output here does not depend on how many.
+import std.simd
+import { lanes } = std.simd
+
+fn saxpy(a: float32, xs: [float32..], inout ys: [float32..]) {
+    var i = 0
+    const step = lanes<float32>.count()
+    while i < xs.len() {
+        const (x, live) = lanes<float32>.loadPart(xs, i, fill: 0.0)
+        const (y, _) = lanes<float32>.loadPart(ys, i, fill: 0.0)
+        x.fma(lanes.splat(a), y).storeWhere(live, ys!, i)
+        i += step
+    }
+}
+
+fn find(text: [uint8..], want: uint8) -> int? {
+    var i = 0
+    while i < text.len() {
+        const (v, live) = lanes<uint8>.loadPart(text, i, fill: 0)
+        const hit = v.isEq(lanes.splat(want)) & live
+        if hit.first() is some(k) { return i + k }
+        i += lanes<uint8>.count()
+    }
+    none
+}
+
+fn twice(a: lanes<int32>) -> lanes<int32> = a + a
+
+fn total<T: add + sub + mul + div + order + show + simd.lanenumber + clone>(
+    xs: [T..],
+    zero: T,
+) -> T {
+    var sum = lanes<T>.splat(zero)
+    var i = 0
+    while i < xs.len() {
+        const (v, _) = lanes<T>.loadPart(xs, i, fill: zero)
+        sum = sum + v
+        i += lanes<T>.count()
+    }
+    sum.sum()
+}
+
+fn main() {
+    const xs: [float32] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    var ys: [float32] = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    saxpy(2.0, xs, ys!)
+    print(ys)
+    print(find([3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4, 6], 6))
+    const d = twice(lanes<int32>.splat(21))
+    print(d[0])
+    const ns: [int] = [1, 2, 3, 4, 5]
+    print(total(ns, 0))
+}

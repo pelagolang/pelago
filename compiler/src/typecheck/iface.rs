@@ -395,14 +395,41 @@ impl<'p> Checker<'p> {
         let TyKind::Adt(d, args) = self.kind_of(t) else {
             return None;
         };
-        let def = self.def(d);
-        let in_std = def
-            .file
-            .is_some_and(|f| self.program.package(self.program.module(f).package).name == "std");
-        if def.name != "lanes" || !in_std {
+        if !self.is_std_lanes(d) {
             return None;
         }
         self.field_types_of(d, &args).first().copied()
+    }
+
+    pub(crate) fn is_std_lanes(&self, d: DefId) -> bool {
+        let def = self.def(d);
+        def.name == "lanes"
+            && def
+                .file
+                .is_some_and(|f| self.program.package(self.program.module(f).package).name == "std")
+    }
+
+    /// Whether `t` is `lanes<T>`, whose size is the machine's.
+    pub(crate) fn is_scalable(&mut self, t: Ty) -> bool {
+        let Some(array) = self.lanes_array(t) else {
+            return false;
+        };
+        let TyKind::Array(_, ArrayLen::Term(n)) = self.kind_of(array) else {
+            return false;
+        };
+        matches!(self.kind_of(n), TyKind::ConstOp(crate::types::SCALABLE, ..))
+    }
+
+    /// `lanes<T>` has no size known when a layout is computed, so it is not written into one.
+    pub(crate) fn not_stored(&mut self, t: Ty, span: Span, what: &str) {
+        if self.is_scalable(t) {
+            let s = self.show(t);
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("`{s}` has no fixed size, so it cannot be {what}; store its numbers"),
+            );
+        }
     }
 
     /// Reports a `lanes<T, N>` that cannot exist: the lane type, their number and the size together.

@@ -2105,6 +2105,12 @@ fn lanes_that_cannot_exist() {
         "const a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([0, 1, 2, 4])",
         "a shuffle takes 4 constant indices below 4",
     );
+    bad(
+        "const a: lanes<float32> = lanes<float32>.splat(1.0)\nconst b: lanes<float32, 4> = a",
+        "is expected",
+    );
+    bad("const a: lanes<int32> = [1, 2, 3, 4]", "has no literal");
+    bad("const a: [lanes<int32>] = []", "cannot be a list element");
     clean(&format!(
         "{base}fn t() {{\nconst a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([3, 2, 1, 0])\n}}"
     ));
