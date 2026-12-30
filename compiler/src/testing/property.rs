@@ -39,6 +39,9 @@ pub struct Property {
 pub fn find(src: &str) -> Vec<Property> {
     let (parsed, _) = crate::parser::parse_source(src);
     let text = |a: u32, b: u32| src[a as usize..b as usize].to_string();
+    if !parsed.errors.is_empty() {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for stmt in &parsed.file.stmts {
         let StmtKind::Item(item) = &stmt.kind else {
