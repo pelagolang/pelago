@@ -700,10 +700,13 @@ pub enum OsKind {
     /// does not save the AVX registers, and bit 62 set so the answer is never 0. All ones elsewhere. Only `core`
     /// reads it (`rtCpuHas`).
     CpuBits,
+    /// The system call that maps a task's stack (`core`'s `rtStackNew`): the same code as `Syscall`, but it reaches
+    /// memory only, as `Reserve` does, so it does not make a program one that uses the process.
+    StackSyscall,
 }
 
 impl OsKind {
-    pub const ALL: [OsKind; 32] = [
+    pub const ALL: [OsKind; 33] = [
         OsKind::Reserve,
         OsKind::Commit,
         OsKind::Release,
@@ -736,6 +739,7 @@ impl OsKind {
         OsKind::LibraryLeave,
         OsKind::CallbackLeave,
         OsKind::CpuBits,
+        OsKind::StackSyscall,
     ];
 
     /// Whether the call reaches the process (arguments, descriptors, exit) rather than memory.
@@ -788,6 +792,7 @@ impl OsKind {
             OsKind::ThreadWord => "os_thread_word",
             OsKind::AdviseHuge => "os_advise_huge",
             OsKind::Syscall => "os_syscall",
+            OsKind::StackSyscall => "os_stack_syscall",
             OsKind::LibraryEnter => "library_enter",
             OsKind::LibraryLeave => "library_leave",
             OsKind::CallbackLeave => "callback_leave",
@@ -805,7 +810,11 @@ impl OsKind {
             | OsKind::LibraryLeave
             | OsKind::CallbackLeave
             | OsKind::CpuBits => 0,
-            OsKind::Reserve | OsKind::Exit | OsKind::Close | OsKind::Syscall => 1,
+            OsKind::Reserve
+            | OsKind::Exit
+            | OsKind::Close
+            | OsKind::Syscall
+            | OsKind::StackSyscall => 1,
             OsKind::Commit
             | OsKind::Release
             | OsKind::AdviseNoHuge
