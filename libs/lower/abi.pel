@@ -1,0 +1,5 @@
+/// Where each piece of a foreign call travels: the C conventions of the targets (System V x86-64, Windows x64,
+/// and AAPCS64 with its Apple and Windows variants). The answer is a list of register and stack places, so the
+/// backends only move values and never classify anything themselves.
+///
+/// Ports `compiler/src/lower/abi.rs`. Not written yet.

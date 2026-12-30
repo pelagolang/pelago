@@ -1,0 +1,3 @@
+/// Choosing a release: versions, their order, and the newest build on a channel.
+///
+/// Ports `compiler/src/selfupdate/select.rs`. Not written yet.

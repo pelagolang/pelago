@@ -1,0 +1,3 @@
+/// Operators written by the program (`impl add for vec`), the pipe operator and conversions.
+///
+/// Ports `compiler/src/lower/ops.rs`. Not written yet.

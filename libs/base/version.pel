@@ -1,0 +1,3 @@
+/// The toolchain version and its channel.
+///
+/// Ports `compiler/src/version.rs`. Not written yet.

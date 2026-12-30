@@ -6,3 +6,17 @@ package:
   version: 0.1.0
   license: MIT OR Apache-2.0
   publish: false
+
+dependencies:
+  base: 0.1.0
+  syntax: 0.1.0
+  modules: 0.1.0
+  build: 0.1.0
+  interp: 0.1.0
+  fmt: 0.1.0
+  highlight: 0.1.0
+  testing: 0.1.0
+  lsp: 0.1.0
+  dap: 0.1.0
+  serve: 0.1.0
+  selfupdate: 0.1.0

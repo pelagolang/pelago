@@ -1,0 +1,4 @@
+/// Checks the rules of the IR, so a mistake in lowering is reported as an IR error and not as a crash
+/// in generated code.
+///
+/// Ports `compiler/src/ir/verify.rs`. Not written yet.

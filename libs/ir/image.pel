@@ -1,0 +1,4 @@
+/// A whole program's IR as bytes, for an executable built with `build --jit`: the functions (as in
+/// [`super::pmir`]), the static data, the file names and the table of source locations.
+///
+/// Ports `compiler/src/ir/image.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Dead code: values nobody reads, stores into slots nobody reads, block parameters nobody reads.
+///
+/// Ports `compiler/src/ir/opt/dce.rs`. Not written yet.

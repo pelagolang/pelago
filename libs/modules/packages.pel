@@ -1,0 +1,3 @@
+/// Packages and modules: the source files of a program, parsed.
+///
+/// Ports `compiler/src/package.rs`. Not written yet.

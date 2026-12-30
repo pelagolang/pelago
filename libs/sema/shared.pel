@@ -1,0 +1,3 @@
+/// The rules for module variables.
+///
+/// Ports `compiler/src/values/shared.rs`. Not written yet.

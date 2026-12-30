@@ -1,0 +1,4 @@
+/// What happens to diagnostics before anyone sees them: one that only follows from another is dropped,
+/// and one in code that an attribute wrote is moved to the attribute.
+///
+/// Ports `compiler/src/followon.rs`. Not written yet.

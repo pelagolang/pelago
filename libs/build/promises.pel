@@ -1,0 +1,5 @@
+/// The promises a function makes about its machine code (`@leaf`, `@checkfree`, `@inline_always`), judged on the
+/// optimised IR. `build` judges its own module; `check` and the editor call [`check`], which lowers and optimises
+/// only when the program makes such a promise. Each error says what is left, and where.
+///
+/// Ports `compiler/src/promises.rs`. Not written yet.

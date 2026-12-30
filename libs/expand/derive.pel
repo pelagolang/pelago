@@ -1,0 +1,3 @@
+/// `@derive(fromJson)`: the decoder of a type, written as source text.
+///
+/// Ports `compiler/src/derive.rs`. Not written yet.

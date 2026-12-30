@@ -1,0 +1,5 @@
+/// What an arena cannot take. `arena.new` rejects `linear` values: a reset would forget them.
+/// `arena.get` (a copy) rejects a type holding something that must be released exactly once: a
+/// `deinit`, an object, a function value or an `any` value.
+///
+/// Ports `compiler/src/typecheck/plain.rs`. Not written yet.

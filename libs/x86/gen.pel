@@ -1,0 +1,5 @@
+/// The x86-64 code generator driver: it lays out the runtime, the data and the stop routines, then hands
+/// each function to the machine IR (`x86_select.rs`, `ralloc.rs`, `x86_emit.rs`) and
+/// writes the executable.
+///
+/// Ports `compiler/src/native/gen.rs`. Not written yet.

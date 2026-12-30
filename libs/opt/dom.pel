@@ -1,0 +1,5 @@
+/// Dominators (Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm"). Block `a`
+/// dominates block `b` when every path from the entry to `b` goes through `a`; the immediate
+/// dominator is the closest one. Used by the range analysis and the loop passes.
+///
+/// Ports `compiler/src/ir/opt/dom.rs`. Not written yet.

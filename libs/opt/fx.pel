@@ -1,0 +1,5 @@
+/// A fast hasher for the pass tables. The keys are small integers (values, blocks, instruction
+/// numbers), where the default `SipHash` costs more than the work around it; hash flooding is no
+/// concern for compiler-internal tables. This is the FxHash of rustc: a multiply and a rotate per word.
+///
+/// Ports `compiler/src/ir/opt/fx.rs`. Not written yet.

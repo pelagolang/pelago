@@ -1,0 +1,7 @@
+/// Unrolling of small counted loops. `while i < n { body; i += s }` pays for the test,
+/// the branch and the counter on every pass, which for a body of a handful of instructions is most
+/// of the time. The loop becomes two: a main loop that runs `K` copies of the body per pass and a
+/// test that covers all of them, and the original loop, which finishes the last `K - 1` passes or
+/// fewer.
+///
+/// Ports `compiler/src/ir/opt/unroll.rs`. Not written yet.

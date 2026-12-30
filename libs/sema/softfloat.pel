@@ -1,0 +1,4 @@
+/// Software IEEE 754 numbers at compile time: turning the text of a literal into the bits of a `float16`,
+/// `float128` or `float256` (and any other width), rounded correctly (to nearest, ties to even).
+///
+/// Ports `compiler/src/softfloat.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Slots that a loop fills completely before anything else touches them.
+///
+/// Ports `compiler/src/ir/opt/fill.rs`. Not written yet.

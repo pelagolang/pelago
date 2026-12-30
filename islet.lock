@@ -2,34 +2,235 @@
 format: 1
 
 members:
-  apps/pelago: {}
-  apps/pelagoc:
-    codegen:
-      path: libs/codegen
-    ir:
-      path: libs/ir
-    semantics:
-      path: libs/semantics
-    source:
-      path: libs/source
+  apps/e2e: {}
+  apps/pelago:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
+    dap:
+      path: libs/dap
+    fmt:
+      path: libs/fmt
+    highlight:
+      path: libs/highlight
+    interp:
+      path: libs/interp
+    lsp:
+      path: libs/lsp
+    modules:
+      path: libs/modules
+    selfupdate:
+      path: libs/selfupdate
+    serve:
+      path: libs/serve
     syntax:
       path: libs/syntax
-  libs/codegen:
+    testing:
+      path: libs/testing
+  apps/pelagoc:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
+  apps/runner:
+    a64:
+      path: libs/a64
+    base:
+      path: libs/base
+    host:
+      path: libs/host
+    image:
+      path: libs/image
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine
+    opt:
+      path: libs/opt
+    runtime:
+      path: libs/runtime
+    x86:
+      path: libs/x86
+  libs/a64:
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine
+  libs/base: {}
+  libs/build:
+    a64:
+      path: libs/a64
+    base:
+      path: libs/base
+    host:
+      path: libs/host
+    image:
+      path: libs/image
+    ir:
+      path: libs/ir
+    lower:
+      path: libs/lower
+    machine:
+      path: libs/machine
+    modules:
+      path: libs/modules
+    opt:
+      path: libs/opt
+    runtime:
+      path: libs/runtime
+    sema:
+      path: libs/sema
+    syntax:
+      path: libs/syntax
+    x86:
+      path: libs/x86
+  libs/dap:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
+    interp:
+      path: libs/interp
+  libs/expand:
+    base:
+      path: libs/base
+    syntax:
+      path: libs/syntax
+  libs/fmt:
+    base:
+      path: libs/base
+    syntax:
+      path: libs/syntax
+  libs/highlight:
+    base:
+      path: libs/base
+    syntax:
+      path: libs/syntax
+  libs/host:
+    a64:
+      path: libs/a64
+    base:
+      path: libs/base
+    image:
+      path: libs/image
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine
+    runtime:
+      path: libs/runtime
+    x86:
+      path: libs/x86
+  libs/image:
+    a64:
+      path: libs/a64
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine
+    x86:
+      path: libs/x86
+  libs/interp:
+    base:
+      path: libs/base
     ir:
       path: libs/ir
   libs/ir:
-    semantics:
-      path: libs/semantics
-    source:
-      path: libs/source
+    base:
+      path: libs/base
+  libs/library: {}
+  libs/lower:
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+    modules:
+      path: libs/modules
+    sema:
+      path: libs/sema
     syntax:
       path: libs/syntax
-  libs/semantics:
-    source:
-      path: libs/source
+  libs/lsp:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
+    fmt:
+      path: libs/fmt
+    highlight:
+      path: libs/highlight
+    modules:
+      path: libs/modules
+    sema:
+      path: libs/sema
     syntax:
       path: libs/syntax
-  libs/source: {}
+  libs/machine:
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+  libs/modules:
+    base:
+      path: libs/base
+    expand:
+      path: libs/expand
+    library:
+      path: libs/library
+    syntax:
+      path: libs/syntax
+  libs/opt:
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+  libs/runtime:
+    a64:
+      path: libs/a64
+    base:
+      path: libs/base
+    image:
+      path: libs/image
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine
+    x86:
+      path: libs/x86
+  libs/selfupdate: {}
+  libs/sema:
+    base:
+      path: libs/base
+    modules:
+      path: libs/modules
+    syntax:
+      path: libs/syntax
+  libs/serve:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
   libs/syntax:
-    source:
-      path: libs/source
+    base:
+      path: libs/base
+  libs/testing:
+    base:
+      path: libs/base
+    build:
+      path: libs/build
+    interp:
+      path: libs/interp
+    syntax:
+      path: libs/syntax
+  libs/x86:
+    base:
+      path: libs/base
+    ir:
+      path: libs/ir
+    machine:
+      path: libs/machine

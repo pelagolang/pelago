@@ -1,0 +1,4 @@
+/// Recomputing the operand of a checked add instead of keeping it. A loop that grows a
+/// length reads
+///
+/// Ports `compiler/src/ir/opt/undo.rs`. Not written yet.

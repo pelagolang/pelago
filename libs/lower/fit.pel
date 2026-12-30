@@ -1,0 +1,6 @@
+/// Integers of one width used as another: a shift count, and `x to T` where a generic body does not know
+/// the widths. The checker lets `to` through between a `T: integer` and any integer, so an instance can
+/// narrow or drop a sign; it then stops like any overflow. On known types `to` only widens, and no test
+/// is made.
+///
+/// Ports `compiler/src/lower/fit.rs`. Not written yet.

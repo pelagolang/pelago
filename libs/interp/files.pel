@@ -1,0 +1,5 @@
+/// The parts of `std.fs` that natively are system calls of their own: the interpreter does them for the
+/// program. The operations of `rtOsFs` are 27 (times and permissions), 28 (set the permission bits),
+/// 29 (hard link), 30 (lock and unlock an open file) and 31 (delete a folder and what is in it).
+///
+/// Ports `compiler/src/ir/interp/files.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Wide integers: `int128`, `uint128`, `int256`, `uint256`.
+///
+/// Ports `compiler/src/lower/wide.rs`. Not written yet.

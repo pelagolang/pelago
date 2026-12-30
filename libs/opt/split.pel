@@ -1,0 +1,6 @@
+/// Split slots (scalar replacement of aggregates). A slot that is only touched through loads and
+/// stores at constant offsets (and whole-slot copies) is cut into one slot per piece, so that slot
+/// promotion can then turn the pieces into registers. This is what lets a `string` header
+/// (`ptr, len, cap`) or an `option<int>` live in registers.
+///
+/// Ports `compiler/src/ir/opt/split.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// The code of every compile error and warning.
+///
+/// Ports `compiler/src/codes.rs`. Not written yet.

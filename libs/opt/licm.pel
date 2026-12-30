@@ -1,0 +1,5 @@
+/// Loop-invariant code motion. An instruction in a loop whose operands are all
+/// defined outside the loop (or already moved out) gives the same result on every iteration, so it
+/// is computed once in front of the loop.
+///
+/// Ports `compiler/src/ir/opt/licm.rs`. Not written yet.

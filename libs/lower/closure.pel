@@ -1,0 +1,3 @@
+/// Function values: closures, named functions used as values, and calls through them.
+///
+/// Ports `compiler/src/lower/closure.rs`. Not written yet.

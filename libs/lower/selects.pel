@@ -1,0 +1,3 @@
+/// `select { case v = rx.recv() { ... } case tx.send(x) { ... } default { ... } }`.
+///
+/// Ports `compiler/src/lower/select.rs`. Not written yet.

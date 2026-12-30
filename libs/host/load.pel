@@ -1,0 +1,3 @@
+/// Runs a built Linux image inside the current process (`pelago run`).
+///
+/// Ports `compiler/src/native/load.rs`. Not written yet.

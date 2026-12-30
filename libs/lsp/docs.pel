@@ -1,0 +1,4 @@
+/// The text the language server shows on hover and beside completions: what the keywords, the
+/// built-in types and the built-in functions are for, and the doc comments of declarations.
+///
+/// Ports `compiler/src/lsp/docs.rs`. Not written yet.

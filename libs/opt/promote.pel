@@ -1,0 +1,7 @@
+/// Promote slots to values (mem2reg, after Braun et al., "Simple and Efficient Construction of SSA
+/// Form"). A slot whose address is only ever the address of a `Load` or `Store` of one type becomes
+/// an SSA value; block parameters carry it across control flow. A slot is zeroed each time its
+/// `Slot` instruction runs, so that instruction counts as a store of zero where it stands: in a
+/// loop (an inlined callee's slot) a read before any write must not see the previous turn's value.
+///
+/// Ports `compiler/src/ir/opt/promote.rs`. Not written yet.

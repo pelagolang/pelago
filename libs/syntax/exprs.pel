@@ -1,0 +1,4 @@
+/// Expressions: precedence climbing for operators, a postfix loop for calls and fields, and a
+/// primary parser for everything that starts an expression.
+///
+/// Ports `compiler/src/parser/expr.rs`. Not written yet.

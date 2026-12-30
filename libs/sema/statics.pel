@@ -1,0 +1,3 @@
+/// Windows that outlive the function that gives them.
+///
+/// Ports `compiler/src/typecheck/statics.rs`. Not written yet.

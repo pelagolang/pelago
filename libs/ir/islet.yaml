@@ -8,6 +8,4 @@ package:
   publish: false
 
 dependencies:
-  source: 0.1.0
-  syntax: 0.1.0
-  semantics: 0.1.0
+  base: 0.1.0

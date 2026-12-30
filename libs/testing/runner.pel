@@ -1,0 +1,4 @@
+/// `pelago test`: finds the `test "name" { ... }` blocks of a package, runs each one on its own and
+/// reports which stopped.
+///
+/// Ports `compiler/src/testing.rs`. Not written yet.

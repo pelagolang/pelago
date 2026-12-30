@@ -1,0 +1,3 @@
+/// Mach-O 64-bit objects for ARM64. C names lose their leading underscore here.
+///
+/// Ports `compiler/src/link/macho.rs`. Not written yet.

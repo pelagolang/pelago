@@ -1,0 +1,3 @@
+/// Packages that Islet installed: reading `deps/map.yaml` and adding the packages it names to a [`Program`].
+///
+/// Ports `compiler/src/deps.rs`. Not written yet.

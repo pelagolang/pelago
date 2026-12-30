@@ -1,0 +1,4 @@
+/// Exhaustiveness: does a `switch` handle every value, and does a pattern in `const`, `var` or `for`
+/// always match?
+///
+/// Ports `compiler/src/typecheck/exhaust.rs`. Not written yet.

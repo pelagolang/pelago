@@ -1,0 +1,5 @@
+/// Which new blocks need no clearing: an `Alloc` of a constant size whose every byte is written, in its own
+/// basic block, before anything could read it. The rule is conservative: whatever it cannot follow keeps the
+/// clearing.
+///
+/// Ports `compiler/src/ir/opt/initproof.rs`. Not written yet.

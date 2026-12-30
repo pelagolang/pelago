@@ -1,0 +1,5 @@
+/// Address space and memory protection for the tiered runtime on Windows: the same few calls as `load.rs`
+/// has for Linux (`reserve`, `protect`, `release`), made with `VirtualAlloc`, `VirtualProtect` and
+/// `VirtualFree`.
+///
+/// Ports `compiler/src/native/load_win.rs`. Not written yet.

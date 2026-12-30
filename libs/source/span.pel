@@ -1,5 +1,0 @@
-//~ Source files, spans and diagnostics.
-
-pub fn stage() -> string {
-    return "source"
-}

@@ -1,0 +1,5 @@
+/// Sparse conditional constant propagation: work out which values are constants and which blocks can
+/// run at all, then fold. A branch on a known condition becomes a jump (and the other side is
+/// dropped by the CFG pass), so a drop flag that is always set stops costing anything.
+///
+/// Ports `compiler/src/ir/opt/sccp.rs`. Not written yet.

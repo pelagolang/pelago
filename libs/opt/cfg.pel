@@ -1,0 +1,4 @@
+/// Simplify the control-flow graph: fold branches whose result is known without analysis, skip empty
+/// blocks, merge a block into its only predecessor, drop blocks nobody can reach.
+///
+/// Ports `compiler/src/ir/opt/cfg.rs`. Not written yet.

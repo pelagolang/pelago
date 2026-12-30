@@ -1,0 +1,4 @@
+/// Editor support generated from the compiler's own tables: the TextMate grammar used by
+/// VS Code and many other editors, and `pelago keywords --json`.
+///
+/// Ports `compiler/src/editors.rs`. Not written yet.

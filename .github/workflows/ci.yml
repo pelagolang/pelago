@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [self-hosting]
+  push:
+    branches: [self-hosting]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the pull request title and commit subjects
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: bash tools/ci/check_subjects.sh
+      - name: Install pelago and islet
+        run: |
+          curl -fsSL https://pelagolang.github.io/install.sh | sh -s -- --channel nightly
+          curl -fsSL https://pelagolang.github.io/islet/install.sh | sh -s -- --channel nightly
+          echo "$HOME/.pelago/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check, build and format
+        run: |
+          islet lock .
+          git diff --exit-code islet.lock
+          islet install .
+          islet run check .
+          islet run build .
+          pelago fmt --check libs apps

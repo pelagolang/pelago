@@ -1,5 +1,3 @@
-//~ Tokens, lexer, syntax tree and parser.
-
-pub fn stage() -> string {
-    return "syntax"
-}
+/// The lexer: turns source text into tokens.
+///
+/// Ports `compiler/src/lexer.rs`. Not written yet.

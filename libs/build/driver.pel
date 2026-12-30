@@ -1,0 +1,3 @@
+/// `pelago check`, `ir` and `build` run the `pelagoc` that sits beside them.
+///
+/// Ports `compiler/src/driver.rs`. Not written yet.

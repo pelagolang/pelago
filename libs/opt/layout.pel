@@ -1,0 +1,5 @@
+/// Block order. The native code generator writes the blocks in the order they have
+/// in the function and jumps unless the target is the next block, so the order decides how many
+/// jumps run. This pass chooses it:
+///
+/// Ports `compiler/src/ir/opt/layout.rs`. Not written yet.

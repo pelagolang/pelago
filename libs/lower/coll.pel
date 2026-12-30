@@ -1,0 +1,4 @@
+/// Maps and sets: literals and the glue (drop, copy, equality, printing). The table itself is written in
+/// the language (`rtMap*` in the library); this file only calls it.
+///
+/// Ports `compiler/src/lower/coll.rs`. Not written yet.

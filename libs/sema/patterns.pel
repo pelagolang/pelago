@@ -1,0 +1,3 @@
+/// Typing patterns: what a pattern binds, and that it fits the value it is matched against.
+///
+/// Ports `compiler/src/typecheck/pat.rs`. Not written yet.

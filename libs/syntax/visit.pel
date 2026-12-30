@@ -1,0 +1,3 @@
+/// Walking the syntax tree.
+///
+/// Ports `compiler/src/visit.rs`. Not written yet.

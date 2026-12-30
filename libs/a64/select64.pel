@@ -1,0 +1,3 @@
+/// From the IR to AArch64 MIR (opcodes in [`super::a64_mir`]).
+///
+/// Ports `compiler/src/native/a64_select.rs`. Not written yet.

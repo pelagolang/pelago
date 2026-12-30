@@ -1,0 +1,3 @@
+/// The register allocator for the machine-level IR.
+///
+/// Ports `compiler/src/native/ralloc.rs`. Not written yet.

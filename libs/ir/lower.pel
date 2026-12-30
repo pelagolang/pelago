@@ -1,5 +1,0 @@
-//~ Lowering to the intermediate representation, and its verifier.
-
-pub fn stage() -> string {
-    return "ir"
-}

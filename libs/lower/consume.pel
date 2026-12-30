@@ -1,0 +1,4 @@
+/// The endings of an iterator chain (`sum`, `count`, `each`, `fold`, `any`, `all`, `toList`) run as one
+/// loop over the source, with no temporary list.
+///
+/// Ports `compiler/src/lower/consume.rs`. Not written yet.

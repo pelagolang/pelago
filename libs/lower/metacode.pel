@@ -1,0 +1,3 @@
+/// `meta expr`: code that runs while compiling.
+///
+/// Ports `compiler/src/lower/meta.rs`. Not written yet.

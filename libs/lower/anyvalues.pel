@@ -1,0 +1,4 @@
+/// `any interface`: a value of any type that provides the interface, in two words: the address of a heap
+/// copy of the value, and the address of a table.
+///
+/// Ports `compiler/src/lower/any.rs`. Not written yet.

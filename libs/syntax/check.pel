@@ -1,0 +1,3 @@
+/// Syntax checks: rules that need the whole tree but no types and no name resolution.
+///
+/// Ports `compiler/src/check.rs`. Not written yet.

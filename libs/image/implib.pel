@@ -1,0 +1,5 @@
+/// The Windows import library of a DLL (`calc.lib` beside `calc.dll`), which Microsoft's linker asks for where
+/// MinGW's takes the DLL itself. It is an archive of three small objects that make up the DLL's entry in a program's
+/// import directory and one short record per exported function, behind two indexes of the names each member gives.
+///
+/// Ports `compiler/src/native/implib.rs`. Not written yet.

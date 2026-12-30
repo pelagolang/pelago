@@ -1,0 +1,7 @@
+/// The table behind the fast decimal to `float` conversion (Eisel-Lemire): for every power of ten a
+/// `float` can need, the top 128 bits of the power of five, high word first. Exact for powers from 0 up;
+/// negative powers are reciprocals (rounded up down to -27,
+/// cut off below). It is computed here rather than written out, and becomes
+/// static data of the programs that parse floats.
+///
+/// Ports `compiler/src/lower/pow5.rs`. Not written yet.

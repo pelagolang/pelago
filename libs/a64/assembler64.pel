@@ -1,0 +1,4 @@
+/// AArch64 assembly, for the instructions listed in `instruction`. Immediates are written without `#`
+/// (a `#` names an operand).
+///
+/// Ports `compiler/src/asm/a64.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// `soa<T>`: a struct-of-arrays collection.
+///
+/// Ports `compiler/src/lower/soa.rs`. Not written yet.

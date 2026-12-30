@@ -1,0 +1,4 @@
+/// Natural loops: a back edge `u -> h` where `h` dominates `u` makes a loop with header `h`; its body
+/// is `h` and everything that reaches `u` without passing `h`. Back edges to one header are one loop.
+///
+/// Ports `compiler/src/ir/opt/loops.rs`. Not written yet.

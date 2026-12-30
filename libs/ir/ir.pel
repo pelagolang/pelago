@@ -1,0 +1,3 @@
+/// The intermediate representation: SSA in basic blocks.
+///
+/// Ports `compiler/src/ir/mod.rs`. Not written yet.

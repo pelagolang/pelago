@@ -1,0 +1,5 @@
+/// `std.signal` in the interpreter, which makes no system calls for the program it runs: the host process
+/// takes the signals itself and remembers which arrived. The operations of `rtOsFs` are 24 (listen for a set
+/// of kinds), 25 (take one that arrived) and 26 (send one to a process).
+///
+/// Ports `compiler/src/ir/interp/signal.rs`. Not written yet.

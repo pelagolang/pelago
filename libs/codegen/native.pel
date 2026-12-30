@@ -1,5 +1,0 @@
-//~ Machine code and executables.
-
-pub fn stage() -> string {
-    return "codegen"
-}

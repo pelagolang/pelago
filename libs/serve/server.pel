@@ -1,0 +1,3 @@
+/// `pelago serve`: a process that stays up and runs compile requests without their start-up cost.
+///
+/// Ports `compiler/src/serve/mod.rs`. Not written yet.

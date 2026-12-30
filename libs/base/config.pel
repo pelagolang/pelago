@@ -1,0 +1,4 @@
+/// `pelago.yaml`: the settings file for everything about the language that is not source code.
+/// Today it has one section, `fmt`; others (the package, the build) will join it later.
+///
+/// Ports `compiler/src/config.rs`. Not written yet.

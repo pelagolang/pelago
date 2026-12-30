@@ -1,0 +1,4 @@
+/// The `core` library, resolved and checked once for a process that compiles more than once (a `serve`
+/// worker, the language server).
+///
+/// Ports `compiler/src/warm.rs`. Not written yet.

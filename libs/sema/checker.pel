@@ -1,0 +1,3 @@
+/// The type checker (stage 2 of checking): a type for every expression.
+///
+/// Ports `compiler/src/typecheck/mod.rs`. Not written yet.

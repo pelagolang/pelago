@@ -1,0 +1,5 @@
+/// Address space and memory protection for the tiered runtime on macOS (Apple Silicon): the same calls
+/// `load.rs` has for Linux (`reserve`, `protect`, `release`), made through the system library, which the
+/// compiler is linked with.
+///
+/// Ports `compiler/src/native/load_mac.rs`. Not written yet.

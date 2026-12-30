@@ -1,0 +1,4 @@
+/// Calls: finding the function, passing arguments by the rules of their modes, and getting the
+/// result back.
+///
+/// Ports `compiler/src/lower/call.rs`. Not written yet.

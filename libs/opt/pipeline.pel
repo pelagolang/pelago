@@ -1,0 +1,3 @@
+/// The IR optimiser.
+///
+/// Ports `compiler/src/ir/opt/mod.rs`. Not written yet.

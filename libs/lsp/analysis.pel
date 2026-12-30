@@ -1,0 +1,4 @@
+/// What the language server knows about a program: the checked package and the queries on it
+/// (diagnostics, hover, definitions, references, symbols, semantic tokens).
+///
+/// Ports `compiler/src/lsp/analysis.rs`. Not written yet.

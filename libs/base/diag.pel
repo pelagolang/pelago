@@ -1,0 +1,4 @@
+/// How an error reaches people and tools: the full form with source lines, the one line `short` form
+/// and `json` (one object per line).
+///
+/// Ports `compiler/src/diag.rs`. Not written yet.

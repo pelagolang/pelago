@@ -1,0 +1,4 @@
+/// Interfaces: bounds on type parameters, `impl` completeness, the orphan rule, and what a type
+/// provides (`eq`, `order`, operators, ...).
+///
+/// Ports `compiler/src/typecheck/iface.rs`. Not written yet.
