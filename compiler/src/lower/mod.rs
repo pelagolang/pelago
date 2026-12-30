@@ -337,6 +337,7 @@ fn lower_inner(
     lw.add_entry();
     let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
     files.sort_by_key(|(n, _)| *n);
+    lw.module.cpu_level = program.target.cpu_level;
     Lowered {
         files: files.into_iter().map(|(_, m)| m).collect(),
         module: lw.module,

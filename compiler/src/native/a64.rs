@@ -730,6 +730,30 @@ impl Asm {
         self.mem_op(size.trailing_zeros(), 2, false, rt.0, base, off);
     }
 
+    /// `casal rs, rt, [base]` (LSE): stores `rt` if the word is `rs`; `rs` gets what was there.
+    pub fn casal(&mut self, rs: Reg, rt: Reg, base: Reg) {
+        self.lse(0xC8E0_FC00, rs, rt, base);
+    }
+
+    /// `ldaddal rs, rt, [base]` (LSE): adds `rs`; `rt` gets what was there.
+    pub fn ldaddal(&mut self, rs: Reg, rt: Reg, base: Reg) {
+        self.lse(0xF8E0_0000, rs, rt, base);
+    }
+
+    /// `swpal rs, rt, [base]` (LSE): stores `rs`; `rt` gets what was there.
+    pub fn swpal(&mut self, rs: Reg, rt: Reg, base: Reg) {
+        self.lse(0xF8E0_8000, rs, rt, base);
+    }
+
+    fn lse(&mut self, op: u32, rs: Reg, rt: Reg, base: Reg) {
+        self.word(op | u32::from(rs.0) << 16 | u32::from(base.0) << 5 | u32::from(rt.0));
+    }
+
+    /// `mrs rt, ID_AA64ISAR0_EL1`: which instructions the processor has. Linux answers it for programs.
+    pub fn mrs_isar0(&mut self, rt: Reg) {
+        self.word(0xD538_0600 | u32::from(rt.0));
+    }
+
     /// `ldaxr rt, [base]`: load-acquire exclusive, 64 bits.
     pub fn ldaxr(&mut self, rt: Reg, base: Reg) {
         self.word(0xC85F_FC00 | (base.0 as u32) << 5 | rt.0 as u32);

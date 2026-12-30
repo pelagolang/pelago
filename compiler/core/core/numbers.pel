@@ -252,6 +252,8 @@ pub fn rtCpuHas(bits: int) -> bool {
 
 /// What `x86-64-v2` adds that leaf 1 of `cpuid` reports: SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2 and POPCNT.
 const cpu_v2 = 9970177
+/// ARM64: the bit `rtCpuBits` clears when what `armv8.2` asks for is missing.
+const cpu_armv82 = 1 << 61
 /// BMI1, AVX2 and BMI2, bits 3, 5 and 8 of leaf 7's `ebx`.
 const cpu_leaf7 = 296
 /// The same with what `x86-64-v3` adds there: FMA, MOVBE, OSXSAVE, AVX and F16C, and above bit 31 of
@@ -260,11 +262,17 @@ const cpu_v3 = 953692673 | (cpu_leaf7 << 32)
 
 //~ Stops a program built with `--cpu` on a processor that lacks the level. The generated `main` calls it first.
 pub fn rtCheckCpu() {
-    meta if target.cpu_level == 2 {
-        if !rtCpuHas(cpu_v2) { panic("this program needs x86-64-v2") }
-    }
-    meta if target.cpu_level == 3 {
-        if !rtCpuHas(cpu_v3) { panic("this program needs x86-64-v3") }
+    meta if target.arch == aarch64 {
+        meta if target.cpu_level == 2 {
+            if !rtCpuHas(cpu_armv82) { panic("this program needs armv8.2") }
+        }
+    } else {
+        meta if target.cpu_level == 2 {
+            if !rtCpuHas(cpu_v2) { panic("this program needs x86-64-v2") }
+        }
+        meta if target.cpu_level == 3 {
+            if !rtCpuHas(cpu_v3) { panic("this program needs x86-64-v3") }
+        }
     }
 }
 

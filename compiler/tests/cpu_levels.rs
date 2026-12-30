@@ -1,4 +1,4 @@
-//! `--cpu`: the x86-64 levels a program can be built for.
+//! `--cpu`: the levels a program can be built for.
 
 use std::process::Command;
 
@@ -40,5 +40,7 @@ fn levels_are_refused_where_they_cannot_work() {
         PROGRAM,
         "arm",
     );
-    assert!(!ok && out.contains("x86-64 only"), "{out}");
+    assert!(!ok && out.contains("x86-64 level"), "{out}");
+    let (ok, out) = pelago(&["build", "--arch=x86_64", "--cpu=armv8.2"], PROGRAM, "x86");
+    assert!(!ok && out.contains("ARM64 level"), "{out}");
 }

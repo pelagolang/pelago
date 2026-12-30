@@ -100,7 +100,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
         let expected: &[&str] = match name.as_str() {
             "--target=" => &["linux", "windows", "macos"],
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
-            "--cpu=" => &["baseline", "x86-64-v2", "x86-64-v3", "native"],
+            "--cpu=" => &["baseline", "x86-64-v2", "x86-64-v3", "armv8.2", "native"],
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
             "--lib=" => &["static", "shared"],
@@ -745,6 +745,7 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
         let level = match cpu {
             "x86-64-v2" => 2,
             "x86-64-v3" => 3,
+            "armv8.2" => 2,
             "native" => native_cpu_level(),
             _ => 1,
         };
@@ -752,8 +753,11 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
             eprintln!("cannot use `--cpu={cpu}`: {why}");
             std::process::exit(2);
         };
-        if level > 1 && program.target.arch != "x86_64" {
-            refuse("the levels above the baseline are x86-64 only so far");
+        if cpu.starts_with("x86-64-v") && program.target.arch != "x86_64" {
+            refuse("it is an x86-64 level, and the target is ARM64");
+        }
+        if cpu == "armv8.2" && program.target.arch != "aarch64" {
+            refuse("it is an ARM64 level, and the target is x86-64");
         }
         if level > 1
             && flags

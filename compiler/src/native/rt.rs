@@ -67,7 +67,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 42] = [
+pub const IMPORTS: [&str; 43] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -109,6 +109,7 @@ pub const IMPORTS: [&str; 42] = [
     "GetConsoleOutputCP",
     "SetConsoleOutputCP",
     "ReadConsoleW",
+    "IsProcessorFeaturePresent",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -140,7 +141,8 @@ pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
 pub(super) const IMP_GET_OUTPUT_CP: usize = 38;
 pub(super) const IMP_SET_OUTPUT_CP: usize = 39;
 pub(super) const IMP_READ_CONSOLE: usize = 40;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 41;
+pub(super) const IMP_CPU_FEATURE: usize = 41;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 42;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;

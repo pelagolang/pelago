@@ -35,7 +35,7 @@ cargo run -- run <path>          # build machine code and run `main` (`--interp`
 # `ir`, `run` and `build` also take `--timings` (per-phase milliseconds on stderr)
 # `check`, `ir`, `run`, `build` and `test` print errors with their source lines; `--error-format=full|short|json` and `--color=auto|always|never` change that (`diag.rs`)
 cargo run --bin pelagoc -- [--check | --emit=ir] [-o out] <path>   # the compiler binary: check, print IR, or write an executable (same code as `pelago check/ir/build`, which hand over to the `pelagoc` beside them when it is from the same build: `driver.rs`)
-# `build` and `run` take `--cpu=x86-64-v2|x86-64-v3|native`: the oldest CPU the program runs on (`rtCheckCpu` in `core` stops an older one)
+# `build` and `run` take `--cpu=x86-64-v2|x86-64-v3|armv8.2|native`: the oldest CPU the program runs on (`rtCheckCpu` in `core` stops an older one)
 # `build --jit` makes an executable that compiles its program when it starts (`embed.rs`, the `pelago-runner` binary)
 cargo run -- build [-o out] <path>   # native executable, optimised by default (`--no-opt`, `--target=windows`, `--arch=aarch64` (Linux and Windows), `--leak-check`, `--symbols`); `run --native` builds and runs
 # `build --lib[=static]` makes a library of the `@export` functions; `--concurrent` lets its callers run at once (no module `var`, tasks, channels or locks)

@@ -1282,6 +1282,8 @@ pub enum AbiLoc {
 
 #[derive(Clone, Default, Debug)]
 pub struct Module {
+    /// The `--cpu` level the program is built for (1 is the baseline).
+    pub cpu_level: i64,
     pub funcs: Vec<Func>,
     /// The foreign functions the program calls (see `Op::CallForeign`).
     pub foreign: Vec<ForeignFn>,

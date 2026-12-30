@@ -22,16 +22,16 @@ use super::a64::*;
 use super::elf::Blob;
 use super::rt::{
     CHUNK_BYTES, CHUNK_TABLE, CHUNK_TABLE_ENTRIES, IMP_ADD_VEH, IMP_CLOSE_HANDLE, IMP_COMMAND_LINE,
-    IMP_COMPUTER_NAME, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_CREATE_THREAD, IMP_DELETE_FILE,
-    IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES, IMP_FILE_INFO_BY_HANDLE,
-    IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD, IMP_GET_LAST_ERROR,
-    IMP_GET_OUTPUT_CP, IMP_GET_PID, IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE, IMP_IOCTL,
-    IMP_LOAD_LIBRARY, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER, IMP_PERF_FREQUENCY,
-    IMP_READ_CONSOLE, IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM, IMP_SET_CWD,
-    IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SET_OUTPUT_CP, IMP_SLEEP, IMP_SYMLINK,
-    IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME, IMP_WIDE_CHAR,
-    IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE, THREAD_WORD,
-    WAIT_ON_ADDRESS,
+    IMP_COMPUTER_NAME, IMP_CPU_FEATURE, IMP_CREATE_DIRECTORY, IMP_CREATE_FILE, IMP_CREATE_THREAD,
+    IMP_DELETE_FILE, IMP_ENVIRONMENT, IMP_EXIT_PROCESS, IMP_FILE_ATTRIBUTES,
+    IMP_FILE_INFO_BY_HANDLE, IMP_FLUSH_FILE_BUFFERS, IMP_GET_CONSOLE_MODE, IMP_GET_CWD,
+    IMP_GET_LAST_ERROR, IMP_GET_OUTPUT_CP, IMP_GET_PID, IMP_GET_PROC_ADDRESS, IMP_GET_STD_HANDLE,
+    IMP_IOCTL, IMP_LOAD_LIBRARY, IMP_MOVE_FILE, IMP_MULTI_BYTE, IMP_PERF_COUNTER,
+    IMP_PERF_FREQUENCY, IMP_READ_CONSOLE, IMP_READ_FILE, IMP_REMOVE_DIRECTORY, IMP_RTL_GEN_RANDOM,
+    IMP_SET_CWD, IMP_SET_FILE_INFO, IMP_SET_FILE_POINTER, IMP_SET_OUTPUT_CP, IMP_SLEEP,
+    IMP_SYMLINK, IMP_VIRTUAL_ALLOC, IMP_VIRTUAL_FREE, IMP_VIRTUAL_PROTECT, IMP_WALL_TIME,
+    IMP_WIDE_CHAR, IMP_WRITE_FILE, REGION_BYTES, REGION_MAX, REGION_MIN, SPAN_HINT, SPAN_TABLE,
+    THREAD_WORD, WAIT_ON_ADDRESS,
 };
 use super::{CThreads, Os, Uses};
 use crate::ir::OsKind;
@@ -245,6 +245,43 @@ fn sys(a: &mut Asm, os: Os, call: Sys) {
         a.mov_ri(X8, nr);
         a.svc();
     }
+}
+
+/// The body of `OsKind::CpuBits`.
+fn cpu_bits(a: &mut Asm, os: Os, ask: bool) {
+    let done = a.new_label();
+    let missing = a.new_label();
+    if ask && os == Os::Linux {
+        a.mrs_isar0(X9);
+        // The fields for atomics (2 is LSE), CRC32 and the dot product.
+        for (lsb, least) in [(20, 2), (16, 1), (44, 1)] {
+            a.ubfx(X10, X9, lsb, 4);
+            a.cmp_ri(X10, least);
+            a.b_cond(Cond::Lo, missing);
+        }
+    }
+    if ask && os == Os::Windows {
+        // `PF_ARM_V81_ATOMIC`, `PF_ARM_V8_CRC32` and `PF_ARM_V82_DP` for `IsProcessorFeaturePresent`.
+        a.stp_pre(FP, LR, SP, -16);
+        for (feature, last) in [(34, false), (31, false), (43, true)] {
+            a.mov_ri(X0, feature);
+            win_call(a, IMP_CPU_FEATURE);
+            let has = a.new_label();
+            a.cbnz(X0, has);
+            a.ldp_post(FP, LR, SP, 16);
+            a.b(missing);
+            a.bind(has);
+            if last {
+                a.ldp_post(FP, LR, SP, 16);
+            }
+        }
+    }
+    a.mov_ri(X0, -1);
+    a.b(done);
+    a.bind(missing);
+    a.mov_ri(X0, !(1 << 61));
+    a.bind(done);
+    a.ret();
 }
 
 /// Calls the imported Windows function `import` (an index into `rt::IMPORTS`) with the arguments in
@@ -1631,6 +1668,7 @@ pub fn emit_for(
             uses.c_threads,
             mac_key,
             uses.io,
+            uses.lse,
         );
         if uses.os && !uses.library {
             // A program that also has `@export` functions takes no library lock (see `has_callbacks`).
@@ -3078,6 +3116,7 @@ fn emit_os(
     c_threads: Option<CThreads>,
     mac_key: Option<u32>,
     io: bool,
+    lse: bool,
 ) {
     let win = os == Os::Windows;
     let (main_tb, flush_all) = threads.unwrap_or((0, flush));
@@ -4555,44 +4594,64 @@ fn emit_os(
     }
     // The atomics (the same on every AArch64 target): `ldaxr`/`stlxr` loops with a full barrier before the
     // return, so each is sequentially consistent. They give the old value in `x0`.
-    // cas(address = x0, expected = x1, new = x2)
-    let (cas_loop, cas_miss) = (a.new_label(), a.new_label());
-    a.bind(rt.os[16]);
-    a.bind(cas_loop);
-    a.ldaxr(X9, X0);
-    a.cmp_rr(X9, X1);
-    a.b_cond(Cond::Ne, cas_miss);
-    a.stlxr(X11, X2, X0);
-    a.cbnz(X11, cas_loop);
-    a.dmb_ish();
-    a.mov_rr(X0, X9);
-    a.ret();
-    a.bind(cas_miss);
-    a.clrex();
-    a.dmb_ish();
-    a.mov_rr(X0, X9);
-    a.ret();
-    // add(address = x0, delta = x1)
-    let add_loop = a.new_label();
-    a.bind(rt.os[17]);
-    a.bind(add_loop);
-    a.ldaxr(X9, X0);
-    a.add_rr(X10, X9, X1);
-    a.stlxr(X11, X10, X0);
-    a.cbnz(X11, add_loop);
-    a.dmb_ish();
-    a.mov_rr(X0, X9);
-    a.ret();
-    // swap(address = x0, new = x1)
-    let swap_loop = a.new_label();
-    a.bind(rt.os[18]);
-    a.bind(swap_loop);
-    a.ldaxr(X9, X0);
-    a.stlxr(X11, X1, X0);
-    a.cbnz(X11, swap_loop);
-    a.dmb_ish();
-    a.mov_rr(X0, X9);
-    a.ret();
+    if lse {
+        // The same three with the instructions of `armv8.2`, and the same barrier.
+        // cas(address = x0, expected = x1, new = x2)
+        a.bind(rt.os[16]);
+        a.casal(X1, X2, X0);
+        a.dmb_ish();
+        a.mov_rr(X0, X1);
+        a.ret();
+        // add(address = x0, delta = x1)
+        a.bind(rt.os[17]);
+        a.ldaddal(X1, X0, X0);
+        a.dmb_ish();
+        a.ret();
+        // swap(address = x0, new = x1)
+        a.bind(rt.os[18]);
+        a.swpal(X1, X0, X0);
+        a.dmb_ish();
+        a.ret();
+    } else {
+        // cas(address = x0, expected = x1, new = x2)
+        let (cas_loop, cas_miss) = (a.new_label(), a.new_label());
+        a.bind(rt.os[16]);
+        a.bind(cas_loop);
+        a.ldaxr(X9, X0);
+        a.cmp_rr(X9, X1);
+        a.b_cond(Cond::Ne, cas_miss);
+        a.stlxr(X11, X2, X0);
+        a.cbnz(X11, cas_loop);
+        a.dmb_ish();
+        a.mov_rr(X0, X9);
+        a.ret();
+        a.bind(cas_miss);
+        a.clrex();
+        a.dmb_ish();
+        a.mov_rr(X0, X9);
+        a.ret();
+        // add(address = x0, delta = x1)
+        let add_loop = a.new_label();
+        a.bind(rt.os[17]);
+        a.bind(add_loop);
+        a.ldaxr(X9, X0);
+        a.add_rr(X10, X9, X1);
+        a.stlxr(X11, X10, X0);
+        a.cbnz(X11, add_loop);
+        a.dmb_ish();
+        a.mov_rr(X0, X9);
+        a.ret();
+        // swap(address = x0, new = x1)
+        let swap_loop = a.new_label();
+        a.bind(rt.os[18]);
+        a.bind(swap_loop);
+        a.ldaxr(X9, X0);
+        a.stlxr(X11, X1, X0);
+        a.cbnz(X11, swap_loop);
+        a.dmb_ish();
+        a.mov_rr(X0, X9);
+        a.ret();
+    }
     // syscall(block = x0): the number and six arguments from the block. macOS reports an error with the carry
     // flag and a positive number; it is given negated, as Linux does. Windows has none to offer.
     a.bind(rt.os[27]);
@@ -4786,10 +4845,11 @@ fn emit_os(
             }
         }
     }
-    // cpu_bits(): every ARM64 processor Pelago runs on has all of what x86-64 has to ask about.
+    // cpu_bits(): every ARM64 processor Pelago runs on has all of what x86-64 has to ask about. Under
+    // `--cpu=armv8.2`, bit 61 is cleared when the atomics (LSE), CRC32 or the dot product are missing. Every
+    // Mac has them.
     a.bind(rt.os[os_index(OsKind::CpuBits)]);
-    a.mov_ri(X0, -1);
-    a.ret();
+    cpu_bits(a, os, lse);
     if io {
         // io(op, fd, arg): the calls of `OsKind::Io`. 0 to 2 are `lseek` (the op is the `whence`; `SetFilePointerEx` on
         // Windows), 3 asks whether `fd` is a terminal (`ioctl`; `GetConsoleMode`), 4 `fsync` (`FlushFileBuffers`), 5
