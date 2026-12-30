@@ -1290,8 +1290,7 @@ meta if target.os == windows {
 
     //~ Whether a connect failed only because of the local port it was given. `ConnectEx` wants the socket bound first,
     //~ so the port is picked before Windows knows where it leads, and it can be one that a closing connection to the
-    //~ same place still holds.
-    /// -13: the picked port is in a range Windows keeps back.
+    //~ same place still holds. (-13: the port picked here is one Windows keeps back.)
     pub fn portWasTaken(rc: int) -> bool = rc == -98 || rc == -13
 
     //~ Connects a TCP socket to `at`: 0, or a negative error.
