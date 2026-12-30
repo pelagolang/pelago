@@ -205,7 +205,8 @@ impl Entry {
     }
 
     /// Writes the executable under a temporary name and renames it, so that no run sees half a file.
-    pub fn store(&self, image: &[u8]) -> std::io::Result<()> {
+    /// `write` puts the executable into the file it is given.
+    pub fn store(&self, write: impl FnOnce(&Path) -> Result<(), String>) -> std::io::Result<()> {
         // Before the executable, so that whoever finds that finds its warnings too.
         if !self.warnings.is_empty() {
             std::fs::write(self.path.with_extension("warn"), &self.warnings)?;
@@ -213,7 +214,7 @@ impl Entry {
         let temp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, image)?;
+        write(&temp).map_err(std::io::Error::other)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

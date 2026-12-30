@@ -182,7 +182,11 @@ fn static_library(
     for path in inputs {
         members.extend(crate::link::members(path, os, arch)?);
     }
-    Ok(obj::archive(os, &members))
+    let (archive, hole) = obj::archive(os, &members);
+    if let Some(at) = hole {
+        m.hole.store(at, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(archive)
 }
 
 /// What a shared library cannot yet be.
