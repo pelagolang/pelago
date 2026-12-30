@@ -44,7 +44,7 @@ fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
 }
 
-struct W(Vec<u8>);
+struct W(Vec<u8>, usize);
 
 impl W {
     fn u32(&mut self, v: u32) {
@@ -53,8 +53,20 @@ impl W {
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn len(&self) -> usize {
+        self.0.len() + self.1
+    }
+    /// Writes a blob of data, noting where its tail goes.
+    fn blob(&mut self, b: &Blob) {
+        self.0.extend_from_slice(&b.bytes);
+        if b.tail > 0 {
+            b.hole
+                .store(self.0.len(), std::sync::atomic::Ordering::Relaxed);
+            self.1 += b.tail as usize;
+        }
+    }
     fn pad_to(&mut self, n: usize) {
-        while self.0.len() < n {
+        while self.len() < n {
             self.0.push(0);
         }
     }
@@ -152,15 +164,15 @@ fn write_image(
     let base = if dylib.is_some() { 0 } else { IMAGE_BASE };
     let ro_at = align_up(CODE_AT + asm.code.len() as u64, 16);
     // A library's one initialiser offset follows the constants.
-    let init_at = align_up(ro_at + rodata.bytes.len() as u64, 4);
+    let init_at = align_up(ro_at + rodata.len() as u64, 4);
     let text_end = match dylib {
         Some(_) => init_at + 4,
-        None => ro_at + rodata.bytes.len() as u64,
+        None => ro_at + rodata.len() as u64,
     };
     let text_size = align_up(text_end, PAGE);
     let data_vm = text_size;
-    let data_file = align_up(data.bytes.len() as u64, PAGE);
-    let data_mem = align_up(data.bytes.len() as u64 + bss as u64, PAGE).max(PAGE);
+    let data_file = align_up(data.len() as u64, PAGE);
+    let data_mem = align_up(data.len() as u64 + bss as u64, PAGE).max(PAGE);
     // Foreign functions: the loader fills one word per import in a segment of its own, after `__DATA`, and
     // the libraries are loaded by `LC_LOAD_DYLIB` (ordinals from 1, in order of first use).
     let mut libs: Vec<&str> = Vec::new();
@@ -236,7 +248,7 @@ fn write_image(
     let linked = fixups_size + (trie.len() + symbols.len() + strings.len()) as u64;
 
     // The file up to the signature.
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     w.u32(0xFEED_FACF); // MH_MAGIC_64
     w.u32(0x0100_000C); // CPU_TYPE_ARM64
     w.u32(0); // CPU_SUBTYPE_ARM64_ALL
@@ -368,7 +380,7 @@ fn write_image(
         w.u32(CODE_AT as u32);
     }
     w.pad_to(text_size as usize);
-    w.0.extend_from_slice(&data.bytes);
+    w.blob(data);
     // Each rebased word becomes a link of its page's chain: the address, and the step to the next one.
     for (i, &r) in rebases.iter().enumerate() {
         let next = rebases
@@ -393,7 +405,13 @@ fn write_image(
     w.0.extend_from_slice(&symbols);
     w.0.extend_from_slice(&strings);
     w.pad_to(sig_off as usize);
-    let sig = signature(&w.0, text_size, dylib.is_none());
+    // With bytes left out, the file is signed once it is whole ([`sign_file`]).
+    let sig = if data.tail > 0 {
+        vec![0; sig_len as usize]
+    } else {
+        let pages = w.0.chunks(HASH_PAGE).flat_map(sha256).collect::<Vec<u8>>();
+        signature(&pages, w.0.len(), text_size, dylib.is_none())
+    };
     debug_assert_eq!(sig.len() as u64, sig_len);
     w.0.extend_from_slice(&sig);
     Ok(w.0)
@@ -471,7 +489,7 @@ fn fixups_with(
         names.extend_from_slice(sym.as_bytes());
         names.push(0);
     }
-    let mut b = W(Vec::new());
+    let mut b = W(Vec::new(), 0);
     for v in [0, starts_at, imports_at, symbols_at, n as u32, 1, 0] {
         // version, starts offset, imports offset, symbols offset, import count, format (32-bit imports), symbol format
         b.u32(v);
@@ -515,7 +533,7 @@ fn export_tables(d: &Dylib) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut trie = Vec::new();
     trie_node(&mut trie, &entries);
     trie.resize(trie.len().div_ceil(8) * 8, 0);
-    let mut symbols = W(Vec::new());
+    let mut symbols = W(Vec::new(), 0);
     let mut strings = vec![b' ', 0];
     for (name, address) in &list {
         symbols.u32(strings.len() as u32);
@@ -603,7 +621,7 @@ fn uleb(out: &mut Vec<u8>, mut v: u64) {
 /// A chained-fixups table (`dyld_chained_fixups_header`) for `segments` segments with no fixups and no
 /// imports.
 fn fixups(segments: u32) -> Vec<u8> {
-    let mut b = W(Vec::new());
+    let mut b = W(Vec::new(), 0);
     for v in [0, 32, 56, 56, 0, 1, 0] {
         // version, starts offset, imports offset, symbols offset, import count, format, symbol format
         b.u32(v);
@@ -628,10 +646,73 @@ fn signature_len(code_limit: u64) -> u64 {
     (20 + CD_HEADER + IDENT.len() + 32 * pages) as u64
 }
 
-/// A signature blob (all numbers big-endian) with one `CodeDirectory` for `file`, the bytes before it;
-/// `text_size` is the size of the `__TEXT` segment.
-fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
-    let pages = file.len().div_ceil(HASH_PAGE);
+/// How much of a file one thread of [`sign_file`] holds at a time.
+const SIGN_CHUNK: usize = 1 << 20;
+
+/// Signs a Mach-O file that was written with room for its signature: the pages are read back and hashed on every
+/// processor, a piece at a time, so a large embedded file takes no memory.
+pub fn sign_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, Read, Seek, SeekFrom, Write};
+    let bad = || Error::other("not an image this compiler wrote");
+    let mut file = std::fs::File::options().read(true).write(true).open(path)?;
+    let mut head = vec![0; CODE_AT as usize];
+    file.read_exact(&mut head)?;
+    let word = |at: usize| -> std::io::Result<u32> {
+        let b = head.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes(b.try_into().map_err(|_| bad())?))
+    };
+    let (mut at, mut text_size, mut signed) = (32, 0, None);
+    for _ in 0..word(16)? {
+        let (command, size) = (word(at)?, word(at + 4)? as usize);
+        // LC_SEGMENT_64 of `__TEXT`: its size in memory. LC_CODE_SIGNATURE: where the signature goes.
+        if command == 0x19 && head.get(at + 8..at + 14) == Some(b"__TEXT") {
+            text_size = u64::from(word(at + 32)?) | u64::from(word(at + 36)?) << 32;
+        }
+        if command == 0x1D {
+            signed = Some(word(at + 8)? as usize);
+        }
+        at += size;
+    }
+    let limit = signed.ok_or_else(bad)?;
+    let program = word(12)? == 2; // MH_EXECUTE
+    let mut hashes = vec![0; limit.div_ceil(HASH_PAGE) * 32];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = hashes.len().div_ceil(32).div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = hashes
+            .chunks_mut(share * 32)
+            .enumerate()
+            .map(|(k, out)| {
+                scope.spawn(move || -> std::io::Result<()> {
+                    let from = k * share * HASH_PAGE;
+                    let mut file = std::fs::File::open(path)?;
+                    file.seek(SeekFrom::Start(from as u64))?;
+                    let mut buf = vec![0; SIGN_CHUNK];
+                    let mut left = (out.len() / 32 * HASH_PAGE).min(limit - from);
+                    for out in out.chunks_mut(SIGN_CHUNK / HASH_PAGE * 32) {
+                        let n = left.min(SIGN_CHUNK);
+                        file.read_exact(&mut buf[..n])?;
+                        for (page, hash) in buf[..n].chunks(HASH_PAGE).zip(out.chunks_mut(32)) {
+                            hash.copy_from_slice(&sha256(page));
+                        }
+                        left -= n;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|w| w.join().map_err(|_| bad())?)
+    })?;
+    file.seek(SeekFrom::Start(limit as u64))?;
+    file.write_all(&signature(&hashes, limit, text_size, program))
+}
+
+/// A signature blob (all numbers big-endian) with one `CodeDirectory` for the `limit` bytes before it, whose
+/// pages hash to `hashes`; `text_size` is the size of the `__TEXT` segment.
+fn signature(hashes: &[u8], limit: usize, text_size: u64, program: bool) -> Vec<u8> {
+    let pages = hashes.len() / 32;
     let cd_len = CD_HEADER + IDENT.len() + 32 * pages;
     let mut b: Vec<u8> = Vec::new();
     let be32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
@@ -651,7 +732,7 @@ fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
     be32(&mut b, CD_HEADER as u32); // identifier offset
     be32(&mut b, 0); // special slots
     be32(&mut b, pages as u32);
-    be32(&mut b, file.len() as u32); // code limit
+    be32(&mut b, limit as u32); // code limit
     b.push(32); // hash size
     b.push(2); // SHA-256
     b.push(0); // platform
@@ -666,9 +747,7 @@ fn signature(file: &[u8], text_size: u64, program: bool) -> Vec<u8> {
     be64(&mut b, u64::from(program)); // CS_EXECSEG_MAIN_BINARY
     debug_assert_eq!(b.len(), 20 + CD_HEADER);
     b.extend_from_slice(IDENT);
-    for page in file.chunks(HASH_PAGE) {
-        b.extend_from_slice(&sha256(page));
-    }
+    b.extend_from_slice(hashes);
     b
 }
 

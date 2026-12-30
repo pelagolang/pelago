@@ -190,6 +190,8 @@ pub struct Typed {
     pub static_consts: std::collections::HashSet<DefId>,
     /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
     pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
+    /// Lowering may leave large embedded files on disk, for the writer of the executable to copy.
+    pub stream_embeds: bool,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
@@ -926,6 +928,7 @@ impl<'p> Checker<'p> {
             member_uses: self.member_uses,
             static_consts,
             embeds: self.embeds,
+            stream_embeds: false,
             iface_eq_hash,
             implements: std::mem::take(&mut self.implements),
             tys,
