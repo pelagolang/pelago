@@ -3,16 +3,20 @@
 import std.time
 
 fn spin(millis: int) -> int {
-    const until = rtNow() + millis * 1000000
-    while rtNow() < until {}
-    millis
+    unsafe {
+        const until = rtNow() + millis * 1000000
+        while rtNow() < until {}
+        millis
+    }
 }
 
 /// How long a sleep of 100 ms took.
 fn sleeper() -> int {
-    const start = rtNow()
-    time.sleep(time.millis(100))
-    (rtNow() - start) / 1000000
+    unsafe {
+        const start = rtNow()
+        time.sleep(time.millis(100))
+        (rtNow() - start) / 1000000
+    }
 }
 
 fn main() {
