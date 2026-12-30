@@ -26,5 +26,6 @@ fn main() {
         packet_data_set(k, 3, 7)
         print(packet_data_at(k, 3))
         f_free(k)
+        print(ffi.read<int32>(pb_table(), 8))
     }
 }

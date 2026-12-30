@@ -14,7 +14,21 @@ const BUILTIN: &[(&str, &str)] = &[
     ("stdnoreturn.h", include_str!("include/stdnoreturn.h")),
 ];
 
+/// Stand-ins for headers a system may have; the system's own comes first.
+const FALLBACK: &[(&str, &str)] = &[
+    ("mm_malloc.h", ""),
+    ("mmintrin.h", include_str!("include/mmintrin.h")),
+    ("sal.h", include_str!("include/sal.h")),
+    ("vcruntime.h", include_str!("include/vcruntime.h")),
+    ("x86intrin.h", include_str!("include/x86intrin.h")),
+    ("xmmintrin.h", include_str!("include/x86intrin.h")),
+    ("emmintrin.h", include_str!("include/x86intrin.h")),
+    ("immintrin.h", include_str!("include/x86intrin.h")),
+    ("intrin.h", include_str!("include/x86intrin.h")),
+];
+
 const BUILTIN_DIR: &str = "<builtin>";
+const FALLBACK_DIR: &str = "<fallback>";
 
 /// The search order.
 #[derive(Default, Clone, Debug)]
@@ -23,6 +37,9 @@ pub struct Search {
     pub user: Vec<String>,
     /// The target's system directories, searched after the builtin headers.
     pub system: Vec<String>,
+    /// Search them before the builtin headers: MSVC's headers and the Windows SDK bring their own `stddef.h`
+    /// and the rest, which differ from GCC's (`max_align_t` is a `double` there).
+    pub system_first: bool,
 }
 
 /// A header that was found.
@@ -36,8 +53,16 @@ pub struct Found {
 impl Search {
     fn dirs(&self) -> impl Iterator<Item = &str> {
         let user = self.user.iter().map(String::as_str);
-        user.chain([BUILTIN_DIR])
-            .chain(self.system.iter().map(String::as_str))
+        let system = self.system.iter().map(String::as_str);
+        let (before, after) = if self.system_first {
+            (None, Some(BUILTIN_DIR))
+        } else {
+            (Some(BUILTIN_DIR), None)
+        };
+        user.chain(before)
+            .chain(system)
+            .chain(after)
+            .chain([FALLBACK_DIR])
     }
 
     /// Looks for `header`. `beside` is the including file, tried first for the quoted form; `after` is where
@@ -74,6 +99,8 @@ impl Search {
             let path = format!("{dir}/{header}");
             let exists = if dir == BUILTIN_DIR {
                 BUILTIN.iter().any(|(n, _)| *n == header)
+            } else if dir == FALLBACK_DIR {
+                FALLBACK.iter().any(|(n, _)| *n == header)
             } else {
                 Path::new(&path).is_file()
             };
@@ -90,6 +117,13 @@ impl Search {
     pub fn read(&self, found: &Found) -> Result<String, String> {
         if let Some(name) = found.path.strip_prefix("<builtin>/") {
             let text = BUILTIN
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, t)| t.to_string());
+            return text.ok_or_else(|| format!("no builtin header `{name}`"));
+        }
+        if let Some(name) = found.path.strip_prefix("<fallback>/") {
+            let text = FALLBACK
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, t)| t.to_string());

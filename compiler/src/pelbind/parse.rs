@@ -1300,6 +1300,7 @@ mod tests {
     const LINUX: Target = Target {
         os: Os::Linux,
         arch: Arch::X86_64,
+        gnu: false,
     };
 
     fn read(source: &str) -> Unit {

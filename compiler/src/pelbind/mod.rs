@@ -41,6 +41,14 @@ pub struct Options {
     pub allow: Vec<String>,
 }
 
+impl Options {
+    /// The target, with what the sysroot says about it: Windows headers come from MSVC's SDK or MinGW-w64.
+    fn resolved(&self) -> Target {
+        let gnu = self.target.os == Os::Windows && Target::is_mingw(&self.sysroot);
+        Target { gnu, ..self.target }
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -59,10 +67,11 @@ impl Default for Options {
 fn run_preprocessor(o: &Options) -> Result<(pp::Preprocessor, Vec<Token>, HashSet<u32>), String> {
     let search = Search {
         user: o.include.clone(),
-        system: o.target.system_dirs(&o.sysroot),
+        system: o.resolved().system_dirs(&o.sysroot),
+        system_first: o.resolved().os == Os::Windows && !o.resolved().gnu,
     };
     let mut p = pp::Preprocessor::new(search);
-    p.run("<predefined>", &o.target.predefined())?;
+    p.run("<predefined>", &o.resolved().predefined())?;
     p.run("<command line>", &o.defines)?;
     // glibc expects the compiler to read this first.
     p.run(
@@ -113,7 +122,7 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
         .filter_map(|n| p.expand_name(&n).ok().map(|t| (n, t)))
         .filter(|(_, t)| !t.is_empty())
         .collect();
-    let mut parser = parse::Parser::new(&tokens, o.target);
+    let mut parser = parse::Parser::new(&tokens, o.resolved());
     parser.run();
     let constants: Vec<emit::Constant> = macros
         .iter()
@@ -134,7 +143,7 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
         "Written by pelbind from {}. Changes are lost when it is run again.",
         o.headers.join(", ")
     );
-    let mut out = emit::emit(&unit, &constants, &select, o.target, &banner);
+    let mut out = emit::emit(&unit, &constants, &select, o.resolved(), &banner);
     out.source = crate::fmt::format(&out.source)
         .map_err(|e| format!("the bindings do not parse, which is a fault in pelbind: {e}"))?;
     let mut notes = std::mem::take(&mut p.warnings);
@@ -145,7 +154,7 @@ pub fn bind(o: &Options) -> Result<(emit::Output, Vec<String>), String> {
 /// Parses the headers. Declarations that could not be read are listed in the result, not fatal.
 pub fn read(o: &Options) -> Result<(ctype::Unit, Vec<String>), String> {
     let (tokens, warnings) = preprocess(o)?;
-    let mut parser = parse::Parser::new(&tokens, o.target);
+    let mut parser = parse::Parser::new(&tokens, o.resolved());
     parser.run();
     Ok((parser.unit, warnings))
 }
@@ -296,7 +305,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     // Headers of the running system must not stand in for another target's.
     let host = Target::host();
-    if o.target != host && o.sysroot.is_empty() {
+    if (o.target.os, o.target.arch) != (host.os, host.arch) && o.sysroot.is_empty() {
         return wrong("another target needs its headers: pass --sysroot".into());
     }
     let done = if dump {
@@ -304,7 +313,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             for u in &unit.unknown {
                 eprintln!("pelbind: not understood: {u}");
             }
-            (layouts(&unit, o.target), warnings)
+            (layouts(&unit, o.resolved()), warnings)
         })
     } else if preprocess_only {
         preprocess(&o).map(|(tokens, warnings)| (render(&tokens), warnings))

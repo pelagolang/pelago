@@ -20,3 +20,5 @@ struct packet *f_packet(unsigned n) {
     return p;
 }
 void f_free(void *p) { free(p); }
+
+int pb_table[] = { 3, 5, 8 };

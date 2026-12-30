@@ -41,9 +41,13 @@ typedef __WINT_TYPE__ wint_t;
 #ifndef __PELBIND_STDDEF_REST
 #define __PELBIND_STDDEF_REST
 #define offsetof(type, member) __builtin_offsetof(type, member)
+#ifdef __APPLE__
+typedef long double max_align_t;
+#else
 typedef struct {
   long long __max_align_ll __attribute__((__aligned__(__alignof__(long long))));
   long double __max_align_ld __attribute__((__aligned__(__alignof__(long double))));
 } max_align_t;
+#endif
 #endif
 #endif
