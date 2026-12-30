@@ -543,6 +543,19 @@ fn main() {
 const FIELD_ALIGN_OUT: &str =
     "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\ntrue\ntrue\ntrue\ntrue\ntrue\n0 1 3 3 5\n";
 
+/// C runs on the stacks of tasks and coroutines too.
+const TASK_STACKS: &str = r#"
+@link("LIB")
+ext "C" fn deep_frame(x: int32) -> int32
+
+fn main() {
+    const a = spawn(() ~> unsafe { deep_frame(3) })
+    const b = spawn(() ~> unsafe { deep_frame(4) })
+    var g = coroutine<int32>(co ~> { co.emit(unsafe { deep_frame(21) }) })
+    print(a.join!!(), b.join!!(), g.next())
+}
+"#;
+
 const BITS: &str = r##"
 import std.ffi
 
@@ -938,6 +951,7 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     run_against(dir, link, flags, runner, CALLBACKS, CALLBACKS_OUT);
     run_against(dir, link, flags, runner, BITS, BITS_OUT);
     run_against(dir, link, flags, runner, FIELD_ALIGN, FIELD_ALIGN_OUT);
+    run_against(dir, link, flags, runner, TASK_STACKS, "3 4 some(21)\n");
     run_against(dir, link, flags, runner, RARE, RARE_OUT);
     run_against(dir, link, flags, runner, LONG, LONG_OUT);
     if cfg!(target_os = "linux") {
