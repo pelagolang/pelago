@@ -243,6 +243,7 @@ fn inputs(op: &Op) -> Vec<Value> {
             vec![*a, *b]
         }
         Op::CtxInit(a, b, c, d) => vec![*a, *b, *c, *d],
+        Op::Asm(_, p) => vec![*p],
         Op::Os(k, a, b, c) => [*a, *b, *c][..k.arity()].to_vec(),
         Op::Neg(a)
         | Op::FUn(_, a)
@@ -295,6 +296,11 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
     let t = |x: Value| ty_of(f, x);
     let result_ty = inst.result.and_then(|r| ty_of(f, r));
     match &inst.op {
+        Op::Asm(_, p) => {
+            if t(*p) != Some(IrTy::Ptr) || result_ty.is_some() {
+                e.push("`asm` takes a ptr and makes nothing".to_string());
+            }
+        }
         Op::Const(ty, c) => {
             let ok = match c {
                 Const::Int(_) => ty.is_int(),

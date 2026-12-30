@@ -1,0 +1,237 @@
+/// Generated values for property tests: a `test` block with parameters draws each of them from a `tape`.
+///
+/// Every value is made from whole numbers, the choices, which a `tape` records. A fresh case takes them from a
+/// seeded generator, so the same seed and case number give the same values in the interpreter and in native code.
+/// To shrink a failure the runner edits the choices and runs the test on them again. A choice of 0 is always the
+/// simplest: `0`, `false`, `none`, the end of a list, the first of a list given to `from`.
+///
+/// ```
+/// test "reversing twice gives the list back" (xs: [int]) {
+///     assert(reversed(reversed(xs)) == xs)
+/// }
+/// ```
+
+import std.random
+
+/// The source of one case's values.
+pub struct tape {
+    rng: random.rng,
+    /// How large lengths may be in this case: cases grow as a run goes on.
+    size: int,
+    /// The choices to make again, when `fixed`.
+    given: [int],
+    fixed: bool,
+    used: int,
+    /// Whether each choice is printed as it is made.
+    recording: bool,
+    rejected: bool,
+}
+
+/// One process's share of a property test: which cases to run.
+pub struct run {
+    seed: int,
+    next: int,
+    last: int,
+    verbose: bool,
+    given: [int],
+    fixed: bool,
+    rejected: int,
+}
+
+/// An `int` written in decimal, with its sign.
+fn number(text: string) -> int {
+    var n = 0
+    var negative = false
+    for b of text.bytes() {
+        if (b to int) == 45 { negative = true } else { n = n *% 10 -% ((b to int) - 48) }
+    }
+    negative ? n : 0 -% n
+}
+
+//~ Reads the runner's arguments: the seed, the first case, how many cases, whether to report what each draws,
+//~ and the choices to make again (`-` for fresh ones, else each followed by a comma).
+pub fn open(args: [string]) -> run {
+    const first = number(args[3])
+    var given: [int] = []
+    const fixed = args[6] != "-"
+    if fixed {
+        var one = ""
+        for c of args[6].chars() {
+            if c == ',' {
+                given.push!(number(one))
+                one = ""
+            } else {
+                one += "#c"
+            }
+        }
+    }
+    run { seed: number(args[2]), next: first, last: first + number(args[4]), verbose: args[5] == "1", given, fixed, rejected: 0 }
+}
+
+impl run {
+    //~ Whether there is another case to run.
+    fn more(self) -> bool = self.next < self.last
+
+    //~ The tape of the next case, announced first so that the runner knows which case stopped.
+    fn take(inout self) -> tape {
+        const k = self.next
+        print("~gen~ case #k")
+        self.next = k + 1
+        var rng = random.seeded(self.seed +% k *% 6364136223846793005)
+        rng.next!()
+        tape { rng, size: k % 40 + 2, given: copy self.given, fixed: self.fixed, used: 0, recording: self.verbose, rejected: false }
+    }
+
+    //~ Counts a case that `assume` threw away.
+    fn done(inout self, t: tape) {
+        if t.rejected { self.rejected += 1 }
+    }
+
+    //~ Reports how many cases were thrown away.
+    fn finish(self) {
+        const n = self.rejected
+        print("~gen~ rejected #n")
+    }
+
+    //~ Whether the values of each case are to be reported.
+    fn reporting(self) -> bool = self.verbose
+}
+
+//~ Reports the value one parameter got.
+pub fn note(name: string, value: string) {
+    print("~gen~ value #name = #value")
+}
+
+/// Numbers near zero get small codes: 0, -1, 1, -2, 2 are coded 0, 1, 2, 3, 4.
+fn fold(v: int) -> int = (v << 1) ^ (v >> 63)
+
+fn unfold(c: int) -> int = ((c >> 1) & 9223372036854775807) ^ (0 -% (c & 1))
+
+impl tape {
+    //~ Marks the case as thrown away (`assume`).
+    fn reject(inout self) { self.rejected = true }
+
+    /// The next choice: the given one, 0 once those run out, or else `fresh`. The caller records what it
+    /// made of it.
+    fn choose(inout self, fresh: int) -> int {
+        var c = fresh
+        if self.fixed {
+            c = self.used < self.given.len() ? self.given[self.used] : 0
+        }
+        self.used += 1
+        c
+    }
+
+    /// Reports a choice to the runner: the one code that gives the value that was made.
+    fn record(self, c: int) {
+        if self.recording { print("~gen~ choice #c") }
+    }
+
+    //~ A number from 0 up to, not including, `n`.
+    fn below(inout self, n: int) -> int {
+        assert(n > 0)
+        const c = self.choose!(self.rng.between!(0, n - 1))
+        const used = c >= 0 && c < n ? c : 0
+        self.record(used)
+        used
+    }
+
+    //~ A number from `lo` to `hi`, both included, with the ends and the values near zero drawn often. The
+    //~ simplest is the one nearest zero.
+    fn between(inout self, lo: int, hi: int) -> int {
+        assert(lo <= hi)
+        const pick = self.rng.between!(0, 7)
+        var v = lo
+        if pick == 1 {
+            v = hi
+        } else if pick == 2 && lo <= -1 && hi >= 1 {
+            v = self.rng.between!(-1, 1)
+        } else if pick > 2 {
+            const width = hi -% lo
+            if width >= 0 && width < 9223372036854775807 {
+                v = self.rng.between!(lo, hi)
+            } else {
+                v = self.rng.next!()
+                while v < lo || v > hi { v = self.rng.next!() }
+            }
+        }
+        const near = lo > 0 ? lo : (hi < 0 ? hi : 0)
+        const got = near +% unfold(self.choose!(fold(v -% near)))
+        /// Past one end, the same distance on the other side of `near`.
+        var made = got
+        if got < lo || got > hi {
+            const other = near -% (got -% near)
+            made = other >= lo && other <= hi ? other : near
+        }
+        self.record(fold(made -% near))
+        made
+    }
+
+    //~ Any `int`, with the ends and the values near zero drawn often.
+    fn whole(inout self) -> int {
+        const pick = self.rng.between!(0, 9)
+        var v = 0
+        if pick == 1 { v = self.rng.between!(-2, 2) }
+        if pick == 2 { v = 9223372036854775807 }
+        if pick == 3 { v = -9223372036854775807 - 1 }
+        if pick > 3 && pick < 7 { v = self.rng.between!(-100, 100) }
+        if pick >= 7 { v = self.rng.next!() }
+        const c = self.choose!(fold(v))
+        self.record(c)
+        unfold(c)
+    }
+
+    //~ Whether a list or string that has `count` items gets another.
+    fn another(inout self, count: int) -> bool {
+        const fresh = count < 100 && self.rng.between!(0, self.size / 2) > 0 ? 1 : 0
+        const more = self.choose!(fresh) == 1 && count < 100
+        self.record(more ? 1 : 0)
+        more
+    }
+
+    //~ Whether an optional value is there.
+    fn present(inout self) -> bool {
+        const fresh = self.rng.between!(0, 3) > 0 ? 1 : 0
+        const there = self.choose!(fresh) == 1
+        self.record(there ? 1 : 0)
+        there
+    }
+
+    fn boolean(inout self) -> bool = self.below!(2) == 1
+
+    //~ A `float`, including the zeros, the infinities and NaN.
+    fn real(inout self) -> float {
+        const pick = self.rng.between!(0, 11)
+        var kind = self.choose!(pick < 5 ? pick : 0)
+        if kind < 0 || kind > 4 { kind = 0 }
+        self.record(kind)
+        if kind == 1 { return -0.0 }
+        var zero = 0.0
+        if kind == 2 { return 1.0 / zero }
+        if kind == 3 { return -1.0 / zero }
+        if kind == 4 { return zero / zero }
+        const over = self.between!(-1000000, 1000000)
+        const under = self.between!(1, 1000)
+        (over to float) / (under to float)
+    }
+
+    //~ A character: mostly printable ASCII, some from further on. The simplest is `a`.
+    fn letter(inout self) -> char {
+        const c = self.below!(98)
+        if c < 95 { return ((c + 65) % 95 + 32).toCharChecked() ?? 'a' }
+        if c == 95 { return '\n' }
+        if c == 96 { return 'é' }
+        '€'
+    }
+
+    fn text(inout self) -> string {
+        var s = ""
+        var n = 0
+        while self.another!(n) {
+            const c = self.letter!()
+            s += "#c"
+            n += 1
+        }
+        s
+    }
+}

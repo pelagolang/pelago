@@ -134,6 +134,8 @@ pub mod op {
     /// `d = address of the function Sym`.
     /// The address of a foreign variable: `def, number`.
     pub const FOREIGNADDR: u16 = B + 69;
+    /// An `asm` block: `[Imm number, buffer Use]`.
+    pub const ASM: u16 = B + 70;
     pub const FUNCADDR: u16 = B + 38;
     /// `cmp a, b; jcc cc, stop`: `[Imm cc, a Use, b Use|Imm, Sym]`.
     pub const CMPSTOP: u16 = B + 39;
@@ -327,7 +329,7 @@ impl Target for X86 {
     }
 
     fn op_name(&self, o: u16) -> &'static str {
-        const NAMES: [&str; 69] = [
+        const NAMES: [&str; 70] = [
             "add",
             "sub",
             "and",
@@ -397,6 +399,7 @@ impl Target for X86 {
             "scanset",
             "fldt",
             "fstpt",
+            "asm",
         ];
         NAMES
             .get(o.wrapping_sub(op::ADD) as usize)

@@ -877,6 +877,16 @@ pub fn allocate(f: &mut MFunc, t: &dyn Target, limit: usize) -> Stats {
             }
         }
     }
+    // An `asm` block destroys what it names, whatever the allocator put there: the prologue saves those.
+    for b in &f.blocks {
+        for i in b.insts.iter().filter(|i| i.flags.has(IFlags::CALL)) {
+            for r in i.clobbers.iter() {
+                if t.regs()[r.0 as usize].callee_saved {
+                    used_callee.insert(r);
+                }
+            }
+        }
+    }
     f.used_callee_saved = used_callee;
 
     // The stores and loads around calls, by instruction.

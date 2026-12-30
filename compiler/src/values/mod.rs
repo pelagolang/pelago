@@ -55,9 +55,23 @@ fn check_modules(program: &Program, res: &Resolved, typed: &Typed) -> Vec<Diagno
     let effects = modvars::Effects::new(program, res, typed);
     let module = |i: usize| {
         let m = &program.modules[i];
-        let mut w = Walker::new(program, res, typed, m.id, &effects);
-        w.top(&m.file.stmts);
-        w.diags
+        // A `str` found stale is given its own copy of the text and the module is checked again, as the
+        // copy is then an owner like any other.
+        let mut owned = HashSet::new();
+        loop {
+            let mut w = Walker::new(program, res, typed, m.id, &effects);
+            w.owned = owned.clone();
+            w.top(&m.file.stmts);
+            if w.wants_copy.is_empty() {
+                typed
+                    .owned_views
+                    .lock()
+                    .expect("no checker panicked")
+                    .extend(owned);
+                return w.diags;
+            }
+            owned.extend(w.wants_copy);
+        }
     };
     // Each module is checked on its own, so several threads may take them; the results keep module order.
     let count = program.modules.len();
@@ -250,6 +264,9 @@ struct Walker<'a> {
     strand_fns: HashSet<DefId>,
     /// Set while gathering what is looked at when one of those names is met.
     met_strand_fn: std::cell::Cell<bool>,
+    /// The `const` texts that keep a copy of their own, and those this pass found that need one.
+    owned: HashSet<DefId>,
+    wants_copy: HashSet<DefId>,
     /// Braids a `for` loop is changing through a `strand_mut`; the body may not use them.
     lent_braids: Vec<DefId>,
     lending_closures: HashSet<u32>,
@@ -317,6 +334,8 @@ impl<'a> Walker<'a> {
             strand_closures: HashSet::new(),
             strand_fns: HashSet::new(),
             met_strand_fn: Default::default(),
+            owned: HashSet::new(),
+            wants_copy: HashSet::new(),
             lending_closures: HashSet::new(),
             ret: None,
             strand_views: HashSet::new(),
@@ -752,11 +771,25 @@ impl<'a> Walker<'a> {
         )
     }
 
+    /// A `const` text declared inside a function: it can be given a copy of its own.
+    fn can_copy(&self, d: DefId) -> bool {
+        self.binds.get(&d) == Some(&Bind::Const)
+            && self.depths.get(&d).is_some_and(|x| *x > 1)
+            && !self.strand_views.contains(&d)
+            && self
+                .typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| matches!(self.typed.types.kind_of(*t), TyKind::Str))
+    }
+
     fn local_owns(&self, d: DefId) -> bool {
-        self.typed
-            .local_tys
-            .get(&d)
-            .is_some_and(|t| self.typed.may_own(*t))
+        self.owned.contains(&d)
+            || self
+                .typed
+                .local_tys
+                .get(&d)
+                .is_some_and(|t| self.typed.may_own(*t))
     }
 
     fn holds_closure(&self, e: &Expr) -> bool {
@@ -855,6 +888,9 @@ impl<'a> Walker<'a> {
             ExprKind::Name(id) => {
                 if let Some(d) = self.def_at_use(id.span.start) {
                     out.extend(self.looks_at.get(&d).into_iter().flatten().copied());
+                    if self.owned.contains(&d) {
+                        out.insert(d);
+                    }
                     if self.strand_fns.contains(&d) {
                         self.met_strand_fn.set(true);
                     }
@@ -1062,6 +1098,9 @@ impl<'a> Walker<'a> {
                         .map(|p| p.root)
                         .filter(|d| self.is_local(*d)),
                 );
+                if self.owned.contains(&def) {
+                    into.clear();
+                }
                 self.looks_at.insert(def, into);
                 if self.lends(init) {
                     self.lending.insert(def);
@@ -1247,6 +1286,10 @@ impl<'a> Walker<'a> {
             return;
         }
         if let Some(&at) = self.state.stale.get(&d) {
+            if self.can_copy(d) && !self.owned.contains(&d) {
+                self.wants_copy.insert(d);
+                return;
+            }
             let (n, line) = (self.name_of(d), self.line_of(at));
             let src = self
                 .stale_roots
@@ -1323,6 +1366,9 @@ impl<'a> Walker<'a> {
         self.state.stale.remove(&name);
         self.strand_views.remove(&name);
         self.braid_reused.remove(&name);
+        if self.owned.contains(&name) {
+            return;
+        }
         let Some(&ty) = self.typed.local_tys.get(&name) else {
             return;
         };
@@ -1781,6 +1827,16 @@ impl<'a> Walker<'a> {
                 }
             }
             ExprKind::Paren(i) => self.expr(i, ctx),
+            // `x!` changes a variable, as an `inout` argument does.
+            ExprKind::Asm(a) => {
+                for o in &a.operands {
+                    if o.changed {
+                        self.change_place(&o.value);
+                    } else {
+                        self.expr(&o.value, Ctx::Read);
+                    }
+                }
+            }
             ExprKind::Copy(i) => self.place_read(i),
             ExprKind::Try(i) => {
                 self.expr(i, ctx);

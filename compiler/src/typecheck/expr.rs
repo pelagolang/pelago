@@ -524,6 +524,7 @@ impl<'p> Checker<'p> {
                 t
             }
             ExprKind::Labeled { label, body } => self.labeled(label, body, exp),
+            ExprKind::Asm(a) => self.asm_expr(e, a),
             ExprKind::Error => self.tt.unknown,
         }
     }
@@ -630,13 +631,16 @@ impl<'p> Checker<'p> {
                 }
                 _ => self.local_tys.get(&def).copied().unwrap_or(self.tt.unknown),
             },
-            DefKind::Fn => match self
-                .c_fn_value(def, span, exp)
-                .or_else(|| self.fn_value(def, span))
-            {
-                Some(t) => t,
-                None => self.tt.unknown,
-            },
+            DefKind::Fn => {
+                self.check_core_internal(span, def);
+                match self
+                    .c_fn_value(def, span, exp)
+                    .or_else(|| self.fn_value(def, span))
+                {
+                    Some(t) => t,
+                    None => self.tt.unknown,
+                }
+            }
             DefKind::Variant => self.variant_value(def, exp),
             DefKind::Field => self.tt.unknown,
             // A `meta N: int` parameter used as a value in the body.

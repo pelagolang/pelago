@@ -97,19 +97,28 @@ fn real_main() {
                 std::process::exit(2);
             }
         },
-        Some("api") => match args.next() {
-            Some(path) => match pelago::api::summary(std::path::Path::new(&path)) {
+        Some("api") => {
+            let mut rest: Vec<String> = args.collect();
+            let deprecated = rest.iter().any(|a| a == "--deprecated");
+            rest.retain(|a| a != "--deprecated");
+            let Some(path) = rest.first() else {
+                eprintln!("usage: pelago api [--deprecated] <package directory>");
+                std::process::exit(2);
+            };
+            let path = std::path::Path::new(path);
+            let lines = if deprecated {
+                pelago::api::deprecations(path)
+            } else {
+                pelago::api::summary(path)
+            };
+            match lines {
                 Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
                 Err(e) => {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
-            },
-            None => {
-                eprintln!("usage: pelago api <package directory>");
-                std::process::exit(2);
             }
-        },
+        }
         Some("capabilities") => {
             let rest: Vec<String> = args.collect();
             let (dir, json) = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {

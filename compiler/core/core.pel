@@ -155,6 +155,12 @@ impl show for io_error {
 
 pub ext fn print(...values: any show)
 pub ext fn assert(condition: bool)
+
+//~ In a `test` block with parameters: throws the case away when `condition` is false, without failing it.
+//~ Anywhere else it is `assert`.
+pub fn assume(condition: bool) {
+    assert(condition)
+}
 pub ext fn panic(message: string) -> never
 pub ext fn todo() -> never
 pub ext fn unreachable() -> never

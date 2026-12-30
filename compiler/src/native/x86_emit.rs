@@ -134,6 +134,7 @@ struct Em<'e, 'a> {
     fr: Frame,
     labels: Vec<Label>,
     strings: &'e [String],
+    asm: &'e [crate::ir::AsmBlock],
     cold: Vec<Cold>,
     /// The two operands of the compare whose result the flags still hold (see `CMPCMOV`).
     flags: Option<(Key, Key)>,
@@ -425,6 +426,44 @@ impl Em<'_, '_> {
             _ => self.flags = None,
         }
         self.inst_body(i);
+    }
+
+    /// Loads the operands from the buffer into their registers, runs the block, and writes the changed
+    /// ones back. The buffer's address waits on the stack, so no register is needed to find it again.
+    fn asm_block(&mut self, id: usize, buf: x86::Reg) {
+        let block = &self.asm[id];
+        let (code, operands) = (block.code.clone(), block.operands.clone());
+        let (rax, rcx, rsp) = (x86::Reg(0), x86::Reg(1), x86::Reg(4));
+        let a = &mut self.env.a;
+        let at = |base: x86::Reg, k: usize| x86::mem(base, 8 * k as i32);
+        a.push(buf);
+        for (k, o) in operands.iter().enumerate().filter(|(_, o)| o.float) {
+            a.load(rax, x86::mem(rsp, 0), 8);
+            a.fload(x86::Xmm(o.reg), at(rax, k), true);
+        }
+        for (k, o) in operands.iter().enumerate().filter(|(_, o)| !o.float) {
+            let r = x86::Reg(o.reg);
+            a.load(r, x86::mem(rsp, 0), 8);
+            a.load(r, at(r, k), 8);
+        }
+        a.bytes(&code);
+        // `rax` becomes the buffer again and keeps what the block left in it on the stack.
+        a.xchg_mem(x86::mem(rsp, 0), rax);
+        for (k, o) in operands.iter().enumerate().filter(|(_, o)| o.changed) {
+            if o.float {
+                a.fstore(at(rax, k), x86::Xmm(o.reg), true);
+            } else if o.reg != 0 {
+                a.store(at(rax, k), x86::Reg(o.reg), 8);
+            }
+        }
+        a.pop(rcx);
+        for (k, _) in operands
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.changed && !o.float && o.reg == 0)
+        {
+            a.store(at(rax, k), rcx, 8);
+        }
     }
 
     fn inst_body(&mut self, i: &MInst) {
@@ -723,6 +762,7 @@ impl Em<'_, '_> {
                 }
                 self.env.a.lea_sect(gpr(phys(&ops[0])), Sect::Data, off);
             }
+            op::ASM => self.asm_block(imm(&ops[0]) as usize, gpr(phys(&ops[1]))),
             op::FOREIGNADDR => {
                 let (d, k) = (gpr(phys(&ops[0])), imm(&ops[1]) as usize);
                 match self.env.foreign_direct.get(k).copied().flatten() {
@@ -982,6 +1022,7 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         fr,
         labels,
         strings: &f.strings,
+        asm: &f.asm,
         cold: Vec::new(),
         flags: None,
     };

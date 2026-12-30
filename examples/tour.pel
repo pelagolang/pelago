@@ -408,10 +408,33 @@ ext "C" var environ: ptr
     _: uint8 : 0
     total: uint16
 }
+meta if target.arch == x86_64 {
+    fn ticks() -> uint64 {
+        var lo: uint64 = 0
+        var hi: uint64 = 0
+        unsafe {
+            asm x86_64 (lo! in rax, hi! in rdx) { "rdtsc" }
+        }
+        lo | (hi << 32)
+    }
+    fn exit_now(code: int) {
+        unsafe {
+            asm x86_64 (nr = 60 in rax, code in rdi) clobbers (rax, rcx, r11) {
+                "syscall"
+            }
+        }
+    }
+}
 unsafe fn raw_poke(p: ptr) { }
 
 test "addition works" {
     assert(add(1, 2) == 3)
+}
+
+/// A block with parameters runs many times with generated values; `from` narrows them.
+test "sorting keeps the length" (xs: [int], n: int from 0..=9) {
+    assume(n < xs.len())
+    assert(xs.len() > n)
 }
 
 meta if target.os == linux {

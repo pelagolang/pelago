@@ -88,6 +88,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("zone", include_str!("../std/zone.pel")),
     ("timefmt", include_str!("../std/timefmt.pel")),
     ("random", include_str!("../std/random.pel")),
+    ("gen", include_str!("../std/gen.pel")),
     ("hash", include_str!("../std/hash.pel")),
     ("sha2", include_str!("../std/sha2.pel")),
     ("mac", include_str!("../std/mac.pel")),
@@ -240,7 +241,7 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
         "random",
         "Random numbers",
         "seeded generators and the secure random generator",
-        &["random", "csprng"],
+        &["random", "csprng", "gen"],
     ),
     (
         "system",

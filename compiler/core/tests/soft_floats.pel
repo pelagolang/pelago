@@ -1,5 +1,5 @@
 /// float16, float128 and float256: literals, arithmetic, comparison, conversion and printing.
-fn bits(x: float128) -> uint128 = rtCast<float128, uint128>(sink x)
+fn bits(x: float128) -> uint128 = unsafe { rtCast<float128, uint128>(sink x) }
 
 fn main() {
     const a: float128 = 1.0
@@ -15,7 +15,12 @@ fn main() {
     print(d / 3.0, (d / 3.0) * 3.0, d / 7.0 == d / 7.0)
     const h: float16 = 0.1
     print(h, h + h, 65504.0 to float16, h * 1000.0)
-    print(5 to float128, (7 to int128) to float256, (a / b).toFloat() == 1.0 / 3.0, (0.5 to float256) + (a to float256))
+    print(
+        5 to float128,
+        (7 to int128) to float256,
+        (a / b).toFloat() == 1.0 / 3.0,
+        (0.5 to float256) + (a to float256),
+    )
     const big: float128 = 1e4000
     const tiny: float128 = 1e-4940
     print(big, big * big, tiny / 2.0, -big * big, big * big - big * big)
