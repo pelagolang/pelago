@@ -104,10 +104,23 @@ struct Sel<'m> {
     cur_loc: u32,
     out_area: Option<FrameId>,
     out_size: u32,
+    /// The module's functions: a call reads how its callee takes parameters.
+    sigs: &'m [Func],
+    /// The function's `lanes` result: where its body writes it, and its type.
+    ret_lanes: Option<(FrameId, IrTy)>,
     foreign: &'m [crate::ir::ForeignFn],
     /// Comparisons whose only readers are selects in their own block: each select compares again.
     deferred: HashMap<Value, (CmpOp, Value, Value)>,
     filled: crate::ir::opt::fx::HashSet<usize>,
+}
+
+/// Memory at a constant offset.
+fn at(base: MemBase, disp: u32) -> Operand {
+    Operand::Mem {
+        base,
+        index: None,
+        disp: disp as i32,
+    }
 }
 
 fn class_of(t: IrTy) -> Class {
@@ -143,7 +156,11 @@ fn supported(f: &Func) -> bool {
 }
 
 /// Makes the MIR of a function, or `None` when this selector cannot (yet).
-pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn]) -> Option<MFunc> {
+pub fn select<'m>(
+    f: &'m Func,
+    sigs: &'m [Func],
+    foreign: &'m [crate::ir::ForeignFn],
+) -> Option<MFunc> {
     if !supported(f) {
         return None;
     }
@@ -166,6 +183,8 @@ pub fn select(f: &Func, foreign: &[crate::ir::ForeignFn]) -> Option<MFunc> {
         cur_loc: 0,
         out_area: None,
         out_size: 0,
+        sigs,
+        ret_lanes: None,
         foreign,
         deferred: HashMap::new(),
         filled,
@@ -371,18 +390,33 @@ impl<'m> Sel<'m> {
         // Parameters.
         self.cur = 0;
         let params: Vec<Value> = f.block_params(f.entry()).to_vec();
-        let tys: Vec<IrTy> = params.iter().map(|p| f.ty(*p)).collect();
+        // Each parameter's registers, in order; a `lanes` value can take several and a result place none.
+        let want: Vec<IrTy> = match &f.c_abi {
+            Some(_) => params.iter().map(|p| f.ty(*p)).collect(),
+            None => f.params.clone(),
+        };
+        let tys: Vec<IrTy> = want
+            .iter()
+            .flat_map(|t| match *t {
+                IrTy::Lanes { out: true, .. } => Vec::new(),
+                t => {
+                    let (piece, n) = t.registers();
+                    vec![piece; n]
+                }
+            })
+            .collect();
         // A function C calls says where C puts each parameter; the others use our own convention.
         let locs: Vec<AbiLoc> = match &f.c_abi {
             Some(c) => c.params.clone(),
             None => classify(&tys)
                 .into_iter()
-                .map(|l| match l {
+                .zip(&tys)
+                .map(|(l, t)| match l {
                     ArgLoc::Int(i) => AbiLoc::Int(i as u8),
                     ArgLoc::Float(i) => AbiLoc::Float(i as u8),
                     ArgLoc::Stack(k) => AbiLoc::Stack {
                         off: 8 * k as u32,
-                        bytes: 8,
+                        bytes: if *t == IrTy::V2I64 { 16 } else { 8 },
                     },
                 })
                 .collect(),
@@ -396,45 +430,42 @@ impl<'m> Sel<'m> {
                 .new_frame(end.div_ceil(8) * 8, 8, FrameKind::Incoming)
         });
         let mut copies = Vec::new();
-        for (p, loc) in params.iter().zip(&locs) {
-            if self.uses[p.0 as usize] == 0 {
+        // `lanes` parameters, to be written to memory of their own once every register has been read.
+        let mut arrived = Vec::new();
+        let mut next = 0;
+        for (p, &want) in params.iter().zip(&want) {
+            let used = self.uses[p.0 as usize] != 0;
+            if let IrTy::Lanes { bytes, out, .. } = want {
+                let size = u32::from(bytes).max(16);
+                let frame = self.mf.new_frame(size, 16, FrameKind::Slot);
+                let (piece, n) = if out {
+                    self.ret_lanes = Some((frame, want));
+                    (want, 0)
+                } else {
+                    want.registers()
+                };
+                let regs: Vec<Reg> = (0..n).map(|_| self.mf.new_vreg(class_of(piece))).collect();
+                let r = self.reg_of(*p);
+                arrived.push((r, frame, want, regs.clone()));
+                for (i, r) in regs.into_iter().enumerate() {
+                    self.param_piece(piece, locs[next + i], r, incoming, &mut copies);
+                }
+                next += n;
                 continue;
             }
-            let r = self.reg_of(*p);
-            match *loc {
-                AbiLoc::Int(i) => {
-                    copies.push((r, Operand::use_(Reg::Phys(INT_ARGS[usize::from(i)]))))
-                }
-                AbiLoc::X8 => copies.push((r, Operand::use_(Reg::Phys(x::x(8))))),
-                AbiLoc::Float(i) | AbiLoc::Both(i) => {
-                    copies.push((r, Operand::use_(Reg::Phys(x::v(i)))));
-                }
-                AbiLoc::Stack { off, bytes } => {
-                    let m = Operand::Mem {
-                        base: MemBase::Frame(incoming.expect("stack parameters")),
-                        index: None,
-                        disp: off as i32,
-                    };
-                    if class_of(f.ty(*p)) == Class::Float {
-                        self.emit(MInst::new(
-                            op::FLD,
-                            vec![
-                                Operand::def(r),
-                                m,
-                                Operand::Imm(i64::from(f.ty(*p) == IrTy::F64)),
-                            ],
-                        ));
-                    } else {
-                        let width = Operand::Imm(i64::from(bytes));
-                        self.emit(MInst::new(op::LOAD, vec![Operand::def(r), m, width]));
-                    }
-                }
-                AbiLoc::X87 | AbiLoc::Dest | AbiLoc::Target => {
-                    unreachable!("not where a parameter is")
-                }
+            if used {
+                let r = self.reg_of(*p);
+                self.param_piece(want, locs[next], r, incoming, &mut copies);
             }
+            next += 1;
         }
         self.copies(copies);
+        for (r, frame, t, regs) in arrived {
+            if !regs.is_empty() {
+                self.lanes_from_registers(t, &regs, MemBase::Frame(frame));
+            }
+            self.emit(MInst::copy(r, Operand::Frame(frame, 0)));
+        }
         // The blocks a jump back leads to start a loop.
         for (bi, b) in f.blocks.iter().enumerate() {
             for t in b.term.iter().flat_map(super::regs::successors) {
@@ -579,7 +610,30 @@ impl<'m> Sel<'m> {
         let f = self.f;
         let next = (bi + 1 < f.blocks.len()).then_some(bi + 1);
         match t {
-            Term::Return(None) => self.emit(MInst::new(op::RET, vec![]).nofall()),
+            Term::Return(None) => match self.ret_lanes {
+                Some((frame, t)) => {
+                    let (piece, _) = t.registers();
+                    let got = self.lanes_registers(t, MemBase::Frame(frame));
+                    let phys: Vec<_> = (0..got.len())
+                        .map(|i| {
+                            if piece == IrTy::V2I64 {
+                                x::v(i as u8)
+                            } else {
+                                x::x(0)
+                            }
+                        })
+                        .collect();
+                    let copies = phys
+                        .iter()
+                        .zip(&got)
+                        .map(|(p, r)| (Reg::Phys(*p), Operand::use_(*r)))
+                        .collect();
+                    self.copies(copies);
+                    let uses = phys.iter().map(|p| Operand::use_(Reg::Phys(*p))).collect();
+                    self.emit(MInst::new(op::RET, uses).nofall());
+                }
+                None => self.emit(MInst::new(op::RET, vec![]).nofall()),
+            },
             Term::Return(Some(v)) if f.c_abi.as_ref().is_some_and(|c| !c.result.is_empty()) => {
                 // `v` is the address of a struct that C takes back in registers.
                 let regs = f
@@ -968,10 +1022,10 @@ impl<'m> Sel<'m> {
                 }
             }
             Op::Call(callee, args) => {
-                self.call(args, None, Some(*callee), res);
+                self.call(args, None, Some(*callee), None, res);
             }
-            Op::CallPtr(_, _, fp, args) => {
-                self.call(args, Some(*fp), None, res);
+            Op::CallPtr(tys, _, fp, args) => {
+                self.call(args, Some(*fp), None, Some(tys), res);
             }
             Op::Slot(sz, _) => {
                 let fid = self.slot_frame[&id];
@@ -1281,29 +1335,225 @@ impl<'m> Sel<'m> {
     }
 
     /// A call: stack arguments, register arguments, the call, the result.
+    fn vload(&mut self, base: MemBase, disp: u32) -> Reg {
+        let v = self.mf.new_vreg(Class::Vec);
+        let m = at(base, disp);
+        self.emit(MInst::new(
+            op::FLD,
+            vec![Operand::def(v), m, Operand::Imm(2)],
+        ));
+        v
+    }
+
+    fn vstore(&mut self, base: MemBase, disp: u32, v: Reg) {
+        let m = at(base, disp);
+        self.emit(MInst::new(
+            op::FST,
+            vec![m, Operand::use_(v), Operand::Imm(2)],
+        ));
+    }
+
+    fn load_bytes(&mut self, base: MemBase, disp: u32, width: u32) -> Reg {
+        let t = self.new_vreg();
+        let w = Operand::Imm(i64::from(width));
+        self.emit(MInst::new(
+            op::LOAD,
+            vec![Operand::def(t), at(base, disp), w],
+        ));
+        t
+    }
+
+    fn store_bytes(&mut self, base: MemBase, disp: u32, t: Reg, width: u32) {
+        let w = Operand::Imm(i64::from(width));
+        self.emit(MInst::new(
+            op::STORE,
+            vec![at(base, disp), Operand::use_(t), w],
+        ));
+    }
+
+    /// The bytes of a mask (0 or 1 each) as the bits of one register.
+    fn pack_mask(&mut self, base: MemBase, lanes: u32) -> Reg {
+        let bits = self.new_vreg();
+        self.emit(MInst::copy(bits, Operand::Imm(0)));
+        for i in 0..lanes {
+            let t = self.load_bytes(base, i, 1);
+            if i > 0 {
+                self.emit(MInst::new(
+                    op::SHL_I,
+                    vec![
+                        Operand::def(t),
+                        Operand::use_(t),
+                        Operand::Imm(i64::from(i)),
+                    ],
+                ));
+            }
+            self.emit(MInst::new(
+                op::OR,
+                vec![Operand::def(bits), Operand::use_(bits), Operand::use_(t)],
+            ));
+        }
+        bits
+    }
+
+    /// The bits of a register as the bytes of a mask.
+    fn unpack_mask(&mut self, bits: Reg, base: MemBase, lanes: u32) {
+        for i in 0..lanes {
+            let t = self.new_vreg();
+            self.emit(MInst::copy(t, Operand::use_(bits)));
+            if i > 0 {
+                self.emit(MInst::new(
+                    op::SHR_I,
+                    vec![
+                        Operand::def(t),
+                        Operand::use_(t),
+                        Operand::Imm(i64::from(i)),
+                    ],
+                ));
+            }
+            self.emit(MInst::new(
+                op::AND,
+                vec![Operand::def(t), Operand::use_(t), Operand::Imm(1)],
+            ));
+            self.store_bytes(base, i, t, 1);
+        }
+    }
+
+    /// Brings one register's worth of a parameter from where it arrives into `r`.
+    fn param_piece(
+        &mut self,
+        t: IrTy,
+        loc: AbiLoc,
+        r: Reg,
+        incoming: Option<FrameId>,
+        copies: &mut Vec<(Reg, Operand)>,
+    ) {
+        match loc {
+            AbiLoc::Int(i) => copies.push((r, Operand::use_(Reg::Phys(INT_ARGS[usize::from(i)])))),
+            AbiLoc::X8 => copies.push((r, Operand::use_(Reg::Phys(x::x(8))))),
+            AbiLoc::Float(i) | AbiLoc::Both(i) => {
+                copies.push((r, Operand::use_(Reg::Phys(x::v(i)))));
+            }
+            AbiLoc::Stack { off, bytes } => {
+                let m = Operand::Mem {
+                    base: MemBase::Frame(incoming.expect("stack parameters")),
+                    index: None,
+                    disp: off as i32,
+                };
+                if t == IrTy::V2I64 {
+                    let width = Operand::Imm(2);
+                    self.emit(MInst::new(op::FLD, vec![Operand::def(r), m, width]));
+                } else if class_of(t) == Class::Float {
+                    let width = Operand::Imm(i64::from(t == IrTy::F64));
+                    self.emit(MInst::new(op::FLD, vec![Operand::def(r), m, width]));
+                } else {
+                    let width = Operand::Imm(i64::from(bytes));
+                    self.emit(MInst::new(op::LOAD, vec![Operand::def(r), m, width]));
+                }
+            }
+            AbiLoc::X87 | AbiLoc::Dest | AbiLoc::Target => {
+                unreachable!("not where a parameter is")
+            }
+        }
+    }
+
+    fn vector_scratch(&mut self) -> MemBase {
+        MemBase::Frame(self.mf.new_frame(16, 16, FrameKind::Slot))
+    }
+
+    /// The registers a `lanes` value at `base` travels in.
+    fn lanes_registers(&mut self, t: IrTy, base: MemBase) -> Vec<Reg> {
+        let IrTy::Lanes { bytes, mask, .. } = t else {
+            unreachable!("only `lanes` are passed like this")
+        };
+        let bytes = u32::from(bytes);
+        if mask {
+            return vec![self.pack_mask(base, bytes)];
+        }
+        if bytes < 16 {
+            // Read no more than the value has.
+            let scratch = self.vector_scratch();
+            let t = self.load_bytes(base, 0, bytes);
+            self.store_bytes(scratch, 0, t, bytes);
+            return vec![self.vload(scratch, 0)];
+        }
+        (0..bytes / 16).map(|i| self.vload(base, 16 * i)).collect()
+    }
+
+    /// Writes a `lanes` value that arrived in registers to `base`.
+    fn lanes_from_registers(&mut self, t: IrTy, regs: &[Reg], base: MemBase) {
+        let IrTy::Lanes { bytes, mask, .. } = t else {
+            unreachable!("only `lanes` are passed like this")
+        };
+        let bytes = u32::from(bytes);
+        if mask {
+            self.unpack_mask(regs[0], base, bytes);
+        } else if bytes < 16 {
+            let scratch = self.vector_scratch();
+            self.vstore(scratch, 0, regs[0]);
+            let t = self.load_bytes(scratch, 0, bytes);
+            self.store_bytes(base, 0, t, bytes);
+        } else {
+            for (i, r) in regs.iter().enumerate() {
+                self.vstore(base, 16 * i as u32, *r);
+            }
+        }
+    }
+
     fn call(
         &mut self,
         args: &[Value],
         fptr: Option<Value>,
         callee: Option<crate::ir::FuncId>,
+        sig: Option<&[IrTy]>,
         res: Option<Value>,
     ) {
         let mut regs = Vec::new();
         let mut copies = Vec::new();
         let mut stack = 0u32;
-        let tys: Vec<IrTy> = args.iter().map(|a| self.f.ty(*a)).collect();
-        for (n, (a, loc)) in args.iter().zip(classify(&tys)).enumerate() {
+        // What the callee takes: its own parameter types, or those the call states.
+        let want: Vec<IrTy> = match (callee, sig) {
+            (Some(c), _) => self.sigs[c.0 as usize].params.clone(),
+            (None, Some(sig)) => sig.to_vec(),
+            (None, None) => args.iter().map(|a| self.f.ty(*a)).collect(),
+        };
+        let mut tys = Vec::new();
+        let mut srcs = Vec::new();
+        let mut dest = None;
+        for (a, want) in args.iter().zip(&want) {
+            match *want {
+                t @ IrTy::Lanes { out: true, .. } => dest = Some((self.vr(*a), t)),
+                t @ IrTy::Lanes { .. } => {
+                    let base = MemBase::Reg(self.vr(*a));
+                    let piece = t.registers().0;
+                    for r in self.lanes_registers(t, base) {
+                        tys.push(piece);
+                        srcs.push((*a, Some(r)));
+                    }
+                }
+                t => {
+                    tys.push(t);
+                    srcs.push((*a, None));
+                }
+            }
+        }
+        for (n, (&(a, made), loc)) in srcs.iter().zip(classify(&tys)).enumerate() {
             match loc {
                 ArgLoc::Int(i) => {
                     let p = INT_ARGS[i];
                     regs.push(p);
-                    let s = self.src(*a);
+                    let s = match made {
+                        Some(r) => Operand::use_(r),
+                        None => self.src(a),
+                    };
                     copies.push((Reg::Phys(p), s));
                 }
                 ArgLoc::Float(i) => {
                     let p = x::v(i as u8);
                     regs.push(p);
-                    let s = self.src(*a);
+                    let s = match made {
+                        Some(r) => Operand::use_(r),
+                        None => self.src(a),
+                    };
                     copies.push((Reg::Phys(p), s));
                 }
                 ArgLoc::Stack(k) => {
@@ -1320,8 +1570,16 @@ impl<'m> Sel<'m> {
                         index: None,
                         disp: 8 * k as i32,
                     };
-                    if tys[n].is_float() {
-                        let r = self.vr(*a);
+                    if tys[n] == IrTy::V2I64 {
+                        let r = made.unwrap_or_else(|| self.vr(a));
+                        let width = Operand::Imm(2);
+                        self.emit(MInst::new(op::FST, vec![m, Operand::use_(r), width]));
+                        stack = stack.max(k as u32 + 2);
+                    } else if tys[n].is_float() {
+                        let r = match made {
+                            Some(r) => r,
+                            None => self.vr(a),
+                        };
                         self.emit(MInst::new(
                             op::FST,
                             vec![
@@ -1331,9 +1589,9 @@ impl<'m> Sel<'m> {
                             ],
                         ));
                     } else {
-                        let s = match self.konst(*a, false) {
+                        let s = match made.map_or_else(|| self.konst(a, false), |_| None) {
                             Some(0) => Operand::Imm(0),
-                            _ => Operand::use_(self.vr(*a)),
+                            _ => Operand::use_(made.unwrap_or_else(|| self.vr(a))),
                         };
                         self.emit(MInst::new(op::STORE, vec![m, s, Operand::Imm(8)]));
                     }
@@ -1361,6 +1619,22 @@ impl<'m> Sel<'m> {
             op::CALLR
         };
         self.emit(MInst::new(opc, ops).call(call_clobbers()));
+        if let Some((ptr, t)) = dest {
+            let (piece, n) = t.registers();
+            let got: Vec<Reg> = (0..n)
+                .map(|i| {
+                    let d = self.mf.new_vreg(class_of(piece));
+                    let from = if piece == IrTy::V2I64 {
+                        x::v(i as u8)
+                    } else {
+                        x::x(0)
+                    };
+                    self.emit(MInst::copy(d, Operand::use_(Reg::Phys(from))));
+                    d
+                })
+                .collect();
+            self.lanes_from_registers(t, &got, MemBase::Reg(ptr));
+        }
         if let Some(r) = res {
             let d = self.reg_of(r);
             let from = if self.f.ty(r).is_float() {

@@ -765,7 +765,7 @@ impl<'a> Lowerer<'a> {
             Repr::Mem(_) => RetPass::Sret,
         };
         if ret_pass == RetPass::Sret {
-            ir_params.push(IrTy::Ptr);
+            ir_params.push(self.abi_ty(ret, None, true));
         }
         for (t, mode) in srcs {
             let t = self.conc_with(t, map);
@@ -773,7 +773,7 @@ impl<'a> Lowerer<'a> {
             match pass {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
-                Pass::Ptr => ir_params.push(IrTy::Ptr),
+                Pass::Ptr => ir_params.push(self.abi_ty(t, mode, false)),
             }
             params.push((pass, t, mode));
         }
@@ -787,6 +787,21 @@ impl<'a> Lowerer<'a> {
             ret_pass,
             ir_params,
             ir_ret,
+        }
+    }
+
+    /// How a value that the IR passes by address is typed in a signature: as [`IrTy::Lanes`] when native code
+    /// passes it in registers (`lanes` of at most 64 bytes, but not one to be changed in place).
+    pub(crate) fn abi_ty(&mut self, t: Ty, mode: Option<Mode>, out: bool) -> IrTy {
+        let array = self.through_lanes(t);
+        if array == t || mode == Some(Mode::Inout) {
+            return IrTy::Ptr;
+        }
+        let mask =
+            matches!(self.kind(array), TyKind::Array(e, _) if matches!(self.kind(e), TyKind::Bool));
+        match u8::try_from(self.layout(t).size) {
+            Ok(bytes) if (1..=64).contains(&bytes) => IrTy::Lanes { bytes, mask, out },
+            _ => IrTy::Ptr,
         }
     }
 
@@ -1044,7 +1059,7 @@ impl<'a> Lowerer<'a> {
                 matches!(p, Pass::Val(_)) && *m != Some(Mode::Sink) && !self.needs_drop(*t)
             })
         {
-            let tys: Vec<IrTy> = sig.ir_params[next..].to_vec();
+            let tys: Vec<IrTy> = sig.ir_params[next..].iter().map(|t| t.value()).collect();
             let head = self.new_block(&tys);
             let args: Vec<Value> = ir_params[next..].to_vec();
             self.jump(head, args);

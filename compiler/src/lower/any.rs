@@ -219,7 +219,7 @@ impl<'a> Lowerer<'a> {
             let tname = self.unique_name(format!("any<{}.{}>", self.show_ty(t), name));
             let mut ir_params: Vec<IrTy> = Vec::new();
             if sig.ret_pass == RetPass::Sret {
-                ir_params.push(IrTy::Ptr);
+                ir_params.push(sig.ir_params[0]);
             }
             ir_params.push(IrTy::Ptr);
             let skip = usize::from(sig.ret_pass == RetPass::Sret)

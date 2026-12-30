@@ -257,7 +257,7 @@ impl<'a> Lowerer<'a> {
             return self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), at);
         }
         let sig = self.sig_of(&info, &HashMap::new());
-        let own: Vec<IrTy> = sig.ir_params.clone();
+        let own: Vec<IrTy> = sig.ir_params.iter().map(|t| t.value()).collect();
         let ret_signed = self.is_signed(sig.ret);
         let id = self.c_wrapper(target, &own, sig.ir_ret, ret_signed, &name)?;
         self.emit(Op::FuncAddr(id), Some(IrTy::Ptr), at)

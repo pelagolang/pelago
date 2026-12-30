@@ -1,0 +1,92 @@
+/// Lanes passed to and returned by functions, closures, methods, a method table and the glue the compiler
+/// writes: 16 bytes travel in a vector register, arguments past the eighth on the stack.
+import std.simd
+import { lanes } = std.simd
+
+type ints = lanes<int32, 4>
+type floats = lanes<float, 2>
+
+fn add3(a: ints, n: int, b: ints, x: float, c: floats, d: ints) -> ints {
+    print(n, x, c)
+    a + b + d
+}
+
+fn many(
+    a: ints,
+    b: ints,
+    c: ints,
+    d: ints,
+    e: ints,
+    f: ints,
+    g: ints,
+    h: ints,
+    i: ints,
+    p: int,
+    j: ints,
+) -> ints {
+    print(p)
+    a + b + c + d + e + f + g + h + i + j
+}
+
+fn apply(f: fn(ints, ints) -> ints, a: ints, b: ints) -> ints = f(a, b)
+
+struct box_ { v: ints }
+
+impl box_ {
+    fn plus(self, w: ints) -> ints = self.v + w
+}
+
+fn keep(sink a: ints) -> ints = a
+
+fn main() {
+    const a: ints = [1, 2, 3, 4]
+    const b: ints = [10, 20, 30, 40]
+    print(add3(a, 7, b, 2.5, [1.0, 2.0], a))
+    var acc = a
+    for i in 0..1000 {
+        if i == 999 {
+            acc = many(a, b, a, b, a, b, a, b, acc, i, a)
+        } else {
+            acc += a
+        }
+    }
+    print(acc)
+    print(apply((x, y) ~> x + y * 2, a, b))
+    const bx = box_ { v: a }
+    print(bx.plus(b), keep(b))
+    const k = (x: ints) ~> x + a
+    print(k(b))
+    results()
+}
+
+struct shape_ { n: int }
+impl shape_ {
+    fn make(self) -> ints = ints.splat(self.n.wrapToInt32())
+}
+
+open obj base_ {
+    n: int
+    open fn row(self) -> ints = [1, 1, 1, 1]
+}
+obj kid_: base_ {
+    override fn row(self) -> ints = ints.splat(self.n.wrapToInt32())
+}
+
+fn early(a: ints, k: int) -> ints {
+    if k > 0 { return a }
+    a + a
+}
+
+fn pick(a: ints) -> ints ! parse_error = ok(early(a, 1))
+
+fn results() {
+    const a: ints = [5, 6, 7, 8]
+    const s = shape_ { n: 3 }
+    print(s.make(), early(a, 1), early(a, 0))
+    const f = (x: ints, k: int) ~> early(x, k)
+    print(f(a, 0), pick(a))
+    const g = (x: ints) ~> x * x
+    print(g(a))
+    const o: base_ = kid_ { n: 9 }
+    print(o.row(), base_ { n: 1 }.row())
+}

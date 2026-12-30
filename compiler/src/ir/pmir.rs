@@ -134,6 +134,10 @@ impl W<'_> {
             IrTy::Ptr => self.num(4),
             IrTy::Void => self.num(5),
             IrTy::V2I64 => self.num(6),
+            IrTy::Lanes { bytes, mask, out } => {
+                self.num(7);
+                self.num(u64::from(bytes) << 2 | u64::from(mask) << 1 | u64::from(out));
+            }
         }
     }
     fn tys(&mut self, v: &[IrTy]) {
@@ -525,6 +529,14 @@ impl<'a> R<'a> {
             4 => IrTy::Ptr,
             5 => IrTy::Void,
             6 => IrTy::V2I64,
+            7 => {
+                let n = self.num()?;
+                IrTy::Lanes {
+                    bytes: u8::try_from(n >> 2).ok()?,
+                    mask: n & 2 != 0,
+                    out: n & 1 != 0,
+                }
+            }
             _ => return None,
         })
     }

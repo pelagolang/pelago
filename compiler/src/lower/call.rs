@@ -504,7 +504,15 @@ impl<'a> Lowerer<'a> {
                     self.load_at(recv, 0, IrTy::Ptr)
                 };
                 let f = self.load_at(table, (slot * 8) as u32, IrTy::Ptr);
-                let tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
+                let mut tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
+                // The thunk takes the receiver by address and everything else as the method does.
+                if tys.len() == sig.ir_params.len() {
+                    for (i, t) in sig.ir_params.iter().enumerate() {
+                        if i != at {
+                            tys[i] = *t;
+                        }
+                    }
+                }
                 let result = self.emit(
                     Op::CallPtr(tys, ret_ir.unwrap_or(IrTy::Void), f, ir_args),
                     ret_ir,

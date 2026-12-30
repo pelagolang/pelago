@@ -77,7 +77,7 @@ impl<'a> Lowerer<'a> {
         };
         let mut ir_params = Vec::new();
         if ret_pass == RetPass::Sret {
-            ir_params.push(IrTy::Ptr);
+            ir_params.push(self.abi_ty(ret, None, true));
         }
         // The environment.
         ir_params.push(IrTy::Ptr);
@@ -88,7 +88,7 @@ impl<'a> Lowerer<'a> {
             match pass {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
-                Pass::Ptr => ir_params.push(IrTy::Ptr),
+                Pass::Ptr => ir_params.push(self.abi_ty(t, p.mode, false)),
             }
             params.push((pass, t, p.mode));
         }
@@ -623,7 +623,7 @@ format!(
                 (_, None) => return Res::Never,
             }
         }
-        let param_tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
+        let param_tys = sig.ir_params.clone();
         let (ret_ir, res_ty) = match sig.ret_pass {
             RetPass::Val(t) => (t, Some(t)),
             _ => (IrTy::Void, None),
