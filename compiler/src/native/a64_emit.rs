@@ -169,6 +169,7 @@ struct Em<'e, 'a> {
     fr: Frame,
     labels: Vec<Label>,
     strings: &'e [String],
+    asm: &'e [crate::ir::AsmBlock],
     cold: Vec<Cold>,
     used: [bool; 4],
     /// The location of the instruction being emitted (`Span::at`; 0 for none).
@@ -633,6 +634,50 @@ impl Em<'_, '_> {
         }
     }
 
+    /// Loads the operands from the buffer into their registers, runs the block, and writes the changed
+    /// ones back. The buffer's address waits on the stack, so no register is needed to find it again.
+    fn asm_block(&mut self, id: usize, buf: u32) {
+        const LDR: u32 = 0xf940_0000;
+        const STR: u32 = 0xf900_0000;
+        const LDR_D: u32 = 0xfd40_0000;
+        const STR_D: u32 = 0xfd00_0000;
+        const SP: u32 = 31;
+        // `[base, 8 * slot]`
+        let at = |op: u32, t: u32, base: u32, slot: usize| op | (slot as u32) << 10 | base << 5 | t;
+        let asm = self.asm;
+        let block = &asm[id];
+        let a = &mut self.env.a;
+        a.word(0xf81f_0fe0 | buf); // str buf, [sp, #-16]!
+        for (k, o) in block.operands.iter().enumerate().filter(|(_, o)| o.float) {
+            a.word(at(LDR, 16, SP, 0));
+            a.word(at(LDR_D, u32::from(o.reg), 16, k));
+        }
+        for (k, o) in block.operands.iter().enumerate().filter(|(_, o)| !o.float) {
+            a.word(at(LDR, u32::from(o.reg), SP, 0));
+            a.word(at(LDR, u32::from(o.reg), u32::from(o.reg), k));
+        }
+        for w in block.code.as_chunks::<4>().0 {
+            a.word(u32::from_le_bytes(*w));
+        }
+        // `x16` waits next to the buffer's address, then becomes it.
+        a.word(at(STR, 16, SP, 1));
+        a.word(at(LDR, 16, SP, 0));
+        for (k, o) in block.operands.iter().enumerate().filter(|(_, o)| o.changed) {
+            if o.float {
+                a.word(at(STR_D, u32::from(o.reg), 16, k));
+            } else if o.reg != 16 {
+                a.word(at(STR, u32::from(o.reg), 16, k));
+            }
+        }
+        for (k, o) in block.operands.iter().enumerate() {
+            if o.changed && !o.float && o.reg == 16 {
+                a.word(at(LDR, 17, SP, 1));
+                a.word(at(STR, 17, 16, k));
+            }
+        }
+        a.word(0x9100_43ff); // add sp, sp, #16
+    }
+
     fn inst(&mut self, i: &MInst, next: Option<u32>) {
         self.loc = i.loc;
         let ops = &i.ops;
@@ -874,6 +919,7 @@ impl Em<'_, '_> {
                 let off = self.env.data_off[imm(&ops[1]) as usize];
                 self.a().lea_sect(r(&ops[0]), Sect::Data, off);
             }
+            op::ASM => self.asm_block(imm(&ops[0]) as usize, u32::from(phys(&ops[1]).0)),
             op::FOREIGNADDR => {
                 let (d, k) = (r(&ops[0]), imm(&ops[1]) as usize);
                 match self.env.foreign_direct.get(k).copied().flatten() {
@@ -1063,6 +1109,7 @@ pub fn emit(env: &mut Env, f: &MFunc, label: Label) {
         fr,
         labels,
         strings: &f.strings,
+        asm: &f.asm,
         cold: Vec::new(),
         used: [false; 4],
         loc: 0,

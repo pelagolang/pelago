@@ -524,6 +524,7 @@ impl<'p> Checker<'p> {
                 t
             }
             ExprKind::Labeled { label, body } => self.labeled(label, body, exp),
+            ExprKind::Asm(a) => self.asm_expr(e, a),
             ExprKind::Error => self.tt.unknown,
         }
     }

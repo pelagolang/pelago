@@ -472,6 +472,7 @@ impl<'a> Lowerer<'a> {
         match &e.kind {
             ExprKind::Block(b) => self.block(b, None, want),
             ExprKind::Unsafe(b) => self.block(b, None, want),
+            ExprKind::Asm(a) => self.asm_expr(e, a),
             ExprKind::If(i) => self.if_expr(e, i, false, None, want),
             ExprKind::MetaIf(i) => self.meta_if(i, None, want),
             ExprKind::Meta(inner) => self.meta_expr(e, inner, None),

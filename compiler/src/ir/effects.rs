@@ -380,6 +380,8 @@ fn breaks(promise: Promise, op: &Op, mark: Option<DynCall>) -> Option<&'static s
         (Promise::NoAlloc, Op::Free(..)) => Some("frees heap memory"),
         (_, Op::CallForeign(..)) if !assumed => Some("calls C code"),
         (_, Op::Os(Os::Syscall, ..)) => Some("makes a raw system call"),
+        // What it does cannot be read off the IR.
+        (_, Op::Asm(..)) => Some("has an `asm` block"),
         (Promise::NoWait | Promise::Pure, Op::Print(..)) => Some("prints"),
         (Promise::NoWait, Op::Os(Os::Sleep, ..)) => Some("sleeps"),
         (Promise::NoWait, Op::Os(Os::FutexWait, ..)) => Some("waits for another thread"),

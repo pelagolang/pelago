@@ -408,6 +408,23 @@ ext "C" var environ: ptr
     _: uint8 : 0
     total: uint16
 }
+meta if target.arch == x86_64 {
+    fn ticks() -> uint64 {
+        var lo: uint64 = 0
+        var hi: uint64 = 0
+        unsafe {
+            asm x86_64 (lo! in rax, hi! in rdx) { "rdtsc" }
+        }
+        lo | (hi << 32)
+    }
+    fn exit_now(code: int) {
+        unsafe {
+            asm x86_64 (nr = 60 in rax, code in rdi) clobbers (rax, rcx, r11) {
+                "syscall"
+            }
+        }
+    }
+}
 unsafe fn raw_poke(p: ptr) { }
 
 test "addition works" {

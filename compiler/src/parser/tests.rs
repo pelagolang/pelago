@@ -1358,3 +1358,10 @@ fn attributes_take_named_arguments() {
         "takes no named arguments",
     );
 }
+
+#[test]
+fn asm_blocks() {
+    let src = "asm x86_64 (in a, out b, c!) clobbers (rcx) { \"mov #b, #a\" }\nasm()\n";
+    assert_eq!(all(src).len(), 2);
+    assert!(!errors("asm x86_64 { mov }").is_empty());
+}
