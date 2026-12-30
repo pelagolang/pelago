@@ -119,7 +119,7 @@ fn dial(at: ip.endpoint, deadline: int) -> stream ! io_error {
         const fd = sys.open(at, false)
         if fd < 0 { return err(failed(fd, "connecting to", "#at")) }
         const made = stream(fd)
-        const rc = sys.dial(fd, at, deadline)
+        const rc = tries == 16 ? sys.dial(fd, at, deadline) : sys.dialElsewhere(fd, at, deadline)
         if rc >= 0 { return ok(sink made) }
         tries -= 1
         /// Another socket gets another local port.

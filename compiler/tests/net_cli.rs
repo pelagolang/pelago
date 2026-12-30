@@ -326,7 +326,10 @@ fn main() -> void ! io_error {
     const echo = spawn([sink at] () ~> {
         var s = switch tcp.connect(at) {
             case ok(c): c
-            case err(e): panic("no connect, code #(e.code): #e")
+            case err(e): {
+                io.eprint("<echo no connect, code #(e.code)>")
+                panic("no connect")
+            }
         }
         var buf: [byte] = [0, 0, 0, 0]
         var n = 0
