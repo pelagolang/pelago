@@ -23,6 +23,11 @@ pub interface lanenumber {
     //~ 6 `&`, 7 `|`, 8 `^`, 9 saturating `+`, 10 saturating `-`, 11 wrapping `*`, 12 the root of `b`,
     //~ 13 the smaller, 14 the larger.
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool
+    //~ The same for a comparison, `rel` 0 `==` to 5 `>=` in the order of `rtVecCompare`, writing one `bool` per
+    //~ lane to `out`.
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool
+    //~ The same for `*out = m ? *a : *b`.
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool
 }
 
 //~ What float lanes need of their element.
@@ -93,6 +98,43 @@ impl lanenumber for int8 {
             return true
         }
         false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if rel == 0 {
+            rtVecCompare(0, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(1, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(2, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(3, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(4, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(5, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        rtVecChoose(1, out, m, a, b)
+        true
     }
 }
 
@@ -167,6 +209,43 @@ impl lanenumber for int16 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if rel == 0 {
+            rtVecCompare(32, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(33, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(34, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(35, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(36, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(37, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        rtVecChoose(2, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for int32 {
@@ -220,6 +299,43 @@ impl lanenumber for int32 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(64, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(65, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(66, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(67, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(68, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(69, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for int {
@@ -271,6 +387,16 @@ impl lanenumber for int {
             rtVecChecked(15, out, b)
             return true
         }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
         false
     }
 }
@@ -342,6 +468,43 @@ impl lanenumber for uint8 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if rel == 0 {
+            rtVecCompare(8, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(9, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(10, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(11, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(12, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(13, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        rtVecChoose(1, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for uint16 {
@@ -407,6 +570,43 @@ impl lanenumber for uint16 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if rel == 0 {
+            rtVecCompare(40, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(41, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(42, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(43, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(44, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(45, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        rtVecChoose(2, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for uint32 {
@@ -460,6 +660,43 @@ impl lanenumber for uint32 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(72, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(73, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(74, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(75, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(76, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(77, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for uint64 {
@@ -511,6 +748,16 @@ impl lanenumber for uint64 {
             rtVecChecked(13, out, b)
             return true
         }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
         false
     }
 }
@@ -570,6 +817,43 @@ impl lanenumber for float32 {
         }
         false
     }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(80, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(81, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(82, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(83, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(84, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(85, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
 }
 
 impl lanenumber for float {
@@ -625,6 +909,16 @@ impl lanenumber for float {
             rtVecBin(37, out, b)
             return true
         }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
         false
     }
 }
@@ -818,38 +1112,92 @@ impl<T: clone, meta N: int> lanes<T, N> {
     }
 }
 
-impl<T: eq + clone, meta N: int> lanes<T, N> {
+impl<T: eq + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
     fn isEq(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] == b.items[i] }
+        if !self.items[0].laneCompare(
+            0,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] == b.items[i] }
+        }
         lanes { items: out }
     }
+    @inline_always
     fn isNe(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        if !self.items[0].laneCompare(
+            1,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        }
         lanes { items: out }
     }
 }
 
 impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
     fn isLt(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] < b.items[i] }
+        if !self.items[0].laneCompare(
+            2,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] < b.items[i] }
+        }
         lanes { items: out }
     }
+    @inline_always
     fn isLe(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] <= b.items[i] }
+        if !self.items[0].laneCompare(
+            3,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] <= b.items[i] }
+        }
         lanes { items: out }
     }
+    @inline_always
     fn isGt(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] > b.items[i] }
+        if !self.items[0].laneCompare(
+            4,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] > b.items[i] }
+        }
         lanes { items: out }
     }
+    @inline_always
     fn isGe(self, b: lanes<T, N>) -> lanes<bool, N> {
         var out = [false; N]
-        for i in 0..N { out[i] = self.items[i] >= b.items[i] }
+        if !self.items[0].laneCompare(
+            5,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] >= b.items[i] }
+        }
         lanes { items: out }
     }
     //~ The smaller of each pair, as the scalar `min`.
@@ -1244,10 +1592,14 @@ impl<meta N: int> lanes<bool, N> {
     }
 
     //~ `a` where the lane is true, else `b`.
-    fn choose<U: clone>(self, a: lanes<U, N>, b: lanes<U, N>) -> lanes<U, N> {
+    @inline_always
+    fn choose<U: lanenumber + clone>(self, a: lanes<U, N>, b: lanes<U, N>) -> lanes<U, N> {
         var out = copy b.items
-        for i in 0..N {
-            if self.items[i] { out[i] = copy a.items[i] }
+        const m = rtAddrOf(self.items)
+        if !b.items[0].laneChoose(N, rtAddrOf(out), m, rtAddrOf(a.items), rtAddrOf(b.items)) {
+            for i in 0..N {
+                if self.items[i] { out[i] = copy a.items[i] }
+            }
         }
         lanes { items: out }
     }

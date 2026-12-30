@@ -1051,6 +1051,22 @@ impl Em<'_, '_> {
                             [VAlu::UMinB, VAlu::UMaxB, VAlu::SMinH, VAlu::SMaxH];
                         self.env.a.valu(INTS[k - 30], d, s);
                     }
+                    38..=43 => {
+                        const CMP: [VAlu; 6] = [
+                            VAlu::EqB,
+                            VAlu::EqH,
+                            VAlu::EqS,
+                            VAlu::GtB,
+                            VAlu::GtH,
+                            VAlu::GtS,
+                        ];
+                        self.env.a.valu(CMP[k - 38], d, s);
+                    }
+                    44..=49 => self.env.a.vfcmp((k - 44) as u8 % 3, k >= 47, d, s),
+                    50..=53 => {
+                        const MOVES: [VAlu; 4] = [VAlu::PackH, VAlu::PackS, VAlu::ZipB, VAlu::ZipH];
+                        self.env.a.valu(MOVES[k - 50], d, s);
+                    }
                     // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
                     _ => {
                         let op = if k.is_multiple_of(2) {

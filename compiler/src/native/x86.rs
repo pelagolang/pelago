@@ -169,6 +169,16 @@ pub enum VAlu {
     UMaxB = 0xDE,
     SMinH = 0xEA,
     SMaxH = 0xEE,
+    EqB = 0x74,
+    EqH = 0x75,
+    EqS = 0x76,
+    GtB = 0x64,
+    GtH = 0x65,
+    GtS = 0x66,
+    PackH = 0x63,
+    PackS = 0x6B,
+    ZipB = 0x60,
+    ZipH = 0x61,
 }
 
 /// Scalar floating-point arithmetic.
@@ -1163,6 +1173,13 @@ impl Asm {
     /// Lane-wise 64-bit integer operation on two SSE registers (two lanes of an `i64`).
     pub fn valu(&mut self, op: VAlu, dst: Xmm, src: Xmm) {
         self.sse(Some(0x66), false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cmpps` (or with `double` `cmppd`): 0 equal, 1 less, 2 less or equal.
+    pub fn vfcmp(&mut self, kind: u8, double: bool, dst: Xmm, src: Xmm) {
+        let prefix = double.then_some(0x66);
+        self.sse(prefix, false, &[0x0F, 0xC2], dst.0, Rm::Reg(src.0));
+        self.bytes(&[kind]);
     }
 
     /// `addps`, `mulpd` and the like: four `f32`, or with `double` two `f64`.

@@ -1131,7 +1131,31 @@ impl Em<'_, '_> {
                 } else {
                     (x, y)
                 };
-                if let Some(&word) = WORDS.get(k) {
+                // Comparisons, narrowing (`uzp1`) and widening (`zip1`) of masks. "Less" is "greater" with
+                // the operands the other way round.
+                const MASKS: [u32; 16] = [
+                    0x6E20_8C00, // cmeq .16b
+                    0x6E60_8C00, // cmeq .8h
+                    0x6EA0_8C00, // cmeq .4s
+                    0x4E20_3400, // cmgt .16b
+                    0x4E60_3400, // cmgt .8h
+                    0x4EA0_3400, // cmgt .4s
+                    0x4E20_E400, // fcmeq .4s
+                    0x6EA0_E400, // fcmgt .4s
+                    0x6E20_E400, // fcmge .4s
+                    0x4E60_E400, // fcmeq .2d
+                    0x6EE0_E400, // fcmgt .2d
+                    0x6E60_E400, // fcmge .2d
+                    0x4E00_1800, // uzp1 .16b
+                    0x4E40_1800, // uzp1 .8h
+                    0x4E00_3800, // zip1 .16b
+                    0x4E40_3800, // zip1 .8h
+                ];
+                if (38..54).contains(&k) {
+                    let swapped = matches!(k, 45 | 46 | 48 | 49);
+                    let (x, y) = if swapped { (y, x) } else { (x, y) };
+                    self.a().vec3(MASKS[k - 38], d, x, y);
+                } else if let Some(&word) = WORDS.get(k) {
                     self.a().vec3(word, d, x, y);
                 } else {
                     // `a < b ? a : b` and `a > b ? a : b`, which `fmin` and `fmax` are not: compare into the

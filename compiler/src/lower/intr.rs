@@ -219,6 +219,31 @@ impl<'a> Lowerer<'a> {
                     None => Res::Never,
                 }
             }
+            "rtVecCompare" | "rtVecChoose" => {
+                let k = args.first().and_then(|a| match a.value.kind {
+                    ExprKind::Int => crate::typecheck::literal_value(self.src_text(a.value.span)),
+                    _ => None,
+                });
+                let Some(kind) = k.filter(|k| (0..96).contains(k)) else {
+                    return self.unsupported(sp, "a vector operation needs its number");
+                };
+                let mut at = Vec::new();
+                for i in 1..args.len() {
+                    let Some(p) = self.arg_scalar(args, i) else {
+                        return Res::Never;
+                    };
+                    at.push(p);
+                }
+                let done = if name == "rtVecCompare" {
+                    self.vector_compare(kind as u32, at[0], at[1], at[2], sp)
+                } else {
+                    self.vector_choose(kind as u32, [at[0], at[1], at[2], at[3]], sp)
+                };
+                match done {
+                    Some(()) => Res::Unit,
+                    None => Res::Never,
+                }
+            }
             "rtScanSet" => {
                 let (Some(p), Some(table)) = (self.arg_scalar(args, 0), self.arg_scalar(args, 1))
                 else {
@@ -1027,13 +1052,133 @@ impl Lowerer<'_> {
     }
 }
 
+impl Lowerer<'_> {
+    fn vbin(&mut self, o: crate::ir::VBin, a: Value, b: Value, sp: Span) -> Option<Value> {
+        self.emit(Op::VBin(o, a, b), Some(IrTy::V2I64), sp)
+    }
+
+    fn vsplat(&mut self, word: u64, sp: Span) -> Option<Value> {
+        let k = self.i64c(word as i64);
+        self.emit(Op::VUn(crate::ir::VUn::Splat, k), Some(IrTy::V2I64), sp)
+    }
+
+    /// Moves the first `bytes` (4, 8 or 16) bytes from one address to another.
+    fn move_low(&mut self, to: Value, from: Value, bytes: u32, sp: Span) -> Option<()> {
+        let ty = match bytes {
+            4 => IrTy::I32,
+            8 => IrTy::I64,
+            _ => IrTy::V2I64,
+        };
+        let x = self.emit(Op::Load(ty, from), Some(ty), sp)?;
+        self.emit(Op::Store(to, x), None, sp);
+        Some(())
+    }
+
+    fn vector_compare(
+        &mut self,
+        kind: u32,
+        out: Value,
+        a: Value,
+        b: Value,
+        sp: Span,
+    ) -> Option<()> {
+        use crate::ir::VBin;
+        let (lg, class, rel) = (kind / 32, kind / 8 % 4, kind % 8);
+        let v = IrTy::V2I64;
+        let mut x = self.emit(Op::Load(v, a), Some(v), sp)?;
+        let mut y = self.emit(Op::Load(v, b), Some(v), sp)?;
+        let ones = self.vsplat(u64::MAX, sp)?;
+        let mut mask = if class == 2 {
+            let [eq, lt, le] = if lg == 2 {
+                [VBin::FEqS, VBin::FLtS, VBin::FLeS]
+            } else {
+                [VBin::FEqD, VBin::FLtD, VBin::FLeD]
+            };
+            match rel {
+                0 => self.vbin(eq, x, y, sp)?,
+                1 => {
+                    let same = self.vbin(eq, x, y, sp)?;
+                    self.vbin(VBin::Xor, same, ones, sp)?
+                }
+                2 => self.vbin(lt, x, y, sp)?,
+                3 => self.vbin(le, x, y, sp)?,
+                4 => self.vbin(lt, y, x, sp)?,
+                _ => self.vbin(le, y, x, sp)?,
+            }
+        } else {
+            let (eq, gt) = match lg {
+                0 => (VBin::EqB, VBin::GtB),
+                1 => (VBin::EqH, VBin::GtH),
+                _ => (VBin::EqS, VBin::GtS),
+            };
+            // Unsigned order is signed order with the top bit of every lane flipped.
+            if class == 1 && rel >= 2 {
+                let width = 8 << lg;
+                let tops = (0..64 / width).fold(0u64, |m, i| m | 1 << (i * width + width - 1));
+                let tops = self.vsplat(tops, sp)?;
+                x = self.vbin(VBin::Xor, x, tops, sp)?;
+                y = self.vbin(VBin::Xor, y, tops, sp)?;
+            }
+            // `!=`, `<=` and `>=` are the other relation turned over.
+            let plain = match rel {
+                0 | 1 => self.vbin(eq, x, y, sp)?,
+                2 | 5 => self.vbin(gt, y, x, sp)?,
+                _ => self.vbin(gt, x, y, sp)?,
+            };
+            if matches!(rel, 1 | 3 | 5) {
+                self.vbin(VBin::Xor, plain, ones, sp)?
+            } else {
+                plain
+            }
+        };
+        if lg == 2 {
+            mask = self.vbin(VBin::PackS, mask, mask, sp)?;
+        }
+        if lg >= 1 {
+            mask = self.vbin(VBin::PackH, mask, mask, sp)?;
+        }
+        let low = self.vsplat(0x0101_0101_0101_0101, sp)?;
+        let bools = self.vbin(VBin::And, mask, low, sp)?;
+        let slot = self.slot_bytes(16, 16);
+        self.emit(Op::Store(slot, bools), None, sp);
+        self.move_low(out, slot, 16 >> lg, sp)
+    }
+
+    /// `[out, mask, a, b]` are addresses.
+    fn vector_choose(&mut self, width: u32, [out, m, a, b]: [Value; 4], sp: Span) -> Option<()> {
+        use crate::ir::VBin;
+        let v = IrTy::V2I64;
+        let slot = self.slot_bytes(16, 16);
+        self.move_low(slot, m, 16 / width, sp)?;
+        let bools = self.emit(Op::Load(v, slot), Some(v), sp)?;
+        let zero = self.vsplat(0, sp)?;
+        let mut mask = self.vbin(VBin::GtB, bools, zero, sp)?;
+        if width >= 2 {
+            mask = self.vbin(VBin::ZipB, mask, mask, sp)?;
+        }
+        if width == 4 {
+            mask = self.vbin(VBin::ZipH, mask, mask, sp)?;
+        }
+        let x = self.emit(Op::Load(v, a), Some(v), sp)?;
+        let y = self.emit(Op::Load(v, b), Some(v), sp)?;
+        let ones = self.vsplat(u64::MAX, sp)?;
+        let other = self.vbin(VBin::Xor, mask, ones, sp)?;
+        let x = self.vbin(VBin::And, x, mask, sp)?;
+        let y = self.vbin(VBin::And, y, other, sp)?;
+        let r = self.vbin(VBin::Or, x, y, sp)?;
+        self.emit(Op::Store(out, r), None, sp);
+        Some(())
+    }
+}
+
 /// The operation `rtVecBin` names by number; `std.simd` writes these numbers.
 fn vector_op(k: i64) -> Option<crate::ir::VBin> {
     use crate::ir::VBin::*;
     let ops = [
         Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS, FAddS, FSubS, FMulS, FDivS,
         FAddD, FSubD, FMulD, FDivD, QAddSB, QAddSH, QAddUB, QAddUH, QSubSB, QSubSH, QSubUB, QSubUH,
-        MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD, FMaxD,
+        MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD, FMaxD, EqB, EqH,
+        EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB, ZipH,
     ];
     ops.get(usize::try_from(k).ok()?).copied()
 }

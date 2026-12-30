@@ -272,7 +272,9 @@ pub enum VUn {
 /// lanes; a `B`, `H` or `S` suffix means 8, 16 or 32-bit lanes. Integer ones wrap; `F..S` and `F..D` are
 /// IEEE on four `f32` or two `f64`. `Q..` saturates, signed (`S`) or unsigned (`U`). `FSqrt..` is the root of
 /// the second operand; the first is not read. `..Min` is `a < b ? a : b` and `..Max` is `a > b ? a : b` in each
-/// lane, so a NaN or two zeros give the second.
+/// lane, so a NaN or two zeros give the second. Comparisons give all ones or all zeros per lane (`Gt` is signed).
+/// `Pack..` narrows the 16-bit (`H`) or 32-bit (`S`) masks of the two operands to half as wide; `Zip..` puts the
+/// lanes of the low halves of the two side by side: with a mask twice, a mask twice as wide.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VBin {
     /// Two `i64`s, the first in lane 0 and the second in lane 1.
@@ -315,6 +317,22 @@ pub enum VBin {
     FMaxS,
     FMinD,
     FMaxD,
+    EqB,
+    EqH,
+    EqS,
+    GtB,
+    GtH,
+    GtS,
+    FEqS,
+    FLtS,
+    FLeS,
+    FEqD,
+    FLtD,
+    FLeD,
+    PackH,
+    PackS,
+    ZipB,
+    ZipH,
 }
 
 impl VBin {
@@ -359,6 +377,22 @@ impl VBin {
             VBin::FMaxS => "vfmaxs",
             VBin::FMinD => "vfmind",
             VBin::FMaxD => "vfmaxd",
+            VBin::EqB => "veqb",
+            VBin::EqH => "veqh",
+            VBin::EqS => "veqs",
+            VBin::GtB => "vgtb",
+            VBin::GtH => "vgth",
+            VBin::GtS => "vgts",
+            VBin::FEqS => "vfeqs",
+            VBin::FLtS => "vflts",
+            VBin::FLeS => "vfles",
+            VBin::FEqD => "vfeqd",
+            VBin::FLtD => "vfltd",
+            VBin::FLeD => "vfled",
+            VBin::PackH => "vpackh",
+            VBin::PackS => "vpacks",
+            VBin::ZipB => "vzipb",
+            VBin::ZipH => "vziph",
         }
     }
 
@@ -385,6 +419,35 @@ impl VBin {
             f(f64::from_bits(x), f64::from_bits(y)).to_bits()
         }
         let each = |g: &dyn Fn(u64, u64) -> u64| [g(x[0], y[0]), g(x[1], y[1])];
+        fn all(yes: bool) -> u64 {
+            if yes {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        // Each `from`-bit lane of `x` then `y`, cut to half as wide.
+        let pack = |from: u32| {
+            let half = from / 2;
+            let one = |v: [u64; 2]| {
+                (0..128 / from).fold(0u64, |out, i| {
+                    let lane = v[(i * from / 64) as usize] >> (i * from % 64);
+                    out | (lane & (u64::MAX >> (64 - half))) << (i * half)
+                })
+            };
+            [one(x), one(y)]
+        };
+        // The lanes of `x[0]` and `y[0]` in turn.
+        let zip = |bits: u32| {
+            let mask = u64::MAX >> (64 - bits);
+            let mut out = [0u64; 2];
+            for i in 0..64 / bits {
+                let pair = (x[0] >> (i * bits) & mask) | (y[0] >> (i * bits) & mask) << bits;
+                let at = i * 2 * bits;
+                out[(at / 64) as usize] |= pair << (at % 64);
+            }
+            out
+        };
         match self {
             VBin::Build => unreachable!("`vbuild` takes two scalars"),
             VBin::Add => each(&u64::wrapping_add),
@@ -442,6 +505,22 @@ impl VBin {
             VBin::FMaxS => each(&|a, b| single(a, b, |a, b| if a > b { a } else { b })),
             VBin::FMinD => each(&|a, b| double(a, b, |a, b| if a < b { a } else { b })),
             VBin::FMaxD => each(&|a, b| double(a, b, |a, b| if a > b { a } else { b })),
+            VBin::EqB => each(&|a, b| int(a, b, 8, |a, b| all(a as u8 == b as u8))),
+            VBin::EqH => each(&|a, b| int(a, b, 16, |a, b| all(a as u16 == b as u16))),
+            VBin::EqS => each(&|a, b| int(a, b, 32, |a, b| all(a as u32 == b as u32))),
+            VBin::GtB => each(&|a, b| int(a, b, 8, |a, b| all(a as i8 > b as i8))),
+            VBin::GtH => each(&|a, b| int(a, b, 16, |a, b| all(a as i16 > b as i16))),
+            VBin::GtS => each(&|a, b| int(a, b, 32, |a, b| all(a as i32 > b as i32))),
+            VBin::FEqS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a == b) as u32))),
+            VBin::FLtS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a < b) as u32))),
+            VBin::FLeS => each(&|a, b| single(a, b, |a, b| f32::from_bits(all(a <= b) as u32))),
+            VBin::FEqD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a == b)))),
+            VBin::FLtD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a < b)))),
+            VBin::FLeD => each(&|a, b| double(a, b, |a, b| f64::from_bits(all(a <= b)))),
+            VBin::PackH => pack(16),
+            VBin::PackS => pack(32),
+            VBin::ZipB => zip(8),
+            VBin::ZipH => zip(16),
             VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
             VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
             VBin::FSqrtD => [
