@@ -179,6 +179,12 @@ API int32_t at_info(int32_t which) {
     default: return INFO(struct at_sixteen);
     }
 }
+/* A frame far larger than a task's usual stack, as C libraries are free to use. */
+API int32_t deep_frame(int32_t x) {
+    volatile char buf[1000000];
+    for (size_t i = 0; i < sizeof buf; i += 512) buf[i] = (char)x;
+    return buf[0];
+}
 API struct at_eight at_next(struct at_eight v) { v.x += 1; v.y += 1; return v; }
 API int64_t at_stacked(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, struct at_eight v) {
     return a + b + c + d + e + f + g + v.x * 1000 + (int64_t)v.y * 100000;
