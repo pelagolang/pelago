@@ -212,3 +212,11 @@ fn types_make_their_own_values_with_derive_or_a_function() {
     assert!(out.contains("xs = [0, 0, 0, 0]"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn std_properties_hold() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std/props");
+    let (out, code) = pelago(&[], &dir);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("0 failed"), "{out}");
+}
