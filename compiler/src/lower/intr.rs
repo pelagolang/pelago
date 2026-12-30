@@ -898,6 +898,12 @@ impl<'a> Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
+    /// Whether the function being lowered is `core`'s `rtStackNew`, whose system calls only map memory.
+    fn maps_a_stack(&self) -> bool {
+        let package = self.program.module(self.f.file).package;
+        self.program.package(package).name == "core" && self.f.func.name.ends_with("rtStackNew")
+    }
+
     /// The OS memory calls (kept out of `intrinsic_call`, whose stack frame is already large in debug builds).
     #[inline(never)]
     fn intr_os(&mut self, name: &str, args: &'a [Arg], sp: Span) -> Res {
@@ -929,6 +935,7 @@ impl<'a> Lowerer<'a> {
             "rtOsAdviseHuge" => crate::ir::OsKind::AdviseHuge,
             "rtThreadWord" => crate::ir::OsKind::ThreadWord,
             "rtCpuBits" => crate::ir::OsKind::CpuBits,
+            "rtSyscall" if self.maps_a_stack() => crate::ir::OsKind::StackSyscall,
             "rtSyscall" => crate::ir::OsKind::Syscall,
             _ => crate::ir::OsKind::AdviseNoHuge,
         };

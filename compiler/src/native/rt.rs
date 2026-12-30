@@ -680,6 +680,7 @@ pub fn emit_for(
         os_calls[os_index(OsKind::LibraryEnter)] = enter;
         os_calls[os_index(OsKind::LibraryLeave)] = leave;
     }
+    os_calls[os_index(OsKind::StackSyscall)] = os_calls[os_index(OsKind::Syscall)];
     let mut rt = Runtime {
         os_alloc: a.new_label(),
         os_free: a.new_label(),
