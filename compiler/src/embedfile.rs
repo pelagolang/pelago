@@ -6,7 +6,10 @@
 //! package cannot set it. `/` is the only separator and the case must be the one on disk, so a program
 //! builds the same on every system.
 
+use std::borrow::Cow;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::package::{ModuleId, Program};
 
@@ -37,7 +40,172 @@ impl Kind {
 pub struct Embedded {
     pub kind: Kind,
     /// The file's bytes; for a folder, the table described at [`table`].
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<Data>,
+}
+
+/// From this size a file stays on disk until something needs its bytes, so that a build which only copies it into the
+/// executable never holds it in memory.
+const STAYS_ON_DISK: u64 = 64 << 10;
+const CHUNK: usize = 64 << 10;
+
+/// The bytes of one embed, in parts.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Data {
+    parts: Vec<Part>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Part {
+    Mem(Vec<u8>),
+    File(Source),
+}
+
+impl Part {
+    fn len(&self) -> u64 {
+        match self {
+            Part::Mem(b) => b.len() as u64,
+            Part::File(s) => s.stamp.len,
+        }
+    }
+}
+
+/// A file left on disk, with what it looked like when it was checked.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Source {
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device and inode, where the system has them: a file put in another's place is another file.
+    id: (u64, u64),
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let id = (0, 0);
+        Stamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            id,
+        }
+    }
+}
+
+impl Source {
+    fn open(&self) -> Result<std::fs::File, String> {
+        let shown = self.path.display();
+        let file = std::fs::File::open(&self.path).map_err(|e| format!("`{shown}`: {e}"))?;
+        let now = file.metadata().map_err(|e| format!("`{shown}`: {e}"))?;
+        if Stamp::of(&now) != self.stamp {
+            return Err(changed(&self.path));
+        }
+        Ok(file)
+    }
+
+    /// Hands the file to `out` piece by piece, and fails unless it is exactly as long as when it was checked.
+    fn chunks(&self, out: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        let mut file = self.open()?.take(self.stamp.len);
+        let mut buf = vec![0; CHUNK];
+        let mut seen = 0;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("`{}`: {e}", self.path.display()))?;
+            if n == 0 {
+                break;
+            }
+            seen += n as u64;
+            out(&buf[..n])?;
+        }
+        if seen != self.stamp.len {
+            return Err(changed(&self.path));
+        }
+        Ok(())
+    }
+}
+
+fn changed(path: &Path) -> String {
+    format!("`{}` changed while the program was built", path.display())
+}
+
+impl Data {
+    pub fn len(&self) -> u64 {
+        self.parts.iter().map(Part::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether some of it is still on disk.
+    pub fn on_disk(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::File(_)))
+    }
+
+    /// All the bytes, in memory.
+    pub fn read(&self) -> Result<Cow<'_, [u8]>, String> {
+        if let [Part::Mem(b)] = self.parts.as_slice() {
+            return Ok(Cow::Borrowed(b));
+        }
+        let mut all = Vec::with_capacity(self.len() as usize);
+        self.chunks(&mut |b| {
+            all.extend_from_slice(b);
+            Ok(())
+        })?;
+        Ok(Cow::Owned(all))
+    }
+
+    fn chunks(&self, out: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        for part in &self.parts {
+            match part {
+                Part::Mem(b) => out(b)?,
+                Part::File(s) => s.chunks(out)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes all of it to `out`. Between files the system copies, without the bytes passing through the compiler.
+    pub fn write_to(&self, out: &mut std::fs::File) -> Result<(), String> {
+        let io = |e: std::io::Error| e.to_string();
+        for part in &self.parts {
+            match part {
+                Part::Mem(b) => out.write_all(b).map_err(io)?,
+                Part::File(s) => {
+                    let file = s.open()?;
+                    let copied = std::io::copy(&mut (&file).take(s.stamp.len), out).map_err(io)?;
+                    let now = file.metadata().map_err(io)?;
+                    if copied != s.stamp.len || Stamp::of(&now) != s.stamp {
+                        return Err(changed(&s.path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` names one of the files this reads from, under whatever name.
+    pub fn reads(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let id = Stamp::of(&meta).id;
+        let real = std::fs::canonicalize(path).ok();
+        self.parts.iter().any(|p| match p {
+            Part::Mem(_) => false,
+            Part::File(s) => (id != (0, 0) && s.stamp.id == id) || Some(&s.path) == real.as_ref(),
+        })
+    }
 }
 
 /// The folder a package may embed from: the nearest one at or above its root that has a manifest.
@@ -116,38 +284,39 @@ pub fn load(
                 if !inside(&real) {
                     return Err(format!("{name}: {}", leaves()));
                 }
-                let bytes = read(&real).map_err(|e| format!("{name}: {e}"))?;
-                total += bytes.len() as u64;
+                let part = part(&real).map_err(|e| format!("{name}: {e}"))?;
+                total += part.len();
                 if total > TOTAL_LIMIT {
                     return Err("the folder is over the 1 GiB limit".to_string());
                 }
-                files.push((name.to_string(), bytes));
+                files.push((name.to_string(), part));
                 Ok(())
             })
             .map_err(no)?;
             files.sort_by(|a, b| a.0.cmp(&b.0));
-            table(&files)
+            table(files)
         }
         Kind::Bytes | Kind::Text => {
             if !full.is_file() {
                 return Err(no("this is not a regular file".to_string()));
             }
-            let bytes = read(&full).map_err(no)?;
+            let part = part(&full).map_err(no)?;
             if kind == Kind::Text {
-                if let Err(e) = std::str::from_utf8(&bytes) {
+                if let Some(at) = not_utf8(&part).map_err(no)? {
                     return Err(format!(
-                        "`{path}` is not UTF-8 (byte {}); use `embedBytes`",
-                        e.valid_up_to()
+                        "`{path}` is not UTF-8 (byte {at}); use `embedBytes`"
                     ));
                 }
             }
-            bytes
+            Data { parts: vec![part] }
         }
     };
+    let data = std::sync::Arc::new(data);
     Ok(Embedded { kind, data })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, String> {
+/// Takes a file in: a small one is read now, a large one only looked at.
+fn part(path: &Path) -> Result<Part, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("this is not a regular file".to_string());
@@ -156,7 +325,51 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     if meta.len() > FILE_LIMIT {
         return Err(limit.to_string());
     }
-    std::fs::read(path).map_err(|e| e.to_string())
+    let source = Source {
+        path: path.to_path_buf(),
+        stamp: Stamp::of(&meta),
+    };
+    if meta.len() >= STAYS_ON_DISK {
+        return Ok(Part::File(source));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // Not `fs::read`: a file that grows meanwhile must not be read past the size that was checked.
+    source.chunks(&mut |b| {
+        bytes.extend_from_slice(b);
+        Ok(())
+    })?;
+    Ok(Part::Mem(bytes))
+}
+
+/// Where the text stops being UTF-8, if it does.
+fn not_utf8(part: &Part) -> Result<Option<u64>, String> {
+    let mut good = 0;
+    let mut held = Vec::new();
+    let mut bad = None;
+    let mut check = |b: &[u8]| -> Result<(), String> {
+        if bad.is_some() {
+            return Ok(());
+        }
+        held.extend_from_slice(b);
+        let valid = match std::str::from_utf8(&held) {
+            Ok(_) => held.len(),
+            Err(e) => {
+                if e.error_len().is_some() {
+                    bad = Some(good + e.valid_up_to() as u64);
+                }
+                e.valid_up_to()
+            }
+        };
+        // A character may be cut in two by the end of a piece: its start waits for the rest.
+        good += valid as u64;
+        held.drain(..valid);
+        Ok(())
+    };
+    match part {
+        Part::Mem(b) => check(b)?,
+        Part::File(s) => s.chunks(&mut check)?,
+    }
+    Ok(bad.or((!held.is_empty()).then_some(good)))
 }
 
 /// Refuses a name that exists only because this system does not tell upper case from lower.
@@ -219,27 +432,40 @@ fn walk(
 /// where its path starts and how long it is, then the same for its data (all 8-byte little-endian numbers,
 /// counted from the start of the block); the paths; then the data, each file starting at a multiple of 16.
 /// The files are in the byte order of their paths, which `core.embed` searches.
-fn table(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+fn table(files: Vec<(String, Part)>) -> Data {
     let head = 8 + files.len() * 32;
-    let mut path_at = head;
-    let mut data_at = head + files.iter().map(|f| f.0.len()).sum::<usize>();
-    let mut out = (files.len() as u64).to_le_bytes().to_vec();
-    for (name, bytes) in files {
+    let mut path_at = head as u64;
+    let mut data_at = path_at + files.iter().map(|f| f.0.len() as u64).sum::<u64>();
+    let mut mem = (files.len() as u64).to_le_bytes().to_vec();
+    for (name, part) in &files {
         data_at = data_at.next_multiple_of(16);
-        for n in [path_at, name.len(), data_at, bytes.len()] {
-            out.extend_from_slice(&(n as u64).to_le_bytes());
+        for n in [path_at, name.len() as u64, data_at, part.len()] {
+            mem.extend_from_slice(&n.to_le_bytes());
         }
-        path_at += name.len();
-        data_at += bytes.len();
+        path_at += name.len() as u64;
+        data_at += part.len();
     }
-    for (name, _) in files {
-        out.extend_from_slice(name.as_bytes());
+    for (name, _) in &files {
+        mem.extend_from_slice(name.as_bytes());
     }
-    for (_, bytes) in files {
-        out.resize(out.len().next_multiple_of(16), 0);
-        out.extend_from_slice(bytes);
+    let mut parts = Vec::new();
+    let mut at = mem.len() as u64;
+    for (_, part) in files {
+        let start = at.next_multiple_of(16);
+        mem.resize(mem.len() + (start - at) as usize, 0);
+        at = start + part.len();
+        match part {
+            Part::Mem(b) => mem.extend_from_slice(&b),
+            file => {
+                parts.push(Part::Mem(std::mem::take(&mut mem)));
+                parts.push(file);
+            }
+        }
     }
-    out
+    if !mem.is_empty() {
+        parts.push(Part::Mem(mem));
+    }
+    Data { parts }
 }
 
 /// Feeds `hash` everything a program's embeds could read, so that a cache keyed by the sources also sees a
@@ -260,9 +486,40 @@ pub(crate) fn hash_inputs(program: &Program, hash: &mut dyn FnMut(&[u8])) {
                 continue;
             }
             match load(program, m.id, kind, &quoted[1..quoted.len() - 1]) {
-                Ok(e) => hash(&e.data),
+                Ok(e) => {
+                    if let Err(why) = e.data.chunks(&mut |b| {
+                        hash(b);
+                        Ok(())
+                    }) {
+                        hash(why.as_bytes());
+                    }
+                }
                 Err(why) => hash(why.as_bytes()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_changes_after_the_check_is_not_copied() {
+        let dir = std::env::temp_dir().join(format!("pelago-embed-changed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f");
+        for now in [STAYS_ON_DISK + 1, STAYS_ON_DISK - 1] {
+            std::fs::write(&path, vec![1; STAYS_ON_DISK as usize]).unwrap();
+            let data = Data {
+                parts: vec![part(&path).unwrap()],
+            };
+            assert!(data.on_disk());
+            std::fs::write(&path, vec![2; now as usize]).unwrap();
+            let mut out = std::fs::File::create(dir.join("out")).unwrap();
+            assert!(data.write_to(&mut out).unwrap_err().contains("changed"));
+            assert!(data.read().unwrap_err().contains("changed"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

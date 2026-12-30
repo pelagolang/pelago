@@ -687,7 +687,18 @@ impl<'a> Lowerer<'a> {
             return self.unsupported(e.span, "an embedded file that was not read");
         };
         let d = dst.unwrap_or_else(|| self.slot_for(t));
-        let (p, n) = self.static_bytes(&found.data);
+        let (p, n) = if self.typed.stream_embeds && found.data.on_disk() {
+            let d = self.module.add_file(found.data.clone());
+            let p = self
+                .emit(Op::DataAddr(d), Some(IrTy::Ptr), e.span)
+                .unwrap_or(Value(0));
+            (p, self.i64c(found.data.len() as i64))
+        } else {
+            match found.data.read() {
+                Ok(bytes) => self.static_bytes(&bytes),
+                Err(why) => return self.unsupported(e.span, &why),
+            }
+        };
         self.store_at(d, 0, p);
         match found.kind {
             crate::embedfile::Kind::Dir => {}
