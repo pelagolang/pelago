@@ -57,6 +57,14 @@ impl<'a> Lowerer<'a> {
         let Some(t) = self.ty_of(e) else {
             return self.unsupported(e.span, "a `meta` value of unknown type");
         };
+        // An embed is static data already: running it to copy the value back would turn it into code.
+        let call = (self.f.file, inner.span.start, inner.span.end);
+        if self.typed.embeds.contains_key(&call) {
+            return match dst {
+                Some(d) => self.into(inner, d, t),
+                None => self.expr(inner),
+            };
+        }
         let key = (self.f.file, e.span.start, e.span.end);
         let cv = if let (true, Some(c)) = (self.f.subst.is_empty(), self.meta_cache.get(&key)) {
             c.clone()

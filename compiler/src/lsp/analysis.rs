@@ -55,6 +55,33 @@ pub struct Dependencies {
     pub(crate) files: Vec<Vec<SourceFile>>,
 }
 
+fn place_on_disk(program: &mut Program, package: PackageId, files: &[SourceFile]) {
+    let mut top: Option<std::path::PathBuf> = None;
+    for f in files {
+        let Some(path) = uri_to_path(&f.uri) else {
+            continue;
+        };
+        if let Some(dir) = path.parent() {
+            if top
+                .as_ref()
+                .is_none_or(|t| dir.as_os_str().len() < t.as_os_str().len())
+            {
+                top = Some(dir.to_path_buf());
+            }
+        }
+        if let Some(m) = program
+            .modules
+            .iter_mut()
+            .find(|m| m.package == package && !m.synthetic && m.path == f.module)
+        {
+            m.disk = Some(path);
+        }
+    }
+    if let Some(top) = top {
+        program.packages[package.0 as usize].folder = Some(crate::embedfile::package_folder(&top));
+    }
+}
+
 /// Checks a package made of `files` (and the core library).
 pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysis {
     // The core library is checked once; each change after it checks only the rest.
@@ -76,6 +103,11 @@ pub fn analyze(name: &str, files: &[SourceFile], deps: &Dependencies) -> Analysi
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    // Where each source is on disk, so that `embed` calls read the files next to it.
+    place_on_disk(&mut program, pid, files);
+    for (id, files) in ids.iter().zip(&deps.files) {
+        place_on_disk(&mut program, *id, files);
+    }
     let on_disk = files.first().and_then(|f| uri_to_path(&f.uri));
     if let Some(path) = on_disk {
         program.read_settings(pid, &path);
