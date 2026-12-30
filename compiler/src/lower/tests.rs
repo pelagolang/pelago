@@ -3175,10 +3175,6 @@ fn native_runaway_recursion_stops_cleanly() {
             if !exec::can_run(os) {
                 continue;
             }
-            // Windows cannot yet run its handler on a task's stack once that is used up.
-            if os == Os::Windows && src.contains("spawn") {
-                continue;
-            }
             let opts = gen::Options {
                 leak_check: false,
                 target: os,
@@ -3196,10 +3192,6 @@ fn native_runaway_recursion_stops_cleanly() {
                 ("before", "stopped: stack overflow", 1),
                 "{os:?} in {src}"
             );
-        }
-        // Windows, on ARM64 too, cannot yet run its handler on a task's stack once that is used up.
-        if src.contains("spawn") && cfg!(windows) {
-            continue;
         }
         // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
         // whose number differs between architectures.
