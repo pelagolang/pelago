@@ -52,6 +52,7 @@ impl lanenumber for int8 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 16 { return false }
         if op == 4 {
@@ -106,6 +107,7 @@ impl lanenumber for int16 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 8 { return false }
         if op == 4 {
@@ -172,6 +174,7 @@ impl lanenumber for int32 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 4 { return false }
         if op == 4 {
@@ -218,6 +221,7 @@ impl lanenumber for int {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 2 { return false }
         if op == 4 {
@@ -264,6 +268,7 @@ impl lanenumber for uint8 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 16 { return false }
         if op == 4 {
@@ -326,6 +331,7 @@ impl lanenumber for uint16 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 8 { return false }
         if op == 4 {
@@ -384,6 +390,7 @@ impl lanenumber for uint32 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 4 { return false }
         if op == 4 {
@@ -430,6 +437,7 @@ impl lanenumber for uint64 {
         narrow(total)
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 2 { return false }
         if op == 4 {
@@ -481,6 +489,7 @@ impl lanenumber for float32 {
         part[0]
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 4 { return false }
         if op == 0 {
@@ -537,6 +546,7 @@ impl lanenumber for float {
         part[0]
     }
 
+    @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
         if n != 2 { return false }
         if op == 0 {
@@ -795,6 +805,7 @@ impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
         lanes { items: out }
     }
     //~ The smaller of each pair, as the scalar `min`.
+    @inline_always
     fn min(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(13, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -802,6 +813,7 @@ impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn max(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(14, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -834,6 +846,7 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
         lanes { items: out }
     }
 
+    @inline_always
     fn add(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(0, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -848,6 +861,7 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
         }
         lanes { items: out }
     }
+    @inline_always
     fn sub(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(1, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -862,6 +876,7 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
         }
         lanes { items: out }
     }
+    @inline_always
     fn mul(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(2, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -876,6 +891,7 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
         }
         lanes { items: out }
     }
+    @inline_always
     fn div(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(3, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -936,6 +952,7 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
 }
 
 impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
     fn wrappingAdd(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(4, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -943,6 +960,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn wrappingSub(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(5, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -950,6 +968,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn wrappingMul(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(11, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -957,6 +976,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn bitAnd(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(6, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -964,6 +984,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn bitOr(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(7, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -971,6 +992,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         }
         lanes { items: out }
     }
+    @inline_always
     fn bitXor(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(8, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -1010,6 +1032,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     }
 
     //~ Clamped to the range of `T` instead of overflowing.
+    @inline_always
     fn addSat(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(9, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -1027,6 +1050,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         lanes { items: out }
     }
 
+    @inline_always
     fn subSat(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(10, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -1077,6 +1101,7 @@ fn lowest<T: integer>(x: T) -> T {
 }
 
 impl<T: floating + lanefloat + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
     fn sqrt(self) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(12, N, rtAddrOf(out), rtAddrOf(self.items)) {
