@@ -16,12 +16,13 @@ impl<'a> Lowerer<'a> {
         if !matches!(e.decl.body, FnBody::None) {
             return false;
         }
-        let in_core = self
-            .program
-            .package(self.program.module(e.file).package)
-            .name
-            == "core";
+        let module = self.program.module(e.file);
+        let package = &self.program.package(module.package).name;
+        let in_core = package == "core";
         let name = &self.res.def(def).name;
+        if package == "std" && module.path == "ffi" && name == "offsetOf" {
+            return true;
+        }
         in_core
             && (is_rt_name(name)
                 || matches!(
@@ -410,6 +411,30 @@ impl<'a> Lowerer<'a> {
                     return Res::Never;
                 };
                 self.wrap(Op::Cast(CastKind::FloatToInt, x, IrTy::I64), IrTy::I64, sp)
+            }
+            // The checker saw that the type is a struct with a field of this name.
+            "offsetOf" => {
+                let found = self.intr_type(def, map).and_then(|t| {
+                    let TyKind::Adt(d, _) = self.kind(t) else {
+                        return None;
+                    };
+                    let ExprKind::Str(parts) = &args.first()?.value.kind else {
+                        return None;
+                    };
+                    let [StrPart::Text(s)] = parts.as_slice() else {
+                        return None;
+                    };
+                    let field = self.src_text(*s).to_string();
+                    let fields = &self.typed.adts.get(&d)?.fields;
+                    let at = fields
+                        .iter()
+                        .position(|&(f, _)| self.res.def(f).name == field)?;
+                    Some(self.struct_fields(t).get(at)?.off)
+                });
+                let Some(off) = found else {
+                    return self.unsupported(sp, "`offsetOf` of an unknown field");
+                };
+                Res::Val(self.i64c(off as i64))
             }
             "rtSizeOf" => {
                 let Some(t) = self.intr_type(def, map) else {

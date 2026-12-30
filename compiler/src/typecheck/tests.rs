@@ -1946,6 +1946,31 @@ fn the_debug_format_needs_debug() {
 }
 
 #[test]
+fn offset_of_asks_for_a_field_of_a_written_struct() {
+    let head = "import std.ffi\n@c struct head { a: uint32 : 3, b: uint32 }\n";
+    let of = |e: &str| format!("{head}fn main() {{ const n = \"b\"\n print({e}) }}");
+    clean(&of("ffi.offsetOf<head>(\"b\")"));
+    for (e, message) in [
+        (
+            "ffi.offsetOf<head>(\"a\")",
+            "`a` is a bit field, which has no offset",
+        ),
+        ("ffi.offsetOf<head>(\"c\")", "`head` has no field `c`"),
+        ("ffi.offsetOf<head>(n)", "as a plain text literal"),
+        (
+            "ffi.offsetOf<int>(\"b\")",
+            "takes a struct that is written out, not `int`",
+        ),
+    ] {
+        flagged(&of(e), message);
+    }
+    flagged(
+        &format!("{head}fn f<T>() -> int = ffi.offsetOf<T>(\"b\")"),
+        "not `T`",
+    );
+}
+
+#[test]
 fn packed_and_aligned_c_structs() {
     let packed = "@c @packed\nstruct p { a: uint8, b: uint64 }\n";
     let by_value = "does not cross by value";

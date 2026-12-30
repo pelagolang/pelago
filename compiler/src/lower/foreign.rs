@@ -522,7 +522,10 @@ impl<'a> Lowerer<'a> {
                     }
                     return Res::Never;
                 };
-                let tmp = self.slot_for(t);
+                // The copy is what C sees, so it is aligned as the field it stands for.
+                let l = self.layout(t);
+                let align = l.align.max(self.place_align(&a.value));
+                let tmp = self.slot_bytes(l.size.max(1), align);
                 self.copy_value(tmp, place, t);
                 copy_back.push((place, tmp, t));
                 kinds.push(address.clone());
