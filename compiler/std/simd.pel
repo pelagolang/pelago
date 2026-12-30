@@ -8,6 +8,9 @@
 //~ `+ -`, 16-bit wrapping `*`, `sqrt`, `min` and `max` (floats, `uint8`,
 //~ `int16`) and bit operations are one vector instruction on x86-64
 //~ and ARM64; the rest runs lane by lane, with the same results.
+//~
+//~ `lanes<T>`, without a number, has as many lanes as the machine's vector holds. The type of its mask cannot be
+//~ written: leave it to be inferred (`const hit = a.isEq(b)`). How lanes cross functions is in `docs/abi-lanes.md`.
 
 @derive(clone, eq, hash)
 pub struct lanes<T, meta N: int> {
