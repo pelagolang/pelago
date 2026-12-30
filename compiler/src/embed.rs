@@ -92,26 +92,88 @@ fn runner() -> Result<PathBuf, String> {
     }
 }
 
-/// Writes `runner + program` to `out`.
-pub fn write_executable(program: &[u8], out: &Path) -> Result<u64, String> {
+/// Data blocks and what goes into each.
+type Files<'a> = Vec<(u32, &'a [u8])>;
+
+/// The program image and the embedded files that follow it, which were never read by the build: each with the
+/// number of its data block. After them come the number and length of each, how many there are, and the length of
+/// the image.
+fn unpack(payload: &[u8]) -> Option<(&[u8], Files<'_>)> {
+    fn last(b: &[u8]) -> Option<(&[u8], usize)> {
+        let (rest, n) = b.split_last_chunk::<8>()?;
+        Some((rest, usize::try_from(u64::from_le_bytes(*n)).ok()?))
+    }
+    let (rest, image_len) = last(payload)?;
+    let (mut rest, count) = last(rest)?;
+    let mut table = Vec::new();
+    for _ in 0..count {
+        let (r, len) = last(rest)?;
+        let (r, block) = last(r)?;
+        table.push((u32::try_from(block).ok()?, len));
+        rest = r;
+    }
+    let image = rest.get(..image_len)?;
+    let mut at = image_len;
+    let mut files = Vec::new();
+    for &(block, len) in table.iter().rev() {
+        let end = at.checked_add(len)?;
+        files.push((block, rest.get(at..end)?));
+        at = end;
+    }
+    (at == rest.len()).then_some((image, files))
+}
+
+/// Writes `runner + program` to `out`, copying in the files `module` left on disk.
+pub fn write_executable(
+    program: &[u8],
+    module: &crate::ir::Module,
+    out: &Path,
+) -> Result<u64, String> {
     let runner = runner()?;
     let mut file = std::fs::read(&runner).map_err(|e| format!("{}: {e}", runner.display()))?;
     if payload(&file).is_some() {
         return Err(format!("{} already holds a program", runner.display()));
     }
     file.extend_from_slice(program);
-    file.extend_from_slice(&(program.len() as u64).to_le_bytes());
-    file.extend_from_slice(MARK);
+    let left_out = crate::native::used_files_on_disk(module);
+    let mut trailer = Vec::new();
+    for &(block, len) in &left_out {
+        trailer.extend_from_slice(&u64::from(block).to_le_bytes());
+        trailer.extend_from_slice(&len.to_le_bytes());
+    }
+    trailer.extend_from_slice(&(left_out.len() as u64).to_le_bytes());
+    trailer.extend_from_slice(&(program.len() as u64).to_le_bytes());
+    let files: u64 = left_out.iter().map(|f| f.1).sum();
+    let payload = program.len() as u64 + files + trailer.len() as u64;
+    trailer.extend_from_slice(&payload.to_le_bytes());
+    trailer.extend_from_slice(MARK);
+    if module.on_disk.values().any(|f| f.reads(out)) {
+        return Err("the program embeds the file it would be written to".to_string());
+    }
+    let size = file.len() as u64 + files + trailer.len() as u64;
     // A new file, so one that is running is replaced and not written into.
     let _ = std::fs::remove_file(out);
-    std::fs::write(out, &file).map_err(|e| format!("{}: {e}", out.display()))?;
+    let written = (|| {
+        use std::io::Write;
+        let io = |e: std::io::Error| format!("{}: {e}", out.display());
+        let mut made = std::fs::File::create(out).map_err(io)?;
+        made.write_all(&file).map_err(io)?;
+        for (block, _) in &left_out {
+            module.on_disk[block].write_to(&mut made)?;
+        }
+        made.write_all(&trailer).map_err(io)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(out);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("{}: {e}", out.display()))?;
     }
-    Ok(file.len() as u64)
+    Ok(size)
 }
 
 /// The runner's work: finds the program in its own file and runs it. Returns only on failure.
@@ -129,8 +191,19 @@ pub fn run_self() -> String {
     let Some(program) = payload(&file) else {
         return "this is the pelago runner; `pelago build --jit` uses it".to_string();
     };
-    match crate::ir::image::read(program) {
-        Ok(module) => run(&module),
+    let Some((image, files)) = unpack(program) else {
+        return "the program in this executable is damaged".to_string();
+    };
+    match crate::ir::image::read(image) {
+        Ok(mut module) => {
+            for (block, bytes) in files {
+                let Some(data) = module.data.get_mut(block as usize) else {
+                    return "the program in this executable is damaged".to_string();
+                };
+                *data = bytes.to_vec();
+            }
+            run(&module)
+        }
         Err(e) => e,
     }
 }

@@ -232,6 +232,7 @@ pub fn compile(m: &Module, entry: &str, opts: &Options) -> Result<Vec<u8>, Strin
             code,
             refs,
             rodata: g.ro.bytes,
+            data_tail: g.data.tail,
             data: g.data.bytes,
             bss: bss as u64,
             exports: exported,

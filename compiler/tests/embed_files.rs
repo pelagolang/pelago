@@ -295,3 +295,112 @@ fn hostile_files_are_refused_without_being_read() {
         assert!(!ok && got.contains("leads back"), "{got}");
     }
 }
+
+/// `run`, `test`, a kept run and a shared library take large files from disk too.
+#[test]
+fn large_files_arrive_whole_however_the_program_is_run() {
+    let dir = folder("ran");
+    let a = noise(300_000);
+    let sum: u64 = a.iter().map(|&x| u64::from(x)).sum();
+    write(&dir, "app/a.bin", &a);
+    let program = r#"const a: [byte..] = meta embedBytes("a.bin")
+
+fn sum() -> int {
+    var s: int = 0
+    for x of a { s += x to int }
+    s
+}
+
+fn main() { print(sum()) }
+
+"#;
+    write(&dir, "app/m.pel", program.as_bytes());
+    let want = format!("{sum}\n");
+    for args in [
+        &["run", "m.pel"][..],
+        &["run", "--cache", "m.pel"],
+        &["run", "--cache", "m.pel"],
+        &["run", "--tier=1", "m.pel"],
+        &["run", "--interp", "m.pel"],
+    ] {
+        let (ok, got) = pelago(&dir, args);
+        assert!(
+            ok && got.replace('\r', "").ends_with(&want),
+            "{args:?}: {got}"
+        );
+    }
+    std::fs::create_dir_all(dir.join("app/pack/tests")).unwrap();
+    write(&dir, "app/pack/tests/a.bin", &a);
+    let test = program.replace(
+        "fn main() { print(sum()) }",
+        "test \"whole\" { assert(sum() == SUM) }",
+    );
+    write(
+        &dir,
+        "app/pack/tests/t.pel",
+        test.replace("SUM", &sum.to_string()).as_bytes(),
+    );
+    for engine in [&["test", "pack"][..], &["test", "--interp", "pack"]] {
+        let (ok, got) = pelago(&dir, engine);
+        assert!(ok && got.contains("1 passed"), "{engine:?}: {got}");
+    }
+}
+
+/// `--jit` executables and C libraries copy large files from disk as well.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn large_files_arrive_whole_in_jit_programs_and_c_libraries() {
+    let dir = folder("other");
+    let a = noise(300_001);
+    let b = noise(70_000);
+    let sum = |x: &[u8]| x.iter().map(|&v| u64::from(v)).sum::<u64>();
+    write(&dir, "app/a.bin", &a);
+    write(&dir, "app/b.bin", &b);
+    let program = r#"const a: [byte..] = meta embedBytes("a.bin")
+const b: [byte..] = meta embedBytes("b.bin")
+
+fn sum(w: [byte..]) -> int {
+    var s: int = 0
+    for x of w { s += x to int }
+    s
+}
+"#;
+    write(
+        &dir,
+        "app/m.pel",
+        format!("{program}fn main() {{ print(sum(a), sum(b)) }}\n").as_bytes(),
+    );
+    let (ok, got) = pelago(&dir, &["build", "--jit", "-o", "j", "m.pel"]);
+    assert!(ok, "{got}");
+    let out = Command::new(dir.join("app/j")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{} {}\n", sum(&a), sum(&b))
+    );
+    write(
+        &dir,
+        "app/lib.pel",
+        format!("{program}@export\nfn total() -> int = sum(a) + sum(b)\n").as_bytes(),
+    );
+    write(
+        &dir,
+        "app/c.c",
+        b"#include <stdio.h>\nlong total(void);\nint main(void) { printf(\"%ld\\n\", total()); return 0; }\n",
+    );
+    let want = format!("{}\n", sum(&a) + sum(&b));
+    for (flag, file) in [("--lib=static", "libm.a"), ("--lib", "libm.so")] {
+        let (ok, got) = pelago(&dir, &["build", flag, "-o", file, "lib.pel"]);
+        assert!(ok, "{got}");
+        let built = Command::new("cc")
+            .args(["c.c", file, "-o", "c"])
+            .current_dir(dir.join("app"))
+            .status()
+            .unwrap();
+        assert!(built.success(), "{flag}");
+        let out = Command::new(dir.join("app/c"))
+            .env("LD_LIBRARY_PATH", dir.join("app"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{flag}");
+    }
+}
