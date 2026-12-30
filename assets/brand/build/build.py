@@ -189,6 +189,17 @@ def yaml_icon(style, dark):
     raise ValueError(style)
 
 
+def pelbind_icon(dark):
+    """`pelbind.yaml`: the manifest's solid page with a `#` and the island dot."""
+    page, ink = (LAGOON, DEEP) if dark else (DEEP, LAGOON)
+    return (
+        f'<path d="{PAGE}" fill="{page}" stroke="{page}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<path d="M78 8v26h26" fill="#000" opacity=".25"/>'
+        f'<g transform="translate(-6 2)"><path d="M60 46L54 86M80 46L74 86M48 58H90M45 74H87" fill="none" stroke="{ink}" '
+        f'stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></g><circle cx="90" cy="100" r="7" fill="{ink}"/>'
+    )
+
+
 PEL_STYLES = ("outline", "glyph", "solid", "band")
 YAML_STYLES = ("chart", "solid", "anchor")
 
@@ -200,6 +211,7 @@ def file_icons():
             out[f"editor/file-icons/pel-{s}{suf}.svg"] = SVG_OPEN % "0 0 128 128" + pel_icon(s, dark) + "</svg>"
         for s in YAML_STYLES:
             out[f"editor/file-icons/pelago-yaml-{s}{suf}.svg"] = SVG_OPEN % "0 0 128 128" + yaml_icon(s, dark) + "</svg>"
+        out[f"editor/file-icons/pelbind-yaml{suf}.svg"] = SVG_OPEN % "0 0 128 128" + pelbind_icon(dark) + "</svg>"
     return out
 
 
