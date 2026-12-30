@@ -1288,8 +1288,20 @@ meta if target.os == windows {
         made
     }
 
+    //~ Whether a connect failed only because of the local port it was given. `ConnectEx` wants the socket bound first,
+    //~ so the port is picked before Windows knows where it leads, and it can be one that a closing connection to the
+    //~ same place still holds. (-13: the port picked here is one Windows keeps back.)
+    pub fn portWasTaken(rc: int) -> bool = rc == -98 || rc == -13
+
     //~ Connects a TCP socket to `at`: 0, or a negative error.
-    pub fn dial(fd: int, at: ip.endpoint, deadline: int) -> int {
+    pub fn dial(fd: int, at: ip.endpoint, deadline: int) -> int = dialFrom(fd, at, 0, deadline)
+
+    //~ `dial` for a second try, after `portWasTaken`: from a local port picked here, anywhere in the range for passing
+    //~ use. The one the system hands out next tends to be taken as well, as they come in runs.
+    pub fn dialElsewhere(fd: int, at: ip.endpoint, deadline: int) -> int =
+        dialFrom(fd, at, 49152 + (((rtNow() / 100) ^ (fd *% 40503)) & 16383), deadline)
+
+    fn dialFrom(fd: int, at: ip.endpoint, port: int, deadline: int) -> int {
         /// `ConnectEx` is asked for by its number, and wants the socket bound.
         const id = zeroed(16)
         put4(id, 0, 631375801)
@@ -1313,7 +1325,7 @@ meta if target.os == windows {
         if r < 0 { return r }
         r = bind(
             fd,
-            ip.endpoint { address: at.address.bits() == 32 ? ip.any() : ip.any6(), port: 0 },
+            ip.endpoint { address: at.address.bits() == 32 ? ip.any() : ip.any6(), port: port.wrapToUint16() },
         )
         if r < 0 { return r }
         const p = zeroed(addressRoom)
@@ -1516,6 +1528,11 @@ meta if target.os != windows {
     ) -> int = receiveFrom(fd, data, n, inout from)
 
     pub fn takeNext(fd: int, deadline: int) -> int = accept(fd)
+
+    //~ Here the system picks the local port in the connect itself, so another socket would not do better.
+    pub fn portWasTaken(rc: int) -> bool = false
+
+    pub fn dialElsewhere(fd: int, at: ip.endpoint, deadline: int) -> int = dial(fd, at, deadline)
 
     //~ Connects a TCP socket to `at`: 0, or a negative error.
     pub fn dial(fd: int, at: ip.endpoint, deadline: int) -> int {
