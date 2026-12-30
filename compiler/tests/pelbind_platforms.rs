@@ -79,6 +79,10 @@ fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]
     )
     .expect("write");
     let mut args = compiler_args.to_vec();
+    // Every mismatch at once, not the first twenty.
+    if compiler == "clang" {
+        args.push("-ferror-limit=0");
+    }
     args.extend(["-fsyntax-only", "-w", c.to_str().expect("a UTF-8 path")]);
     let compiled = run(compiler, &args);
     if !compiled.status.success() {

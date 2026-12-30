@@ -83,7 +83,6 @@ impl Target {
     /// The `#define` lines a compiler for this target starts with.
     pub fn predefined(self) -> String {
         let mut d: Vec<(&str, &str)> = vec![
-            ("__STDC__", "1"),
             ("__STDC_VERSION__", "201710L"),
             ("__STDC_HOSTED__", "1"),
             ("__STDC_UTF_16__", "1"),
@@ -115,6 +114,10 @@ impl Target {
             ("__UINT16_TYPE__", "short unsigned int"),
             ("__UINT32_TYPE__", "unsigned int"),
         ];
+        // MSVC leaves `__STDC__` out, and the SDK's headers name their anonymous unions by whether it is there.
+        if self.os != Os::Windows || self.gnu {
+            d.push(("__STDC__", "1"));
+        }
         if self.os == Os::Windows && self.gnu {
             d.extend([
                 ("__GNUC__", "12"),
