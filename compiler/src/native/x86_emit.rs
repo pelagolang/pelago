@@ -979,13 +979,27 @@ impl Em<'_, '_> {
                     VAlu::SubS,
                 ];
                 const FLOAT: [Sse; 4] = [Sse::Add, Sse::Sub, Sse::Mul, Sse::Div];
+                const SATURATING: [VAlu; 9] = [
+                    VAlu::QAddSB,
+                    VAlu::QAddSH,
+                    VAlu::QAddUB,
+                    VAlu::QAddUH,
+                    VAlu::QSubSB,
+                    VAlu::QSubSH,
+                    VAlu::QSubUB,
+                    VAlu::QSubUH,
+                    VAlu::MulH,
+                ];
                 let k = imm(&ops[2]) as usize;
-                match INT.get(k) {
-                    Some(&o) => self.env.a.valu(o, d, s),
-                    None => {
+                match k {
+                    0..=10 => self.env.a.valu(INT[k], d, s),
+                    11..=18 => {
                         let f = k - INT.len();
                         self.env.a.vfloat(FLOAT[f % 4], f >= 4, d, s);
                     }
+                    19..=27 => self.env.a.valu(SATURATING[k - 19], d, s),
+                    // The root of the source; the destination's old value is not read.
+                    _ => self.env.a.vfloat(Sse::Sqrt, k == 29, d, s),
                 }
             }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),

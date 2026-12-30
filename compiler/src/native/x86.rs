@@ -156,6 +156,15 @@ pub enum VAlu {
     SubB = 0xF8,
     SubH = 0xF9,
     SubS = 0xFA,
+    QAddSB = 0xEC,
+    QAddSH = 0xED,
+    QAddUB = 0xDC,
+    QAddUH = 0xDD,
+    QSubSB = 0xE8,
+    QSubSH = 0xE9,
+    QSubUB = 0xD8,
+    QSubUH = 0xD9,
+    MulH = 0xD5,
 }
 
 /// Scalar floating-point arithmetic.
@@ -165,6 +174,7 @@ pub enum Sse {
     Mul = 0x59,
     Sub = 0x5C,
     Div = 0x5E,
+    Sqrt = 0x51,
 }
 
 /// A scalar float operand: a register or memory.

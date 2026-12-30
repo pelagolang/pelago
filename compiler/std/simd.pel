@@ -4,7 +4,8 @@
 //~ `+ - *` stop when any lane overflows, `wrappingAdd` and its like wrap, and `...Where` forms never stop on the lanes
 //~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
 //~
-//~ 128-bit `+ - * /` on floats, wrapping `+ -` and bit operations on integers are one vector instruction on x86-64
+//~ 128-bit `+ - * /` on floats, wrapping and saturating
+//~ `+ -`, 16-bit wrapping `*`, `sqrt` and bit operations are one vector instruction on x86-64
 //~ and ARM64; the rest runs lane by lane, with the same results.
 
 @derive(clone, eq, hash)
@@ -18,7 +19,7 @@ pub interface lanenumber {
     fn laneProduct(self, items: [Self..]) -> Self
     //~ Does `*out = *out op *b` with vector instructions when this element type and `n` lanes have one, else
     //~ says `false` and leaves `out` alone. `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 wrapping `+`, 5 wrapping `-`,
-    //~ 6 `&`, 7 `|`, 8 `^`.
+    //~ 6 `&`, 7 `|`, 8 `^`, 9 saturating `+`, 10 saturating `-`, 11 wrapping `*`, 12 the root of `b`.
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool
 }
 
@@ -71,6 +72,14 @@ impl lanenumber for int8 {
             rtVecBin(4, out, b)
             return true
         }
+        if op == 9 {
+            rtVecBin(19, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(23, out, b)
+            return true
+        }
         false
     }
 }
@@ -112,6 +121,18 @@ impl lanenumber for int16 {
         }
         if op == 8 {
             rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(20, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(24, out, b)
+            return true
+        }
+        if op == 11 {
+            rtVecBin(27, out, b)
             return true
         }
         false
@@ -243,6 +264,14 @@ impl lanenumber for uint8 {
             rtVecBin(4, out, b)
             return true
         }
+        if op == 9 {
+            rtVecBin(21, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(25, out, b)
+            return true
+        }
         false
     }
 }
@@ -284,6 +313,18 @@ impl lanenumber for uint16 {
         }
         if op == 8 {
             rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(22, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(26, out, b)
+            return true
+        }
+        if op == 11 {
+            rtVecBin(27, out, b)
             return true
         }
         false
@@ -416,6 +457,10 @@ impl lanenumber for float32 {
             rtVecBin(14, out, b)
             return true
         }
+        if op == 12 {
+            rtVecBin(28, out, b)
+            return true
+        }
         false
     }
 }
@@ -458,6 +503,10 @@ impl lanenumber for float {
         }
         if op == 3 {
             rtVecBin(18, out, b)
+            return true
+        }
+        if op == 12 {
+            rtVecBin(29, out, b)
             return true
         }
         false
@@ -848,7 +897,9 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     }
     fn wrappingMul(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i] *% b.items[i] }
+        if !self.items[0].laneVector(11, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] *% b.items[i] }
+        }
         lanes { items: out }
     }
     fn bitAnd(self, b: lanes<T, N>) -> lanes<T, N> {
@@ -906,30 +957,34 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     //~ Clamped to the range of `T` instead of overflowing.
     fn addSat(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        const zero: T = 0
-        for i in 0..N {
-            const x = self.items[i]
-            const y = b.items[i]
-            const s = x +% y
-            var r = s
-            if y > zero && s < x { r = highest(x) }
-            if y < zero && s > x { r = lowest(x) }
-            out[i] = r
+        if !self.items[0].laneVector(9, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            const zero: T = 0
+            for i in 0..N {
+                const x = self.items[i]
+                const y = b.items[i]
+                const s = x +% y
+                var r = s
+                if y > zero && s < x { r = highest(x) }
+                if y < zero && s > x { r = lowest(x) }
+                out[i] = r
+            }
         }
         lanes { items: out }
     }
 
     fn subSat(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
-        const zero: T = 0
-        for i in 0..N {
-            const x = self.items[i]
-            const y = b.items[i]
-            const s = x -% y
-            var r = s
-            if y > zero && s > x { r = lowest(x) }
-            if y < zero && s < x { r = highest(x) }
-            out[i] = r
+        if !self.items[0].laneVector(10, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            const zero: T = 0
+            for i in 0..N {
+                const x = self.items[i]
+                const y = b.items[i]
+                const s = x -% y
+                var r = s
+                if y > zero && s > x { r = lowest(x) }
+                if y < zero && s < x { r = highest(x) }
+                out[i] = r
+            }
         }
         lanes { items: out }
     }
@@ -966,10 +1021,12 @@ fn lowest<T: integer>(x: T) -> T {
     highest(x) +% one
 }
 
-impl<T: floating + lanefloat + clone, meta N: int> lanes<T, N> {
+impl<T: floating + lanefloat + lanenumber + clone, meta N: int> lanes<T, N> {
     fn sqrt(self) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = self.items[i].laneSqrt() }
+        if !self.items[0].laneVector(12, N, rtAddrOf(out), rtAddrOf(self.items)) {
+            for i in 0..N { out[i] = self.items[i].laneSqrt() }
+        }
         lanes { items: out }
     }
     fn floor(self) -> lanes<T, N> {

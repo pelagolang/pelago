@@ -4,6 +4,7 @@ import { lanes } = std.simd
 fn check<T: integer + simd.lanenumber + clone, meta N: int>(a: lanes<T, N>, b: lanes<T, N>) {
     print(a.wrappingAdd(b), a.wrappingSub(b))
     print(a.bitAnd(b), a.bitOr(b), a.bitXor(b))
+    print(a.addSat(b), a.subSat(b), a.wrappingMul(b))
 }
 
 fn main() {
@@ -25,6 +26,12 @@ fn main() {
     const x: lanes<float, 2> = simd.counting(0.1, 1.0e308)
     const y: lanes<float, 2> = simd.splat(10.0)
     print(x + y, x - y, x * y, x / y)
+    print(f.sqrt(), x.sqrt())
+    const s8: lanes<int8, 16> = simd.counting(-128, 17)
+    check(s8, simd.splat(-100))
+    check(s8, simd.splat(100))
+    const u16: lanes<uint16, 8> = simd.counting(65528, 1)
+    check(u16, simd.splat(300))
     /// Eight lanes are wider than one register.
     const w: lanes<float32, 8> = simd.counting(0.5, 1.0)
     print(w + w)

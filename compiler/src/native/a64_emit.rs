@@ -1042,7 +1042,7 @@ impl Em<'_, '_> {
                 let d = vr(phys(&ops[0]));
                 let (x, y) = (vr(phys(&ops[1])), vr(phys(&ops[2])));
                 // `VBin` without `Build`: the words with no registers in them.
-                const WORDS: [u32; 19] = [
+                const WORDS: [u32; 30] = [
                     0x4EE0_8400, // add .2d
                     0x6EE0_8400, // sub .2d
                     0x4E20_1C00, // and
@@ -1062,8 +1062,26 @@ impl Em<'_, '_> {
                     0x4EE0_D400, // fsub .2d
                     0x6E60_DC00, // fmul .2d
                     0x6E60_FC00, // fdiv .2d
+                    0x4E20_0C00, // sqadd .16b
+                    0x4E60_0C00, // sqadd .8h
+                    0x6E20_0C00, // uqadd .16b
+                    0x6E60_0C00, // uqadd .8h
+                    0x4E20_2C00, // sqsub .16b
+                    0x4E60_2C00, // sqsub .8h
+                    0x6E20_2C00, // uqsub .16b
+                    0x6E60_2C00, // uqsub .8h
+                    0x4E60_9C00, // mul .8h
+                    0x6EA1_F800, // fsqrt .4s
+                    0x6EE1_F800, // fsqrt .2d
                 ];
-                self.a().vec3(WORDS[imm(&ops[3]) as usize], d, x, y);
+                let k = imm(&ops[3]) as usize;
+                // A root has one source, where the others have their first.
+                let (x, y) = if k >= 28 {
+                    (y, crate::native::a64::V(0))
+                } else {
+                    (x, y)
+                };
+                self.a().vec3(WORDS[k], d, x, y);
             }
             o => panic!("the AArch64 emitter does not know opcode {o}"),
         }

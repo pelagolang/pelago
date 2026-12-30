@@ -270,7 +270,8 @@ pub enum VUn {
 
 /// Two-operand vector operations on 128 bits, all lane by lane. `Add` and `Sub` are on two 64-bit
 /// lanes; a `B`, `H` or `S` suffix means 8, 16 or 32-bit lanes. Integer ones wrap; `F..S` and `F..D` are
-/// IEEE on four `f32` or two `f64`.
+/// IEEE on four `f32` or two `f64`. `Q..` saturates, signed (`S`) or unsigned (`U`). `FSqrt..` is the root of
+/// the second operand; the first is not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VBin {
     /// Two `i64`s, the first in lane 0 and the second in lane 1.
@@ -294,6 +295,17 @@ pub enum VBin {
     FSubD,
     FMulD,
     FDivD,
+    QAddSB,
+    QAddSH,
+    QAddUB,
+    QAddUH,
+    QSubSB,
+    QSubSH,
+    QSubUB,
+    QSubUH,
+    MulH,
+    FSqrtS,
+    FSqrtD,
 }
 
 impl VBin {
@@ -319,6 +331,17 @@ impl VBin {
             VBin::FSubD => "vfsubd",
             VBin::FMulD => "vfmuld",
             VBin::FDivD => "vfdivd",
+            VBin::QAddSB => "vqaddsb",
+            VBin::QAddSH => "vqaddsh",
+            VBin::QAddUB => "vqaddub",
+            VBin::QAddUH => "vqadduh",
+            VBin::QSubSB => "vqsubsb",
+            VBin::QSubSH => "vqsubsh",
+            VBin::QSubUB => "vqsubub",
+            VBin::QSubUH => "vqsubuh",
+            VBin::MulH => "vmulh",
+            VBin::FSqrtS => "vfsqrts",
+            VBin::FSqrtD => "vfsqrtd",
         }
     }
 
@@ -366,6 +389,40 @@ impl VBin {
             VBin::FSubD => each(&|a, b| double(a, b, |a, b| a - b)),
             VBin::FMulD => each(&|a, b| double(a, b, |a, b| a * b)),
             VBin::FDivD => each(&|a, b| double(a, b, |a, b| a / b)),
+            VBin::QAddSB => {
+                each(&|a, b| int(a, b, 8, |a, b| (a as i8).saturating_add(b as i8) as u64))
+            }
+            VBin::QAddSH => {
+                each(&|a, b| int(a, b, 16, |a, b| (a as i16).saturating_add(b as i16) as u64))
+            }
+            VBin::QAddUB => {
+                each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).saturating_add(b as u8))))
+            }
+            VBin::QAddUH => each(&|a, b| {
+                int(a, b, 16, |a, b| {
+                    u64::from((a as u16).saturating_add(b as u16))
+                })
+            }),
+            VBin::QSubSB => {
+                each(&|a, b| int(a, b, 8, |a, b| (a as i8).saturating_sub(b as i8) as u64))
+            }
+            VBin::QSubSH => {
+                each(&|a, b| int(a, b, 16, |a, b| (a as i16).saturating_sub(b as i16) as u64))
+            }
+            VBin::QSubUB => {
+                each(&|a, b| int(a, b, 8, |a, b| u64::from((a as u8).saturating_sub(b as u8))))
+            }
+            VBin::QSubUH => each(&|a, b| {
+                int(a, b, 16, |a, b| {
+                    u64::from((a as u16).saturating_sub(b as u16))
+                })
+            }),
+            VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
+            VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
+            VBin::FSqrtD => [
+                double(y[0], y[0], |a, _| a.sqrt()),
+                double(y[1], y[1], |a, _| a.sqrt()),
+            ],
         }
     }
 }
