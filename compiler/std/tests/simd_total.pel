@@ -1,0 +1,35 @@
+import std.simd
+import { lanes } = std.simd
+
+fn narrow(xs: [float32..]) -> float32 {
+    var t = simd.total<float32>()
+    var i = 0
+    while i < xs.len() {
+        const (v, live): (lanes<float32, 4>, lanes<bool, 4>) = simd.loadPart(xs, i, 0.0)
+        t.add!(v, live)
+        i += 4
+    }
+    t.sum()
+}
+
+fn wide(xs: [float32..]) -> float32 {
+    var t = simd.total<float32>()
+    var i = 0
+    while i < xs.len() {
+        const (v, live): (lanes<float32, 16>, lanes<bool, 16>) = simd.loadPart(xs, i, 0.0)
+        t.add!(v, live)
+        i += 16
+    }
+    t.sum()
+}
+
+fn main() {
+    var xs = [0.0 to float32; 103]
+    for i in 0..xs.len() { xs[i] = 0.1 }
+    print(narrow(xs), wide(xs), narrow(xs) == wide(xs))
+    var d = simd.total<float>()
+    const v: lanes<float, 2> = simd.counting(1.5, 1.0)
+    d.addAll!(v)
+    d.push!(0.5)
+    print(d.sum())
+}

@@ -24,6 +24,7 @@ pub interface lanefloat {
     fn laneCeil(self) -> Self
     fn laneFma(self, b: Self, c: Self) -> Self
     fn laneWide(self) -> float
+    fn laneStreams(self) -> int
 }
 
 impl lanenumber for int8 {
@@ -240,6 +241,7 @@ impl lanefloat for float32 {
     }
 
     fn laneWide(self) -> float = self to float
+    fn laneStreams(self) -> int = 16
 }
 
 impl lanefloat for float {
@@ -248,6 +250,7 @@ impl lanefloat for float {
     fn laneCeil(self) -> float = self.ceil()
     fn laneFma(self, b: float, c: float) -> float = self.fma(b, c)
     fn laneWide(self) -> float = self
+    fn laneStreams(self) -> int = 8
 }
 
 /// ---- Making ---------------------------------------------------------------------------------------
@@ -731,6 +734,52 @@ impl<T: floating + lanefloat + clone, meta N: int> lanes<T, N> {
         var out = [self.items[0].laneWide(); N]
         for i in 1..N { out[i] = self.items[i].laneWide() }
         lanes { items: out }
+    }
+}
+
+/// ---- Totals ---------------------------------------------------------------------------------------
+
+//~ A float total that gives the same bits for every lane count and on every CPU. It keeps 64 bytes of running
+//~ sums (16 `float32` or 8 `float` streams): the `k`th element added goes to stream `k` mod 16 (or 8), and the streams
+//~ are added upper half onto lower at the end. The result can differ in the last digits from a plain loop.
+pub struct runningTotal<T> {
+    streams: [T; 16]
+    count: int
+    next: int
+}
+
+//~ An empty total: `var t = simd.total<float32>()`.
+pub fn total<T: floating + lanefloat + clone>() -> runningTotal<T> {
+    const zero: T = 0.0
+    runningTotal { streams: [zero; 16], count: zero.laneStreams(), next: 0 }
+}
+
+impl<T: floating + lanefloat + clone> runningTotal<T> {
+    //~ Adds one number.
+    fn push(inout self, x: T) {
+        self.streams[self.next] = self.streams[self.next] + x
+        self.next = self.next + 1 == self.count ? 0 : self.next + 1
+    }
+
+    //~ Adds the lanes of `v` that `m` keeps, in lane order.
+    fn add<meta N: int>(inout self, v: lanes<T, N>, m: lanes<bool, N>) {
+        for i in 0..N {
+            if m.items[i] { self.push!(v.items[i]) }
+        }
+    }
+
+    fn addAll<meta N: int>(inout self, v: lanes<T, N>) {
+        for x in v.items { self.push!(x) }
+    }
+
+    fn sum(self) -> T {
+        var part = copy self.streams
+        var n = self.count
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] = part[i] + part[i + n] }
+        }
+        part[0]
     }
 }
 
