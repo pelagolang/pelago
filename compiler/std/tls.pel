@@ -23,8 +23,8 @@
 /// Also here: client certificates, resumption (TLS 1.3 and 1.2), a choice of key exchanges (X25519MLKEM768,
 /// X25519, P-256, P-384), 0-RTT early data (**which can be replayed**), Encrypted Client Hello, a key log and
 /// exporters. **Not supported: SSL 3, TLS 1.0 and TLS 1.1**, so a server or client that speaks nothing newer
-/// cannot be reached. Not here yet: resumption together with Encrypted Client Hello. A TLS 1.2 peer without the
-/// extended master secret is accepted, without resumption or exporters for that connection.
+/// cannot be reached. A TLS 1.2 peer without the extended master secret is accepted, without resumption or
+/// exporters for that connection.
 ///
 /// For old TLS 1.2 peers, ECDHE with AES-CBC is offered too, after every AEAD suite. Finite-field Diffie-Hellman
 /// and RSA key exchange are off unless `finiteFieldExchange` or `rsaKeyExchange` asks for them: RFC 10015
@@ -835,8 +835,8 @@ pub struct client_config {
     //~ unless `earlyDataAccepted`, and then sending them again is the program's choice.
     pub earlyData: [byte] = []
     //~ The server's `ECHConfigList`, as its HTTPS record in the DNS gives it. Set, the name and the rest of the
-    //~ hello are encrypted to that key (Encrypted Client Hello, RFC 9849), and only TLS 1.3 is offered. Nothing
-    //~ is resumed with it. Unaudited and experimental.
+    //~ hello are encrypted to that key (Encrypted Client Hello, RFC 9849), and only TLS 1.3 is offered. A
+    //~ `session` and its early data go inside the encrypted part. Unaudited and experimental.
     pub ech: [byte] = []
     //~ The key exchanges to use; empty for all of them. To avoid one, leave it out.
     pub groups: [key_group] = []
@@ -1122,9 +1122,6 @@ pub struct engine {
         if config.ech.len() > 0 {
             if e.capped { return err(fault(tls_kind.badConfig, -1, "Encrypted Client Hello needs TLS 1.3")) }
             e.ech = [chooseEch(e!, config.ech)?]
-            /// Nothing from another connection goes with a hello that is meant to hide the name.
-            e.offer = []
-            e.early = []
         }
         if config.identity is some(mine) { e.id = copy mine }
         if config.session is some(kept) {
@@ -1684,6 +1681,8 @@ struct ech_offer {
     accepted: bool
     /// The extension as the first outer hello carried it, sent again as it is if a retry request refuses the offer.
     sent: [byte]
+    /// The stand-in ticket offer of the outer hello; empty when the inner one offers none.
+    grease: [byte]
     retry: [byte]
 }
 
@@ -1760,6 +1759,7 @@ fn chooseEch(inout e: engine, list: [byte]) -> ech_offer ! tls_error {
                         inner: [],
                         accepted: false,
                         sent: [],
+                        grease: [],
                         retry: [],
                     })
                 }
@@ -1778,7 +1778,8 @@ fn sendHiddenHello(inout e: engine, cookie: [byte]) {
         /// The handshake goes on with the outer hello, and only what a retry may change changes.
         const publicName = "#(e.ech[0].publicName)"
         const outerRandom = copy e.helloRandom
-        const again = copy e.ech[0].sent
+        var again = copy e.ech[0].sent
+        if e.offer.len() > 0 { append(again!, e.ech[0].grease) }
         const outer = helloBody(e!, cookie, publicName, outerRandom, true, again)
         var outerBody = copy outer.0
         vector(outerBody!, 2, outer.1)
@@ -1788,8 +1789,15 @@ fn sendHiddenHello(inout e: engine, cookie: [byte]) {
     const name = "#(e.name)"
     const random = copy e.ech[0].random
     const built = helloBody(e!, cookie, name, random, true, [0xfe, 0x0d, 0, 1, 1])
-    var body = copy built.0
-    vector(body!, 2, built.1)
+    /// A ticket is offered inside only (RFC 9849, 6.1).
+    var body: [byte] = []
+    if e.offer.len() > 0 {
+        const earlier = copy e.ech[0].inner
+        body = withOffer(e!, built.0, built.1, earlier)
+    } else {
+        body = copy built.0
+        vector(body!, 2, built.1)
+    }
     var message: [byte] = [1]
     vector(message!, 3, body)
     append(e.ech[0].inner!, message)
@@ -1811,8 +1819,22 @@ fn sendHiddenHello(inout e: engine, cookie: [byte]) {
     const sealedLength = encoded.len() + 16
     put(outerExt!, sealedLength, 2)
     for i of 0..sealedLength { outerExt.push!(0) }
+    var hidden: [byte] = []
+    extension(hidden!, 0xfe0d, outerExt)
+    /// The outer hello shows that early data follows, so that a server that cannot read the inner one passes over
+    /// it, and carries a random offer in place of the ticket, so that resuming looks no different.
     var tail: [byte] = []
-    extension(tail!, 0xfe0d, outerExt)
+    if offersEarly(e) { extension(tail!, 42, []) }
+    append(tail!, hidden)
+    var grease: [byte] = []
+    if e.offer.len() > 0 {
+        if e.ech[0].grease.len() == 0 {
+            const made = greaseOffer(e!)
+            e.ech[0].grease = copy made
+        }
+        grease = copy e.ech[0].grease
+        append(tail!, grease)
+    }
 
     const publicName = "#(e.ech[0].publicName)"
     const outerRandom = copy e.helloRandom
@@ -1821,12 +1843,36 @@ fn sendHiddenHello(inout e: engine, cookie: [byte]) {
     vector(outerBody!, 2, outer.1)
     /// The whole outer hello, payload zeroed, is authenticated with what it carries.
     const sealed = e.ech[0].context.seal!(encoded, outerBody)
-    for i of 0..sealed.len() { outerBody[outerBody.len() - sealed.len() + i] = sealed[i] }
+    const end = outerBody.len() - grease.len()
+    for i of 0..sealed.len() { outerBody[end - sealed.len() + i] = sealed[i] }
     if !e.retried {
-        /// Kept with the payload in place; the extension is the last thing in the hello.
-        e.ech[0].sent = cut(outerBody, outerBody.len() - tail.len(), outerBody.len())
+        /// Kept with the payload in place.
+        e.ech[0].sent = cut(outerBody, end - hidden.len(), end)
     }
     sendHandshake(e!, 1, outerBody)
+    if offersEarly(e) {
+        const kept = copy e.offer[0]
+        const inside = copy e.ech[0].inner
+        const clientRandom = copy e.ech[0].random
+        sendEarly(e!, kept, inside, clientRandom)
+    }
+}
+
+/// A ticket offer shaped like the real one and holding nothing but random bytes (RFC 9849, 6.1.2).
+fn greaseOffer(inout e: engine) -> [byte] {
+    const size = hashSize(e.offer[0].suite)
+    const length = e.offer[0].ticket.len()
+    var identity: [byte] = []
+    vector(identity!, 2, e.random.bytes!(length))
+    append(identity!, e.random.bytes!(4))
+    var binders: [byte] = []
+    vector(binders!, 1, e.random.bytes!(size))
+    var offered: [byte] = []
+    vector(offered!, 2, identity)
+    vector(offered!, 2, binders)
+    var out: [byte] = []
+    extension(out!, 41, offered)
+    out
 }
 
 /// Eight bytes that only someone who read the inner hello can make, from the server's answer with the eight
@@ -2078,6 +2124,19 @@ fn binder(suite: int, psk: [byte], hello: [byte]) -> [byte] {
 
 /// Ends the client hello with the offer of a ticket, which has to be the last extension, and sends it.
 fn offerSession(inout e: engine, hello: [byte], extensions: [byte]) {
+    const earlier = copy e.transcript
+    const body = withOffer(e!, hello, extensions, earlier)
+    sendHandshake(e!, 1, body)
+    if offersEarly(e) {
+        const kept = copy e.offer[0]
+        const sent = copy e.transcript
+        const clientRandom = copy e.helloRandom
+        sendEarly(e!, kept, sent, clientRandom)
+    }
+}
+
+/// The client hello that ends with the offer of the ticket. `earlier` is what the transcript held before it.
+fn withOffer(inout e: engine, hello: [byte], extensions: [byte], earlier: [byte]) -> [byte] {
     var body: [byte] = copy hello
     var ext: [byte] = copy extensions
     const kept = copy e.offer[0]
@@ -2095,14 +2154,13 @@ fn offerSession(inout e: engine, hello: [byte], extensions: [byte]) {
     append(offered!, zeros(size))
     extension(ext!, 41, offered)
     vector(body!, 2, ext)
-    var covered: [byte] = copy e.transcript
+    var covered: [byte] = copy earlier
     var message: [byte] = [1]
     vector(message!, 3, body)
     append(covered!, cut(message, 0, message.len() - size - 3))
     const proof = binder(kept.suite, kept.psk, covered)
     for i of 0..size { body[body.len() - size + i] = proof[i] }
-    sendHandshake(e!, 1, body)
-    if offersEarly(e) { sendEarly(e!, kept) }
+    body
 }
 
 fn offersEarly(e: engine) -> bool =
@@ -2113,11 +2171,11 @@ fn offersEarly(e: engine) -> bool =
         e.early.len() <= e.offer[0].maxEarly
 
 /// The early data, right behind the hello, under keys that come from the ticket alone.
-fn sendEarly(inout e: engine, kept: session) {
+fn sendEarly(inout e: engine, kept: session, sent: [byte], clientRandom: [byte]) {
     const size = hashSize(kept.suite)
     const early = extract(size, zeros(size), kept.psk)
-    const traffic = deriveSecret(size, early, "c e traffic", digest(size, e.transcript))
-    logSecret(e!, "CLIENT_EARLY_TRAFFIC_SECRET", traffic)
+    const traffic = deriveSecret(size, early, "c e traffic", digest(size, sent))
+    logSecretFor(e!, "CLIENT_EARLY_TRAFFIC_SECRET", clientRandom, traffic)
     append(e.output!, [20, 3, 3, 0, 1, 1])
     e.writeKeys = keysFrom(kept.suite, traffic)
     const data = copy e.early
@@ -2299,8 +2357,14 @@ fn openTicket(
 
 /// One line of the key log, when it is kept.
 fn logSecret(inout e: engine, label: str, value: [byte]) {
+    const clientRandom = copy e.helloRandom
+    logSecretFor(e!, label, clientRandom, value)
+}
+
+/// As `logSecret`, under the random of the hello the secret belongs to.
+fn logSecretFor(inout e: engine, label: str, clientRandom: [byte], value: [byte]) {
     if e.logKeys {
-        const random = hash.hex(e.helloRandom)
+        const random = hash.hex(clientRandom)
         const text = hash.hex(value)
         e.logged.push!("#label #random #text")
     }
@@ -2860,7 +2924,12 @@ fn acceptServerHello(
         var cr = readerOf(ext.bodies[chosen])
         const index = cr.number!(2)?
         cr.done()?
-        if index != 0 || hashSize(suite) != hashSize(e.offer[0].suite) {
+        /// A server that could not read the inner hello saw only the stand-in offer.
+        const unread = e.ech.len() > 0 && !e.ech[0].accepted
+        if unread ||
+            index != 0 ||
+            e.offer.len() == 0 ||
+            hashSize(suite) != hashSize(e.offer[0].suite) {
             return err(illegal("the server resumed what was not offered"))
         }
         e.psk = copy e.offer[0].psk
@@ -3208,6 +3277,8 @@ fn onClientHello(inout e: engine, message: [byte], inout r: reader) -> void ! tl
         replaceFirstHello(e!)
         e.retried = true
         e.group = want
+        /// Early data sent behind the first hello still arrives, and is passed over.
+        if ext.find(42) >= 0 { e.skippable = 65536 }
         var retryExt: [byte] = []
         extension(retryExt!, 43, [3, 4])
         var chosen: [byte] = []
