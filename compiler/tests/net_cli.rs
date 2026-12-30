@@ -301,9 +301,17 @@ fn main() -> void ! io_error {
             var s = switch tcp.connect(at) {
                 case ok(c): c
                 case err(e): {
-                    /// Standard error: the test throws standard output away, and a panic writes there.
-                    io.eprint("no connect, code #(e.code): #e")
-                    panic("no connect")
+                    io.eprint("<no connect, code #(e.code)>")
+                    switch tcp.connect(at) {
+                        case ok(again): {
+                            io.eprint("<retry connected>")
+                            again
+                        }
+                        case err(f): {
+                            io.eprint("<retry failed, code #(f.code)>")
+                            panic("no connect")
+                        }
+                    }
                 }
             }
             var buf: [byte] = [0, 0, 0, 0]
@@ -519,7 +527,7 @@ fn a_lead_handed_to_a_cancelled_wait_goes_on() {
         String::from_utf8_lossy(&built.stderr)
     );
     // It hung about once in twenty runs.
-    for run in 0..100 {
+    for run in 0..900 {
         let mut child = Command::new(&exe)
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -665,7 +673,7 @@ fn ending_with_workers_is_clean() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    for run in 0..300 {
+    for run in 0..3000 {
         let mut child = Command::new(&exe)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -686,7 +694,7 @@ fn ending_with_workers_is_clean() {
         std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut reached).unwrap();
         let ended = status.map_or("hung".to_string(), |s| s.to_string());
         assert!(
-            status.is_some_and(|s| s.success()),
+            status.is_some_and(|s| s.success()) && !reached.contains("no connect"),
             "run {run}: {ended}\n{reached}"
         );
     }
