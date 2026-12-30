@@ -8,6 +8,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("limits.h", include_str!("include/limits.h")),
     ("stdalign.h", include_str!("include/stdalign.h")),
     ("stdarg.h", include_str!("include/stdarg.h")),
+    ("stdatomic.h", include_str!("include/stdatomic.h")),
     ("stdbool.h", include_str!("include/stdbool.h")),
     ("stddef.h", include_str!("include/stddef.h")),
     ("stdint.h", include_str!("include/stdint.h")),

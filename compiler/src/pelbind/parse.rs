@@ -835,13 +835,22 @@ impl<'a> Parser<'a> {
                     s.ty = Some(ty);
                     continue;
                 }
+                // An atomic number has the layout of the plain one; `std.ffi` has the operations.
                 "_Atomic" => {
                     self.at += 1;
-                    let (file, line) = self.position();
-                    self.unit.unknown.push(format!("{file}:{line}: `_Atomic`"));
+                    let structure = matches!(self.peek(), "struct" | "union");
+                    let mut atomic_record = structure;
                     if self.eat("(") {
-                        s.ty = Some(self.type_name()?);
+                        let ty = self.type_name()?;
+                        atomic_record = matches!(ty.resolved(), Type::Record(_));
+                        s.ty = Some(ty);
                         self.expect(")")?;
+                    }
+                    if atomic_record {
+                        let (file, line) = self.position();
+                        self.unit
+                            .unknown
+                            .push(format!("{file}:{line}: an `_Atomic` struct"));
                     }
                     continue;
                 }

@@ -1,0 +1,17 @@
+import std.ffi
+
+fn main() {
+    var words: [uint64; 2] = [0, 0]
+    unsafe {
+        const p = ffi.address(inout words[0])
+        ffi.atomicStore<int8>(ffi.offset(p, 3), 0 - 5)
+        ffi.atomicStore<uint16>(ffi.offset(p, 6), 65535)
+        ffi.atomicStore<int32>(ffi.offset(p, 8), 40)
+        print(ffi.atomicLoad<int8>(ffi.offset(p, 3)), ffi.atomicLoad<uint16>(ffi.offset(p, 6)))
+        print(ffi.atomicAdd<uint16>(ffi.offset(p, 6), 3), ffi.atomicLoad<uint16>(ffi.offset(p, 6)))
+        print(ffi.atomicCas<int32>(ffi.offset(p, 8), 1, 2), ffi.atomicCas<int32>(ffi.offset(p, 8), 40, 41), ffi.atomicSwap<int32>(ffi.offset(p, 8), 7), ffi.atomicLoad<int32>(ffi.offset(p, 8)))
+        const big: uint64 = 18446744073709551615
+        ffi.atomicStore<uint64>(ffi.offset(p, 8), big)
+        print(ffi.atomicLoad<uint64>(ffi.offset(p, 8)), ffi.atomicLoad<uint8>(p))
+    }
+}

@@ -249,6 +249,70 @@ pub unsafe fn write<T>(p: ptr, offset: int, sink value: T) {
     rtWrite<T>(rtOffset(p, offset), sink value)
 }
 
+//~ Atomics on a number of 1, 2, 4 or 8 bytes at an address of its own alignment, such as a C `_Atomic` field.
+//~ All are sequentially consistent. They work on the aligned 8-byte word that holds the number, so they also
+//~ agree with C threads that use atomics on the number itself. `atomicAdd` wraps around.
+pub unsafe fn atomicLoad<T: integer>(p: ptr) -> T {
+    const at = atomicByte<T>(p)
+    var word = rtAtomicAdd(rtOffset(p, 0 - at), 0)
+    rtRead<T>(rtOffset(rtAddrOf(word), at))
+}
+
+pub unsafe fn atomicStore<T: integer>(p: ptr, value: T) {
+    atomicSwap<T>(p, value)
+}
+
+//~ Stores `value` and gives what was there before.
+pub unsafe fn atomicSwap<T: integer>(p: ptr, value: T) -> T {
+    const at = atomicByte<T>(p)
+    const base = rtOffset(p, 0 - at)
+    var seen = rtAtomicAdd(base, 0)
+    while true {
+        var next = seen
+        rtWrite<T>(rtOffset(rtAddrOf(next), at), value)
+        const got = rtAtomicCas(base, seen, next)
+        if got == seen { break }
+        seen = got
+    }
+    rtRead<T>(rtOffset(rtAddrOf(seen), at))
+}
+
+//~ Stores `desired` only when the number equals `expected`, and gives what was there before.
+pub unsafe fn atomicCas<T: integer>(p: ptr, expected: T, desired: T) -> T {
+    const at = atomicByte<T>(p)
+    const base = rtOffset(p, 0 - at)
+    var seen = rtAtomicAdd(base, 0)
+    while true {
+        const old = rtRead<T>(rtOffset(rtAddrOf(seen), at))
+        if old != expected { return old }
+        var next = seen
+        rtWrite<T>(rtOffset(rtAddrOf(next), at), desired)
+        const got = rtAtomicCas(base, seen, next)
+        if got == seen { return old }
+        seen = got
+    }
+    expected
+}
+
+//~ Adds `delta` and gives what was there before.
+pub unsafe fn atomicAdd<T: integer>(p: ptr, delta: T) -> T {
+    var old = atomicLoad<T>(p)
+    while true {
+        const got = atomicCas<T>(p, old, old +% delta)
+        if got == old { break }
+        old = got
+    }
+    old
+}
+
+/// Where the number starts in the 8-byte word that holds it.
+fn atomicByte<T: integer>(p: ptr) -> int {
+    const size = rtSizeOf<T>()
+    const at = rtCast<ptr, int>(p) & 7
+    if size > 8 || at % size != 0 { panic("ffi atomics take 1, 2, 4 or 8 bytes, at a multiple of the size") }
+    at
+}
+
 meta if target.os == linux {
     @symbol("__errno_location")
     ext "C" fn errnoLocation() -> ptr
