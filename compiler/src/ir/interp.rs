@@ -1146,6 +1146,7 @@ impl Machine<'_> {
                 u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8])),
             ]),
             IrTy::Void => Val::Unit,
+            IrTy::Lanes { .. } => return Err("a signature type read as a value".to_string()),
         })
     }
 

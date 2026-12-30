@@ -50,9 +50,37 @@ pub enum IrTy {
     /// Two 64-bit integer lanes (an SSE2 register). Made by [`Op::VUn`] and [`Op::VBin`], read by a store or
     /// a reduction; never in memory layouts of the language.
     V2I64,
+    /// A `lanes` value or mask that native code passes in registers. It stands only for a parameter or a
+    /// return place, in [`Func::params`] and in the types of a [`Op::CallPtr`]: the value itself is its
+    /// address ([`IrTy::value`]), so only the code generators treat it differently. `bytes` is the size in
+    /// memory, a mask goes as one bit per lane in an integer register, and `out` marks the place a result
+    /// is written to (it takes no argument register; the result comes back in registers).
+    Lanes {
+        bytes: u8,
+        mask: bool,
+        out: bool,
+    },
 }
 
 impl IrTy {
+    /// The type of the IR value that stands for a parameter of this type.
+    pub fn value(self) -> IrTy {
+        match self {
+            IrTy::Lanes { .. } => IrTy::Ptr,
+            t => t,
+        }
+    }
+
+    /// The registers a parameter or result of this type takes in our own calling convention: itself, or for
+    /// `lanes` a vector register for every 16 bytes (one if shorter) and for a mask one integer register.
+    pub fn registers(self) -> (IrTy, usize) {
+        match self {
+            IrTy::Lanes { mask: true, .. } => (IrTy::I64, 1),
+            IrTy::Lanes { bytes, .. } => (IrTy::V2I64, (bytes as usize / 16).max(1)),
+            t => (t, 1),
+        }
+    }
+
     pub const I64: IrTy = IrTy::Int(64);
     pub const I32: IrTy = IrTy::Int(32);
     pub const I8: IrTy = IrTy::Int(8);
@@ -68,6 +96,7 @@ impl IrTy {
             IrTy::F32 => 4,
             IrTy::F64 | IrTy::Ptr => 8,
             IrTy::V2I64 => 16,
+            IrTy::Lanes { .. } => 8,
             IrTy::Bool => 1,
             IrTy::Void => 0,
         }
@@ -86,6 +115,11 @@ impl IrTy {
             IrTy::Ptr => "ptr".into(),
             IrTy::Void => "void".into(),
             IrTy::V2I64 => "v2i64".into(),
+            IrTy::Lanes { bytes, mask, out } => format!(
+                "{}{}{bytes}",
+                if out { "out " } else { "" },
+                if mask { "mask" } else { "lanes" }
+            ),
         }
     }
 }
@@ -1281,7 +1315,8 @@ impl Func {
             frozen: std::collections::HashSet::new(),
             vars: Vec::new(),
         };
-        let entry = f.new_block(params);
+        let values: Vec<IrTy> = params.iter().map(|t| t.value()).collect();
+        let entry = f.new_block(&values);
         debug_assert_eq!(entry, BlockId(0));
         f
     }

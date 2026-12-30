@@ -219,7 +219,7 @@ impl<'a> Lowerer<'a> {
             let tname = self.unique_name(format!("any<{}.{}>", self.show_ty(t), name));
             let mut ir_params: Vec<IrTy> = Vec::new();
             if sig.ret_pass == RetPass::Sret {
-                ir_params.push(IrTy::Ptr);
+                ir_params.push(sig.ir_params[0]);
             }
             ir_params.push(IrTy::Ptr);
             let skip = usize::from(sig.ret_pass == RetPass::Sret)
@@ -264,16 +264,10 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Some((Pass::Ptr, _, _)) => args.push(data),
-            Some((Pass::Vec, _, _)) => {
-                if let Some(v) = func.emit(entry, Op::Load(IrTy::V2I64, data), Some(IrTy::V2I64)) {
-                    args.push(v);
-                }
-            }
             _ => {}
         }
         args.extend_from_slice(&ps[i..]);
         let ret_ty = match job.sig.ret_pass {
-            RetPass::Vec => Some(IrTy::V2I64),
             RetPass::Val(t) => Some(t),
             _ => None,
         };

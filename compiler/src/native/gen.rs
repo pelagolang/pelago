@@ -540,7 +540,8 @@ impl<'m> Gen<'m> {
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
     ) -> Result<(super::mir::MFunc, super::mir::RegSet), String> {
-        let Some(mut mf) = super::x86_select::select(f, &self.m.foreign, self.win) else {
+        let Some(mut mf) = super::x86_select::select(f, &self.m.funcs, &self.m.foreign, self.win)
+        else {
             return Err(format!(
                 "`{}` uses a value the x86-64 selector does not handle",
                 f.name

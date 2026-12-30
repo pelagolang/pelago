@@ -337,7 +337,7 @@ impl<'m> Gen<'m> {
         f: &Func,
         sets: &[Option<super::mir::RegSet>],
     ) -> Result<(super::mir::MFunc, super::mir::RegSet), String> {
-        let Some(mut mf) = super::a64_select::select(f, &self.m.foreign) else {
+        let Some(mut mf) = super::a64_select::select(f, &self.m.funcs, &self.m.foreign) else {
             return Err(format!(
                 "`{}` uses a value the AArch64 selector does not handle",
                 f.name

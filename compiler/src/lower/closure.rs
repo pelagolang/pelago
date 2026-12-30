@@ -73,11 +73,11 @@ impl<'a> Lowerer<'a> {
         let ret_pass = match self.repr(ret) {
             Repr::Zst => RetPass::Void,
             Repr::Scalar(t) => RetPass::Val(t),
-            Repr::Mem(l) => self.memory_return(ret, l.size),
+            Repr::Mem(_) => RetPass::Sret,
         };
         let mut ir_params = Vec::new();
         if ret_pass == RetPass::Sret {
-            ir_params.push(IrTy::Ptr);
+            ir_params.push(self.abi_ty(ret, None, true));
         }
         // The environment.
         ir_params.push(IrTy::Ptr);
@@ -88,14 +88,12 @@ impl<'a> Lowerer<'a> {
             match pass {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
-                Pass::Ptr => ir_params.push(IrTy::Ptr),
-                Pass::Vec => ir_params.push(IrTy::V2I64),
+                Pass::Ptr => ir_params.push(self.abi_ty(t, p.mode, false)),
             }
             params.push((pass, t, p.mode));
         }
         let ir_ret = match ret_pass {
             RetPass::Val(t) => t,
-            RetPass::Vec => IrTy::V2I64,
             _ => IrTy::Void,
         };
         Some(Sig {
@@ -334,7 +332,11 @@ format!(
         self.f = state;
         let entry = self.f.func.entry();
         let ps = self.f.func.block_params(entry).to_vec();
-        let mut next = self.result_place(&Self::body_sig(&sig), &ps);
+        let mut next = 0usize;
+        if sig.ret_pass == RetPass::Sret {
+            self.f.sret = Some(ps[0]);
+            next = 1;
+        }
         let env = ps[next];
         next += 1;
         self.push_scope();
@@ -403,23 +405,6 @@ format!(
             let def = param_defs.get(i).copied().flatten();
             match pass {
                 Pass::Skip => {}
-                Pass::Vec => {
-                    let slot = self.vector_param(ty, ps[next]);
-                    next += 1;
-                    if let Some(def) = def {
-                        self.bind_local(
-                            def,
-                            Local::Slot {
-                                ptr: slot,
-                                ty,
-                                flag: None,
-                            },
-                        );
-                    } else if let Some(Some(pat)) = param_pats.get(i).copied() {
-                        let fail = self.stop_block("pattern did not match");
-                        self.pat_test(pat, slot, ty, fail);
-                    }
-                }
                 Pass::Val(_) => {
                     let v = ps[next];
                     next += 1;
@@ -460,8 +445,7 @@ format!(
         }
         // The body.
         let ret = sig.ret;
-        let body = Self::body_sig(&sig);
-        let r = match body.ret_pass {
+        let r = match sig.ret_pass {
             RetPass::Sret => {
                 let d = self.f.sret.unwrap_or(Value(0));
                 self.into(&c.body, d, ret)
@@ -471,18 +455,14 @@ format!(
         if !self.failed() {
             // A body that is itself a `void ! E` value (`(x!) ~> save(inout x)`) is already in place,
             // error or not.
-            self.body_placed = body.ret_pass == RetPass::Sret && self.is_result(&c.body);
-            self.finish_return(r, &body, c.body.span);
+            self.body_placed = sig.ret_pass == RetPass::Sret && self.is_result(&c.body);
+            self.finish_return(r, &sig, c.body.span);
             self.body_placed = false;
         }
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
-        let place = st.sret;
         match st.fail {
             None => {
                 let mut func = st.func;
-                if sig.ret_pass == RetPass::Vec {
-                    Self::return_in_register(&mut func, place);
-                }
                 func.compact();
                 self.module.funcs[job.id.0 as usize] = func;
             }
@@ -623,7 +603,7 @@ format!(
         let env = self.load_at(fv, 8, IrTy::Ptr);
         let mut ir_args: Vec<Value> = Vec::new();
         let mut ret_slot = None;
-        if matches!(sig.ret_pass, RetPass::Sret | RetPass::Vec) {
+        if sig.ret_pass == RetPass::Sret {
             let d = match dst {
                 Some(d) => d,
                 None => self.slot_for(sig.ret),
@@ -643,10 +623,9 @@ format!(
                 (_, None) => return Res::Never,
             }
         }
-        let param_tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
+        let param_tys = sig.ir_params.clone();
         let (ret_ir, res_ty) = match sig.ret_pass {
             RetPass::Val(t) => (t, Some(t)),
-            RetPass::Vec => (IrTy::V2I64, None),
             _ => (IrTy::Void, None),
         };
         let result = self.emit(Op::CallPtr(param_tys, ret_ir, code, ir_args), res_ty, span);
@@ -661,7 +640,7 @@ format!(
                 None => Res::Never,
             },
             RetPass::Void => Res::Unit,
-            RetPass::Sret | RetPass::Vec => {
+            RetPass::Sret => {
                 if dst.is_none() {
                     if let Some(slot) = ret_slot {
                         self.own(slot, sig.ret, false);

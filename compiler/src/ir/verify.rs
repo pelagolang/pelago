@@ -80,7 +80,7 @@ fn check(f: &Func, m: Option<&Module>) -> Vec<String> {
         }
     }
     let ptys: Vec<IrTy> = f.blocks[0].params.iter().map(|p| f.ty(*p)).collect();
-    if ptys != f.params {
+    if !ptys.iter().copied().eq(f.params.iter().map(|t| t.value())) {
         err!("the entry block's parameters do not match the function's".to_string());
     }
 
@@ -476,7 +476,7 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
                     ));
                 } else {
                     for (i, (a, want)) in args.iter().zip(g.params.iter()).enumerate() {
-                        if t(*a) != Some(*want) {
+                        if t(*a) != Some(want.value()) {
                             e.push(format!(
                                 "argument {} of `{}` has the wrong type",
                                 i + 1,
@@ -523,7 +523,7 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
                 e.push("`callptr` has the wrong number of arguments".to_string());
             } else {
                 for (a, want) in args.iter().zip(ps.iter()) {
-                    if t(*a) != Some(*want) {
+                    if t(*a) != Some(want.value()) {
                         e.push("an argument of `callptr` has the wrong type".to_string());
                     }
                 }

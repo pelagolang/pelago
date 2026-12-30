@@ -121,8 +121,6 @@ pub(crate) enum Pass {
     Val(IrTy),
     /// The address of the value.
     Ptr,
-    /// A 16-byte `lanes` value: it lives in memory on both sides and travels in a vector register.
-    Vec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,9 +129,6 @@ pub(crate) enum RetPass {
     Val(IrTy),
     /// The caller passes the address to write the result to.
     Sret,
-    /// A 16-byte `lanes` result, in a vector register. The body writes it to memory as with `Sret` and
-    /// loads it on the way out; a call site passes the address too, and the call is rewritten to store.
-    Vec,
 }
 
 #[derive(Clone, Debug)]
@@ -767,10 +762,10 @@ impl<'a> Lowerer<'a> {
         let ret_pass = match self.repr(ret) {
             Repr::Zst => RetPass::Void,
             Repr::Scalar(t) => RetPass::Val(t),
-            Repr::Mem(l) => self.memory_return(ret, l.size),
+            Repr::Mem(_) => RetPass::Sret,
         };
         if ret_pass == RetPass::Sret {
-            ir_params.push(IrTy::Ptr);
+            ir_params.push(self.abi_ty(ret, None, true));
         }
         for (t, mode) in srcs {
             let t = self.conc_with(t, map);
@@ -778,14 +773,12 @@ impl<'a> Lowerer<'a> {
             match pass {
                 Pass::Skip => {}
                 Pass::Val(x) => ir_params.push(x),
-                Pass::Ptr => ir_params.push(IrTy::Ptr),
-                Pass::Vec => ir_params.push(IrTy::V2I64),
+                Pass::Ptr => ir_params.push(self.abi_ty(t, mode, false)),
             }
             params.push((pass, t, mode));
         }
         let ir_ret = match ret_pass {
             RetPass::Val(t) => t,
-            RetPass::Vec => IrTy::V2I64,
             _ => IrTy::Void,
         };
         Sig {
@@ -797,48 +790,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub(crate) fn memory_return(&mut self, ret: Ty, size: u32) -> RetPass {
-        if size == 16 && self.through_lanes(ret) != ret {
-            RetPass::Vec
-        } else {
-            RetPass::Sret
+    /// How a value that the IR passes by address is typed in a signature: as [`IrTy::Lanes`] when native code
+    /// passes it in registers (`lanes` of at most 64 bytes, but not one to be changed in place).
+    pub(crate) fn abi_ty(&mut self, t: Ty, mode: Option<Mode>, out: bool) -> IrTy {
+        let array = self.through_lanes(t);
+        if array == t || mode == Some(Mode::Inout) {
+            return IrTy::Ptr;
         }
-    }
-
-    /// What a body sees: a result in a register is written to memory first, like any other.
-    pub(crate) fn body_sig(sig: &Sig) -> Sig {
-        let mut body = sig.clone();
-        if body.ret_pass == RetPass::Vec {
-            body.ret_pass = RetPass::Sret;
-        }
-        body
-    }
-
-    /// Sets the place the body writes its result to; says how many IR parameters that took.
-    pub(crate) fn result_place(&mut self, sig: &Sig, params: &[Value]) -> usize {
-        if sig.ret_pass != RetPass::Sret {
-            return 0;
-        }
-        if sig.ir_ret == IrTy::V2I64 {
-            self.f.sret = Some(self.slot_for(sig.ret));
-            0
-        } else {
-            self.f.sret = Some(params[0]);
-            1
-        }
-    }
-
-    /// Makes every return of a function with a result in a register load it from the body's place.
-    pub(crate) fn return_in_register(func: &mut Func, place: Option<Value>) {
-        let Some(place) = place else {
-            return;
-        };
-        for b in 0..func.blocks.len() {
-            if matches!(func.blocks[b].term, Some(Term::Return(None))) {
-                let id = BlockId(b as u32);
-                let v = func.emit(id, Op::Load(IrTy::V2I64, place), Some(IrTy::V2I64));
-                func.terminate(id, Term::Return(v));
-            }
+        let mask =
+            matches!(self.kind(array), TyKind::Array(e, _) if matches!(self.kind(e), TyKind::Bool));
+        match u8::try_from(self.layout(t).size) {
+            Ok(bytes) if (1..=64).contains(&bytes) => IrTy::Lanes { bytes, mask, out },
+            _ => IrTy::Ptr,
         }
     }
 
@@ -852,14 +815,7 @@ impl<'a> Lowerer<'a> {
                     Pass::Val(s)
                 }
             }
-            Repr::Mem(l) => {
-                let lanes = l.size == 16 && self.through_lanes(t) != t;
-                if lanes && mode != Some(Mode::Inout) {
-                    Pass::Vec
-                } else {
-                    Pass::Ptr
-                }
-            }
+            Repr::Mem(_) => Pass::Ptr,
         }
     }
 
@@ -948,94 +904,6 @@ impl<'a> Lowerer<'a> {
             }
             while let Some(t) = self.any_thunks.pop() {
                 self.lower_any_thunk(t);
-            }
-        }
-        // Results first: the address of one must not be taken for an argument.
-        self.store_vector_results();
-        self.load_vector_arguments();
-    }
-
-    /// A call whose callee returns in a vector register was made with the address of the result, as for
-    /// any value in memory: take the address out and store the register there after the call. An indirect call
-    /// of this kind says so by returning `V2I64` with no value for it.
-    fn store_vector_results(&mut self) {
-        let shapes: Vec<(usize, IrTy)> = self
-            .module
-            .funcs
-            .iter()
-            .map(|f| (f.params.len(), f.ret))
-            .collect();
-        for f in &mut self.module.funcs {
-            for b in 0..f.blocks.len() {
-                let old = f.blocks[b].insts.clone();
-                let mut new = Vec::with_capacity(old.len());
-                for i in old {
-                    new.push(i);
-                    if f.insts[i].result.is_some() {
-                        continue;
-                    }
-                    let (op, place) = match &f.insts[i].op {
-                        Op::Call(callee, args) => {
-                            let (params, ret) = shapes[callee.0 as usize];
-                            if ret != IrTy::V2I64 || args.len() != params + 1 {
-                                continue;
-                            }
-                            (Op::Call(*callee, args[1..].to_vec()), args[0])
-                        }
-                        Op::CallPtr(tys, IrTy::V2I64, code, args) => (
-                            Op::CallPtr(tys[1..].to_vec(), IrTy::V2I64, *code, args[1..].to_vec()),
-                            args[0],
-                        ),
-                        _ => continue,
-                    };
-                    let span = f.insts[i].span;
-                    let v = f.new_value(IrTy::V2I64);
-                    f.insts[i].op = op;
-                    f.insts[i].result = Some(v);
-                    f.emit_at(BlockId(b as u32), Op::Store(place, v), None, span);
-                    new.extend(f.blocks[b].insts.pop());
-                }
-                f.blocks[b].insts = new;
-            }
-        }
-    }
-
-    /// The code the compiler writes itself (glue for `show`, `==` and the like) hands a value in memory to a
-    /// method by address; where the method takes it in a vector register, load it in front of the call.
-    fn load_vector_arguments(&mut self) {
-        let takes: Vec<Vec<IrTy>> = self.module.funcs.iter().map(|f| f.params.clone()).collect();
-        for f in &mut self.module.funcs {
-            for b in 0..f.blocks.len() {
-                let old = f.blocks[b].insts.clone();
-                let mut new = Vec::with_capacity(old.len());
-                for i in old {
-                    if let Op::Call(callee, args) = &f.insts[i].op {
-                        let want = &takes[callee.0 as usize];
-                        let by_address = |(n, a): (usize, &Value)| {
-                            want.get(n) == Some(&IrTy::V2I64) && f.values[a.0 as usize] == IrTy::Ptr
-                        };
-                        if args.iter().enumerate().any(by_address) {
-                            let mut args = args.clone();
-                            let (callee, span) = (*callee, f.insts[i].span);
-                            for (n, a) in args.iter_mut().enumerate() {
-                                if want.get(n) == Some(&IrTy::V2I64)
-                                    && f.values[a.0 as usize] == IrTy::Ptr
-                                {
-                                    let load = Op::Load(IrTy::V2I64, *a);
-                                    if let Some(v) =
-                                        f.emit_at(BlockId(b as u32), load, Some(IrTy::V2I64), span)
-                                    {
-                                        *a = v;
-                                    }
-                                    new.extend(f.blocks[b].insts.pop());
-                                }
-                            }
-                            f.insts[i].op = Op::Call(callee, args);
-                        }
-                    }
-                    new.push(i);
-                }
-                f.blocks[b].insts = new;
             }
         }
     }
@@ -1137,11 +1005,8 @@ impl<'a> Lowerer<'a> {
         state.ret_ty = sig.ret;
         state.cur_def = Some(def);
         self.f = state;
-        let r = self.lower_body(decl, &info, &Self::body_sig(&sig));
-        let mut st = std::mem::replace(&mut self.f, FnState::empty(void));
-        if sig.ret_pass == RetPass::Vec {
-            Self::return_in_register(&mut st.func, st.sret);
-        }
+        let r = self.lower_body(decl, &info, &sig);
+        let st = std::mem::replace(&mut self.f, FnState::empty(void));
         match (r, st.fail) {
             (Ok(()), None) => {
                 let mut func = st.func;
@@ -1182,7 +1047,11 @@ impl<'a> Lowerer<'a> {
     fn lower_body(&mut self, decl: &'a FnDecl, info: &FnInfo, sig: &Sig) -> Result<(), ()> {
         let entry = self.f.func.entry();
         let ir_params = self.f.func.block_params(entry).to_vec();
-        let mut next = self.result_place(sig, &ir_params);
+        let mut next = 0usize;
+        if sig.ret_pass == RetPass::Sret {
+            self.f.sret = Some(ir_params[0]);
+            next = 1;
+        }
         // A function that ends in `become` on itself, with plain number parameters, loops instead.
         let mut head_params: Option<Vec<Value>> = None;
         if has_become(decl)
@@ -1190,7 +1059,7 @@ impl<'a> Lowerer<'a> {
                 matches!(p, Pass::Val(_)) && *m != Some(Mode::Sink) && !self.needs_drop(*t)
             })
         {
-            let tys: Vec<IrTy> = sig.ir_params[next..].to_vec();
+            let tys: Vec<IrTy> = sig.ir_params[next..].iter().map(|t| t.value()).collect();
             let head = self.new_block(&tys);
             let args: Vec<Value> = ir_params[next..].to_vec();
             self.jump(head, args);
@@ -1349,20 +1218,6 @@ impl<'a> Lowerer<'a> {
             let def = decl_params.get(i).copied().flatten();
             match pass {
                 Pass::Skip => {}
-                Pass::Vec => {
-                    let (Some(v), Some(def)) = (values[i], def) else {
-                        continue;
-                    };
-                    let ptr = self.vector_param(ty, v);
-                    self.bind_local(
-                        def,
-                        Local::Slot {
-                            ptr,
-                            ty,
-                            flag: None,
-                        },
-                    );
-                }
                 Pass::Val(_) => {
                     let Some(v) = values[i] else { continue };
                     let Some(def) = def else { continue };
@@ -1401,13 +1256,6 @@ impl<'a> Lowerer<'a> {
         decl_params
     }
 
-    /// A parameter that came in a vector register, put in memory where the rest of the code looks for it.
-    pub(crate) fn vector_param(&mut self, ty: Ty, v: Value) -> Value {
-        let slot = self.slot_for(ty);
-        self.emit(Op::Store(slot, v), None, Span::new(0, 0));
-        slot
-    }
-
     /// The end of a function: the scope of the parameters ends, then the value is returned.
     /// Is `e`'s value a `result`? Such a value already says whether it is `ok`.
     pub(crate) fn is_result(&mut self, e: &Expr) -> bool {
@@ -1422,7 +1270,6 @@ impl<'a> Lowerer<'a> {
             return;
         }
         match (sig.ret_pass, r) {
-            (RetPass::Vec, _) => unreachable!("a body sees `body_sig`"),
             (RetPass::Val(_), Res::Val(v)) => {
                 self.settle(v);
                 self.pop_scope();

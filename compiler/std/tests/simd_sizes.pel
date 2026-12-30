@@ -1,0 +1,76 @@
+/// Lanes of every size passed and returned: under 16 bytes, 16, 32 and 64 bytes, and masks, past the eight
+/// vector registers, through closures and a method table.
+import std.simd
+import { lanes } = std.simd
+
+type two = lanes<int8, 2>
+type four = lanes<int16, 2>
+type eight = lanes<int32, 2>
+type wide = lanes<int32, 8>
+type huge = lanes<int64, 8>
+
+fn small(a: two, b: four, c: eight) -> two {
+    print(a, b, c)
+    a + a
+}
+
+fn mid(c: eight) -> eight = c + c
+
+fn words(a: four) -> four = a + a
+
+fn big(a: wide, n: int, b: huge) -> huge {
+    print(a, n)
+    b + b
+}
+
+fn crowd(a: huge, b: huge, c: huge, d: wide, e: wide) -> wide {
+    print(a + b + c)
+    d + e
+}
+
+struct maker { k: int }
+
+impl maker {
+    fn make(self, v: wide) -> wide = v + wide.splat(self.k.wrapToInt32())
+}
+
+fn main() {
+    const a: two = [1, -2]
+    const b: four = [300, -400]
+    const c: eight = [100000, -5]
+    print(small(a, b, c), mid(c), words(b))
+    const w: wide = [1, 2, 3, 4, 5, 6, 7, 8]
+    const h: huge = [10, 20, 30, 40, 50, 60, 70, 80]
+    print(big(w, 9, h))
+    print(crowd(h, h, h, w, w))
+    const f = (x: wide, y: two) ~> {
+        print(y)
+        x + w
+    }
+    print(f(w, a))
+    print(maker { k: 100 }.make(w))
+    masks(w)
+}
+
+type bits8 = lanes<bool, 8>
+type bits2 = lanes<bool, 2>
+
+fn flip(m: bits8, a: wide, b: wide) -> bits8 {
+    print(m, m.choose(a, b))
+    a.isGt(b)
+}
+
+fn pair(m: bits2) -> bits2 {
+    print(m)
+    m
+}
+
+fn masks(w: wide) {
+    const m = w.isLt(wide.splat(4))
+    const got = flip(m, w, wide.splat(3))
+    print(got)
+    const small: two = [1, 5]
+    print(pair(small.isGt(two.splat(2))))
+    const f = (x: bits8, y: bits8) ~> flip(x, w, w)
+    print(f(got, m))
+}

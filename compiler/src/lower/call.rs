@@ -446,8 +446,7 @@ impl<'a> Lowerer<'a> {
         let mut ir_args: Vec<Value> = Vec::new();
         // Where a memory result goes.
         let mut ret_slot = None;
-        let by_address = matches!(sig.ret_pass, RetPass::Sret | RetPass::Vec);
-        if by_address {
+        if sig.ret_pass == RetPass::Sret {
             let d = match dst {
                 Some(d) => d,
                 None => self.slot_for(sig.ret),
@@ -494,7 +493,7 @@ impl<'a> Lowerer<'a> {
             (Some(fid), _) => self.emit(Op::Call(fid, ir_args), ret_ir, e.span),
             (None, Some(slot)) => {
                 // The method is looked up in a table at run time.
-                let at = usize::from(by_address);
+                let at = usize::from(sig.ret_pass == RetPass::Sret);
                 let recv = ir_args[at];
                 let table = if any_slot.is_some() {
                     // An `any`: the table is the second word, and `self` is the heap copy.
@@ -505,12 +504,20 @@ impl<'a> Lowerer<'a> {
                     self.load_at(recv, 0, IrTy::Ptr)
                 };
                 let f = self.load_at(table, (slot * 8) as u32, IrTy::Ptr);
-                let tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
-                let ret_ty = match sig.ret_pass {
-                    RetPass::Vec => IrTy::V2I64,
-                    _ => ret_ir.unwrap_or(IrTy::Void),
-                };
-                let result = self.emit(Op::CallPtr(tys, ret_ty, f, ir_args), ret_ir, e.span);
+                let mut tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
+                // The thunk takes the receiver by address and everything else as the method does.
+                if tys.len() == sig.ir_params.len() {
+                    for (i, t) in sig.ir_params.iter().enumerate() {
+                        if i != at {
+                            tys[i] = *t;
+                        }
+                    }
+                }
+                let result = self.emit(
+                    Op::CallPtr(tys, ret_ir.unwrap_or(IrTy::Void), f, ir_args),
+                    ret_ir,
+                    e.span,
+                );
                 if let Some(key) = self.method_key(def, slot) {
                     let promised = self.promised_bits(def);
                     self.mark_dyn(if promised != 0 {
@@ -537,7 +544,7 @@ impl<'a> Lowerer<'a> {
                 None => Res::Never,
             },
             RetPass::Void => Res::Unit,
-            RetPass::Sret | RetPass::Vec => {
+            RetPass::Sret => {
                 if dst.is_none() {
                     // A temporary result, owned by the current scope.
                     if let Some(slot) = ret_slot {
@@ -559,11 +566,6 @@ impl<'a> Lowerer<'a> {
         src: ArgSource<'a>,
         span: Span,
     ) -> Option<Value> {
-        // Found by its address, as other values in memory are, then loaded into the register that carries it.
-        if pass == Pass::Vec {
-            let p = self.lower_arg(Pass::Ptr, ty, mode, src, span)?;
-            return self.emit(Op::Load(IrTy::V2I64, p), Some(IrTy::V2I64), span);
-        }
         let arg = match src {
             ArgSource::Expr(arg) => {
                 if let ExprKind::Closure(_) = &strip_parens(arg).kind {
@@ -595,7 +597,6 @@ impl<'a> Lowerer<'a> {
             ArgSource::Val(v) => return Some(v),
             ArgSource::Addr(p) => {
                 return match pass {
-                    Pass::Vec => unreachable!("handled on entry"),
                     Pass::Skip => None,
                     Pass::Val(t) => self.emit(Op::Load(t, p), Some(t), span),
                     Pass::Ptr => Some(p),
@@ -641,7 +642,6 @@ impl<'a> Lowerer<'a> {
             }
         }
         match pass {
-            Pass::Vec => unreachable!("handled on entry"),
             Pass::Skip => {
                 self.expr(arg);
                 None
