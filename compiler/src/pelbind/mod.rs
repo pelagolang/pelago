@@ -13,6 +13,7 @@ pub mod parse;
 pub mod paths;
 pub mod pp;
 pub mod target;
+pub mod wrap;
 
 use lex::Token;
 use paths::Search;
@@ -28,7 +29,8 @@ const USAGE: &str = "usage: pelbind <header>... [-o <file.pel>]
     --check             fail if the file given with -o is out of date; write nothing
     --preprocess-only   print the preprocessed tokens
     --layouts           print every struct's size and offsets
-    --config <file>     hints (default: pelbind.yaml beside the output)";
+    --config <file>     hints (default: pelbind.yaml beside the output)
+    --wrappers <file>   write safe wrappers for what `wrappers` in the hints names (needs -o)";
 
 /// What to preprocess and for which machine.
 #[derive(Debug)]
@@ -44,6 +46,8 @@ pub struct Options {
     pub allow: Vec<String>,
     /// Signatures for function-like macros, from `pelbind.yaml`.
     pub types: Vec<(String, hints::Signature)>,
+    pub wrappers: Vec<(String, hints::Wrapper)>,
+    pub rename: Vec<(String, String)>,
 }
 
 impl Options {
@@ -65,6 +69,8 @@ impl Default for Options {
             link: Vec::new(),
             allow: Vec::new(),
             types: Vec::new(),
+            wrappers: Vec::new(),
+            rename: Vec::new(),
         }
     }
 }
@@ -454,6 +460,8 @@ fn configure(o: &mut Options, path: &str) -> Result<(), String> {
     }
     o.defines.insert_str(0, &defines);
     o.types = hints.types;
+    o.wrappers = hints.wrappers;
+    o.rename = hints.rename;
     Ok(())
 }
 
@@ -465,6 +473,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut dump = false;
     let mut check = false;
     let mut config = None;
+    let mut wrappers: Option<String> = None;
     let mut it = args.iter();
     let wrong = |message: String| {
         eprintln!("pelbind: {message}\n{USAGE}");
@@ -493,6 +502,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "--allow" => o.allow.push(value()?),
                 "--check" => check = true,
                 "--config" => config = Some(value()?),
+                "--wrappers" => wrappers = Some(value()?),
                 "--layouts" => dump = true,
                 "-o" => output = Some(value()?),
                 "-I" => o.include.push(value()?),
@@ -545,6 +555,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     if (o.target.os, o.target.arch) != (host.os, host.arch) && o.sysroot.is_empty() {
         return wrong("another target needs its headers: pass --sysroot".into());
     }
+    if wrappers.is_some() && output.is_none() {
+        return wrong("`--wrappers` needs `-o`: they import that module".into());
+    }
+    let mut wrapped = None;
     let done = if dump {
         read(&o).map(|(unit, warnings)| {
             for u in &unit.unknown {
@@ -555,14 +569,33 @@ pub fn run_cli(args: &[String]) -> i32 {
     } else if preprocess_only {
         preprocess(&o).map(|(tokens, warnings)| (render(&tokens), warnings))
     } else {
-        bind(&o).map(|(out, mut notes)| {
+        bind(&o).and_then(|(out, mut notes)| {
+            if let (Some(_), Some(raw)) = (&wrappers, &output) {
+                let raw = std::path::Path::new(raw)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let banner =
+                    "Written by pelbind from the hints. Changes are lost when it is run again.";
+                let text = wrap::write(
+                    &raw,
+                    &out.bound,
+                    &out.constants,
+                    &o.wrappers,
+                    &o.rename,
+                    banner,
+                )?;
+                wrapped = Some(crate::fmt::format(&text).map_err(|e| {
+                    format!("the wrappers do not parse, which is a fault in pelbind: {e}\n{text}")
+                })?);
+            }
             if !out.skipped.is_empty() {
                 notes.push(format!(
                     "{} declarations left out; the output lists them",
                     out.skipped.len()
                 ));
             }
-            (out.source, notes)
+            Ok((out.source, notes))
         })
     };
     let (text, warnings) = match done {
@@ -579,7 +612,13 @@ pub fn run_cli(args: &[String]) -> i32 {
         let Some(path) = output else {
             return wrong("`--check` needs `-o`".into());
         };
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        let same =
+            |path: &str, text: &str| std::fs::read_to_string(path).is_ok_and(|old| old == text);
+        let both = match (&wrappers, &wrapped) {
+            (Some(path), Some(text)) => same(path, text),
+            _ => true,
+        };
+        if same(&path, &text) && both {
             return 0;
         }
         eprintln!("pelbind: {path} is out of date");
@@ -593,6 +632,12 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         None => print!("{text}"),
+    }
+    if let (Some(path), Some(text)) = (wrappers, wrapped) {
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("pelbind: cannot write {path}: {e}");
+            return 1;
+        }
     }
     0
 }

@@ -13,6 +13,62 @@ pub struct Hints {
     pub defines: Vec<String>,
     /// The signature of a function-like macro.
     pub types: Vec<(String, Signature)>,
+    /// By C name, in the order written.
+    pub wrappers: Vec<(String, Wrapper)>,
+    /// C names and the names their wrappers have.
+    pub rename: Vec<(String, String)>,
+}
+
+/// What the headers cannot say about one function.
+#[derive(Debug, Default, Clone)]
+pub struct Wrapper {
+    pub out: Option<String>,
+    pub error: Option<String>,
+    pub destroys: Option<String>,
+    pub returns: Option<String>,
+    pub free: Option<String>,
+    /// A pointer C reads or writes, and the parameter that says how long it is.
+    pub slice: Option<(String, String)>,
+    /// A buffer C fills, and the parameter that holds its room and then what was written.
+    pub filled: Option<(String, String)>,
+    /// Pointers to pass as `NULL`.
+    pub null: Vec<String>,
+}
+
+fn wrapper(name: &str, node: &Node) -> Result<Wrapper, String> {
+    let mut w = Wrapper::default();
+    let Val::Table(table) = &node.v else {
+        return Err(format!("the wrapper of `{name}` is a map of hints"));
+    };
+    for e in &table.entries {
+        let key = e.key.as_str();
+        let text = || match &e.node.v {
+            Val::Str(s) => Ok(s.clone()),
+            _ => Err(format!("`{key}` of `{name}` is a text")),
+        };
+        let pair = || match texts(&e.node, key)?.as_slice() {
+            [a, b] => Ok((a.clone(), b.clone())),
+            _ => Err(format!("`{key}` of `{name}` is a pointer and its length")),
+        };
+        match key {
+            "out" => w.out = Some(text()?),
+            "error" => w.error = Some(text()?),
+            "destroys" => w.destroys = Some(text()?),
+            "returns" => {
+                let kind = text()?;
+                if !matches!(kind.as_str(), "library_string" | "owned_string") {
+                    return Err("`returns` is `library_string` or `owned_string`".into());
+                }
+                w.returns = Some(kind);
+            }
+            "free" => w.free = Some(text()?),
+            "slice" => w.slice = Some(pair()?),
+            "filled" => w.filled = Some(pair()?),
+            "null" => w.null = texts(&e.node, key)?,
+            other => return Err(format!("unknown key `{other}` in the wrapper of `{name}`")),
+        }
+    }
+    Ok(w)
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +151,27 @@ pub fn parse(source: &str) -> Result<Hints, String> {
                         return Err(format!("the signature of `{}` is a text", t.key));
                     };
                     hints.types.push((t.key.clone(), signature(text)?));
+                }
+            }
+            "wrappers" => {
+                let Val::Table(all) = &entry.node.v else {
+                    return Err("`wrappers` maps a function's name to its hints".into());
+                };
+                for w in &all.entries {
+                    hints
+                        .wrappers
+                        .push((w.key.clone(), wrapper(&w.key, &w.node)?));
+                }
+            }
+            "rename" => {
+                let Val::Table(all) = &entry.node.v else {
+                    return Err("`rename` maps a C name to a new one".into());
+                };
+                for r in &all.entries {
+                    let Val::Str(new) = &r.node.v else {
+                        return Err(format!("the new name of `{}` is a text", r.key));
+                    };
+                    hints.rename.push((r.key.clone(), new.clone()));
                 }
             }
             other => return Err(format!("unknown key `{other}`")),

@@ -1,0 +1,20 @@
+import safe = .safe
+import bindings = .sqlite
+
+fn main() {
+    const db = safe.open(":memory:")
+    switch db {
+        case ok(db): {
+            print(safe.exec(db, "create table t(a int, b text); insert into t values (7, 'seven')").isOk())
+            switch safe.sqlite3_prepare_v2(db, "select a, b from t", 0 - 1) {
+                case ok(st): {
+                    print(safe.sqlite3_step(st) == bindings.SQLITE_ROW)
+                    print(safe.sqlite3_column_int(st, 0), safe.sqlite3_column_text(st, 1))
+                }
+                case err(e): print("prepare", e)
+            }
+            print(safe.exec(db, "nonsense").isErr(), safe.sqlite3_errmsg(db))
+        }
+        case err(e): print("open", e)
+    }
+}

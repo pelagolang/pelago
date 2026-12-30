@@ -556,3 +556,67 @@ fn macros_are_translated_with_hints() {
     );
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+/// SQLite and zlib, used through wrappers without `unsafe`.
+#[cfg(target_os = "linux")]
+#[test]
+fn wrappers_need_no_unsafe() {
+    for (name, header, expected) in [
+        (
+            "sqlite",
+            "/usr/include/sqlite3.h",
+            "true\ntrue\n7 some(\"seven\")\ntrue some(\"near \"nonsense\": syntax error\")\n",
+        ),
+        (
+            "zlib",
+            "/usr/include/zlib.h",
+            "true\ntrue\n1000 true\n5\n5 104\n",
+        ),
+    ] {
+        if !std::path::Path::new(header).is_file() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI installs {name}'s headers"
+            );
+            eprintln!("skipped: {header} is not installed");
+            continue;
+        }
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/pelbind")
+            .join(name);
+        let tmp = scratch(name);
+        for file in ["pelbind.yaml", "main.pel"] {
+            std::fs::copy(from.join(file), tmp.join(file)).unwrap();
+        }
+        std::fs::write(tmp.join("pelago.yaml"), "format: 1\n").unwrap();
+        let raw = tmp.join(format!("{name}.pel"));
+        // The programs import the raw bindings as `.sqlite` or `.zlib`.
+        let bound = pelbind(&[
+            "--config",
+            tmp.join("pelbind.yaml").to_str().unwrap(),
+            "-o",
+            raw.to_str().unwrap(),
+            "--wrappers",
+            tmp.join("safe.pel").to_str().unwrap(),
+        ]);
+        assert!(
+            bound.status.success(),
+            "{}",
+            String::from_utf8_lossy(&bound.stderr)
+        );
+        let main = std::fs::read_to_string(tmp.join("main.pel")).unwrap();
+        assert!(!main.contains("unsafe"), "{name}");
+        let ran = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .args(["run", "--native", "."])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), expected, "{name}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}

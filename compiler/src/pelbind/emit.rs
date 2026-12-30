@@ -39,6 +39,10 @@ pub struct Output {
     pub source: String,
     /// `name: reason`, in the order met.
     pub skipped: Vec<String>,
+    /// The functions bound, for the wrappers.
+    pub bound: Vec<Bound>,
+    /// The names of the constants written.
+    pub constants: Vec<String>,
 }
 
 type Mapped<T> = Result<T, String>;
@@ -54,6 +58,7 @@ struct Emitter<'a> {
     enums: HashMap<usize, String>,
     /// Records by-value crossing is refused for: padding written as fields would mislead the call.
     by_address: HashSet<usize>,
+    bound: Vec<Bound>,
     types: Vec<String>,
     helpers: Vec<String>,
     checks: Vec<String>,
@@ -641,6 +646,45 @@ impl<'a> Emitter<'a> {
         s
     }
 
+    /// The names C has for a type: its typedef, its tag.
+    fn names_of(&self, t: &Type) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut t = t;
+        while let Type::Named(n, inner, _) = t {
+            names.push(n.clone());
+            t = inner;
+        }
+        if let Type::Record(id) = t {
+            let r = &self.unit.records[*id];
+            names.extend(r.tag.clone());
+            names.extend(r.alias.clone());
+        }
+        names
+    }
+
+    fn describe(&mut self, t: &Type, ty: String) -> BoundParam {
+        let mut out = BoundParam {
+            ty,
+            ..BoundParam::default()
+        };
+        // A typedef of a pointer names what it points to as well (`gzFile`).
+        if let Type::Pointer(inner) = t.resolved() {
+            out.pointee_names = self.names_of(inner);
+            out.pointee_names.extend(self.names_of(t));
+            match inner.resolved() {
+                Type::Int(_) | Type::Float(_) | Type::Bool | Type::Pointer(_) => {
+                    out.pointee = self.map(inner, false).ok();
+                }
+                _ => {}
+            }
+            if let Type::Pointer(second) = inner.resolved() {
+                out.second_names = self.names_of(second);
+                out.second_names.extend(self.names_of(inner));
+            }
+        }
+        out
+    }
+
     fn function(&mut self, d: &Decl, s: &Signature, link: &[String]) -> Mapped<String> {
         let name = spell(&d.name).ok_or("a name Pelago cannot write")?;
         if !s.prototype {
@@ -653,6 +697,7 @@ impl<'a> Emitter<'a> {
             return Err("another platform's calling convention".into());
         }
         let mut params = Vec::new();
+        let mut described = Vec::new();
         let mut used = HashSet::new();
         let mut notes = String::new();
         for (i, p) in s.params.iter().enumerate() {
@@ -673,6 +718,11 @@ impl<'a> Emitter<'a> {
                 ));
             }
             params.push(format!("{n}: {ty}"));
+            let mut info = self.describe(&p.ty, ty);
+            info.name = n;
+            info.c_name = p.name.clone().unwrap_or_default();
+            info.const_data = p.const_data;
+            described.push(info);
         }
         if s.variadic {
             if params.is_empty() {
@@ -680,12 +730,23 @@ impl<'a> Emitter<'a> {
             }
             params.push("...".into());
         }
+        let mut returned = BoundParam::default();
         let result = if s.result.resolved() == &Type::Void {
             String::new()
         } else {
             self.passable(&s.result)?;
-            format!(" -> {}", self.map(&s.result, false)?)
+            let ty = self.map(&s.result, false)?;
+            returned = self.describe(&s.result, ty.clone());
+            format!(" -> {ty}")
         };
+        if !s.variadic {
+            self.bound.push(Bound {
+                c_name: d.name.clone(),
+                name: name.clone(),
+                params: described,
+                result: returned,
+            });
+        }
         let doc = c_type(
             self.unit,
             &Type::Function(Box::new(s.clone())),
@@ -742,6 +803,30 @@ pub fn escape(text: &str) -> String {
     s
 }
 
+/// A bound function, as the wrappers need to know it.
+#[derive(Debug)]
+pub struct Bound {
+    pub c_name: String,
+    pub name: String,
+    pub params: Vec<BoundParam>,
+    pub result: BoundParam,
+}
+
+#[derive(Debug, Default)]
+pub struct BoundParam {
+    pub c_name: String,
+    pub name: String,
+    /// The type in the bindings; empty for no result.
+    pub ty: String,
+    pub const_data: bool,
+    /// Of a pointer to a number or a pointer: the type there.
+    pub pointee: Option<String>,
+    /// The C names of the type, or of what it points to.
+    pub pointee_names: Vec<String>,
+    /// The same, one pointer further in.
+    pub second_names: Vec<String>,
+}
+
 /// Writes the bindings for what `select` asks for.
 pub fn emit(
     unit: &Unit,
@@ -759,6 +844,7 @@ pub fn emit(
         records: HashMap::new(),
         enums: HashMap::new(),
         by_address: HashSet::new(),
+        bound: Vec::new(),
         types: Vec::new(),
         helpers: Vec::new(),
         checks: Vec::new(),
@@ -964,6 +1050,8 @@ pub fn emit(
     Output {
         source,
         skipped: e.skipped,
+        bound: e.bound,
+        constants: e.taken.into_iter().collect(),
     }
 }
 

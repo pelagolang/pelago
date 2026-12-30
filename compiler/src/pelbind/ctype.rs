@@ -74,6 +74,8 @@ pub struct Signature {
 pub struct Param {
     pub name: Option<String>,
     pub ty: Type,
+    /// `const` stands before what it points to.
+    pub const_data: bool,
 }
 
 #[derive(Clone, Debug)]

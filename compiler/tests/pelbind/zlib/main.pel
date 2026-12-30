@@ -1,0 +1,45 @@
+import safe = .safe
+
+fn main() {
+    var data: [uint8] = []
+    var i = 0
+    while i < 1000 {
+        data.push!(1)
+        i += 1
+    }
+    var packed: [uint8] = []
+    var out: [uint8] = []
+    var j = 0
+    while j < 1100 {
+        packed.push!(0)
+        if j < 1000 { out.push!(0) }
+        j += 1
+    }
+    print(safe.compressBound(1000) < 1100)
+    switch safe.compress(inout packed, data) {
+        case ok(n): {
+            print(n < 100)
+            switch safe.uncompress(inout out, packed[0..n]) {
+                case ok(m): print(m, safe.crc32(0, out) == safe.crc32(0, data))
+                case err(e): print(e)
+            }
+        }
+        case err(e): print(e)
+    }
+    switch safe.gzopen("t.gz", "wb") {
+        case some(f): print(safe.gzputs(f, "hello"))
+        case none: print("no file")
+    }
+    switch safe.gzopen("t.gz", "rb") {
+        case some(f): {
+            var back: [uint8] = []
+            var k = 0
+            while k < 16 {
+                back.push!(0)
+                k += 1
+            }
+            print(safe.gzread(f, inout back), back[0])
+        }
+        case none: print("no file")
+    }
+}

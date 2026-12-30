@@ -1250,8 +1250,10 @@ impl<'a> Parser<'a> {
                 params.push(Param {
                     name: Some(self.next().to_string()),
                     ty: Type::Int(Int::Int),
+                    const_data: false,
                 });
             } else {
+                let start = self.at;
                 let spec = self.specifiers()?;
                 let Some(base) = spec.ty.clone() else {
                     return Err(format!(
@@ -1272,7 +1274,16 @@ impl<'a> Parser<'a> {
                 if let Some(n) = &d.name {
                     self.define(n, Name::Object(ty.clone()));
                 }
-                params.push(Param { name: d.name, ty });
+                let const_data = self.tokens[start..self.at]
+                    .iter()
+                    .map(|t| &*t.text)
+                    .take_while(|t| *t != "*")
+                    .any(|t| t == "const");
+                params.push(Param {
+                    name: d.name,
+                    ty,
+                    const_data,
+                });
             }
             if !self.eat(",") {
                 break;

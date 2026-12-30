@@ -190,6 +190,10 @@ pub unsafe fn fromC(p: ptr) -> string {
 //~ C's `NULL`, for an argument that takes "no pointer".
 pub fn nullPtr() -> ptr = rtNull()
 
+//~ C's `NULL` where a function pointer goes: `nullFn<ext "C" fn(int32)>()`. `T` must be a C function
+//~ pointer type; calling the result crashes, so only hand it to C.
+pub unsafe fn nullFn<T>() -> T = rtCast<ptr, T>(rtNull())
+
 //~ Whether a pointer is C's `NULL`: check what a foreign function gives back before reading through it.
 pub fn isNull(p: ptr) -> bool = rtIsNull(p)
 
