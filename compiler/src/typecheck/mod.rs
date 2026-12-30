@@ -548,7 +548,7 @@ pub(crate) struct Checker<'p> {
     done: Vec<DefId>,
     var_floor: u32,
     /// Top-level statements and constants of modules, checked as one pseudo-function each.
-    tests: Vec<(ModuleId, usize, &'p Block)>,
+    tests: Vec<(ModuleId, usize, &'p [Param], &'p Block)>,
     top_stmts: Vec<(ModuleId, usize, &'p [Stmt])>,
     /// The `meta N: int` parameters.
     meta_params: std::collections::HashSet<DefId>,
@@ -1435,7 +1435,7 @@ impl<'p> Checker<'p> {
                     }
                 }
             }
-            ItemKind::Test { body, .. } => self.tests.push((file, scope, body)),
+            ItemKind::Test { params, body, .. } => self.tests.push((file, scope, params, body)),
             ItemKind::Mod { .. } | ItemKind::Import(_) => {}
         }
     }
@@ -2701,8 +2701,8 @@ impl<'p> Checker<'p> {
         for (file, scope, stmts) in tops {
             self.check_top_statements(file, scope, stmts);
         }
-        for (file, scope, body) in tests {
-            self.check_test(file, scope, body);
+        for (file, scope, params, body) in tests {
+            self.check_test(file, scope, params, body);
         }
         // Local items found while checking.
         while let Some(d) = self.queue.pop() {
@@ -3029,8 +3029,15 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn check_test(&mut self, file: ModuleId, scope: usize, body: &'p Block) {
+    fn check_test(&mut self, file: ModuleId, scope: usize, params: &'p [Param], body: &'p Block) {
         let st = self.begin_unit(file, scope, None);
+        for p in params {
+            let (Some(def), Some(ty)) = (self.declared(&p.name), &p.ty) else {
+                continue;
+            };
+            let ty = self.lower_type(ty);
+            self.local_tys.insert(def, ty);
+        }
         self.fn_ctx.push(FnCtx {
             ret: self.tt.void,
             gen: None,

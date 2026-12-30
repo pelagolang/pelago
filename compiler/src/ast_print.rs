@@ -986,10 +986,25 @@ impl Printer<'_> {
                 v.push(self.ty(ty));
                 list("type", v)
             }
-            ItemKind::Test { name, body } => {
+            ItemKind::Test {
+                name,
+                params,
+                from,
+                body,
+            } => {
                 let mut v = Vec::new();
                 if let Some(n) = name {
                     v.push(self.expr(n));
+                }
+                for (p, from) in params.iter().zip(from) {
+                    let mut one = vec![atom(self.text(p.name.span))];
+                    if let Some(t) = &p.ty {
+                        one.push(self.ty(t));
+                    }
+                    if let Some(e) = from {
+                        one.push(list("from", vec![self.expr(e)]));
+                    }
+                    v.push(list("param", one));
                 }
                 v.push(self.block(body));
                 list("test", v)

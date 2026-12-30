@@ -431,6 +431,12 @@ test "addition works" {
     assert(add(1, 2) == 3)
 }
 
+/// A block with parameters runs many times with generated values; `from` narrows them.
+test "sorting keeps the length" (xs: [int], n: int from 0..=9) {
+    assume(n < xs.len())
+    assert(xs.len() > n)
+}
+
 meta if target.os == linux {
     fn platform() -> string = "linux"
 } else {

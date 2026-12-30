@@ -615,6 +615,10 @@ fn items() {
         "(interface shape_like (fn area (self) -> float))"
     );
     assert_eq!(one("test \"x\" { }"), "(test (str \"x\") (block))");
+    assert_eq!(
+        one("test \"x\" (n: int from 0..3, s: string) { }"),
+        one("test \"x\" (n: int from 0..3, s: string,) { }")
+    );
 }
 
 #[test]

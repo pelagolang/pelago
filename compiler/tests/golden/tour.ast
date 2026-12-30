@@ -440,6 +440,11 @@
                     "syscall")))))))))
   (fn unsafe raw_poke ((p : ptr)) (block))
   (test (str "addition works") (block (tail (call assert (== (call add 1 2) 3)))))
+  (test
+    (str "sorting keeps the length")
+    (param xs (list int))
+    (param n int (from (..= 0 9)))
+    (block (call assume (< n (call (. xs len)))) (tail (call assert (> (call (. xs len)) n)))))
   (meta-if
     (== (. target os) linux)
     (block (fn platform () -> string = (str "linux")))
