@@ -18,6 +18,7 @@ pelago fmt libs apps
 - Each module says which file of `compiler/src` on `main` it ports. Translate faithfully first; redesign after v1.
 - Keep modules small. When a file would pass about 600 lines, split it into a folder of the same name: `assembler.pel` stays as the front file, and the parts go in `assembler/`. Split by what the parts do, not by line count. Do it while porting, even where the Rust file is one piece. Generated tables are exempt.
 - The front file re-exports what other packages use, with a relative path (`pub import { branch } = .assembler.branches`), so they keep writing `import a64.assembler`. A package cannot name itself in an import.
+- Apps follow the same rule. `apps/e2e` has a folder for each program it runs, and one file for each subject: `e2e/pelago/ffi.pel`, `e2e/pelagoc/handOff.pel`.
 - Dependencies between packages go one way, in the order of the table in `README.md`. No cycles.
 - Trees, types and IR are lists addressed by `uint32` ids. Per-compile state is one context value passed `inout`; library packages have no module `var`.
 - Mistakes in the user's program become diagnostics, file and process failures return `result`, and a broken invariant panics.
