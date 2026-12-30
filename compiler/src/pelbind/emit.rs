@@ -760,6 +760,20 @@ impl<'a> Emitter<'a> {
         ))
     }
 
+    /// `__thread int x;` as `@threadLocal ext "C" var`. A Windows DLL cannot export one.
+    fn thread_local(&mut self, d: &Decl, ty: &Type, link: &[String]) -> Mapped<String> {
+        if self.target.os == Os::Windows {
+            return Err("a thread-local variable, which a Windows DLL cannot export".into());
+        }
+        let text = self.variable(d, ty, link)?;
+        let declared = "pub ext \"C\" var ";
+        if !text.contains(declared) {
+            return Err("a thread-local variable".into());
+        }
+        // The attribute goes right above the declaration, after its doc comment.
+        Ok(text.replacen(declared, &format!("@threadLocal\n{declared}"), 1))
+    }
+
     fn variable(&mut self, d: &Decl, ty: &Type, link: &[String]) -> Mapped<String> {
         let name = spell(&d.name).ok_or("a name Pelago cannot write")?;
         let doc = c_type(self.unit, ty, d.name.clone());
@@ -981,7 +995,7 @@ pub fn emit(
                 if d.internal {
                     Err("a `static` variable".into())
                 } else if *thread_local {
-                    Err("a thread-local variable".into())
+                    e.thread_local(d, ty, &select.link)
                 } else {
                     e.variable(d, ty, &select.link)
                 }

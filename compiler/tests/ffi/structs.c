@@ -201,3 +201,9 @@ API void at_packed_step(struct at_packed *p) { p->a += 1; p->b += 1; p->c += 1; 
 API void at_bits_step(struct at_bits *p) { p->a += 1; p->b += 1; p->c += 1; }
 API void at_union_step(union at_union *p) { p->b += 1; }
 API void at_sixteen_step(struct at_sixteen *p) { p->a += 1; p->b += 1; }
+
+/* A variable each thread has its own of. A Windows DLL cannot export one. */
+#ifndef _WIN32
+__thread int tls_count = 5;
+void tls_bump(void) { tls_count++; }
+#endif

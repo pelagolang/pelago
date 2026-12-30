@@ -669,3 +669,20 @@ fn several_targets_share_one_file() {
     );
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn thread_local_variables_are_bound() {
+    let tmp = scratch("threadlocal");
+    let header = tmp.join("t.h");
+    std::fs::write(&header, "__thread int counter;\n").unwrap();
+    let path = header.to_str().unwrap();
+    let bound = pelbind(&[path]);
+    let text = String::from_utf8_lossy(&bound.stdout);
+    assert!(
+        text.contains("@threadLocal\npub ext \"C\" var counter"),
+        "{text}"
+    );
+    let bound = pelbind(&[path, "--target=windows"]);
+    let text = String::from_utf8_lossy(&bound.stdout);
+    assert!(!text.contains("@threadLocal"), "{text}");
+}

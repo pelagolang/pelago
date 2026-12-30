@@ -38,7 +38,7 @@ pub fn check_file(file: &File, src: &str) -> Vec<ParseError> {
 }
 
 /// The attributes the compiler reads. Anything else is an error.
-const KNOWN_ATTRS: [&str; 24] = [
+const KNOWN_ATTRS: [&str; 25] = [
     "assume",
     "c",
     "longdouble",
@@ -49,6 +49,7 @@ const KNOWN_ATTRS: [&str; 24] = [
     "link",
     "symbol",
     "indirect",
+    "threadLocal",
     "export",
     "derive",
     "json",
@@ -437,6 +438,13 @@ impl<'a> Checker<'a> {
         }
         let (mut link, mut symbol) = (0, 0);
         for a in &i.attrs {
+            if self.name(&a.name) == "threadLocal" && !a.args.is_empty() {
+                self.error(
+                    Code::BadAttributeUse,
+                    a.span,
+                    "`@threadLocal` takes no argument",
+                );
+            }
             match self.name(&a.name) {
                 "link" => link += 1,
                 "symbol" => symbol += 1,
@@ -530,6 +538,11 @@ impl<'a> Checker<'a> {
             let strings = a.args.iter().all(|e| matches!(e.kind, ExprKind::Str(_)));
             match n {
                 "link" => link += 1,
+                "threadLocal" => self.error(
+                    Code::BadAttributeUse,
+                    a.span,
+                    "`@threadLocal` belongs on an `ext \"C\" var`",
+                ),
                 "symbol" => {
                     symbol += 1;
                     if a.args.len() != 1 || !strings {

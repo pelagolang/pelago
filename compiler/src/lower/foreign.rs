@@ -4,6 +4,7 @@
 
 use super::export::{Kind, Param};
 use super::*;
+use crate::codes::Code;
 use crate::ir::{AbiLoc, CAbi, ForeignFn, FuncId};
 
 /// A call into C before its arguments are placed.
@@ -32,6 +33,9 @@ impl<'a> Lowerer<'a> {
         let symbol = self
             .attr_text(def, "symbol")
             .unwrap_or_else(|| self.res.def(def).name.clone());
+        if self.var_has_attr(def, "threadLocal") {
+            return self.thread_local_place(def, &symbol, sp);
+        }
         let id = self.module.add_foreign(ForeignFn {
             lib: self.attr_text(def, "link"),
             symbol,
@@ -45,6 +49,94 @@ impl<'a> Lowerer<'a> {
         let place = self.emit(Op::ForeignAddr(id), Some(IrTy::Ptr), sp);
         self.mark_dyn(crate::ir::DynCall::ModuleVar);
         place
+    }
+
+    /// Where this thread's copy of a `@threadLocal` variable is. The loader is asked at every use, because the
+    /// address differs from thread to thread: `dlsym` gives the caller's own.
+    fn thread_local_place(&mut self, def: DefId, symbol: &str, sp: Span) -> Option<Value> {
+        let os = self.program.target.os.clone();
+        let lib = self.attr_text(def, "link");
+        if os == "windows" {
+            self.unsupported(sp, &mistake(Code::BadForeignDecl, "a Windows DLL cannot export a thread-local variable: declare a C function that returns its address"));
+            return None;
+        }
+        if lib
+            .as_deref()
+            .is_some_and(|l| [".o", ".a"].iter().any(|end| l.ends_with(end)))
+        {
+            self.unsupported(
+                sp,
+                &mistake(
+                    Code::BadForeignDecl,
+                    "a thread-local variable is reached in a shared library, not a static one",
+                ),
+            );
+            return None;
+        }
+        let handle = match lib.as_deref() {
+            None | Some("c") => {
+                self.emit(Op::Const(IrTy::Ptr, Const::Int(0)), Some(IrTy::Ptr), sp)?
+            }
+            Some(l) => {
+                let system = if os == "macos" {
+                    crate::native::Os::MacOs
+                } else {
+                    crate::native::Os::Linux
+                };
+                let file = crate::native::library_file(Some(l), system);
+                let name = self.c_text(&file, sp)?;
+                // `RTLD_NOW`, the same number on Linux and macOS.
+                let now = self.emit(Op::Const(IrTy::I32, Const::Int(2)), Some(IrTy::I32), sp)?;
+                self.loader_call("dlopen", vec![name, now], sp)?
+            }
+        };
+        let name = self.c_text(symbol, sp)?;
+        let place = self.loader_call("dlsym", vec![handle, name], sp);
+        self.mark_dyn(crate::ir::DynCall::ModuleVar);
+        place
+    }
+
+    fn c_text(&mut self, text: &str, sp: Span) -> Option<Value> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        let data = self.module.add_data(&bytes);
+        self.emit(Op::DataAddr(data), Some(IrTy::Ptr), sp)
+    }
+
+    /// A call of one of the C library's loader functions, which take scalars and give an address.
+    fn loader_call(&mut self, symbol: &str, args: Vec<Value>, sp: Span) -> Option<Value> {
+        let params: Vec<IrTy> = args.iter().map(|v| self.vty(*v)).collect();
+        let kinds: Vec<abi::ArgKind> = params
+            .iter()
+            .map(|t| abi::ArgKind::Scalar {
+                ty: *t,
+                bytes: t.size().max(1),
+            })
+            .collect();
+        let machine = self.program.target.clone();
+        let cc = abi::Cc::of(&machine.os, &machine.arch);
+        let (placed, _) = abi::plan(cc, &kinds, kinds.len(), false, None);
+        let id = self.module.add_foreign(ForeignFn {
+            lib: None,
+            symbol: symbol.to_string(),
+            params,
+            locs: placed.iter().map(|p| p.loc).collect(),
+            ret: IrTy::Ptr,
+            ret_regs: Vec::new(),
+            variadic: false,
+            data: false,
+        });
+        let operands = placed.iter().map(|p| args[p.arg]).collect();
+        self.emit(Op::CallForeign(id, operands), Some(IrTy::Ptr), sp)
+    }
+
+    fn var_has_attr(&self, def: DefId, name: &str) -> bool {
+        self.foreign_vars.get(&def).is_some_and(|&(file, attrs)| {
+            let src = &self.program.module(file).src;
+            attrs
+                .iter()
+                .any(|a| &src[a.name.span.start as usize..a.name.span.end as usize] == name)
+        })
     }
 
     pub(crate) fn is_foreign(&self, def: DefId) -> bool {

@@ -898,6 +898,25 @@ fn main() {
 }
 "#;
 
+/// A `@threadLocal` variable is this thread's copy: C sees what Pelago writes and the other way round.
+const THREAD_LOCAL: &str = r#"
+@link("LIB")
+@symbol("tls_count")
+@threadLocal
+ext "C" var count: int32
+
+@link("LIB")
+ext "C" fn tls_bump()
+
+fn main() {
+    print(unsafe { count })
+    unsafe { count = 9 }
+    print(unsafe { count })
+    unsafe { tls_bump() }
+    print(unsafe { count })
+}
+"#;
+
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
 fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
@@ -946,6 +965,9 @@ fn run_structs(dir: &std::path::Path, link: &str, flags: &[&str], runner: &[&str
     run_against(dir, link, flags, runner, FIELD_ALIGN, FIELD_ALIGN_OUT);
     run_against(dir, link, flags, runner, RARE, RARE_OUT);
     run_against(dir, link, flags, runner, LONG, LONG_OUT);
+    if cfg!(unix) {
+        run_against(dir, link, flags, runner, THREAD_LOCAL, "5\n9\n10\n");
+    }
     if cfg!(target_os = "linux") {
         run_against(dir, link, flags, runner, QUAD, "2.5\n");
     }
