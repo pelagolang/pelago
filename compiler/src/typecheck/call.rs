@@ -950,6 +950,12 @@ impl<'p> Checker<'p> {
                     self.record(callee, self.tt.unknown);
                     return self.call_def(e, def, args, exp, None);
                 }
+                if !*optional {
+                    if let Some((def, gargs)) = self.named_type(base) {
+                        self.record(callee, self.tt.unknown);
+                        return self.type_call(e, base.span, def, gargs, name, args, mark, exp);
+                    }
+                }
                 self.method_call(e, callee, base, name, *optional, args, mark)
             }
             ExprKind::Name(id) => match self.used(id) {
@@ -986,6 +992,89 @@ impl<'p> Checker<'p> {
                 self.call_value(e, ft, args)
             }
         }
+    }
+
+    /// The type a base of `T.f(...)` or `T<A>.f(...)` names, with its written arguments. `None` when the base
+    /// is a value.
+    fn named_type(&mut self, base: &'p Expr) -> Option<(DefId, Option<&'p [GenericArg]>)> {
+        let (base, gargs) = match &base.kind {
+            ExprKind::TypeApply { base, args } => (&**base, Some(&args[..])),
+            _ => (base, None),
+        };
+        let name = match &base.kind {
+            ExprKind::Name(id) => id,
+            ExprKind::Field { name, .. } => name,
+            _ => return None,
+        };
+        let def = self.used(name)?;
+        matches!(
+            self.def(def).kind,
+            DefKind::Struct | DefKind::Obj | DefKind::Enum
+        )
+        .then_some((def, gargs))
+    }
+
+    /// A call on a type, of a function in its `impl` block that takes no `self`: `point.origin()`,
+    /// `lanes<int32, 4>.load(xs, 0)`. Type arguments left out are inferred from the call and its context.
+    #[allow(clippy::too_many_arguments)]
+    fn type_call(
+        &mut self,
+        e: &'p Expr,
+        base: Span,
+        def: DefId,
+        gargs: Option<&'p [GenericArg]>,
+        name: &'p Ident,
+        args: &'p [Arg],
+        mark: CallMark,
+        exp: Exp,
+    ) -> Ty {
+        let generics = self.adt_generics(def);
+        let map = self.generic_map(&generics, gargs, base);
+        let targs: Vec<Ty> = generics.iter().map(|g| map[g]).collect();
+        let ty = self.tt.mk(TyKind::Adt(def, targs));
+        let n = self.text(name);
+        let Some(m) = self.lookup_method(ty, n, name.span) else {
+            for a in args {
+                self.check_expr(&a.value, Exp::Any);
+            }
+            let s = self.show(ty);
+            self.err(
+                Code::UnknownMethod,
+                name.span,
+                format!("`{s}` has no function `{n}`"),
+            );
+            return self.tt.unknown;
+        };
+        self.check_unsafe_call(e.span, m.def);
+        self.note_member(name.span, m.def);
+        if m.sig.has_self {
+            self.err(
+                Code::MethodNotCalled,
+                name.span,
+                format!("`{n}` is a method; call it on a value: `value.{n}(...)`"),
+            );
+        }
+        if mark != CallMark::None {
+            self.err(
+                Code::ExtraCallMark,
+                name.span,
+                format!("`{n}` changes no value; remove the mark"),
+            );
+        }
+        let mut map = m.map.clone();
+        let own = self.fresh_map(&m.sig.generics, e.span);
+        map.extend(own);
+        self.note_call(e.span, m.def, &map);
+        let ret = self.tt.subst(m.sig.ret, &map);
+        if let Exp::Is(want) = exp {
+            // Before the arguments, so that literals take their type from the result's.
+            let mark = self.tt.snapshot();
+            if !self.tt.unify(ret, want) {
+                self.tt.rollback(mark);
+            }
+        }
+        self.match_args(&m.sig.params, &map, args, e.span, n, Some(m.def));
+        ret
     }
 
     /// Calls something a name was resolved to.

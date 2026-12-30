@@ -348,6 +348,7 @@
         (= (. self lo) lo)
         (tail (= (. self hi) hi))))
     (deinit () (block)))
+  (impl (generics T) (stack T) (fn empty () -> (stack T) = (call (apply stack T))))
   (impl
     add
     for

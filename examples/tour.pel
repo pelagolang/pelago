@@ -368,6 +368,10 @@ struct range {
     deinit { }
 }
 
+impl<T> stack<T> {
+    fn empty() -> stack<T> = stack<T>() /// no `self`: called on the type, `stack<int>.empty()`
+}
+
 impl add for vec2 {
     fn add(self, other: vec2) -> vec2 = vec2 { x: self.x + other.x, y: self.y + other.y }
 }

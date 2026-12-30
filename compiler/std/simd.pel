@@ -585,80 +585,66 @@ impl lanefloat for float {
 
 /// ---- Making ---------------------------------------------------------------------------------------
 
-//~ Every lane `x`: `const v: lanes<int32, 4> = simd.splat(1)`.
-pub fn splat<T: clone, meta N: int>(x: T) -> lanes<T, N> = lanes { items: [copy x; N] }
-
-//~ The lanes of an array: `simd.fromArray([1, 2, 3, 4])`.
-pub fn fromArray<T: clone, meta N: int>(items: [T; N]) -> lanes<T, N> = lanes { items: copy items }
-
-//~ `start`, `start + step`, `start + 2 * step`, ...
-pub fn counting<T: add + clone, meta N: int>(start: T, step: T) -> lanes<T, N> {
-    var out = [copy start; N]
-    for i in 1..N { out[i] = out[i - 1] + step }
-    lanes { items: out }
-}
-
-//~ A mask whose first `n` lanes are true: the tail of a loop.
-pub fn firstLanes<meta N: int>(n: int) -> lanes<bool, N> {
-    var out = [false; N]
-    for i in 0..N { out[i] = i < n }
-    lanes { items: out }
-}
-
 /// ---- Memory ---------------------------------------------------------------------------------------
 
 fn outside(n: int, at: int, len: int) {
     panic("simd: #n elements from index #at of #len")
 }
 
-//~ `N` elements of `xs` from `at`; stops when they are not all there.
-pub fn load<T: clone, meta N: int>(xs: [T..], at: int) -> lanes<T, N> {
-    if at < 0 || at > xs.len() - N { outside(N, at, xs.len()) }
-    var out = [copy xs[at]; N]
-    for i in 1..N { out[i] = copy xs[at + i] }
-    lanes { items: out }
-}
-
-//~ Like `load`, but elements past the end are `fill`, and the mask says which lanes are real.
-pub fn loadPart<T: clone, meta N: int>(
-    xs: [T..],
-    at: int,
-    fill: T,
-) -> (lanes<T, N>, lanes<bool, N>) {
-    if at < 0 { outside(N, at, xs.len()) }
-    var out = [copy fill; N]
-    var live = [false; N]
-    for i in 0..N {
-        if at + i < xs.len() {
-            out[i] = copy xs[at + i]
-            live[i] = true
-        }
-    }
-    (lanes { items: out }, lanes { items: live })
-}
-
-//~ Reads only the lanes `m` keeps; the others are `fill`.
-pub fn loadWhere<T: clone, meta N: int>(m: lanes<bool, N>, xs: [T..], at: int, fill: T) -> lanes<T, N> {
-    var out = [copy fill; N]
-    for i in 0..N {
-        if m.items[i] {
-            if at + i < 0 || at + i >= xs.len() { outside(N, at, xs.len()) }
-            out[i] = copy xs[at + i]
-        }
-    }
-    lanes { items: out }
-}
-
-//~ The elements of `xs` at the positions in `at`.
-pub fn gather<T: clone, meta N: int>(xs: [T..], at: lanes<int, N>) -> lanes<T, N> {
-    var out = [copy xs[at.items[0]]; N]
-    for i in 1..N { out[i] = copy xs[at.items[i]] }
-    lanes { items: out }
-}
-
 impl<T: clone, meta N: int> lanes<T, N> {
+    //~ Every lane `x`: `lanes<int32, 4>.splat(1)`.
+    fn splat(x: T) -> lanes<T, N> = lanes { items: [copy x; N] }
+
+    //~ The lanes of an array: `lanes<int32, 4>.fromArray([1, 2, 3, 4])`.
+    fn fromArray(items: [T; N]) -> lanes<T, N> = lanes { items: copy items }
+
+    //~ `N` elements of `xs` from `at`; stops when they are not all there.
+    fn load(xs: [T..], at: int) -> lanes<T, N> {
+        if at < 0 || at > xs.len() - N { outside(N, at, xs.len()) }
+        var out = [copy xs[at]; N]
+        for i in 1..N { out[i] = copy xs[at + i] }
+        lanes { items: out }
+    }
+
+    //~ Like `load`, but elements past the end are `fill`, and the mask says which lanes are real.
+    fn loadPart(
+        xs: [T..],
+        at: int,
+        fill: T,
+    ) -> (lanes<T, N>, lanes<bool, N>) {
+        if at < 0 { outside(N, at, xs.len()) }
+        var out = [copy fill; N]
+        var live = [false; N]
+        for i in 0..N {
+            if at + i < xs.len() {
+                out[i] = copy xs[at + i]
+                live[i] = true
+            }
+        }
+        (lanes { items: out }, lanes { items: live })
+    }
+
+    //~ Reads only the lanes `m` keeps; the others are `fill`.
+    fn loadWhere(m: lanes<bool, N>, xs: [T..], at: int, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            if m.items[i] {
+                if at + i < 0 || at + i >= xs.len() { outside(N, at, xs.len()) }
+                out[i] = copy xs[at + i]
+            }
+        }
+        lanes { items: out }
+    }
+
+    //~ The elements of `xs` at the positions in `at`.
+    fn gather(xs: [T..], at: lanes<int, N>) -> lanes<T, N> {
+        var out = [copy xs[at.items[0]]; N]
+        for i in 1..N { out[i] = copy xs[at.items[i]] }
+        lanes { items: out }
+    }
+
     //~ How many lanes there are.
-    fn len(self) -> int = N
+    fn count() -> int = N
 
     //~ One lane; stops when `i` is out of range.
     fn at(self, i: int) -> T = copy self.items[i]
@@ -817,6 +803,13 @@ impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
 }
 
 impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T, N> {
+    //~ `start`, `start + step`, `start + 2 * step`, ...
+    fn counting(start: T, step: T) -> lanes<T, N> {
+        var out = [copy start; N]
+        for i in 1..N { out[i] = out[i - 1] + step }
+        lanes { items: out }
+    }
+
     fn add(self, b: lanes<T, N>) -> lanes<T, N> {
         var out = copy self.items
         if !self.items[0].laneVector(0, N, rtAddrOf(out), rtAddrOf(b.items)) {
@@ -1146,6 +1139,13 @@ impl<T: floating + lanefloat + clone> runningTotal<T> {
 /// ---- Masks ----------------------------------------------------------------------------------------
 
 impl<meta N: int> lanes<bool, N> {
+    //~ A mask whose first `n` lanes are true: the tail of a loop.
+    fn firstN(n: int) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = i < n }
+        lanes { items: out }
+    }
+
     //~ `a` where the lane is true, else `b`.
     fn choose<U: clone>(self, a: lanes<U, N>, b: lanes<U, N>) -> lanes<U, N> {
         var out = copy b.items

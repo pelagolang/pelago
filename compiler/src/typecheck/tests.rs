@@ -2029,3 +2029,20 @@ fn pointer_arithmetic_needs_unsafe() {
     );
     flagged("unsafe fn f(p: ptr) { const q = p * 2 }", "cannot use `*`");
 }
+
+#[test]
+fn a_function_without_self_is_called_on_its_type() {
+    clean(
+        "struct box<T> { v: T }\nimpl<T> box<T> { fn holding(sink x: T) -> box<T> = box { v: x } }\n\
+         fn t() { const a: box<int8> = box.holding(3)\n const b = box<string>.holding(\"s\") }",
+    );
+    let src = "struct pt { x: int }\nimpl pt { fn get(self) -> int = self.x\n fn zero() -> pt = pt { x: 0 } }\n";
+    for (call, message) in [
+        ("pt.get()", "call it on a value"),
+        ("pt.none2()", "has no function `none2`"),
+        ("pt.zero!()", "remove the mark"),
+    ] {
+        let e = run(&format!("{src}fn t() {{ {call} }}")).errors();
+        assert!(e.iter().any(|m| m.contains(message)), "{call}: {e:?}");
+    }
+}
