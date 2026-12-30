@@ -2611,7 +2611,9 @@ impl<'p> Checker<'p> {
                 }
                 let gens = self.adt_generics(def);
                 self.queue_bounds(&gens, &lowered, t.span);
-                self.tt.mk(TyKind::Adt(def, lowered))
+                let made = self.tt.mk(TyKind::Adt(def, lowered));
+                self.check_lanes(made, t.span);
+                made
             }
             DefKind::Interface => {
                 let name = d.name.clone();

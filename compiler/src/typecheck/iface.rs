@@ -405,6 +405,70 @@ impl<'p> Checker<'p> {
         self.field_types_of(d, &args).first().copied()
     }
 
+    /// Reports a `lanes<T, N>` that cannot exist: the lane type, their number and the size together.
+    pub(crate) fn check_lanes(&mut self, t: Ty, span: Span) {
+        let Some(array) = self.lanes_array(t) else {
+            return;
+        };
+        let TyKind::Array(elem, _) = self.kind_of(array) else {
+            return;
+        };
+        let size = match self.kind_of(elem) {
+            TyKind::Bool => Some(1),
+            TyKind::Int(k) => match k {
+                IntKind::I8 | IntKind::U8 => Some(1),
+                IntKind::I16 | IntKind::U16 => Some(2),
+                IntKind::I32 | IntKind::U32 => Some(4),
+                IntKind::I64 | IntKind::U64 => Some(8),
+                _ => None,
+            },
+            TyKind::Float(FloatKind::F32) => Some(4),
+            TyKind::Float(FloatKind::F64) => Some(8),
+            TyKind::Param(_) | TyKind::Var(_) | TyKind::Unknown | TyKind::Error => return,
+            _ => None,
+        };
+        let Some(size) = size else {
+            let s = self.show(elem);
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("a lane is a number of 8 to 64 bits or a bool, not `{s}`"),
+            );
+            return;
+        };
+        let Some(n) = self.lane_count(t) else {
+            return;
+        };
+        let s = self.show(t);
+        if size * n > 64 {
+            let bytes = size * n;
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("`{s}` is {bytes} bytes; the limit is 64"),
+            );
+        } else if n < 2 || !n.is_power_of_two() {
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("`{s}`: the number of lanes is a power of two from 2 to 64"),
+            );
+        }
+    }
+
+    /// How many lanes `t` has, where that is known.
+    pub(crate) fn lane_count(&mut self, t: Ty) -> Option<u64> {
+        let array = self.lanes_array(t)?;
+        match self.kind_of(array) {
+            TyKind::Array(_, ArrayLen::Known(n)) => Some(n),
+            TyKind::Array(_, ArrayLen::Term(t)) => match self.kind_of(t) {
+                TyKind::Const(k) => u64::try_from(k).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_core_def(&self, d: DefId) -> bool {
         self.def(d)
             .file

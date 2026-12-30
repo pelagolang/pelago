@@ -2082,3 +2082,30 @@ fn the_internal_functions_of_core_need_unsafe() {
     clean("fn rtMine() {}\nfn main() { rtMine() }");
     clean("fn main() { const b = box(1)\n print(b) }");
 }
+
+#[test]
+fn lanes_that_cannot_exist() {
+    let base = "import std.simd\nimport { lanes } = std.simd\n";
+    let bad = |body: &str, what: &str| flagged(&format!("{base}fn t() {{\n{body}\n}}"), what);
+    bad(
+        "const a = lanes<int, 16>.splat(1)",
+        "is 128 bytes; the limit is 64",
+    );
+    bad("const a = lanes<int32, 3>.splat(1)", "a power of two");
+    bad("const a = lanes<string, 4>.splat(\"x\")", "not `string`");
+    bad(
+        "const a = lanes<float, 2>.splat(1.0)\nconst b = a & a",
+        "float lanes have no `&`",
+    );
+    bad(
+        "const a = lanes<float, 2>.splat(1.0)\nconst b = lanes<float, 4>.splat(1.0)\nconst c = a + b",
+        "do not match",
+    );
+    bad(
+        "const a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([0, 1, 2, 4])",
+        "a shuffle takes 4 constant indices below 4",
+    );
+    clean(&format!(
+        "{base}fn t() {{\nconst a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([3, 2, 1, 0])\n}}"
+    ));
+}

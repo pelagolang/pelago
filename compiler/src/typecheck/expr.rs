@@ -1697,6 +1697,26 @@ impl<'p> Checker<'p> {
             return None;
         };
         let mask = matches!(self.kind_of(elem), TyKind::Bool);
+        let bits = matches!(
+            op,
+            Punct::Amp
+                | Punct::Pipe
+                | Punct::Caret
+                | Punct::Shl
+                | Punct::Shr
+                | Punct::PlusPercent
+                | Punct::MinusPercent
+                | Punct::StarPercent
+        );
+        if bits && matches!(self.kind_of(elem), TyKind::Float(_)) {
+            self.check_expr(rhs, Exp::Any);
+            self.err(
+                Code::BadLanes,
+                e.span,
+                format!("float lanes have no `{}`", Self::describe_op(op)),
+            );
+            return Some(lt);
+        }
         let name = match op {
             Punct::Amp if mask => "and",
             Punct::Pipe if mask => "or",
@@ -1715,6 +1735,17 @@ impl<'p> Checker<'p> {
                     ExprKind::List(_) => false,
                     _ => {
                         let rt = self.check_expr(rhs, Exp::Is(lt));
+                        if let Some(other) = self.lanes_array(rt) {
+                            if !self.tt.unify(array, other) {
+                                let (a, b) = (self.show(lt), self.show(rt));
+                                self.err(
+                                    Code::BadLanes,
+                                    e.span,
+                                    format!("`{a}` and `{b}` do not match"),
+                                );
+                                return Some(lt);
+                            }
+                        }
                         self.lanes_array(rt).is_none()
                             && !matches!(self.kind_of(rt), TyKind::Adt(..))
                     }

@@ -1037,6 +1037,38 @@ impl<'p> Checker<'p> {
 
     /// A call on a type, of a function in its `impl` block that takes no `self`: `point.origin()`,
     /// `lanes<int32, 4>.load(xs, 0)`. Type arguments left out are inferred from the call and its context.
+    /// The order of a `shuffle` of lanes is a list of constants, each naming a lane there is.
+    fn check_shuffle(&mut self, recv: Ty, name: &str, args: &'p [Arg], span: Span) {
+        let Some(n) = self.lane_count(recv) else {
+            return;
+        };
+        let (at, below) = if name == "shuffle2" {
+            (1, 2 * n)
+        } else {
+            (0, n)
+        };
+        let Some(order) = args.get(at) else {
+            return;
+        };
+        let ok = match &order.value.kind {
+            ExprKind::List(items) => {
+                items.len() as u64 == n
+                    && items.iter().all(|i| {
+                        !i.spread
+                            && matches!(self.len_of(&i.value), ArrayLen::Known(k) if k < below)
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            self.err(
+                Code::BadLanes,
+                span,
+                format!("a shuffle takes {n} constant indices below {below}"),
+            );
+        }
+    }
+
     fn type_call(
         &mut self,
         e: &'p Expr,
@@ -1047,6 +1079,7 @@ impl<'p> Checker<'p> {
         exp: Exp,
     ) -> Ty {
         let n = self.text(name);
+        self.check_lanes(ty, name.span);
         let Some(m) = self.lookup_method(ty, n, name.span) else {
             for a in args {
                 self.check_expr(&a.value, Exp::Any);
@@ -1559,6 +1592,9 @@ impl<'p> Checker<'p> {
                 self.check_expr(&a.value, Exp::Any);
             }
             return self.tt.unknown;
+        }
+        if matches!(n, "shuffle" | "shuffle2") {
+            self.check_shuffle(recv, n, args, e.span);
         }
         let Some(m) = self.lookup_method(recv, n, name.span) else {
             // A field that holds a function: `self.callback(x)`.
