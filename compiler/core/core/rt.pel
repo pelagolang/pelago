@@ -5,6 +5,15 @@
 /// The library below is written in the language over these few operations. `ptr` is a raw address;
 /// nothing here is checked, so only this file uses them.
 
+//~ Bits set in `a`. On x86-64 it is the `popcnt` instruction: only where `target.cpu_level` is 2 or more.
+pub ext fn rtOnes(a: int) -> int
+//~ Zero bits above the highest set bit of `a`, which is not zero.
+pub ext fn rtHighZeros(a: int) -> int
+//~ Zero bits below the lowest set bit of `a`, which is not zero.
+pub ext fn rtLowZeros(a: int) -> int
+//~ The eight bytes of `a` in the other order.
+pub ext fn rtByteSwap(a: int) -> int
+
 pub ext fn rtNull() -> ptr
 pub ext fn rtAlloc(size: int) -> ptr
 pub ext fn rtFree(p: ptr)
@@ -130,6 +139,9 @@ pub ext fn rtScanText(p: ptr) -> int
 //~ `*out = *out op *b` on the 16 bytes at each address, one vector instruction. `op` is a number literal: see
 //~ `vector_op` in `lower/intr.rs`.
 pub ext fn rtVecBin(op: int, out: ptr, b: ptr)
+//~ The same on 32 bytes when `wide` holds.
+pub ext fn rtVecBinW(op: int, out: ptr, b: ptr, wide: bool)
+pub ext fn rtVecCheckedW(kind: int, out: ptr, b: ptr, wide: bool)
 //~ `*out = *out + b` (or `-`) on the lanes of 16 bytes; stops with `arithmetic overflow` if any lane does not
 //~ fit. `kind` is a number literal: `4 * log2(lane bytes) + 2 * signed + subtract`.
 pub ext fn rtVecChecked(kind: int, out: ptr, b: ptr)

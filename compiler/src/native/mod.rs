@@ -65,6 +65,9 @@ impl Os {
 /// The runtime routines a program can call. A routine nothing calls is left out of the executable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Uses {
+    /// AArch64 only, `--cpu=armv8.2`: the atomics are the single instructions of LSE, and the program asks the
+    /// processor what it has before it starts.
+    pub lse: bool,
     /// Buffered standard output (`print`); without it the start code sets up no buffer.
     pub print: bool,
     pub alloc: bool,
@@ -492,6 +495,7 @@ pub fn uses_process(m: &crate::ir::Module) -> bool {
 impl Uses {
     /// Every routine: what the hand-written test programs may call.
     pub const ALL: Uses = Uses {
+        lse: false,
         print: true,
         alloc: true,
         free: true,
@@ -520,6 +524,7 @@ impl Uses {
         }
         u.callbacks = has_callbacks(m);
         u.concurrent = m.concurrent;
+        u.lse = m.cpu_level >= 2;
         u.threads |= u.callbacks;
         u
     }

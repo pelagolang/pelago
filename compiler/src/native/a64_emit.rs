@@ -1038,6 +1038,13 @@ impl Em<'_, '_> {
                 let (d, s) = (vr(phys(&ops[0])), vr(phys(&ops[1])));
                 self.a().fcvt(imm(&ops[2]) == 1, d, s);
             }
+            op::BITS => {
+                let (d, s) = (r(&ops[0]), r(&ops[1]));
+                match imm(&ops[2]) {
+                    3 => self.a().rev(d.0, s.0),
+                    k => self.a().zeros(k == 2, d.0, s.0),
+                }
+            }
             op::FUN => {
                 let (d, s, dbl) = (vr(phys(&ops[0])), vr(phys(&ops[1])), imm(&ops[3]) == 1);
                 match imm(&ops[2]) {
@@ -1157,6 +1164,19 @@ impl Em<'_, '_> {
                     self.a().vec3(MASKS[k - 38], d, x, y);
                 } else if let Some(&word) = WORDS.get(k) {
                     self.a().vec3(word, d, x, y);
+                } else if k >= 54 {
+                    const MORE: [u32; 9] = [
+                        0x4EA0_9C00, // mul .4s
+                        0x4E20_6C00, // smin .16b
+                        0x4E20_6400, // smax .16b
+                        0x6E60_6C00, // umin .8h
+                        0x6E60_6400, // umax .8h
+                        0x4EA0_6C00, // smin .4s
+                        0x4EA0_6400, // smax .4s
+                        0x6EA0_6C00, // umin .4s
+                        0x6EA0_6400, // umax .4s
+                    ];
+                    self.a().vec3(MORE[k - 54], d, x, y);
                 } else {
                     // `a < b ? a : b` and `a > b ? a : b`, which `fmin` and `fmax` are not: compare into the
                     // scratch register and pick (`bsl`).

@@ -941,6 +941,10 @@ impl Em<'_, '_> {
                 let (d, x) = (xr(phys(&ops[0])), xr(phys(&ops[1])));
                 self.env.a.cvt_float_resize(d, x, imm(&ops[2]) == 1);
             }
+            op::BITS => {
+                let (d, s) = (gpr(phys(&ops[0])), gpr(phys(&ops[1])));
+                self.env.a.bits(imm(&ops[2]) as u8, d, s);
+            }
             op::FUN => {
                 let (d, s, dbl) = (xr(phys(&ops[0])), xr(phys(&ops[1])), imm(&ops[3]) == 1);
                 match imm(&ops[2]) {
@@ -1068,6 +1072,7 @@ impl Em<'_, '_> {
                         self.env.a.valu(MOVES[k - 50], d, s);
                     }
                     // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
+                    54..=62 => self.env.a.vsse41(k - 54, d, s),
                     _ => {
                         let op = if k.is_multiple_of(2) {
                             Sse::Min
@@ -1077,6 +1082,13 @@ impl Em<'_, '_> {
                         self.env.a.vfloat(op, k >= 36, d, s);
                     }
                 }
+            }
+            op::VECWIDE => {
+                let out = gpr(phys(&ops[0]));
+                let b = gpr(phys(&ops[1]));
+                let k = imm(&ops[2]) as u8;
+                let flags = (k >= 64).then(|| gpr(phys(&ops[3])));
+                self.env.a.vec_wide(k, out, b, flags);
             }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),
             o => panic!("the x86-64 emitter does not know opcode {o}"),

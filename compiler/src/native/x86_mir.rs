@@ -194,7 +194,10 @@ pub mod op {
     pub const FLDT: u16 = B + 67;
     /// Pop it into memory, `[Mem]`.
     pub const FSTPT: u16 = B + 68;
-    pub const COUNT: u16 = B + 70;
+    pub const BITS: u16 = B + 72;
+    pub const COUNT: u16 = B + 73;
+    /// `Op::VecWide`: out, b, k, and for a checked kind the register that says whether a lane did not fit.
+    pub const VECWIDE: u16 = B + 74;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

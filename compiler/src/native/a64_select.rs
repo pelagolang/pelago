@@ -15,8 +15,8 @@ use super::mir::*;
 use super::regs::{folds, fused_cmp, small_copy, Base, Fold};
 use crate::ir::Target as JumpTarget;
 use crate::ir::{
-    AbiLoc, BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin,
-    VUn, Value,
+    AbiLoc, BinOp, BitFn, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test,
+    VBin, VUn, Value,
 };
 use std::collections::HashMap;
 
@@ -1133,6 +1133,7 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
+            Op::VecWide(..) => unreachable!("`--cpu` levels are x86-64 only"),
             Op::Asm(a, p) => {
                 let buf = self.vr(*p);
                 let id = self.mf.asm.len() as i64;
@@ -1225,6 +1226,20 @@ impl<'m> Sel<'m> {
                     MInst::new(op::SCAN, vec![Operand::def(d), Operand::use_(p), kind])
                         .clobbering(RegSet::of(&[x::v(29), x::v(30), x::v(31)])),
                 );
+            }
+            Op::Bits(o, a) => {
+                let d = self.reg_of(res.unwrap());
+                let s = self.vr(*a);
+                let kind = match o {
+                    BitFn::Ones => 0,
+                    BitFn::HighZeros => 1,
+                    BitFn::LowZeros => 2,
+                    BitFn::ByteSwap => 3,
+                };
+                self.emit(MInst::new(
+                    op::BITS,
+                    vec![Operand::def(d), Operand::use_(s), Operand::Imm(kind)],
+                ));
             }
             Op::FUn(o, a) => {
                 let d = self.reg_of(res.unwrap());

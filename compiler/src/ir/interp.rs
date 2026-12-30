@@ -1890,6 +1890,10 @@ impl Machine<'_> {
                 }),
                 other => other,
             },
+            Op::Bits(o, a) => match get(a) {
+                Val::Int(x) => Val::Int(u128::from(o.apply(x as u64))),
+                other => other,
+            },
             Op::Not(a) => match get(a) {
                 Val::Bool(b) => Val::Bool(!b),
                 Val::Int(n) => Val::Int(mask(!n, bits_of(ty(a)))),
@@ -1920,6 +1924,8 @@ impl Machine<'_> {
                     }
                 }
             }
+            // Only `--cpu=x86-64-v3` builds make it, and the command line keeps that from the interpreter.
+            Op::VecWide(..) => return Err("a 32-byte vector operation".to_string()),
             Op::VBin(o, a, b) => {
                 let (x, y) = (get(a), get(b));
                 if let VBin::Build = o {

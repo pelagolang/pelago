@@ -49,8 +49,8 @@ mod wide;
 use crate::ast::*;
 use crate::codes::Code;
 use crate::ir::{
-    BinOp, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target, Term,
-    Value,
+    BinOp, BitFn, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target,
+    Term, Value,
 };
 use crate::package::{Diagnostic, ModuleId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};
@@ -239,7 +239,13 @@ fn lower_inner(
     concurrent: bool,
     debug: bool,
 ) -> Lowered {
-    let types = typed.types.clone();
+    let mut types = typed.types.clone();
+    // A scalable vector is as wide as the vector registers of the level: AVX2 under `x86-64-v3`.
+    types.scalable_bytes = if program.target.cpu_level >= 3 {
+        32
+    } else {
+        16
+    };
     let void = types.void;
     let mut lw = Lowerer {
         program,
@@ -331,6 +337,7 @@ fn lower_inner(
     lw.add_entry();
     let mut files: Vec<(u32, ModuleId)> = lw.file_nums.iter().map(|(m, n)| (*n, *m)).collect();
     files.sort_by_key(|(n, _)| *n);
+    lw.module.cpu_level = program.target.cpu_level;
     Lowered {
         files: files.into_iter().map(|(_, m)| m).collect(),
         module: lw.module,
@@ -343,7 +350,8 @@ impl Lowerer<'_> {
     /// function gets another name and a new `main` builds the list from the start-up block
     /// (`core`'s `rtArgsInto`), calls it and frees the list's buffer (the texts are not owned).
     fn add_entry(&mut self) {
-        if !self.main_takes_args && self.main_result.is_none() {
+        let checks_cpu = self.program.target.cpu_level > 1;
+        if !self.main_takes_args && self.main_result.is_none() && !checks_cpu {
             return;
         }
         // The user's `main`: the result place comes first when there is one, then the argument list.
@@ -393,6 +401,9 @@ impl Lowerer<'_> {
             };
             call_args.push(slot);
             result = Some((slot, off));
+        }
+        if self.program.target.cpu_level > 1 {
+            self.call_core("rtCheckCpu", Vec::new());
         }
         let mut args_slot = None;
         if self.main_takes_args {

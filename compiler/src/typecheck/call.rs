@@ -1018,7 +1018,18 @@ impl<'p> Checker<'p> {
             DefKind::Struct | DefKind::Obj | DefKind::Enum => {
                 let generics = self.adt_generics(def);
                 let written = (!gargs.is_empty()).then_some(gargs);
-                let map = self.generic_map(&generics, written, base.span);
+                let map = match written {
+                    // `lanes<T>.f()`: the scalable vector's count is not written.
+                    Some(one)
+                        if one.len() == 1 && generics.len() == 2 && self.is_std_lanes(def) =>
+                    {
+                        let lanes = self.lower_generic_args(one);
+                        let of = lanes.first().copied().unwrap_or(self.tt.unknown);
+                        let n = self.tt.const_op(crate::types::SCALABLE, of, of);
+                        generics.iter().copied().zip([of, n]).collect()
+                    }
+                    _ => self.generic_map(&generics, written, base.span),
+                };
                 let targs: Vec<Ty> = generics.iter().map(|g| map[g]).collect();
                 Some(self.tt.mk(TyKind::Adt(def, targs)))
             }

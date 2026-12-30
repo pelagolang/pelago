@@ -202,6 +202,34 @@ impl<'a> Lowerer<'a> {
                 self.emit(Op::Store(out, r), None, sp);
                 Res::Unit
             }
+            "rtVecBinW" | "rtVecCheckedW" => {
+                let k = args.first().and_then(|a| match a.value.kind {
+                    ExprKind::Int => crate::typecheck::literal_value(self.src_text(a.value.span)),
+                    _ => None,
+                });
+                let checked = name == "rtVecCheckedW";
+                let valid = |k: &u128| {
+                    if checked {
+                        *k < 16
+                    } else {
+                        *k < 38 || (54..63).contains(k)
+                    }
+                };
+                let Some(k) = k.filter(valid) else {
+                    return self.unsupported(sp, "`rtVecBinW` needs the number of an operation");
+                };
+                let (Some(out), Some(b), Some(wide)) = (
+                    self.arg_scalar(args, 1),
+                    self.arg_scalar(args, 2),
+                    self.arg_scalar(args, 3),
+                ) else {
+                    return Res::Never;
+                };
+                match self.vector_wide(k as u8, checked, out, b, wide, sp) {
+                    Some(()) => Res::Unit,
+                    None => Res::Never,
+                }
+            }
             "rtVecChecked" => {
                 let k = args.first().and_then(|a| match a.value.kind {
                     ExprKind::Int => crate::typecheck::literal_value(self.src_text(a.value.span)),
@@ -442,6 +470,18 @@ impl<'a> Lowerer<'a> {
                     return Res::Never;
                 };
                 self.wrap(Op::Fma(a, b, c), IrTy::F64, sp)
+            }
+            "rtOnes" | "rtHighZeros" | "rtLowZeros" | "rtByteSwap" => {
+                let Some(x) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let o = match name.as_str() {
+                    "rtOnes" => BitFn::Ones,
+                    "rtHighZeros" => BitFn::HighZeros,
+                    "rtByteSwap" => BitFn::ByteSwap,
+                    _ => BitFn::LowZeros,
+                };
+                self.wrap(Op::Bits(o, x), IrTy::I64, sp)
             }
             "rtSqrt" | "rtFloor" | "rtCeil" => {
                 let Some(x) = self.arg_scalar(args, 0) else {
@@ -1071,6 +1111,62 @@ impl Lowerer<'_> {
 }
 
 impl Lowerer<'_> {
+    /// `rtVecBinW(k, out, b, wide)` and `rtVecCheckedW`: the operation on 16 bytes, or on 32 when `wide` holds.
+    /// The 32 are one AVX2 instruction under `--cpu=x86-64-v3` and two halves everywhere else.
+    fn vector_wide(
+        &mut self,
+        k: u8,
+        checked: bool,
+        out: Value,
+        b: Value,
+        wide: Value,
+        sp: Span,
+    ) -> Option<()> {
+        let (full, narrow, done) = (
+            self.new_block(&[]),
+            self.new_block(&[]),
+            self.new_block(&[]),
+        );
+        self.branch(wide, full, narrow);
+        self.start(full);
+        if self.program.target.cpu_level >= 3 {
+            if checked {
+                let op = Op::VecWide(64 + k, out, b);
+                let flags = self.emit(op, Some(IrTy::I64), sp)?;
+                let zero = self.i64c(0);
+                let cmp = Op::Cmp(CmpOp::Ne, flags, zero);
+                let overflowed = self.emit(cmp, Some(IrTy::Bool), sp)?;
+                self.stop_if(overflowed, "arithmetic overflow");
+            } else {
+                self.emit(Op::VecWide(k, out, b), None, sp);
+            }
+        } else {
+            self.vector_half(k, checked, out, b, sp)?;
+            let sixteen = self.i64c(16);
+            let out = self.emit(Op::PtrAdd(out, sixteen), Some(IrTy::Ptr), sp)?;
+            let b = self.emit(Op::PtrAdd(b, sixteen), Some(IrTy::Ptr), sp)?;
+            self.vector_half(k, checked, out, b, sp)?;
+        }
+        self.jump(done, Vec::new());
+        self.start(narrow);
+        self.vector_half(k, checked, out, b, sp)?;
+        self.jump(done, Vec::new());
+        self.start(done);
+        Some(())
+    }
+
+    fn vector_half(&mut self, k: u8, checked: bool, out: Value, b: Value, sp: Span) -> Option<()> {
+        if checked {
+            return self.vector_checked(u32::from(k), out, b, sp);
+        }
+        let v = IrTy::V2I64;
+        let x = self.emit(Op::Load(v, out), Some(v), sp)?;
+        let y = self.emit(Op::Load(v, b), Some(v), sp)?;
+        let r = self.vbin(vector_op(i64::from(k))?, x, y, sp)?;
+        self.emit(Op::Store(out, r), None, sp);
+        Some(())
+    }
+
     fn vbin(&mut self, o: crate::ir::VBin, a: Value, b: Value, sp: Span) -> Option<Value> {
         self.emit(Op::VBin(o, a, b), Some(IrTy::V2I64), sp)
     }
@@ -1196,7 +1292,8 @@ fn vector_op(k: i64) -> Option<crate::ir::VBin> {
         Add, Sub, And, Or, Xor, AddB, AddH, AddS, SubB, SubH, SubS, FAddS, FSubS, FMulS, FDivS,
         FAddD, FSubD, FMulD, FDivD, QAddSB, QAddSH, QAddUB, QAddUH, QSubSB, QSubSH, QSubUB, QSubUH,
         MulH, FSqrtS, FSqrtD, UMinB, UMaxB, SMinH, SMaxH, FMinS, FMaxS, FMinD, FMaxD, EqB, EqH,
-        EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB, ZipH,
+        EqS, GtB, GtH, GtS, FEqS, FLtS, FLeS, FEqD, FLtD, FLeD, PackH, PackS, ZipB, ZipH, MulS,
+        SMinB, SMaxB, UMinH, UMaxH, SMinS, SMaxS, UMinS, UMaxS,
     ];
     ops.get(usize::try_from(k).ok()?).copied()
 }

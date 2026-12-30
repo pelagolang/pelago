@@ -2361,6 +2361,9 @@ impl<'p> Checker<'p> {
         };
         let self_ty = self.own_adt_ty(owner);
         let t = self.with_ctx(file, scope, Some(self_ty), |c| c.lower_type(&f.ty));
+        self.with_ctx(file, scope, Some(self_ty), |c| {
+            c.not_stored(t, f.ty.span, "a field")
+        });
         self.field_tys.insert(field, t);
         t
     }
@@ -2428,11 +2431,15 @@ impl<'p> Checker<'p> {
                 .flatten()
                 .unwrap_or(self.tt.unknown),
             TypeKind::List(e) => {
+                let span = e.span;
                 let e = self.lower_type(e);
+                self.not_stored(e, span, "a list element");
                 self.tt.list(e)
             }
             TypeKind::Array(e, n) => {
+                let span = e.span;
                 let e = self.lower_type(e);
+                self.not_stored(e, span, "an array element");
                 let len = self.array_len(n);
                 self.tt.mk(TyKind::Array(e, len))
             }
@@ -2600,8 +2607,24 @@ impl<'p> Checker<'p> {
             DefKind::GenericParam => self.tt.mk(TyKind::Param(def)),
             DefKind::BuiltinType => self.builtin_type(&d.name, args, t.span),
             DefKind::Struct | DefKind::Obj | DefKind::Enum => {
-                let lowered = self.lower_generic_args(args);
+                let mut lowered = self.lower_generic_args(args);
                 let want = self.adt_generics(def).len();
+                // `std.simd.lanes<T>`, without a number, is the scalable vector.
+                if lowered.len() == 1 && want == 2 && self.is_std_lanes(def) {
+                    if matches!(self.tt.kind(lowered[0]), TyKind::Bool) {
+                        self.err(
+                            Code::BadLanes,
+                            t.span,
+                            "a scalable mask takes its size from what it masks: leave its type to be inferred"
+                                .to_string(),
+                        );
+                        return self.tt.unknown;
+                    }
+                    let n = self
+                        .tt
+                        .const_op(crate::types::SCALABLE, lowered[0], lowered[0]);
+                    lowered.push(n);
+                }
                 if lowered.len() != want {
                     let name = d.name.clone();
                     self.err(
@@ -2686,6 +2709,15 @@ impl<'p> Checker<'p> {
 
     pub(crate) fn builtin_type(&mut self, name: &str, args: &'p [GenericArg], span: Span) -> Ty {
         let lowered = self.lower_generic_args(args);
+        if matches!(name, "list" | "set" | "map" | "box") {
+            let what = match name {
+                "box" => "boxed",
+                _ => "an element of a collection",
+            };
+            for &t in &lowered {
+                self.not_stored(t, span, what);
+            }
+        }
         let want = |c: &mut Self, n: usize| -> bool {
             if lowered.len() == n {
                 true
@@ -3196,6 +3228,7 @@ impl<'p> Checker<'p> {
             (None, Some(t)) => t,
             (None, None) => self.tt.unknown,
         };
+        self.not_stored(ty, self.def(def).span, "a module value");
         if let (true, Some(t)) = (self.foreign_vars.contains(&def), decl.ty.as_ref()) {
             if ty != self.tt.unknown && !self.c_field_ok(ty) {
                 self.err(Code::BadForeignType,

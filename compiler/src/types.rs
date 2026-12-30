@@ -234,6 +234,9 @@ pub struct TypeTable {
     /// Type parameters bounded by `floating` or `integer`: a literal may take their type.
     pub float_params: HashSet<DefId>,
     pub int_params: HashSet<DefId>,
+    /// The bytes a scalable vector (`lanes<T>`) holds: 0 while types are checked, where the number of lanes
+    /// stays a term of its own, and set by lowering, which needs the number.
+    pub scalable_bytes: u64,
     pub unknown: Ty,
     pub void: Ty,
     pub never: Ty,
@@ -245,6 +248,9 @@ pub struct TypeTable {
     pub char_: Ty,
     pub error: Ty,
 }
+
+/// The `ConstOp` that stands for the number of lanes of a scalable vector.
+pub const SCALABLE: u8 = b'v';
 
 impl Default for TypeTable {
     fn default() -> TypeTable {
@@ -263,6 +269,7 @@ impl TypeTable {
             trail: Vec::new(),
             float_params: HashSet::new(),
             int_params: HashSet::new(),
+            scalable_bytes: 0,
             unknown: Ty(0),
             void: Ty(0),
             never: Ty(0),
@@ -538,6 +545,9 @@ impl TypeTable {
     /// `a op b`, folded when both are numbers.
     pub fn const_op(&mut self, op: u8, a: Ty, b: Ty) -> Ty {
         let (a, b) = (self.shallow(a), self.shallow(b));
+        if op == SCALABLE {
+            return self.scalable_count(a);
+        }
         if let (TyKind::Const(x), TyKind::Const(y)) = (self.kind(a), self.kind(b)) {
             let r = match op {
                 b'+' => x.checked_add(*y),
@@ -553,6 +563,35 @@ impl TypeTable {
             }
         }
         self.mk(TyKind::ConstOp(op, a, b))
+    }
+
+    /// The lane count of `lanes<T>`, from its lane type (or, once that is known, its size in bytes). Lanes
+    /// of one size have one count, so a mask made by comparing them fits them.
+    fn scalable_count(&mut self, of: Ty) -> Ty {
+        let size = match self.kind(of) {
+            TyKind::Int(k) => match k {
+                IntKind::I8 | IntKind::U8 => Some(1),
+                IntKind::I16 | IntKind::U16 => Some(2),
+                IntKind::I32 | IntKind::U32 => Some(4),
+                IntKind::I64 | IntKind::U64 => Some(8),
+                _ => None,
+            },
+            TyKind::Float(FloatKind::F32) => Some(4),
+            TyKind::Float(FloatKind::F64) => Some(8),
+            _ => None,
+        };
+        let of = match size {
+            Some(s) => self.mk(TyKind::Const(s)),
+            None => of,
+        };
+        if self.scalable_bytes > 0 {
+            if let TyKind::Const(s) = *self.kind(of) {
+                if s > 0 {
+                    return self.mk(TyKind::Const(i128::from(self.scalable_bytes) / s));
+                }
+            }
+        }
+        self.mk(TyKind::ConstOp(SCALABLE, of, of))
     }
 
     fn unify_all(&mut self, a: &[Ty], b: &[Ty]) -> bool {
@@ -795,7 +834,15 @@ impl TypeTable {
                     format!(
                         "{}<{}>",
                         name_of(*def),
-                        args.iter().map(|a| d(*a)).collect::<Vec<_>>().join(", ")
+                        args.iter()
+                            // `lanes<T>` is written without its count.
+                            .filter(|a| !matches!(
+                                self.kind(self.shallow(**a)),
+                                TyKind::ConstOp(SCALABLE, ..)
+                            ))
+                            .map(|a| d(*a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
                 }
             }

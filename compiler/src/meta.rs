@@ -17,6 +17,8 @@ pub struct Target {
     pub pointer_bits: i64,
     pub endian: String,
     pub debug: bool,
+    /// The oldest CPU the program runs on (`--cpu`): the x86-64 level 1, 2 or 3. It is 1 elsewhere.
+    pub cpu_level: i64,
 }
 
 impl Target {
@@ -46,6 +48,7 @@ impl Target {
             }
             .to_string(),
             debug: cfg!(debug_assertions),
+            cpu_level: 1,
         }
     }
 }
@@ -85,7 +88,7 @@ fn eval(e: &Expr, src: &str, t: &Target) -> Result<MVal, (Span, String)> {
         (
             e.span,
             format!(
-                "{what} is not known at compile time; a `meta if` condition uses literals, `target.os`, `target.arch`, `target.pointer_bits`, `target.endian`, `target.debug`, `==`, `!=`, `&&`, `||` and `!`"
+                "{what} is not known at compile time; a `meta if` condition uses literals, `target.os`, `target.arch`, `target.pointer_bits`, `target.cpu_level`, `target.endian`, `target.debug`, `==`, `!=`, `&&`, `||` and `!`"
             ),
         )
     };
@@ -104,6 +107,7 @@ fn eval(e: &Expr, src: &str, t: &Target) -> Result<MVal, (Span, String)> {
                 "arch" => Ok(MVal::Word(t.arch.clone())),
                 "endian" => Ok(MVal::Word(t.endian.clone())),
                 "pointer_bits" => Ok(MVal::Int(t.pointer_bits as i128)),
+                "cpu_level" => Ok(MVal::Int(t.cpu_level as i128)),
                 "debug" => Ok(MVal::Bool(t.debug)),
                 other => Err((e.span, format!("`target` has no field `{other}`"))),
             },
@@ -198,10 +202,12 @@ mod tests {
             "fn t() -> int { meta if target.pointer_bits == 64 { 8 } else { missing_name } }\n";
         let t64 = Target {
             pointer_bits: 64,
+            cpu_level: 1,
             ..Target::host()
         };
         let t32 = Target {
             pointer_bits: 32,
+            cpu_level: 1,
             ..Target::host()
         };
         assert!(diags(src, t64).is_empty());

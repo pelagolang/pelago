@@ -23,8 +23,8 @@ use crate::ir::Target as JumpTarget;
 /// Where `rcx`, `rdx`, `r8` and `r9` (Windows' argument registers) are among our own.
 const WIN_AS_OWN: [usize; 4] = [3, 2, 4, 5];
 use crate::ir::{
-    AbiLoc, BinOp, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test, VBin,
-    VUn, Value,
+    AbiLoc, BinOp, BitFn, CastKind, CmpOp, Const, FUn, Func, IrTy, Op, OsKind, Scan, Term, Test,
+    VBin, VUn, Value,
 };
 use std::collections::HashMap;
 
@@ -1362,6 +1362,37 @@ impl<'m> Sel<'m> {
                     MInst::new(op::SCAN, vec![Operand::def(d), Operand::use_(p), kind])
                         .clobbering(RegSet::of(&[x::RAX, x::xmm(13), x::xmm(14), x::xmm(15)])),
                 );
+            }
+            Op::VecWide(k, out, b) => {
+                let (out, b) = (self.vr(*out), self.vr(*b));
+                let mut operands = vec![
+                    Operand::use_(out),
+                    Operand::use_(b),
+                    Operand::Imm(i64::from(*k)),
+                ];
+                if let Some(r) = res {
+                    operands.push(Operand::def(self.reg_of(r)));
+                }
+                self.emit(MInst::new(op::VECWIDE, operands).clobbering(RegSet::of(&[
+                    x::xmm(12),
+                    x::xmm(13),
+                    x::xmm(14),
+                    x::xmm(15),
+                ])));
+            }
+            Op::Bits(o, a) => {
+                let d = self.reg_of(res.unwrap());
+                let s = self.vr(*a);
+                let kind = match o {
+                    BitFn::Ones => 0,
+                    BitFn::HighZeros => 1,
+                    BitFn::LowZeros => 2,
+                    BitFn::ByteSwap => 3,
+                };
+                self.emit(MInst::new(
+                    op::BITS,
+                    vec![Operand::def(d), Operand::use_(s), Operand::Imm(kind)],
+                ));
             }
             Op::FUn(o, a) => {
                 let d = self.reg_of(res.unwrap());

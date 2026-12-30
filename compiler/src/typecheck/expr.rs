@@ -433,7 +433,11 @@ impl<'p> Checker<'p> {
                 self.tt.bool_
             }
             ExprKind::Convert { value, ty, checked } => self.convert(e, value, ty, *checked),
-            ExprKind::Closure(c) => self.closure(e, c, exp),
+            ExprKind::Closure(c) => {
+                let t = self.closure(e, c, exp);
+                self.no_scalable_captures(e.span, c);
+                t
+            }
             ExprKind::If(i) => self.if_expr(i, exp, false),
             ExprKind::Unless(i) => self.if_expr(i, exp, true),
             ExprKind::MetaIf(i) => {
@@ -988,6 +992,14 @@ impl<'p> Checker<'p> {
         // A literal where lanes are expected is those lanes.
         if let Some(t) = exp.ty() {
             if let Some(array) = self.lanes_array(t) {
+                if self.is_scalable(t) {
+                    let s = self.show(t);
+                    self.err(
+                        Code::BadLanes,
+                        e.span,
+                        format!("`{s}` has no literal, since its number of lanes is the machine's: make it with `splat`, `counting` or a load"),
+                    );
+                }
                 if !items.iter().any(|i| i.spread) {
                     self.list_expr(e, items, Exp::Is(array));
                     return t;
@@ -1671,6 +1683,24 @@ impl<'p> Checker<'p> {
     }
 
     /// Calls the method `name` of the lanes type `lt` for the operator at `e`.
+    /// A closure's environment has a layout, so it cannot hold a `lanes<T>` from outside.
+    fn no_scalable_captures(&mut self, span: Span, c: &'p Closure) {
+        let mut names = Names(Vec::new());
+        crate::visit::Visitor::visit_expr(&mut names, &c.body);
+        for (start, at) in names.0 {
+            let Some(d) = self.res.use_at(self.file, start) else {
+                continue;
+            };
+            let at_def = self.def(d).span;
+            let inside = at_def.start >= span.start && at_def.end <= span.end;
+            if let Some(&t) = self.local_tys.get(&d) {
+                if !inside {
+                    self.not_stored(t, at, "captured by a closure");
+                }
+            }
+        }
+    }
+
     fn lanes_method(&mut self, e: &'p Expr, lt: Ty, name: &str, rhs: Option<&'p Expr>) -> Ty {
         let Some(m) = self.lookup_method(lt, name, e.span) else {
             let s = self.show(lt);
@@ -2266,5 +2296,17 @@ impl<'p> Checker<'p> {
             );
         }
         target
+    }
+}
+
+/// Every name an expression reads, with where.
+struct Names(Vec<(u32, Span)>);
+
+impl crate::visit::Visitor for Names {
+    fn visit_expr(&mut self, e: &Expr) {
+        if let ExprKind::Name(id) = &e.kind {
+            self.0.push((id.span.start, id.span));
+        }
+        crate::visit::walk_expr(self, e);
     }
 }

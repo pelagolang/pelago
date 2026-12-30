@@ -367,6 +367,16 @@ pub enum VBin {
     PackS,
     ZipB,
     ZipH,
+    /// The product of each 32-bit lane, cut to 32 bits. This and the rest below need SSE4.1 on x86-64.
+    MulS,
+    SMinB,
+    SMaxB,
+    UMinH,
+    UMaxH,
+    SMinS,
+    SMaxS,
+    UMinS,
+    UMaxS,
 }
 
 impl VBin {
@@ -427,6 +437,15 @@ impl VBin {
             VBin::PackS => "vpacks",
             VBin::ZipB => "vzipb",
             VBin::ZipH => "vziph",
+            VBin::MulS => "vmuls",
+            VBin::SMinB => "vsminb",
+            VBin::SMaxB => "vsmaxb",
+            VBin::UMinH => "vuminh",
+            VBin::UMaxH => "vumaxh",
+            VBin::SMinS => "vsmins",
+            VBin::SMaxS => "vsmaxs",
+            VBin::UMinS => "vumins",
+            VBin::UMaxS => "vumaxs",
         }
     }
 
@@ -555,6 +574,15 @@ impl VBin {
             VBin::PackS => pack(32),
             VBin::ZipB => zip(8),
             VBin::ZipH => zip(16),
+            VBin::MulS => each(&|a, b| int(a, b, 32, u64::wrapping_mul)),
+            VBin::SMinB => each(&|a, b| int(a, b, 8, |a, b| (a as i8).min(b as i8) as u64)),
+            VBin::SMaxB => each(&|a, b| int(a, b, 8, |a, b| (a as i8).max(b as i8) as u64)),
+            VBin::UMinH => each(&|a, b| int(a, b, 16, |a, b| (a as u16).min(b as u16) as u64)),
+            VBin::UMaxH => each(&|a, b| int(a, b, 16, |a, b| (a as u16).max(b as u16) as u64)),
+            VBin::SMinS => each(&|a, b| int(a, b, 32, |a, b| (a as i32).min(b as i32) as u64)),
+            VBin::SMaxS => each(&|a, b| int(a, b, 32, |a, b| (a as i32).max(b as i32) as u64)),
+            VBin::UMinS => each(&|a, b| int(a, b, 32, |a, b| (a as u32).min(b as u32) as u64)),
+            VBin::UMaxS => each(&|a, b| int(a, b, 32, |a, b| (a as u32).max(b as u32) as u64)),
             VBin::MulH => each(&|a, b| int(a, b, 16, u64::wrapping_mul)),
             VBin::FSqrtS => each(&|_, b| single(b, b, |a, _| a.sqrt())),
             VBin::FSqrtD => [
@@ -592,7 +620,40 @@ impl Scan {
 
 /// One-operand float operations that the hardware does exactly: the result is the correctly rounded
 /// (square root) or exact (rounding to a whole number) value, the same on every target.
+/// A count of the bits of a 64-bit integer (see [`Op::Bits`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BitFn {
+    /// How many bits are set.
+    Ones,
+    /// Zero bits above the highest set bit, of a value that is not zero.
+    HighZeros,
+    /// Zero bits below the lowest set bit, of a value that is not zero.
+    LowZeros,
+    /// The eight bytes in the other order.
+    ByteSwap,
+}
+
+impl BitFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            BitFn::Ones => "ones",
+            BitFn::HighZeros => "highzeros",
+            BitFn::LowZeros => "lowzeros",
+            BitFn::ByteSwap => "byteswap",
+        }
+    }
+
+    pub fn apply(self, x: u64) -> u64 {
+        match self {
+            BitFn::Ones => u64::from(x.count_ones()),
+            BitFn::HighZeros => u64::from(x.leading_zeros()),
+            BitFn::LowZeros => u64::from(x.trailing_zeros()),
+            BitFn::ByteSwap => x.swap_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FUn {
     /// Square root; a negative number gives NaN.
     Sqrt,
@@ -902,6 +963,8 @@ pub enum Op {
     Neg(Value),
     /// A float square root or rounding to a whole number (see `FUn`).
     FUn(FUn, Value),
+    /// A count of the bits of an `i64`, as an `i64`.
+    Bits(BitFn, Value),
     /// Looks at the 16 bytes at a pointer together and gives the number of the first one that `Scan` picks, or 16.
     Scan(Scan, Value),
     /// `(p, table)`: the number of the first of the 16 places from `p` where the four bytes from there match one
@@ -919,6 +982,10 @@ pub enum Op {
     PtrAdd(Value, Value),
     /// Copy this many bytes from the second address to the first (the areas do not overlap).
     MemCopy(Value, Value, Value),
+    /// `VecWide(k, out, b)`: a lane operation on 32 bytes with AVX2 (`--cpu=x86-64-v3`). `k` below 64 is the number
+    /// of a `VBin` in `rtVecBin`: `*out = *out op *b`. From 64 on it is 64 plus a kind of `rtVecChecked`, and the
+    /// result is not 0 when a lane did not fit.
+    VecWide(u8, Value, Value),
     /// The address of the n-th piece of static data (a string literal, a table).
     DataAddr(u32),
     /// The address of a function, for a call through a pointer.
@@ -1224,6 +1291,8 @@ pub enum AbiLoc {
 
 #[derive(Clone, Default, Debug)]
 pub struct Module {
+    /// The `--cpu` level the program is built for (1 is the baseline).
+    pub cpu_level: i64,
     pub funcs: Vec<Func>,
     /// The foreign functions the program calls (see `Op::CallForeign`).
     pub foreign: Vec<ForeignFn>,

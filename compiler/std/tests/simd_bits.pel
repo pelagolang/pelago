@@ -1,0 +1,12 @@
+/// Counts of the bits in every lane: they use instructions where the CPU has them, with the same results.
+import std.simd
+import { lanes } = std.simd
+
+fn main() {
+    const a: lanes<int32, 4> = [0, 1, -1, 40]
+    print(a.popcount(), a.leadingZeros(), a.trailingZeros())
+    const b: lanes<uint8, 4> = [0, 1, 255, 128]
+    print(b.popcount(), b.leadingZeros(), b.trailingZeros())
+    const c: lanes<int, 2> = [-9223372036854775808, 6]
+    print(c.popcount(), c.leadingZeros(), c.trailingZeros())
+}

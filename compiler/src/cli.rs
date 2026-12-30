@@ -28,6 +28,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--cpu=",
             "--lib",
             "--lib=",
             "--lib-path=",
@@ -49,6 +50,7 @@ const CHECKED_FLAGS: [(&str, &[&str]); 3] = [
             "--heap=",
             "--target=",
             "--arch=",
+            "--cpu=",
             "--lib-path=",
             "--interp",
             "--stats",
@@ -98,6 +100,7 @@ pub fn check_flags(cmd: &str, flags: &[&str]) -> Result<(), String> {
         let expected: &[&str] = match name.as_str() {
             "--target=" => &["linux", "windows", "macos"],
             "--arch=" => &["x86_64", "x86-64", "aarch64", "arm64"],
+            "--cpu=" => &["baseline", "x86-64-v2", "x86-64-v3", "armv8.2", "native"],
             "--tier=" => &["1", "auto"],
             "--heap=" => &["pelago", "asm"],
             "--lib=" => &["static", "shared"],
@@ -361,6 +364,10 @@ pub fn ir_or_run(
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::serve::program_with_core();
     set_build_target(&mut program, flags);
+    if interp {
+        // The interpreter has no CPU levels.
+        program.target.cpu_level = 1;
+    }
     program.embed_outside = flags.contains(&"--allow-embed-outside");
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {
@@ -734,6 +741,55 @@ fn set_build_target(program: &mut crate::package::Program, flags: &[&str]) {
             _ => {}
         }
     }
+    if let Some(cpu) = flags.iter().find_map(|f| f.strip_prefix("--cpu=")) {
+        let level = match cpu {
+            "x86-64-v2" => 2,
+            "x86-64-v3" => 3,
+            "armv8.2" => 2,
+            "native" => native_cpu_level(),
+            _ => 1,
+        };
+        let refuse = |why: &str| -> ! {
+            eprintln!("cannot use `--cpu={cpu}`: {why}");
+            std::process::exit(2);
+        };
+        if cpu.starts_with("x86-64-v") && program.target.arch != "x86_64" {
+            refuse("it is an x86-64 level, and the target is ARM64");
+        }
+        if cpu == "armv8.2" && program.target.arch != "aarch64" {
+            refuse("it is an ARM64 level, and the target is x86-64");
+        }
+        if level > 1
+            && flags
+                .iter()
+                .any(|f| f.starts_with("--lib") && !f.starts_with("--lib-path"))
+        {
+            refuse("a library has no start at which to check the processor");
+        }
+        program.target.cpu_level = level;
+    }
+}
+
+/// The level of the machine the compiler runs on.
+fn native_cpu_level() -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let v2 = has!("sse3")
+            && has!("ssse3")
+            && has!("sse4.1")
+            && has!("sse4.2")
+            && has!("popcnt")
+            && has!("cmpxchg16b");
+        let v3 = v2 && has!("avx") && has!("avx2") && has!("fma") && has!("f16c") && has!("movbe");
+        return match (v2, v3) {
+            (_, true) => 3,
+            (true, _) => 2,
+            _ => 1,
+        };
+    }
+    #[allow(unreachable_code)]
+    1
 }
 
 /// Tells the user that a run that asked for a tier is built ahead of time instead, and why.

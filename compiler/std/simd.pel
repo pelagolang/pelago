@@ -8,6 +8,9 @@
 //~ `+ -`, 16-bit wrapping `*`, `sqrt`, `min` and `max` (floats, `uint8`,
 //~ `int16`) and bit operations are one vector instruction on x86-64
 //~ and ARM64; the rest runs lane by lane, with the same results.
+//~
+//~ `lanes<T>`, without a number, has as many lanes as the machine's vector holds. The type of its mask cannot be
+//~ written: leave it to be inferred (`const hit = a.isEq(b)`). How lanes cross functions is in `docs/abi-lanes.md`.
 
 @derive(clone, eq, hash)
 pub struct lanes<T, meta N: int> {
@@ -67,43 +70,54 @@ impl lanenumber for int8 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 16 { return false }
+        if n != 16 && n != 32 { return false }
         if op == 4 {
-            rtVecBin(5, out, b)
+            rtVecBinW(5, out, b, n == 32)
             return true
         }
         if op == 5 {
-            rtVecBin(8, out, b)
+            rtVecBinW(8, out, b, n == 32)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 32)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 32)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 32)
             return true
         }
         if op == 9 {
-            rtVecBin(19, out, b)
+            rtVecBinW(19, out, b, n == 32)
             return true
         }
         if op == 10 {
-            rtVecBin(23, out, b)
+            rtVecBinW(23, out, b, n == 32)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(2, out, b)
+            rtVecCheckedW(2, out, b, n == 32)
             return true
         }
         if op == 1 {
-            rtVecChecked(3, out, b)
+            rtVecCheckedW(3, out, b, n == 32)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 13 {
+                rtVecBinW(55, out, b, n == 32)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(56, out, b, n == 32)
+                return true
+            }
         }
         false
     }
@@ -169,54 +183,54 @@ impl lanenumber for int16 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 8 { return false }
+        if n != 8 && n != 16 { return false }
         if op == 4 {
-            rtVecBin(6, out, b)
+            rtVecBinW(6, out, b, n == 16)
             return true
         }
         if op == 5 {
-            rtVecBin(9, out, b)
+            rtVecBinW(9, out, b, n == 16)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 16)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 16)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 16)
             return true
         }
         if op == 9 {
-            rtVecBin(20, out, b)
+            rtVecBinW(20, out, b, n == 16)
             return true
         }
         if op == 10 {
-            rtVecBin(24, out, b)
+            rtVecBinW(24, out, b, n == 16)
             return true
         }
         if op == 11 {
-            rtVecBin(27, out, b)
+            rtVecBinW(27, out, b, n == 16)
             return true
         }
         if op == 13 {
-            rtVecBin(32, out, b)
+            rtVecBinW(32, out, b, n == 16)
             return true
         }
         if op == 14 {
-            rtVecBin(33, out, b)
+            rtVecBinW(33, out, b, n == 16)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(6, out, b)
+            rtVecCheckedW(6, out, b, n == 16)
             return true
         }
         if op == 1 {
-            rtVecChecked(7, out, b)
+            rtVecCheckedW(7, out, b, n == 16)
             return true
         }
         false
@@ -283,35 +297,50 @@ impl lanenumber for int32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 4 {
-            rtVecBin(7, out, b)
+            rtVecBinW(7, out, b, n == 8)
             return true
         }
         if op == 5 {
-            rtVecBin(10, out, b)
+            rtVecBinW(10, out, b, n == 8)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 8)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 8)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 8)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(10, out, b)
+            rtVecCheckedW(10, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecChecked(11, out, b)
+            rtVecCheckedW(11, out, b, n == 8)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 11 {
+                rtVecBinW(54, out, b, n == 8)
+                return true
+            }
+            if op == 13 {
+                rtVecBinW(59, out, b, n == 8)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(60, out, b, n == 8)
+                return true
+            }
         }
         false
     }
@@ -377,34 +406,34 @@ impl lanenumber for int {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 4 {
-            rtVecBin(0, out, b)
+            rtVecBinW(0, out, b, n == 4)
             return true
         }
         if op == 5 {
-            rtVecBin(1, out, b)
+            rtVecBinW(1, out, b, n == 4)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 4)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 4)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 4)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(14, out, b)
+            rtVecCheckedW(14, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecChecked(15, out, b)
+            rtVecCheckedW(15, out, b, n == 4)
             return true
         }
         false
@@ -444,50 +473,50 @@ impl lanenumber for uint8 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 16 { return false }
+        if n != 16 && n != 32 { return false }
         if op == 4 {
-            rtVecBin(5, out, b)
+            rtVecBinW(5, out, b, n == 32)
             return true
         }
         if op == 5 {
-            rtVecBin(8, out, b)
+            rtVecBinW(8, out, b, n == 32)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 32)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 32)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 32)
             return true
         }
         if op == 9 {
-            rtVecBin(21, out, b)
+            rtVecBinW(21, out, b, n == 32)
             return true
         }
         if op == 10 {
-            rtVecBin(25, out, b)
+            rtVecBinW(25, out, b, n == 32)
             return true
         }
         if op == 13 {
-            rtVecBin(30, out, b)
+            rtVecBinW(30, out, b, n == 32)
             return true
         }
         if op == 14 {
-            rtVecBin(31, out, b)
+            rtVecBinW(31, out, b, n == 32)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(0, out, b)
+            rtVecCheckedW(0, out, b, n == 32)
             return true
         }
         if op == 1 {
-            rtVecChecked(1, out, b)
+            rtVecCheckedW(1, out, b, n == 32)
             return true
         }
         false
@@ -554,47 +583,58 @@ impl lanenumber for uint16 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 8 { return false }
+        if n != 8 && n != 16 { return false }
         if op == 4 {
-            rtVecBin(6, out, b)
+            rtVecBinW(6, out, b, n == 16)
             return true
         }
         if op == 5 {
-            rtVecBin(9, out, b)
+            rtVecBinW(9, out, b, n == 16)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 16)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 16)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 16)
             return true
         }
         if op == 9 {
-            rtVecBin(22, out, b)
+            rtVecBinW(22, out, b, n == 16)
             return true
         }
         if op == 10 {
-            rtVecBin(26, out, b)
+            rtVecBinW(26, out, b, n == 16)
             return true
         }
         if op == 11 {
-            rtVecBin(27, out, b)
+            rtVecBinW(27, out, b, n == 16)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(4, out, b)
+            rtVecCheckedW(4, out, b, n == 16)
             return true
         }
         if op == 1 {
-            rtVecChecked(5, out, b)
+            rtVecCheckedW(5, out, b, n == 16)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 13 {
+                rtVecBinW(57, out, b, n == 16)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(58, out, b, n == 16)
+                return true
+            }
         }
         false
     }
@@ -660,35 +700,50 @@ impl lanenumber for uint32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 4 {
-            rtVecBin(7, out, b)
+            rtVecBinW(7, out, b, n == 8)
             return true
         }
         if op == 5 {
-            rtVecBin(10, out, b)
+            rtVecBinW(10, out, b, n == 8)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 8)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 8)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 8)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(8, out, b)
+            rtVecCheckedW(8, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecChecked(9, out, b)
+            rtVecCheckedW(9, out, b, n == 8)
             return true
+        }
+        /// NEON has these, and x86-64 from `x86-64-v2` (SSE4.1).
+        meta if target.arch == aarch64 || target.cpu_level >= 2 {
+            if op == 11 {
+                rtVecBinW(54, out, b, n == 8)
+                return true
+            }
+            if op == 13 {
+                rtVecBinW(61, out, b, n == 8)
+                return true
+            }
+            if op == 14 {
+                rtVecBinW(62, out, b, n == 8)
+                return true
+            }
         }
         false
     }
@@ -754,34 +809,34 @@ impl lanenumber for uint64 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 4 {
-            rtVecBin(0, out, b)
+            rtVecBinW(0, out, b, n == 4)
             return true
         }
         if op == 5 {
-            rtVecBin(1, out, b)
+            rtVecBinW(1, out, b, n == 4)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 4)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 4)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 4)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(12, out, b)
+            rtVecCheckedW(12, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecChecked(13, out, b)
+            rtVecCheckedW(13, out, b, n == 4)
             return true
         }
         false
@@ -800,13 +855,8 @@ impl lanenumber for uint64 {
     fn laneNeg(self) -> uint64 = 0 - self
     fn laneAbs(self) -> uint64 = self
     fn laneBits(self) -> int {
-        var out = 0
-        var bit: uint64 = 1
-        for i in 0..64 {
-            if self & bit != 0 { out |= 1 << i }
-            bit = bit +% bit
-        }
-        out
+        var v = self
+        rtRead<int>(rtAddrOf(v))
     }
 }
 
@@ -834,33 +884,33 @@ impl lanenumber for float32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 0 {
-            rtVecBin(11, out, b)
+            rtVecBinW(11, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecBin(12, out, b)
+            rtVecBinW(12, out, b, n == 8)
             return true
         }
         if op == 2 {
-            rtVecBin(13, out, b)
+            rtVecBinW(13, out, b, n == 8)
             return true
         }
         if op == 3 {
-            rtVecBin(14, out, b)
+            rtVecBinW(14, out, b, n == 8)
             return true
         }
         if op == 12 {
-            rtVecBin(28, out, b)
+            rtVecBinW(28, out, b, n == 8)
             return true
         }
         if op == 13 {
-            rtVecBin(34, out, b)
+            rtVecBinW(34, out, b, n == 8)
             return true
         }
         if op == 14 {
-            rtVecBin(35, out, b)
+            rtVecBinW(35, out, b, n == 8)
             return true
         }
         false
@@ -932,33 +982,33 @@ impl lanenumber for float {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 0 {
-            rtVecBin(15, out, b)
+            rtVecBinW(15, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecBin(16, out, b)
+            rtVecBinW(16, out, b, n == 4)
             return true
         }
         if op == 2 {
-            rtVecBin(17, out, b)
+            rtVecBinW(17, out, b, n == 4)
             return true
         }
         if op == 3 {
-            rtVecBin(18, out, b)
+            rtVecBinW(18, out, b, n == 4)
             return true
         }
         if op == 12 {
-            rtVecBin(29, out, b)
+            rtVecBinW(29, out, b, n == 4)
             return true
         }
         if op == 13 {
-            rtVecBin(36, out, b)
+            rtVecBinW(36, out, b, n == 4)
             return true
         }
         if op == 14 {
-            rtVecBin(37, out, b)
+            rtVecBinW(37, out, b, n == 4)
             return true
         }
         false
@@ -1828,22 +1878,29 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
 
     fn popcount(self) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = onesOf(self.items[i]) }
+        const mask = laneMask(self.items[0])
+        for i in 0..N { out[i] = rtCountOnes(self.items[i].laneBits() & mask) to T }
         lanes { items: out }
     }
 
     fn leadingZeros(self) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = zerosAbove(self.items[i]) }
+        const w = widthOf(self.items[0])
+        const mask = laneMask(self.items[0])
+        for i in 0..N {
+            const x = self.items[i].laneBits() & mask
+            out[i] = (x == 0 ? w : rtHighZeros(x) - (64 - w)) to T
+        }
         lanes { items: out }
     }
 
     fn trailingZeros(self) -> lanes<T, N> {
         var out = copy self.items
-        const one: T = 1
+        const w = widthOf(self.items[0])
+        const mask = laneMask(self.items[0])
         for i in 0..N {
-            const x = self.items[i]
-            out[i] = onesOf(~x & (x -% one))
+            const x = self.items[i].laneBits() & mask
+            out[i] = (x == 0 ? w : rtLowZeros(x)) to T
         }
         lanes { items: out }
     }
@@ -1852,15 +1909,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     fn byteSwap(self) -> lanes<T, N> {
         var out = copy self.items
         const w = widthOf(self.items[0])
-        for i in 0..N {
-            var r: T = 0
-            const x = self.items[i]
-            for b in 0..w {
-                const to = (w / 8 - 1 - b / 8) * 8 + b % 8
-                r = r | bitAt(x, b, to)
-            }
-            out[i] = r
-        }
+        for i in 0..N { out[i] = rtWrap<T>(rtByteSwap(self.items[i].laneBits()) >> (64 - w)) }
         lanes { items: out }
     }
 
@@ -1935,6 +1984,33 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         total
     }
 
+    //~ The lower half of the lanes, each converted to `U`; stops when a value does not fit. The result has half
+    //~ as many lanes (`M`), and stops otherwise: annotate it, as in `const w: lanes<int16, 8> = v.widenLow()`.
+    fn widenLow<U: integer, meta M: int>(self) -> lanes<U, M> {
+        if M * 2 != N { panic("widening gives half as many lanes") }
+        var out = [self.items[0] to U; M]
+        for i in 1..M { out[i] = self.items[i] to U }
+        lanes { items: out }
+    }
+
+    //~ The same for the upper half.
+    fn widenHigh<U: integer, meta M: int>(self) -> lanes<U, M> {
+        if M * 2 != N { panic("widening gives half as many lanes") }
+        var out = [self.items[M] to U; M]
+        for i in 1..M { out[i] = self.items[M + i] to U }
+        lanes { items: out }
+    }
+
+    //~ The lanes of `self` then of `b`, each converted to `U`; stops when a value does not fit. The result has
+    //~ twice as many lanes (`M`).
+    fn narrow<U: integer, meta M: int>(self, b: lanes<T, N>) -> lanes<U, M> {
+        if M != N * 2 { panic("narrowing gives twice as many lanes") }
+        var out = [self.items[0] to U; M]
+        for i in 1..N { out[i] = self.items[i] to U }
+        for i in 0..N { out[N + i] = b.items[i] to U }
+        lanes { items: out }
+    }
+
     //~ Lane by lane `x to U`; stops when a value does not fit.
     fn convert<U: integer>(self) -> lanes<U, N> {
         var out = [self.items[0] to U; N]
@@ -1979,29 +2055,10 @@ fn rotated<T: integer>(x: T, n: int) -> T {
     r
 }
 
-fn onesOf<T: integer>(x: T) -> T {
-    const zero: T = 0
-    const one: T = 1
-    var rest = x
-    var n = zero
-    while rest != zero {
-        rest = rest & (rest -% one)
-        n = n +% one
-    }
-    n
-}
-
-fn zerosAbove<T: integer>(x: T) -> T {
-    const zero: T = 0
-    const one: T = 1
+/// The bits a lane of `x`'s type has, within the 64 that `laneBits` gives.
+fn laneMask<T: integer>(x: T) -> int {
     const w = widthOf(x)
-    var n = zero
-    var b = w - 1
-    while b >= 0 && x & powerOf(x, b) == zero {
-        n = n +% one
-        b -= 1
-    }
-    n
+    w == 64 ? -1 : (1 << w) - 1
 }
 
 /// Whether `T` has a sign shows in `0 - 1`, which wraps to the highest value when it has none.

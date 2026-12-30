@@ -67,7 +67,7 @@ const STACK_WIN: i64 = 1 << 28;
 const COMMIT_WIN: i64 = 512 * 1024;
 
 /// The kernel32 functions the Windows image imports, in the order of its import table.
-pub const IMPORTS: [&str; 42] = [
+pub const IMPORTS: [&str; 43] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -109,6 +109,7 @@ pub const IMPORTS: [&str; 42] = [
     "GetConsoleOutputCP",
     "SetConsoleOutputCP",
     "ReadConsoleW",
+    "IsProcessorFeaturePresent",
     // From advapi32.dll (the last import; see `pe.rs`).
     "SystemFunction036",
 ];
@@ -140,7 +141,8 @@ pub(super) const IMP_GET_PROC_ADDRESS: usize = 37;
 pub(super) const IMP_GET_OUTPUT_CP: usize = 38;
 pub(super) const IMP_SET_OUTPUT_CP: usize = 39;
 pub(super) const IMP_READ_CONSOLE: usize = 40;
-pub(super) const IMP_RTL_GEN_RANDOM: usize = 41;
+pub(super) const IMP_CPU_FEATURE: usize = 41;
+pub(super) const IMP_RTL_GEN_RANDOM: usize = 42;
 pub(super) const IMP_GET_STD_HANDLE: usize = 0;
 pub(super) const IMP_WRITE_FILE: usize = 1;
 pub(super) const IMP_EXIT_PROCESS: usize = 2;
@@ -4341,7 +4343,7 @@ fn os_index(kind: OsKind) -> usize {
 }
 
 /// `OsKind::CpuBits`: `cpuid` leaf 1's `ecx`, the FMA bit (12) cleared unless the system saves the AVX registers
-/// (`OSXSAVE` and `XCR0` bits 1 and 2), and bit 62 set.
+/// (`OSXSAVE` and `XCR0` bits 1 and 2), bits 32 and up from leaf 7's `ebx` (BMI1, AVX2, BMI2), and bit 62 set.
 fn cpu_bits(a: &mut Asm, at: Label) {
     let (no_fma, done) = (a.new_label(), a.new_label());
     a.bind(at);
@@ -4359,8 +4361,23 @@ fn cpu_bits(a: &mut Asm, at: Label) {
     a.bind(no_fma);
     a.alu_ri(Alu::And, R8, !(1 << 12), 4);
     a.bind(done);
+    // Leaf 7, when there is one: BMI1, AVX2 and BMI2 go above bit 31.
+    let no_leaf7 = a.new_label();
+    a.alu_rr(Alu::Xor, R9, R9, 4);
+    a.alu_rr(Alu::Xor, RAX, RAX, 4);
+    a.cpuid();
+    a.alu_ri(Alu::Cmp, RAX, 7, 4);
+    a.jcc(Cc::B, no_leaf7);
+    a.mov_ri(RAX, 7);
+    a.alu_rr(Alu::Xor, RCX, RCX, 4);
+    a.cpuid();
+    a.mov_rr(R9, RBX, 4);
+    a.alu_ri(Alu::And, R9, 1 << 3 | 1 << 5 | 1 << 8, 4);
+    a.bind(no_leaf7);
+    a.shift_imm(Shift::Shl, R9, 32, 8);
     a.mov_ri(RAX, 1 << 62);
     a.alu_rr(Alu::Or, RAX, R8, 8);
+    a.alu_rr(Alu::Or, RAX, R9, 8);
     a.pop(RBX);
     a.ret();
 }

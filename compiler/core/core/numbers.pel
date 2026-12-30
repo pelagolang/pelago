@@ -250,6 +250,47 @@ pub fn rtCpuHas(bits: int) -> bool {
     have & bits == bits
 }
 
+/// What `x86-64-v2` adds that leaf 1 of `cpuid` reports: SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2 and POPCNT.
+const cpu_v2 = 9970177
+/// ARM64: the bit `rtCpuBits` clears when what `armv8.2` asks for is missing.
+const cpu_armv82 = 1 << 61
+/// BMI1, AVX2 and BMI2, bits 3, 5 and 8 of leaf 7's `ebx`.
+const cpu_leaf7 = 296
+/// The same with what `x86-64-v3` adds there: FMA, MOVBE, OSXSAVE, AVX and F16C, and above bit 31 of
+/// `rtCpuBits` what leaf 7 reports.
+const cpu_v3 = 953692673 | (cpu_leaf7 << 32)
+
+//~ Stops a program built with `--cpu` on a processor that lacks the level. The generated `main` calls it first.
+pub fn rtCheckCpu() {
+    meta if target.arch == aarch64 {
+        meta if target.cpu_level == 2 {
+            if !rtCpuHas(cpu_armv82) { panic("this program needs armv8.2") }
+        }
+    } else {
+        meta if target.cpu_level == 2 {
+            if !rtCpuHas(cpu_v2) { panic("this program needs x86-64-v2") }
+        }
+        meta if target.cpu_level == 3 {
+            if !rtCpuHas(cpu_v3) { panic("this program needs x86-64-v3") }
+        }
+    }
+}
+
+//~ Bits set in the 64 bits of `x`.
+pub fn rtCountOnes(x: int) -> int {
+    meta if target.cpu_level >= 2 {
+        rtOnes(x)
+    } else {
+        var rest = x
+        var n = 0
+        while rest != 0 {
+            rest = rest & (rest -% 1)
+            n += 1
+        }
+        n
+    }
+}
+
 //~ `floor` without SSE4.1. From 2^52 up, and for NaN and the infinities, a float is its own floor; zero keeps its sign.
 pub fn softFloor(x: float) -> float {
     if x == 0.0 || !(x < 4503599627370496.0 && x > -4503599627370496.0) { return x }
@@ -280,7 +321,13 @@ impl float {
     fn abs(self) -> float = self < 0.0 ? 0.0 - self : self
     //~ `self * b + c` rounded once, not twice: the same result on every target and in the interpreter.
     //~ Plain `a * b + c` is never fused, so it keeps rounding after the product.
-    fn fma(self, b: float, c: float) -> float = rtCpuHas(cpu_fma) ? rtFma(self, b, c) : softFma(self, b, c)
+    fn fma(self, b: float, c: float) -> float {
+        meta if target.cpu_level >= 3 {
+            rtFma(self, b, c)
+        } else {
+            rtCpuHas(cpu_fma) ? rtFma(self, b, c) : softFma(self, b, c)
+        }
+    }
     //~ The smaller of `self` and `other`.
     fn min(self, other: float) -> float = self < other ? self : other
     //~ The larger of `self` and `other`.
@@ -290,10 +337,22 @@ impl float {
     fn sqrt(self) -> float = rtSqrt(self)
 
     //~ The largest whole number not above `self`; exact for every float, and NaN and infinities stay as they are.
-    fn floor(self) -> float = rtCpuHas(cpu_sse41) ? rtFloor(self) : softFloor(self)
+    fn floor(self) -> float {
+        meta if target.cpu_level >= 2 {
+            rtFloor(self)
+        } else {
+            rtCpuHas(cpu_sse41) ? rtFloor(self) : softFloor(self)
+        }
+    }
 
     //~ The smallest whole number not below `self`.
-    fn ceil(self) -> float = rtCpuHas(cpu_sse41) ? rtCeil(self) : softCeil(self)
+    fn ceil(self) -> float {
+        meta if target.cpu_level >= 2 {
+            rtCeil(self)
+        } else {
+            rtCpuHas(cpu_sse41) ? rtCeil(self) : softCeil(self)
+        }
+    }
 
     //~ The nearest whole number; a half goes away from zero. `self - floor` is exact, so no rounding error creeps in.
     fn round(self) -> float {
