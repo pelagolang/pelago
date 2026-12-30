@@ -60,6 +60,8 @@ pub struct Program {
     pub refs: Vec<Ref>,
     pub rodata: Vec<u8>,
     pub data: Vec<u8>,
+    /// Bytes that follow `data` and are not held here (embedded files the writer copies in).
+    pub data_tail: u64,
     /// Zeroed bytes that follow the data.
     pub bss: u64,
     /// Exported functions: their C names and offsets in the code.
@@ -94,6 +96,8 @@ struct Reloc {
 /// sorted by name, then undefined ones) and the relocations of each section.
 struct Model {
     bytes: BTreeMap<Area, Vec<u8>>,
+    /// What [`Program::data_tail`] says.
+    tail: u64,
     bss: u64,
     symbols: Vec<Symbol>,
     relocs: BTreeMap<Area, Vec<Reloc>>,
@@ -104,7 +108,7 @@ const ALIGN: u64 = 64;
 fn model(p: &Program, os: Os) -> Model {
     let prefix = if os == Os::MacOs { "_" } else { "" };
     // The zeroed part keeps its offsets from the data's start, modulo the alignment.
-    let data_len = p.data.len() as u64;
+    let data_len = p.data.len() as u64 + p.data_tail;
     let lead = data_len % ALIGN;
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut local: BTreeMap<(Area, u64), usize> = BTreeMap::new();
@@ -175,6 +179,7 @@ fn model(p: &Program, os: Os) -> Model {
     ]);
     Model {
         bytes,
+        tail: p.data_tail,
         bss: if p.bss == 0 { lead } else { lead + p.bss },
         symbols,
         relocs: BTreeMap::from([
@@ -189,6 +194,7 @@ impl Model {
     fn size(&self, a: Area) -> u64 {
         match a {
             Area::Bss => self.bss,
+            Area::Data => self.bytes[&a].len() as u64 + self.tail,
             a => self.bytes[&a].len() as u64,
         }
     }
@@ -208,23 +214,27 @@ impl Model {
 }
 
 #[derive(Default)]
-struct W(Vec<u8>);
+struct W {
+    buf: Vec<u8>,
+    /// Where bytes were left out, and how many.
+    hole: Option<(usize, u64)>,
+}
 
 impl W {
     fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.buf.push(v);
     }
     fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn bytes(&mut self, b: &[u8]) {
-        self.0.extend_from_slice(b);
+        self.buf.extend_from_slice(b);
     }
     /// A name in a fixed field, zero filled.
     fn name(&mut self, n: &str, len: usize) {
@@ -233,12 +243,29 @@ impl W {
         self.bytes(&b);
     }
     fn align(&mut self, to: usize) {
-        while !self.0.len().is_multiple_of(to) {
-            self.0.push(0);
+        while !self.len().is_multiple_of(to as u64) {
+            self.buf.push(0);
         }
     }
     fn len(&self) -> u64 {
-        self.0.len() as u64
+        self.buf.len() as u64 + self.hole.map_or(0, |h| h.1)
+    }
+    fn pad_to(&mut self, n: u64) {
+        while self.len() < n {
+            self.buf.push(0);
+        }
+    }
+    /// Leaves room for `n` bytes that are not held here.
+    fn leave_out(&mut self, n: u64) {
+        if n > 0 {
+            self.hole = Some((self.buf.len(), n));
+        }
+    }
+    fn starting_with(n: usize) -> W {
+        W {
+            buf: vec![0; n],
+            hole: None,
+        }
     }
 }
 
@@ -252,7 +279,7 @@ fn intern(table: &mut Vec<u8>, s: &str) -> u32 {
 
 // ---- ELF ----------------------------------------------------------------------------------------------
 
-fn elf_object(m: &Model, arch: Arch) -> Vec<u8> {
+fn elf_object(m: &Model, arch: Arch) -> W {
     const NAMES: [&str; 6] = [
         ".text",
         ".rodata",
@@ -262,7 +289,7 @@ fn elf_object(m: &Model, arch: Arch) -> Vec<u8> {
         ".bss",
     ];
     let mut shnames = vec![0u8];
-    let mut body = W(vec![0; 64]);
+    let mut body = W::starting_with(64);
     // Each header: name, type, flags, offset, size, link, info, align, entry size.
     let mut headers: Vec<[u64; 9]> = vec![[0; 9]];
     for (i, a) in AREAS.iter().enumerate() {
@@ -278,6 +305,9 @@ fn elf_object(m: &Model, arch: Arch) -> Vec<u8> {
         let at = body.len();
         if *a != Area::Bss {
             body.bytes(&m.bytes[a]);
+        }
+        if *a == Area::Data {
+            body.leave_out(m.tail);
         }
         let name = u64::from(intern(&mut shnames, NAMES[i]));
         headers.push([name, ty, flags, at, m.size(*a), 0, 0, align, 0]);
@@ -379,13 +409,13 @@ fn elf_object(m: &Model, arch: Arch) -> Vec<u8> {
     h.u16(64);
     h.u16(headers.len() as u16);
     h.u16(headers.len() as u16 - 1);
-    body.0[..64].copy_from_slice(&h.0);
-    body.0
+    body.buf[..64].copy_from_slice(&h.buf);
+    body
 }
 
 // ---- COFF ---------------------------------------------------------------------------------------------
 
-fn coff_object(m: &Model, arch: Arch) -> Vec<u8> {
+fn coff_object(m: &Model, arch: Arch) -> W {
     const SECTIONS: [(&str, u32); 6] = [
         (".text", 0x6070_0020),
         (".rdata", 0x4070_0040),
@@ -401,7 +431,7 @@ fn coff_object(m: &Model, arch: Arch) -> Vec<u8> {
             .position(|&i| AREAS[i] == a)
             .map_or(0, |n| n as u16 + 1)
     };
-    let mut body = W(vec![0; 20 + 40 * present.len()]);
+    let mut body = W::starting_with(20 + 40 * present.len());
     let mut headers = W::default();
     for &i in &present {
         let a = AREAS[i];
@@ -437,10 +467,13 @@ fn coff_object(m: &Model, arch: Arch) -> Vec<u8> {
             body.align(4);
             let at = body.len() as u32;
             body.bytes(&bytes);
+            if a == Area::Data {
+                body.leave_out(m.tail);
+            }
             at
         };
         let reloc_at = if n == 0 { 0 } else { body.len() as u32 };
-        body.bytes(&relocs.0);
+        body.bytes(&relocs.buf);
         let (name, flags) = SECTIONS[i];
         headers.name(name, 8);
         headers.u32(0);
@@ -485,14 +518,14 @@ fn coff_object(m: &Model, arch: Arch) -> Vec<u8> {
     h.u32(m.symbols.len() as u32);
     h.u16(0);
     h.u16(0);
-    h.bytes(&headers.0);
-    body.0[..h.0.len()].copy_from_slice(&h.0);
-    body.0
+    h.bytes(&headers.buf);
+    body.buf[..h.buf.len()].copy_from_slice(&h.buf);
+    body
 }
 
 // ---- Mach-O (AArch64) ---------------------------------------------------------------------------------
 
-fn macho_object(m: &Model) -> Vec<u8> {
+fn macho_object(m: &Model) -> W {
     const SECTIONS: [(&str, &str, u32, u32); 6] = [
         ("__text", "__TEXT", 6, 0x8000_0400),
         ("__const", "__TEXT", 6, 0),
@@ -515,11 +548,15 @@ fn macho_object(m: &Model) -> Vec<u8> {
     let start = header.next_multiple_of(ALIGN);
     let file_size = addr[5];
     let index = |a: Area| AREAS.iter().position(|x| *x == a).unwrap();
-    let mut data = W(vec![0; (start + file_size) as usize]);
+    let mut data = W::starting_with(start as usize);
     for a in AREAS.into_iter().filter(|a| *a != Area::Bss) {
-        let at = (start + addr[index(a)]) as usize;
-        data.0[at..at + m.bytes[&a].len()].copy_from_slice(&m.bytes[&a]);
+        data.pad_to(start + addr[index(a)]);
+        data.bytes(&m.bytes[&a]);
+        if a == Area::Data {
+            data.leave_out(m.tail);
+        }
     }
+    data.pad_to(start + file_size);
     data.align(8);
     let mut relocs = [(0u64, 0usize); 6];
     for (i, a) in AREAS.iter().enumerate() {
@@ -623,8 +660,8 @@ fn macho_object(m: &Model) -> Vec<u8> {
     for _ in 0..12 {
         h.u32(0);
     }
-    data.0[..h.0.len()].copy_from_slice(&h.0);
-    data.0
+    data.buf[..h.buf.len()].copy_from_slice(&h.buf);
+    data
 }
 
 // ---- The archive --------------------------------------------------------------------------------------
@@ -633,21 +670,31 @@ fn macho_object(m: &Model) -> Vec<u8> {
 pub struct Member {
     pub name: String,
     pub bytes: Vec<u8>,
+    /// Where in `bytes` something is left out, and how much.
+    pub hole: Option<(usize, u64)>,
     pub defines: Vec<String>,
 }
 
 /// The object of a generated program, as an archive member.
 pub fn object(p: &Program, os: Os, arch: Arch) -> Member {
     let m = model(p, os);
-    let (name, bytes) = match os {
+    let (name, out) = match os {
         Os::Linux => ("pelago.o", elf_object(&m, arch)),
         Os::Windows => ("pelago.obj", coff_object(&m, arch)),
         Os::MacOs => ("pelago.o", macho_object(&m)),
     };
     Member {
         name: name.to_string(),
-        bytes,
+        bytes: out.buf,
+        hole: out.hole,
         defines: m.defines(),
+    }
+}
+
+impl Member {
+    /// Its size in the archive, with what is left out of it.
+    fn len(&self) -> usize {
+        self.bytes.len() + self.hole.map_or(0, |h| h.1 as usize)
     }
 }
 
@@ -670,7 +717,8 @@ fn padded(n: usize) -> usize {
 }
 
 /// The `ar` archive of the members with the symbol index the system's linker asks for.
-pub fn archive(os: Os, members: &[Member]) -> Vec<u8> {
+/// Also gives the place in the archive where a member left something out.
+pub fn archive(os: Os, members: &[Member]) -> (Vec<u8>, Option<usize>) {
     match os {
         Os::MacOs => bsd_archive(members),
         Os::Linux | Os::Windows => sysv_archive(members, os == Os::Windows),
@@ -678,7 +726,7 @@ pub fn archive(os: Os, members: &[Member]) -> Vec<u8> {
 }
 
 /// GNU's form, and Windows's, which has a second, sorted index.
-fn sysv_archive(members: &[Member], windows: bool) -> Vec<u8> {
+fn sysv_archive(members: &[Member], windows: bool) -> (Vec<u8>, Option<usize>) {
     // Names of more than 15 bytes go in a table of their own.
     let mut long = Vec::new();
     let names: Vec<String> = members
@@ -713,7 +761,7 @@ fn sysv_archive(members: &[Member], windows: bool) -> Vec<u8> {
         .iter()
         .map(|m| {
             let here = at as u32;
-            at += padded(m.bytes.len());
+            at += padded(m.len());
             here
         })
         .collect();
@@ -747,15 +795,24 @@ fn sysv_archive(members: &[Member], windows: bool) -> Vec<u8> {
     if !long.is_empty() {
         push(&mut out, "//", &long);
     }
+    let (mut hole, mut skipped) = (None, 0);
     for ((m, name), offset) in members.iter().zip(&names).zip(&offsets) {
-        debug_assert_eq!(out.len() as u32, *offset);
-        push(&mut out, name, &m.bytes);
+        debug_assert_eq!((out.len() as u64 + skipped) as u32, *offset);
+        header(&mut out, name, m.len());
+        if let Some((at, len)) = m.hole {
+            hole = Some(out.len() + at);
+            skipped += len;
+        }
+        out.extend_from_slice(&m.bytes);
+        if m.len() % 2 == 1 {
+            out.push(b'\n');
+        }
     }
-    out
+    (out, hole)
 }
 
 /// macOS's form: names after the header, members on 8-byte boundaries, a `__.SYMDEF` index.
-fn bsd_archive(members: &[Member]) -> Vec<u8> {
+fn bsd_archive(members: &[Member]) -> (Vec<u8>, Option<usize>) {
     // The name's room, so that the body after the 60-byte header starts on a boundary of 8.
     let room = |name: &str| (name.len() + 4).next_multiple_of(8) - 4;
     let size = |name: &str, body: usize| 60 + room(name) + body.next_multiple_of(8);
@@ -774,7 +831,7 @@ fn bsd_archive(members: &[Member]) -> Vec<u8> {
         .iter()
         .map(|m| {
             let here = at as u32;
-            at += size(&m.name, m.bytes.len());
+            at += size(&m.name, m.len());
             here
         })
         .collect();
@@ -788,22 +845,24 @@ fn bsd_archive(members: &[Member]) -> Vec<u8> {
     index.extend_from_slice(&(strings as u32).to_le_bytes());
     index.extend_from_slice(&table);
     let mut out = b"!<arch>\n".to_vec();
-    let mut add = |name: &str, body: &[u8]| {
+    let mut add = |name: &str, body: &[u8], len: usize| {
         let n = room(name);
-        header(
-            &mut out,
-            &format!("#1/{n}"),
-            n + body.len().next_multiple_of(8),
-        );
+        header(&mut out, &format!("#1/{n}"), n + len.next_multiple_of(8));
         let mut full = name.as_bytes().to_vec();
         full.resize(n, 0);
         out.extend_from_slice(&full);
+        let start = out.len();
         out.extend_from_slice(body);
-        out.resize(out.len() + body.len().next_multiple_of(8) - body.len(), 0);
+        out.resize(out.len() + len.next_multiple_of(8) - len, 0);
+        start
     };
-    add(index_name, &index);
+    add(index_name, &index, index.len());
+    let mut hole = None;
     for m in members {
-        add(&m.name, &m.bytes);
+        let start = add(&m.name, &m.bytes, m.len());
+        if let Some((at, _)) = m.hole {
+            hole = Some(start + at);
+        }
     }
-    out
+    (out, hole)
 }
