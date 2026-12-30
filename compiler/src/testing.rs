@@ -30,6 +30,9 @@ pub struct TestCase {
     pub file: bool,
     /// True for a block with parameters, run many times with generated values.
     pub property: bool,
+    /// `@cases(n)` and the tokens of `@replay`.
+    pub cases: Option<u32>,
+    pub replays: Vec<String>,
 }
 
 impl TestCase {
@@ -57,6 +60,10 @@ mod property;
 pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<TestCase>) {
     let mut cases: Vec<TestCase> = Vec::new();
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut functions = std::collections::HashSet::new();
+    for (_, src) in &files {
+        property::functions(src, &mut functions);
+    }
     for (module, src) in files {
         let in_tests_folder = module.split('.').any(|seg| seg == "tests");
         let lex = tokenize(&src);
@@ -127,8 +134,10 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                         func: func.clone(),
                         file: false,
                         property: true,
+                        cases: p.cases,
+                        replays: p.replays.clone(),
                     });
-                    appended.add(&src, &func, &p);
+                    appended.add(&src, &func, &p, &functions);
                     edits.extend(property::edits(&src, &func, &p));
                     continue;
                 }
@@ -147,6 +156,8 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     func: func.clone(),
                     file: false,
                     property: false,
+                    cases: None,
+                    replays: Vec::new(),
                 });
                 // Same width when it fits, so columns on that line stay where they were.
                 let mut rep = format!("pub fn {func}()");
@@ -173,6 +184,8 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
                     func: func.clone(),
                     file: true,
                     property: false,
+                    cases: None,
+                    replays: Vec::new(),
                 });
                 let public = i > 1
                     && src[toks[i - 2].span.start as usize..toks[i - 2].span.end as usize]
@@ -207,7 +220,8 @@ pub fn rewrite(files: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<Test
         for (s, e, rep) in edits.into_iter().rev() {
             text.replace_range(s..e, &rep);
         }
-        text.push_str(&appended.text());
+        let added = appended.text(&src);
+        text.push_str(&added);
         out.push((module, text));
     }
     // The entry: `main(args)` runs the test whose number is the first argument.
@@ -489,7 +503,7 @@ pub fn command(args: &[String]) -> i32 {
     let mut path: Option<&str> = None;
     let mut asked: Option<Engine> = None;
     let mut optimise = true;
-    let mut count: u32 = 100;
+    let mut count: Option<u32> = None;
     let mut seed: Option<property::Seed> = None;
     let mut replay: Option<property::Replay> = None;
     let mut it = args.iter();
@@ -515,7 +529,7 @@ pub fn command(args: &[String]) -> i32 {
             }
             "--no-opt" => optimise = false,
             "--cases" => match it.next().and_then(|v| v.parse().ok()).filter(|n| *n > 0) {
-                Some(n) => count = n,
+                Some(n) => count = Some(n),
                 None => {
                     eprintln!("pelago test: --cases takes a number above 0");
                     return 2;
@@ -670,7 +684,7 @@ pub fn command(args: &[String]) -> i32 {
         cache = None;
     }
     let seed = seed.map(|s| s.number());
-    salt.push_str(&format!("/{count}/{seed:?}"));
+    salt.push_str(&format!("/{count:?}/{seed:?}"));
     let mut records: Vec<String> = Vec::new();
     let (mut passed, mut failures) = (0usize, 0usize);
     for &i in &chosen {
@@ -724,7 +738,8 @@ pub fn command(args: &[String]) -> i32 {
             (Some(b), _) => b.run(number, rest),
         };
         let (mut run, report) = if c.property {
-            property::run(&label(c), seed, count, replay.as_ref(), execute)
+            let cases = count.or(c.cases).unwrap_or(100);
+            property::run(&label(c), seed, cases, replay.as_ref(), &c.replays, execute)
         } else {
             (execute(&[]), property::Report::default())
         };
