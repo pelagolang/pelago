@@ -1436,6 +1436,13 @@ pub fn emit_for(
             a.ldr(X11, X10, 0, 8);
             a.cbz(X11, keep);
             a.mov_to_sp(X11);
+            // The thread block still names the stack that faulted, a task's perhaps: what runs from
+            // here on (the system's stack probes on the way out) has to find this one.
+            a.str(X11, Reg(18), 0x8, 8);
+            a.mov_ri(X12, HANDLER_STACK_WIN);
+            a.sub_rr(X11, X11, X12);
+            a.str(X11, Reg(18), 0x10, 8);
+            a.str(X11, Reg(18), 0x1478, 8);
             a.bind(keep);
         }
         a.lea_sect(X0, Sect::Rodata, msg_invalid);
@@ -1448,6 +1455,13 @@ pub fn emit_for(
             a.ldr(X11, X10, 0, 8);
             a.cbz(X11, keep);
             a.mov_to_sp(X11);
+            // The thread block still names the stack that faulted, a task's perhaps: what runs from
+            // here on (the system's stack probes on the way out) has to find this one.
+            a.str(X11, Reg(18), 0x8, 8);
+            a.mov_ri(X12, HANDLER_STACK_WIN);
+            a.sub_rr(X11, X11, X12);
+            a.str(X11, Reg(18), 0x10, 8);
+            a.str(X11, Reg(18), 0x1478, 8);
             a.bind(keep);
         }
         a.lea_sect(X0, Sect::Rodata, msg_overflow);

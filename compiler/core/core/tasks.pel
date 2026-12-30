@@ -514,8 +514,13 @@ fn rtStackDone(z: ptr) {
         return
     }
     meta if target.os == windows {
-        /// The stack stays grown: its last `rtCtxSwitch` saved the lowest committed address.
-        rtStoreInt(rtOffset(p, size - 16), rtLoadInt(rtOffset(rtLoadPtr(rtOffset(z, 8)), 16)))
+        /// The stack stays grown: its last `rtCtxSwitch` saved the lowest committed address. In the interpreter
+        /// a context is a number outside the stack, and nothing is saved.
+        const sp = rtAddrInt(rtLoadPtr(rtOffset(z, 8)))
+        const low = rtAddrInt(p)
+        if sp > low && sp < low + size {
+            rtStoreInt(rtOffset(p, size - 16), rtLoadInt(rtCast<int, ptr>(sp + 16)))
+        }
     }
     rtStackGive(p)
 }

@@ -3159,6 +3159,21 @@ fn float_to_int_saturates() {
     );
 }
 
+/// The interpreter runs the Windows `core` too, where a task's stack is kept differently.
+#[test]
+fn the_interpreter_reuses_task_stacks_of_the_windows_core() {
+    let src = "fn main() {\n for k of 0..3 { print(spawn(~> k).join!!()) }\n}\n";
+    let mut program = Program::with_core();
+    program.target.os = "windows".to_string();
+    program.add_package("app", &[("main", src)]);
+    let res = resolve(&program);
+    let typed = check(&program, &res);
+    let l = lower(&program, &res, &typed);
+    let o = run_full(&l.module, "main", &[]);
+    assert_eq!(o.result.map(|_| ()), Ok(()));
+    assert_eq!(o.output, "0\n1\n2\n");
+}
+
 /// A frame of many pages in a task: a stack that grows as it is used (Windows) must take it page by page.
 #[test]
 fn native_big_frames_in_tasks() {
