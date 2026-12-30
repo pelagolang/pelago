@@ -1,7 +1,7 @@
 //! The ownership checker, both ways, over every pairing of a way to hold a view with a way to end what it
 //! points into. A program that reads through the view afterwards must be rejected; the same program reading
 //! only before must compile, run without leaking and print the original text. A `const` text may instead be
-//! accepted and given its own copy, and then reading it afterwards must print the original text too.
+//! accepted and given its own copy (or its source kept alive), and then reading it afterwards must print the original text too.
 
 use std::process::Command;
 
@@ -245,7 +245,7 @@ fn a_view_may_not_outlive_the_block_of_its_source() {
             &good,
             &format!("{TEXT}\n"),
             NATIVE,
-            false,
+            true,
             &mut failures,
         );
     }

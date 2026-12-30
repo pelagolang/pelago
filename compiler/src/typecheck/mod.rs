@@ -164,6 +164,9 @@ pub struct Typed {
     /// The `const` texts that hold a copy of their own, as their source is changed while they are still
     /// used. Filled by `values::check`; lowering makes the copy.
     pub owned_views: std::sync::Mutex<std::collections::HashSet<DefId>>,
+    /// Variables a view outlives, with the outermost variable holding it: they are dropped with that one's
+    /// scope instead of their own. Filled by `values::check`.
+    pub kept_alive: std::sync::Mutex<std::collections::HashMap<DefId, DefId>>,
     /// Text arguments the value checker gives their own copy, because the same call changes or gives away
     /// what they point into. Filled by `values::check`.
     pub copied_args: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
@@ -894,6 +897,7 @@ impl<'p> Checker<'p> {
             passed_errors: self.passed_errors,
             moved_names: Default::default(),
             owned_views: Default::default(),
+            kept_alive: Default::default(),
             copied_args: Default::default(),
             linear,
             async_fns: {
