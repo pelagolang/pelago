@@ -1,0 +1,46 @@
+import std.simd
+import { lanes } = std.simd
+
+fn check<T: integer + simd.lanenumber + clone, meta N: int>(a: lanes<T, N>, b: lanes<T, N>) {
+    print(a.wrappingAdd(b), a.wrappingSub(b))
+    print(a.bitAnd(b), a.bitOr(b), a.bitXor(b))
+    print(a.addSat(b), a.subSat(b), a.wrappingMul(b))
+}
+
+fn main() {
+    const a8: lanes<uint8, 16> = lanes<uint8, 16>.counting(240, 1)
+    const b8: lanes<uint8, 16> = lanes<uint8, 16>.splat(3)
+    check(a8, b8)
+    const a16: lanes<int16, 8> = lanes<int16, 8>.counting(32760, 1)
+    const b16: lanes<int16, 8> = lanes<int16, 8>.splat(5)
+    check(a16, b16)
+    const a32: lanes<int32, 4> = lanes<int32, 4>.counting(2147483644, 1)
+    const b32: lanes<int32, 4> = lanes<int32, 4>.splat(-7)
+    check(a32, b32)
+    const a64: lanes<int, 2> = lanes<int, 2>.counting(9223372036854775806, 1)
+    const b64: lanes<int, 2> = lanes<int, 2>.splat(9)
+    check(a64, b64)
+    const f: lanes<float32, 4> = lanes<float32, 4>.counting(1.5, 2.25)
+    const g: lanes<float32, 4> = lanes<float32, 4>.fromArray([0.0, -0.0, 3.0, 1.0e38])
+    print(f + g, f - g, f * g, f / g)
+    const x: lanes<float, 2> = lanes<float, 2>.counting(0.1, 1.0e308)
+    const y: lanes<float, 2> = lanes<float, 2>.splat(10.0)
+    print(x + y, x - y, x * y, x / y)
+    print(f.sqrt(), x.sqrt())
+    const s8: lanes<int8, 16> = lanes<int8, 16>.counting(-128, 17)
+    check(s8, lanes.splat(-100))
+    check(s8, lanes.splat(100))
+    const u16: lanes<uint16, 8> = lanes<uint16, 8>.counting(65528, 1)
+    check(u16, lanes.splat(300))
+    print(a8.min(lanes.splat(248)), a8.max(lanes.splat(248)))
+    print(a16.min(lanes.splat(32764)), a16.max(lanes.splat(32764)))
+    const n: lanes<float32, 4> = lanes<float32, 4>.fromArray([0.0 / 0.0, 1.0, -0.0, 5.0])
+    const z: lanes<float32, 4> = lanes<float32, 4>.fromArray([2.0, 0.0 / 0.0, 0.0, -5.0])
+    print(n.min(z), z.min(n), n.max(z), z.max(n))
+    const p: lanes<float, 2> = lanes<float, 2>.fromArray([0.0 / 0.0, -0.0])
+    const q: lanes<float, 2> = lanes<float, 2>.fromArray([1.0, 0.0])
+    print(p.min(q), q.min(p), p.max(q), q.max(p))
+    /// Eight lanes are wider than one register.
+    const w: lanes<float32, 8> = lanes<float32, 8>.counting(0.5, 1.0)
+    print(w + w)
+}

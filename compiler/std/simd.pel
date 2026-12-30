@@ -1,0 +1,2281 @@
+//~ `lanes<T, N>`: `N` numbers of one type, operated on together. A plain value that copies like `[T; N]`.
+//~
+//~ `T` is `int8` to `int64`, `uint8` to `uint64`, `int`, `float32` or `float`; `lanes<bool, N>` is a mask. Integer
+//~ `+ - *` stop when any lane overflows, `wrappingAdd` and its like wrap, and `...Where` forms never stop on the lanes
+//~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
+//~
+//~ 128-bit `+ - * /` on floats, checked `+ -` on integers, wrapping and saturating
+//~ `+ -`, 16-bit wrapping `*`, `sqrt`, `min` and `max` (floats, `uint8`,
+//~ `int16`) and bit operations are one vector instruction on x86-64
+//~ and ARM64; the rest runs lane by lane, with the same results.
+
+@derive(clone, eq, hash)
+pub struct lanes<T, meta N: int> {
+    items: [T; N]
+}
+
+//~ What the number lanes need beyond the operators: an exact or fixed-order sum and product.
+pub interface lanenumber {
+    fn laneSum(self, items: [Self..]) -> Self
+    fn laneProduct(self, items: [Self..]) -> Self
+    //~ Does `*out = *out op *b` with vector instructions when this element type and `n` lanes have one, else
+    //~ says `false` and leaves `out` alone. `op`: 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 wrapping `+`, 5 wrapping `-`,
+    //~ 6 `&`, 7 `|`, 8 `^`, 9 saturating `+`, 10 saturating `-`, 11 wrapping `*`, 12 the root of `b`,
+    //~ 13 the smaller, 14 the larger.
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool
+    //~ The same for a comparison, `rel` 0 `==` to 5 `>=` in the order of `rtVecCompare`, writing one `bool` per
+    //~ lane to `out`.
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool
+    //~ The same for `*out = m ? *a : *b`.
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool
+    fn laneNeg(self) -> Self
+    fn laneAbs(self) -> Self
+    //~ An integer's low 64 bits; a float has none and gives 0.
+    fn laneBits(self) -> int
+}
+
+//~ What float lanes need of their element.
+pub interface lanefloat {
+    fn laneSqrt(self) -> Self
+    fn laneFloor(self) -> Self
+    fn laneCeil(self) -> Self
+    fn laneFma(self, b: Self, c: Self) -> Self
+    fn laneWide(self) -> float
+    fn laneStreams(self) -> int
+    //~ `self` with the sign of `from`.
+    fn laneCopySign(self, from: Self) -> Self
+    fn laneTrunc(self) -> Self
+    fn laneRound(self) -> Self
+}
+
+impl lanenumber for int8 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int8..]) -> int8 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int8..]) -> int8 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if op == 4 {
+            rtVecBin(5, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(8, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(19, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(23, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(2, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(3, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if rel == 0 {
+            rtVecCompare(0, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(1, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(2, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(3, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(4, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(5, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        rtVecChoose(1, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> int8 = 0 - self
+    fn laneAbs(self) -> int8 = self < 0 ? 0 - self : self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for int16 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int16..]) -> int16 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int16..]) -> int16 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if op == 4 {
+            rtVecBin(6, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(9, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(20, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(24, out, b)
+            return true
+        }
+        if op == 11 {
+            rtVecBin(27, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(32, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(33, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(6, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(7, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if rel == 0 {
+            rtVecCompare(32, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(33, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(34, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(35, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(36, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(37, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        rtVecChoose(2, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> int16 = 0 - self
+    fn laneAbs(self) -> int16 = self < 0 ? 0 - self : self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for int32 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int32..]) -> int32 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int32..]) -> int32 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 4 {
+            rtVecBin(7, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(10, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(10, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(11, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(64, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(65, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(66, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(67, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(68, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(69, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> int32 = 0 - self
+    fn laneAbs(self) -> int32 = self < 0 ? 0 - self : self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for int {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int..]) -> int {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int..]) -> int {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 4 {
+            rtVecBin(0, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(1, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(14, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(15, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    fn laneNeg(self) -> int = 0 - self
+    fn laneAbs(self) -> int = self < 0 ? 0 - self : self
+    fn laneBits(self) -> int = self
+}
+
+impl lanenumber for uint8 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint8..]) -> uint8 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint8..]) -> uint8 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if op == 4 {
+            rtVecBin(5, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(8, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(21, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(25, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(30, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(31, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(0, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(1, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        if rel == 0 {
+            rtVecCompare(8, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(9, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(10, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(11, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(12, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(13, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 16 { return false }
+        rtVecChoose(1, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> uint8 = 0 - self
+    fn laneAbs(self) -> uint8 = self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for uint16 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint16..]) -> uint16 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint16..]) -> uint16 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if op == 4 {
+            rtVecBin(6, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(9, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        if op == 9 {
+            rtVecBin(22, out, b)
+            return true
+        }
+        if op == 10 {
+            rtVecBin(26, out, b)
+            return true
+        }
+        if op == 11 {
+            rtVecBin(27, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(4, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(5, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        if rel == 0 {
+            rtVecCompare(40, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(41, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(42, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(43, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(44, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(45, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 8 { return false }
+        rtVecChoose(2, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> uint16 = 0 - self
+    fn laneAbs(self) -> uint16 = self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for uint32 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint32..]) -> uint32 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint32..]) -> uint32 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 4 {
+            rtVecBin(7, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(10, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(8, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(9, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(72, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(73, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(74, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(75, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(76, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(77, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> uint32 = 0 - self
+    fn laneAbs(self) -> uint32 = self
+    fn laneBits(self) -> int = self to int
+}
+
+impl lanenumber for uint64 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint64..]) -> uint64 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint64..]) -> uint64 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 4 {
+            rtVecBin(0, out, b)
+            return true
+        }
+        if op == 5 {
+            rtVecBin(1, out, b)
+            return true
+        }
+        if op == 6 {
+            rtVecBin(2, out, b)
+            return true
+        }
+        if op == 7 {
+            rtVecBin(3, out, b)
+            return true
+        }
+        if op == 8 {
+            rtVecBin(4, out, b)
+            return true
+        }
+        /// Checked: stops if a lane does not fit.
+        if op == 0 {
+            rtVecChecked(12, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecChecked(13, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    fn laneNeg(self) -> uint64 = 0 - self
+    fn laneAbs(self) -> uint64 = self
+    fn laneBits(self) -> int {
+        var out = 0
+        var bit: uint64 = 1
+        for i in 0..64 {
+            if self & bit != 0 { out |= 1 << i }
+            bit = bit +% bit
+        }
+        out
+    }
+}
+
+impl lanenumber for float32 {
+    /// The upper half is added onto the lower until one lane is left: the same bits on every target.
+    fn laneSum(self, items: [float32..]) -> float32 {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] += part[i + n] }
+        }
+        part[0]
+    }
+
+    fn laneProduct(self, items: [float32..]) -> float32 {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] *= part[i + n] }
+        }
+        part[0]
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if op == 0 {
+            rtVecBin(11, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecBin(12, out, b)
+            return true
+        }
+        if op == 2 {
+            rtVecBin(13, out, b)
+            return true
+        }
+        if op == 3 {
+            rtVecBin(14, out, b)
+            return true
+        }
+        if op == 12 {
+            rtVecBin(28, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(34, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(35, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        if rel == 0 {
+            rtVecCompare(80, out, a, b)
+            return true
+        }
+        if rel == 1 {
+            rtVecCompare(81, out, a, b)
+            return true
+        }
+        if rel == 2 {
+            rtVecCompare(82, out, a, b)
+            return true
+        }
+        if rel == 3 {
+            rtVecCompare(83, out, a, b)
+            return true
+        }
+        if rel == 4 {
+            rtVecCompare(84, out, a, b)
+            return true
+        }
+        if rel == 5 {
+            rtVecCompare(85, out, a, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        if n != 4 { return false }
+        rtVecChoose(4, out, m, a, b)
+        true
+    }
+
+    fn laneNeg(self) -> float32 = rtFloatFromBits(rtFloatToBits(self to float) ^ signBit()).toFloat32()
+    fn laneAbs(self) -> float32 = rtFloatFromBits(rtFloatToBits(self to float) & ~signBit()).toFloat32()
+    fn laneBits(self) -> int = 0
+}
+
+impl lanenumber for float {
+    /// The upper half is added onto the lower until one lane is left: the same bits on every target.
+    fn laneSum(self, items: [float..]) -> float {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] += part[i + n] }
+        }
+        part[0]
+    }
+
+    fn laneProduct(self, items: [float..]) -> float {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] *= part[i + n] }
+        }
+        part[0]
+    }
+
+    @inline_always
+    fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
+        if n != 2 { return false }
+        if op == 0 {
+            rtVecBin(15, out, b)
+            return true
+        }
+        if op == 1 {
+            rtVecBin(16, out, b)
+            return true
+        }
+        if op == 2 {
+            rtVecBin(17, out, b)
+            return true
+        }
+        if op == 3 {
+            rtVecBin(18, out, b)
+            return true
+        }
+        if op == 12 {
+            rtVecBin(29, out, b)
+            return true
+        }
+        if op == 13 {
+            rtVecBin(36, out, b)
+            return true
+        }
+        if op == 14 {
+            rtVecBin(37, out, b)
+            return true
+        }
+        false
+    }
+
+    @inline_always
+    fn laneCompare(self, rel: int, n: int, out: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    @inline_always
+    fn laneChoose(self, n: int, out: ptr, m: ptr, a: ptr, b: ptr) -> bool {
+        false
+    }
+
+    fn laneNeg(self) -> float = rtFloatFromBits(rtFloatToBits(self) ^ signBit())
+    fn laneAbs(self) -> float = rtFloatFromBits(rtFloatToBits(self) & ~signBit())
+    fn laneBits(self) -> int = 0
+}
+
+fn narrow<T: integer>(x: int256) -> T = x to T
+
+/// The top bit of a `float`'s bits.
+fn signBit() -> int = (0 - 1) << 63
+
+impl lanefloat for float32 {
+    fn laneSqrt(self) -> float32 = self.sqrt()
+    fn laneFloor(self) -> float32 = self.floor()
+    fn laneCeil(self) -> float32 = self.ceil()
+
+    /// The product of two `float32` is exact in `float`; the sum is rounded to odd first, so that rounding it to
+    /// `float32` rounds only once.
+    fn laneFma(self, b: float32, c: float32) -> float32 {
+        const p = (self to float) * (b to float)
+        const q = c to float
+        const s = p + q
+        const v = s - p
+        const low = (p - (s - v)) + (q - v)
+        if low == 0.0 || low != low || s - s != 0.0 { return s.toFloat32() }
+        var bits = rtFloatToBits(s)
+        if bits & 1 == 0 {
+            bits = (low > 0.0) == (s > 0.0) ? bits +% 1 : bits -% 1
+        }
+        rtFloatFromBits(bits).toFloat32()
+    }
+
+    fn laneWide(self) -> float = self to float
+    fn laneStreams(self) -> int = 16
+    fn laneCopySign(
+        self,
+        from: float32,
+    ) -> float32 = (self to float).laneCopySign(from to float).toFloat32()
+    fn laneTrunc(self) -> float32 = self.trunc()
+    fn laneRound(self) -> float32 = self.round()
+}
+
+impl lanefloat for float {
+    fn laneSqrt(self) -> float = self.sqrt()
+    fn laneFloor(self) -> float = self.floor()
+    fn laneCeil(self) -> float = self.ceil()
+    fn laneFma(self, b: float, c: float) -> float = self.fma(b, c)
+    fn laneWide(self) -> float = self
+    fn laneStreams(self) -> int = 8
+    fn laneCopySign(self, from: float) -> float {
+        const sign = signBit()
+        rtFloatFromBits((rtFloatToBits(self) & ~sign) | (rtFloatToBits(from) & sign))
+    }
+    fn laneTrunc(self) -> float = self < 0.0 ? self.ceil() : self.floor()
+    fn laneRound(self) -> float = self.round()
+}
+
+/// ---- Making ---------------------------------------------------------------------------------------
+
+/// ---- Memory ---------------------------------------------------------------------------------------
+
+fn outside(n: int, at: int, len: int) {
+    panic("simd: #n elements from index #at of #len")
+}
+
+impl<T: clone, meta N: int> lanes<T, N> {
+    //~ Every lane `x`: `lanes<int32, 4>.splat(1)`.
+    fn splat(x: T) -> lanes<T, N> = lanes { items: [copy x; N] }
+
+    //~ The lanes of an array: `lanes<int32, 4>.fromArray([1, 2, 3, 4])`.
+    fn fromArray(items: [T; N]) -> lanes<T, N> = lanes { items: copy items }
+
+    //~ `N` elements of `xs` from `at`; stops when they are not all there.
+    fn load(xs: [T..], at: int) -> lanes<T, N> {
+        if at < 0 || at > xs.len() - N { outside(N, at, xs.len()) }
+        var out = [copy xs[at]; N]
+        for i in 1..N { out[i] = copy xs[at + i] }
+        lanes { items: out }
+    }
+
+    //~ Like `load`, but elements past the end are `fill`, and the mask says which lanes are real.
+    fn loadPart(
+        xs: [T..],
+        at: int,
+        fill: T,
+    ) -> (lanes<T, N>, lanes<bool, N>) {
+        if at < 0 { outside(N, at, xs.len()) }
+        var out = [copy fill; N]
+        var live = [false; N]
+        for i in 0..N {
+            if at + i < xs.len() {
+                out[i] = copy xs[at + i]
+                live[i] = true
+            }
+        }
+        (lanes { items: out }, lanes { items: live })
+    }
+
+    //~ Reads only the lanes `m` keeps; the others are `fill`.
+    fn loadWhere(m: lanes<bool, N>, xs: [T..], at: int, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            if m.items[i] {
+                if at + i < 0 || at + i >= xs.len() { outside(N, at, xs.len()) }
+                out[i] = copy xs[at + i]
+            }
+        }
+        lanes { items: out }
+    }
+
+    //~ The elements of `xs` at the positions in `at`.
+    fn gather(xs: [T..], at: lanes<int, N>) -> lanes<T, N> {
+        var out = [copy xs[at.items[0]]; N]
+        for i in 1..N { out[i] = copy xs[at.items[i]] }
+        lanes { items: out }
+    }
+
+    //~ Like `gather`, but only live lanes are read and checked; the others are `fill`.
+    fn gatherWhere(m: lanes<bool, N>, xs: [T..], at: lanes<int, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            if m.items[i] { out[i] = copy xs[at.items[i]] }
+        }
+        lanes { items: out }
+    }
+
+    //~ Reads `2 * N` interleaved elements from `at` and splits them into two vectors.
+    fn load2(xs: [T..], at: int) -> (lanes<T, N>, lanes<T, N>) {
+        if at < 0 || at > xs.len() - 2 * N { outside(2 * N, at, xs.len()) }
+        var a = [copy xs[at]; N]
+        var b = [copy xs[at]; N]
+        for i in 0..N {
+            a[i] = copy xs[at + 2 * i]
+            b[i] = copy xs[at + 2 * i + 1]
+        }
+        (lanes { items: a }, lanes { items: b })
+    }
+
+    //~ The same for three interleaved streams.
+    fn load3(xs: [T..], at: int) -> (lanes<T, N>, lanes<T, N>, lanes<T, N>) {
+        if at < 0 || at > xs.len() - 3 * N { outside(3 * N, at, xs.len()) }
+        var a = [copy xs[at]; N]
+        var b = [copy xs[at]; N]
+        var c = [copy xs[at]; N]
+        for i in 0..N {
+            a[i] = copy xs[at + 3 * i]
+            b[i] = copy xs[at + 3 * i + 1]
+            c[i] = copy xs[at + 3 * i + 2]
+        }
+        (lanes { items: a }, lanes { items: b }, lanes { items: c })
+    }
+
+    //~ The same for four interleaved streams.
+    fn load4(xs: [T..], at: int) -> (lanes<T, N>, lanes<T, N>, lanes<T, N>, lanes<T, N>) {
+        if at < 0 || at > xs.len() - 4 * N { outside(4 * N, at, xs.len()) }
+        var a = [copy xs[at]; N]
+        var b = [copy xs[at]; N]
+        var c = [copy xs[at]; N]
+        var d = [copy xs[at]; N]
+        for i in 0..N {
+            a[i] = copy xs[at + 4 * i]
+            b[i] = copy xs[at + 4 * i + 1]
+            c[i] = copy xs[at + 4 * i + 2]
+            d[i] = copy xs[at + 4 * i + 3]
+        }
+        (lanes { items: a }, lanes { items: b }, lanes { items: c }, lanes { items: d })
+    }
+
+    //~ Interleaves `self` and `b` into `out` from `at`, the reverse of `load2`.
+    fn store2(self, b: lanes<T, N>, inout out: [T..], at: int) {
+        if at < 0 || at > out.len() - 2 * N { outside(2 * N, at, out.len()) }
+        for i in 0..N {
+            out[at + 2 * i] = copy self.items[i]
+            out[at + 2 * i + 1] = copy b.items[i]
+        }
+    }
+
+    fn store3(self, b: lanes<T, N>, c: lanes<T, N>, inout out: [T..], at: int) {
+        if at < 0 || at > out.len() - 3 * N { outside(3 * N, at, out.len()) }
+        for i in 0..N {
+            out[at + 3 * i] = copy self.items[i]
+            out[at + 3 * i + 1] = copy b.items[i]
+            out[at + 3 * i + 2] = copy c.items[i]
+        }
+    }
+
+    fn store4(self, b: lanes<T, N>, c: lanes<T, N>, d: lanes<T, N>, inout out: [T..], at: int) {
+        if at < 0 || at > out.len() - 4 * N { outside(4 * N, at, out.len()) }
+        for i in 0..N {
+            out[at + 4 * i] = copy self.items[i]
+            out[at + 4 * i + 1] = copy b.items[i]
+            out[at + 4 * i + 2] = copy c.items[i]
+            out[at + 4 * i + 3] = copy d.items[i]
+        }
+    }
+
+    //~ Like `store`; a hint that the data will not be read again soon. The result is the same.
+    fn storeStreaming(self, inout out: [T..], at: int) { self.store(out!, at) }
+
+    //~ Like `scatter`, writing only the live lanes.
+    fn scatterWhere(self, m: lanes<bool, N>, inout out: [T..], to: lanes<int, N>) {
+        for i in 0..N {
+            if m.items[i] { out[to.items[i]] = copy self.items[i] }
+        }
+    }
+
+    //~ Lane `i` is lane `order[i]` of `self` followed by `b`; stops when an index is out of range.
+    fn shuffle2(self, b: lanes<T, N>, order: [int; N]) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            const k = order[i]
+            out[i] = k < N ? copy self.items[k] : copy b.items[k - N]
+        }
+        lanes { items: out }
+    }
+
+    //~ Like `lookup` in the table `self` followed by `b`.
+    fn lookup2(self, b: lanes<T, N>, at: lanes<int, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            const k = at.items[i]
+            if k >= 0 && k < N { out[i] = copy self.items[k] }
+            if k >= N && k < 2 * N { out[i] = copy b.items[k - N] }
+        }
+        lanes { items: out }
+    }
+
+    //~ Lanes 0, 2, 4, ... of `self` followed by `b`.
+    fn evens(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[i] = copy self.items[2 * i]
+            out[N / 2 + i] = copy b.items[2 * i]
+        }
+        lanes { items: out }
+    }
+
+    //~ Lanes 1, 3, 5, ... of `self` followed by `b`.
+    fn odds(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[i] = copy self.items[2 * i + 1]
+            out[N / 2 + i] = copy b.items[2 * i + 1]
+        }
+        lanes { items: out }
+    }
+
+    //~ `zipLow` and `zipHigh` together: the two vectors interleaved.
+    fn interleave(self, b: lanes<T, N>) -> (lanes<T, N>, lanes<T, N>) = (
+        self.zipLow(b),
+        self.zipHigh(b),
+    )
+
+    //~ The last `k` lanes of `prev`, then the first `N - k` of `self`; `k` is 0 to `N`.
+    fn slideUp(self, prev: lanes<T, N>, k: int) -> lanes<T, N> {
+        if k < 0 || k > N { panic("simd: cannot slide #N lanes by #k") }
+        var out = copy self.items
+        for i in 0..N { out[i] = i < k ? copy prev.items[N - k + i] : copy self.items[i - k] }
+        lanes { items: out }
+    }
+
+    //~ The lanes of `self` from `k` on, then the first `k` of `next`.
+    fn slideDown(self, next: lanes<T, N>, k: int) -> lanes<T, N> {
+        if k < 0 || k > N { panic("simd: cannot slide #N lanes by #k") }
+        var out = copy self.items
+        for i in 0..N { out[i] = i + k < N ? copy self.items[i + k] : copy next.items[i + k - N] }
+        lanes { items: out }
+    }
+
+    //~ Spreads the first lanes out to the live positions of `m`, `fill` elsewhere: the reverse of `compress`.
+    fn expand(self, m: lanes<bool, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        var n = 0
+        for i in 0..N {
+            if m.items[i] {
+                out[i] = copy self.items[n]
+                n += 1
+            }
+        }
+        lanes { items: out }
+    }
+
+    //~ How many lanes there are.
+    fn count() -> int = N
+
+    //~ One lane; stops when `i` is out of range.
+    fn at(self, i: int) -> T = copy self.items[i]
+
+    //~ A copy with lane `i` replaced.
+    fn with(self, i: int, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        out[i] = copy x
+        lanes { items: out }
+    }
+
+    fn toArray(self) -> [T; N] = copy self.items
+
+    //~ Writes all lanes to `out` from `at`; stops when they do not all fit.
+    fn store(self, inout out: [T..], at: int) {
+        if at < 0 || at > out.len() - N { outside(N, at, out.len()) }
+        for i in 0..N { out[at + i] = copy self.items[i] }
+    }
+
+    //~ Writes only the lanes `m` keeps.
+    fn storeWhere(self, m: lanes<bool, N>, inout out: [T..], at: int) {
+        for i in 0..N {
+            if m.items[i] {
+                if at + i < 0 || at + i >= out.len() { outside(N, at, out.len()) }
+                out[at + i] = copy self.items[i]
+            }
+        }
+    }
+
+    //~ Writes each lane to its position in `to`, in lane order, so a repeated position keeps the last.
+    fn scatter(self, inout out: [T..], to: lanes<int, N>) {
+        for i in 0..N { out[to.items[i]] = copy self.items[i] }
+    }
+
+    //~ Lane `i` of the result is lane `order[i]` of `self`; stops when an index is out of range.
+    fn shuffle(self, order: [int; N]) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = copy self.items[order[i]] }
+        lanes { items: out }
+    }
+
+    //~ Like `shuffle` with indices known only at run time, where one out of range gives `fill`.
+    fn lookup(self, at: lanes<int, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            const k = at.items[i]
+            if k >= 0 && k < N { out[i] = copy self.items[k] }
+        }
+        lanes { items: out }
+    }
+
+    fn reverse(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = copy self.items[N - 1 - i] }
+        lanes { items: out }
+    }
+
+    //~ `a0, b0, a1, b1, ...` from the lower halves.
+    fn zipLow(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[2 * i] = copy self.items[i]
+            out[2 * i + 1] = copy b.items[i]
+        }
+        lanes { items: out }
+    }
+
+    //~ The same from the upper halves.
+    fn zipHigh(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[2 * i] = copy self.items[N / 2 + i]
+            out[2 * i + 1] = copy b.items[N / 2 + i]
+        }
+        lanes { items: out }
+    }
+
+    //~ The live lanes of `m` moved to the front, `fill` after them.
+    fn compress(self, m: lanes<bool, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        var n = 0
+        for i in 0..N {
+            if m.items[i] {
+                out[n] = copy self.items[i]
+                n += 1
+            }
+        }
+        lanes { items: out }
+    }
+}
+
+impl<T: eq + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
+    fn isEq(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            0,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] == b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn isNe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            1,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        }
+        lanes { items: out }
+    }
+}
+
+impl<T: order + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
+    fn isLt(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            2,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] < b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn isLe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            3,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] <= b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn isGt(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            4,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] > b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn isGe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        if !self.items[0].laneCompare(
+            5,
+            N,
+            rtAddrOf(out),
+            rtAddrOf(self.items),
+            rtAddrOf(b.items),
+        ) {
+            for i in 0..N { out[i] = self.items[i] >= b.items[i] }
+        }
+        lanes { items: out }
+    }
+    //~ The smaller of each pair, as the scalar `min`.
+    @inline_always
+    fn min(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(13, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn max(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(14, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn minWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn maxWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn clamp(self, low: lanes<T, N>, high: lanes<T, N>) -> lanes<T, N> = self.max(low).min(high)
+}
+
+impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T, N> {
+    //~ `start`, `start + step`, `start + 2 * step`, ...
+    fn counting(start: T, step: T) -> lanes<T, N> {
+        var out = [copy start; N]
+        for i in 1..N { out[i] = out[i - 1] + step }
+        lanes { items: out }
+    }
+
+    @inline_always
+    fn add(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(0, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] + b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn addWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] + b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn sub(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(1, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] - b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn subWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] - b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn mul(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(2, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] * b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn mulWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] * b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn div(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(3, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] / b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn divWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] / b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn plus(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] + x }
+        lanes { items: out }
+    }
+    fn minus(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] - x }
+        lanes { items: out }
+    }
+    fn times(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] * x }
+        lanes { items: out }
+    }
+    fn over(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] / x }
+        lanes { items: out }
+    }
+    //~ `x - self`, what `x - v` calls.
+    fn minusFrom(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = x - self.items[i] }
+        lanes { items: out }
+    }
+
+    //~ `x / self`, what `x / v` calls.
+    fn under(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = x / self.items[i] }
+        lanes { items: out }
+    }
+
+    //~ Integers: the exact total, stopping only when it does not fit. Floats: halves added until one is left.
+    fn sum(self) -> T = self.items[0].laneSum(self.items)
+
+    fn product(self) -> T = self.items[0].laneProduct(self.items)
+
+    //~ Lane 0 to lane `N - 1`, the order of a plain loop.
+    fn sumInOrder(self) -> T {
+        var total = copy self.items[0]
+        for i in 1..N { total = total + self.items[i] }
+        total
+    }
+
+    //~ Lane by lane, the sum of the live lanes only; dead lanes count as zero.
+    fn sumWhere(self, m: lanes<bool, N>) -> T {
+        const zero = self.items[0] - self.items[0]
+        var out = [copy zero; N]
+        for i in 0..N {
+            if m.items[i] { out[i] = copy self.items[i] }
+        }
+        out[0].laneSum(out)
+    }
+
+    fn productWhere(self, m: lanes<bool, N>, one: T) -> T {
+        var out = [copy one; N]
+        for i in 0..N {
+            if m.items[i] { out[i] = copy self.items[i] }
+        }
+        out[0].laneProduct(out)
+    }
+
+    //~ The smallest of the live lanes, or `none` when there is none.
+    fn smallestWhere(self, m: lanes<bool, N>) -> T? {
+        var best = copy self.items[0]
+        var found = false
+        for i in 0..N {
+            if m.items[i] && (!found || self.items[i] < best) {
+                best = copy self.items[i]
+                found = true
+            }
+        }
+        if !found { return none }
+        best
+    }
+
+    fn largestWhere(self, m: lanes<bool, N>) -> T? {
+        var best = copy self.items[0]
+        var found = false
+        for i in 0..N {
+            if m.items[i] && (!found || self.items[i] > best) {
+                best = copy self.items[i]
+                found = true
+            }
+        }
+        if !found { return none }
+        best
+    }
+
+    //~ `0 - x` per lane, or the sign flipped for floats; an integer with no negation in `T` stops.
+    fn neg(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneNeg() }
+        lanes { items: out }
+    }
+    fn abs(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneAbs() }
+        lanes { items: out }
+    }
+    fn negWhere(self, m: lanes<bool, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i].laneNeg() }
+        }
+        lanes { items: out }
+    }
+    fn absWhere(self, m: lanes<bool, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i].laneAbs() }
+        }
+        lanes { items: out }
+    }
+    //~ The sum of the products, rounded or checked as `sum` is.
+    fn dot(self, b: lanes<T, N>) -> T {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] * b.items[i] }
+        out[0].laneSum(out)
+    }
+
+    fn smallest(self) -> T {
+        var best = copy self.items[0]
+        for i in 1..N { best = self.items[i] < best ? copy self.items[i] : best }
+        best
+    }
+
+    fn largest(self) -> T {
+        var best = copy self.items[0]
+        for i in 1..N { best = self.items[i] > best ? copy self.items[i] : best }
+        best
+    }
+}
+
+impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
+    fn wrappingAdd(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(4, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] +% b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn wrappingSub(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(5, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] -% b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn wrappingMul(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(11, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] *% b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn bitAnd(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(6, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] & b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn bitOr(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(7, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] | b.items[i] }
+        }
+        lanes { items: out }
+    }
+    @inline_always
+    fn bitXor(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(8, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            for i in 0..N { out[i] = self.items[i] ^ b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn rem(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] % b.items[i] }
+        lanes { items: out }
+    }
+    fn remWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] % b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn bitNot(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = ~self.items[i] }
+        lanes { items: out }
+    }
+
+    //~ Every lane shifted by `n` bits; stops when `n` is the width or more.
+    fn shiftLeft(self, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] << n }
+        lanes { items: out }
+    }
+
+    fn shiftRight(self, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] >> n }
+        lanes { items: out }
+    }
+
+    //~ Clamped to the range of `T` instead of overflowing.
+    @inline_always
+    fn addSat(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(9, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            const zero: T = 0
+            for i in 0..N {
+                const x = self.items[i]
+                const y = b.items[i]
+                const s = x +% y
+                var r = s
+                if y > zero && s < x { r = highest(x) }
+                if y < zero && s > x { r = lowest(x) }
+                out[i] = r
+            }
+        }
+        lanes { items: out }
+    }
+
+    @inline_always
+    fn subSat(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(10, N, rtAddrOf(out), rtAddrOf(b.items)) {
+            const zero: T = 0
+            for i in 0..N {
+                const x = self.items[i]
+                const y = b.items[i]
+                const s = x -% y
+                var r = s
+                if y > zero && s > x { r = lowest(x) }
+                if y < zero && s < x { r = highest(x) }
+                out[i] = r
+            }
+        }
+        lanes { items: out }
+    }
+
+    //~ The distance between each pair. It never stops: a signed distance past the highest value wraps, so read it
+    //~ as unsigned.
+    fn absDiff(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            const x = self.items[i]
+            const y = b.items[i]
+            out[i] = x > y ? x -% y : y -% x
+        }
+        lanes { items: out }
+    }
+
+    //~ `(a + b + 1) / 2` rounded down, without overflow.
+    fn average(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            const x = self.items[i]
+            const y = b.items[i]
+            out[i] = (x | y) -% ((x ^ y) >> 1)
+        }
+        lanes { items: out }
+    }
+
+    //~ Every lane rotated by `n` bits, `n` taken modulo the width.
+    fn rotateLeft(self, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = rotated(self.items[i], n) }
+        lanes { items: out }
+    }
+
+    fn rotateRight(self, n: int) -> lanes<T, N> {
+        const w = widthOf(self.items[0])
+        self.rotateLeft(w - n % w)
+    }
+
+    fn popcount(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = onesOf(self.items[i]) }
+        lanes { items: out }
+    }
+
+    fn leadingZeros(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = zerosAbove(self.items[i]) }
+        lanes { items: out }
+    }
+
+    fn trailingZeros(self) -> lanes<T, N> {
+        var out = copy self.items
+        const one: T = 1
+        for i in 0..N {
+            const x = self.items[i]
+            out[i] = onesOf(~x & (x -% one))
+        }
+        lanes { items: out }
+    }
+
+    //~ The bytes of every lane in the other order.
+    fn byteSwap(self) -> lanes<T, N> {
+        var out = copy self.items
+        const w = widthOf(self.items[0])
+        for i in 0..N {
+            var r: T = 0
+            const x = self.items[i]
+            for b in 0..w {
+                const to = (w / 8 - 1 - b / 8) * 8 + b % 8
+                r = r | bitAt(x, b, to)
+            }
+            out[i] = r
+        }
+        lanes { items: out }
+    }
+
+    //~ The bits of every lane in the other order.
+    fn bitReverse(self) -> lanes<T, N> {
+        var out = copy self.items
+        const w = widthOf(self.items[0])
+        for i in 0..N {
+            var r: T = 0
+            const x = self.items[i]
+            for b in 0..w { r = r | bitAt(x, b, w - 1 - b) }
+            out[i] = r
+        }
+        lanes { items: out }
+    }
+
+    //~ Like `addSat` on the live lanes, and `self` elsewhere.
+    fn addSatWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> = m.pick(
+        self.addSat(b).items,
+        self.items,
+    )
+
+    fn subSatWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> = m.pick(
+        self.subSat(b).items,
+        self.items,
+    )
+
+    fn wrappingAddWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> =
+        m.pick(self.wrappingAdd(b).items, self.items)
+
+    fn wrappingSubWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> =
+        m.pick(self.wrappingSub(b).items, self.items)
+
+    fn wrappingMulWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> =
+        m.pick(self.wrappingMul(b).items, self.items)
+
+    //~ Only the live lanes shift, so only they can stop.
+    fn shiftLeftWhere(self, m: lanes<bool, N>, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] << n }
+        }
+        lanes { items: out }
+    }
+
+    fn shiftRightWhere(self, m: lanes<bool, N>, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] >> n }
+        }
+        lanes { items: out }
+    }
+
+    //~ Lane by lane, the low bits of `x` as `U`: never stops.
+    fn wrapConvert<U: integer>(self) -> lanes<U, N> {
+        var out = [rtWrap<U>(self.items[0].laneBits()); N]
+        for i in 1..N { out[i] = rtWrap<U>(self.items[i].laneBits()) }
+        lanes { items: out }
+    }
+
+    //~ The sum in `int`, which stops only when it does not fit `int`.
+    fn sumWide(self) -> int {
+        var total = 0
+        for x in self.items { total += x to int }
+        total
+    }
+
+    //~ The sum of the products in `int`, where `dot` stops when it does not fit `T`.
+    fn dotWide(self, b: lanes<T, N>) -> int {
+        var total = 0
+        for i in 0..N { total += (self.items[i] to int) * (b.items[i] to int) }
+        total
+    }
+
+    //~ Lane by lane `x to U`; stops when a value does not fit.
+    fn convert<U: integer>(self) -> lanes<U, N> {
+        var out = [self.items[0] to U; N]
+        for i in 1..N { out[i] = self.items[i] to U }
+        lanes { items: out }
+    }
+
+    fn toFloats(self) -> lanes<float, N> {
+        var out = [self.items[0] to float; N]
+        for i in 1..N { out[i] = self.items[i] to float }
+        lanes { items: out }
+    }
+}
+
+fn widthOf<T: integer>(x: T) -> int {
+    const zero: T = 0
+    var bit: T = 1
+    var w = 0
+    while bit != zero {
+        bit = bit +% bit
+        w += 1
+    }
+    w
+}
+
+fn powerOf<T: integer>(x: T, k: int) -> T {
+    const one: T = 1
+    one << k
+}
+
+/// Bit `from` of `x`, moved to `to`.
+fn bitAt<T: integer>(x: T, from: int, to: int) -> T {
+    const zero: T = 0
+    x & powerOf(x, from) == zero ? zero : powerOf(x, to)
+}
+
+fn rotated<T: integer>(x: T, n: int) -> T {
+    const w = widthOf(x)
+    const by = ((n % w) + w) % w
+    var r: T = 0
+    for b in 0..w { r = r | bitAt(x, b, (b + by) % w) }
+    r
+}
+
+fn onesOf<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    var rest = x
+    var n = zero
+    while rest != zero {
+        rest = rest & (rest -% one)
+        n = n +% one
+    }
+    n
+}
+
+fn zerosAbove<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    const w = widthOf(x)
+    var n = zero
+    var b = w - 1
+    while b >= 0 && x & powerOf(x, b) == zero {
+        n = n +% one
+        b -= 1
+    }
+    n
+}
+
+/// Whether `T` has a sign shows in `0 - 1`, which wraps to the highest value when it has none.
+fn highest<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    const all = zero -% one
+    if all > zero { return all }
+    var top = one
+    while top << 1 > zero { top = top << 1 }
+    top -% one +% top
+}
+
+fn lowest<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    if zero -% one > zero { return zero }
+    highest(x) +% one
+}
+
+impl<T: floating + lanefloat + lanenumber + clone, meta N: int> lanes<T, N> {
+    @inline_always
+    fn sqrt(self) -> lanes<T, N> {
+        var out = copy self.items
+        if !self.items[0].laneVector(12, N, rtAddrOf(out), rtAddrOf(self.items)) {
+            for i in 0..N { out[i] = self.items[i].laneSqrt() }
+        }
+        lanes { items: out }
+    }
+    fn floor(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneFloor() }
+        lanes { items: out }
+    }
+    fn ceil(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneCeil() }
+        lanes { items: out }
+    }
+    fn copySign(self, from: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneCopySign(from.items[i]) }
+        lanes { items: out }
+    }
+    fn trunc(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneTrunc() }
+        lanes { items: out }
+    }
+    fn round(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneRound() }
+        lanes { items: out }
+    }
+    fn isFinite(self) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] - self.items[i] == self.items[i] - self.items[i] }
+        lanes { items: out }
+    }
+    //~ The `...Where` forms do the operation on live lanes and keep `self` elsewhere.
+    fn sqrtWhere(self, m: lanes<bool, N>) -> lanes<T, N> = m.pick(self.sqrt().items, self.items)
+    fn fmaWhere(self, m: lanes<bool, N>, b: lanes<T, N>, c: lanes<T, N>) -> lanes<T, N> =
+        m.pick(self.fma(b, c).items, self.items)
+    //~ `self * b + c`, rounded once in every lane.
+    fn fma(self, b: lanes<T, N>, c: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneFma(b.items[i], c.items[i]) }
+        lanes { items: out }
+    }
+
+    fn isNaN(self) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] != self.items[i] }
+        lanes { items: out }
+    }
+
+    fn toWide(self) -> lanes<float, N> {
+        var out = [self.items[0].laneWide(); N]
+        for i in 1..N { out[i] = self.items[i].laneWide() }
+        lanes { items: out }
+    }
+}
+
+//~ A hint that `xs[at]` will be read soon. It has no effect on results.
+pub fn prefetch<T: clone>(xs: [T..], at: int) {}
+
+/// ---- Totals ---------------------------------------------------------------------------------------
+
+//~ A float total that gives the same bits for every lane count and on every CPU. It keeps 64 bytes of running
+//~ sums (16 `float32` or 8 `float` streams): the `k`th element added goes to stream `k` mod 16 (or 8), and the streams
+//~ are added upper half onto lower at the end. The result can differ in the last digits from a plain loop.
+pub struct runningTotal<T> {
+    streams: [T; 16]
+    count: int
+    next: int
+}
+
+//~ An empty total: `var t = simd.total<float32>()`.
+pub fn total<T: floating + lanefloat + clone>() -> runningTotal<T> {
+    const zero: T = 0.0
+    runningTotal { streams: [zero; 16], count: zero.laneStreams(), next: 0 }
+}
+
+impl<T: floating + lanefloat + clone> runningTotal<T> {
+    //~ Adds one number.
+    fn push(inout self, x: T) {
+        self.streams[self.next] = self.streams[self.next] + x
+        self.next = self.next + 1 == self.count ? 0 : self.next + 1
+    }
+
+    //~ Adds the lanes of `v` that `m` keeps, in lane order.
+    fn add<meta N: int>(inout self, v: lanes<T, N>, m: lanes<bool, N>) {
+        for i in 0..N {
+            if m.items[i] { self.push!(v.items[i]) }
+        }
+    }
+
+    fn addAll<meta N: int>(inout self, v: lanes<T, N>) {
+        for x in v.items { self.push!(x) }
+    }
+
+    fn sum(self) -> T {
+        var part = copy self.streams
+        var n = self.count
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] = part[i] + part[i + n] }
+        }
+        part[0]
+    }
+}
+
+/// ---- Masks ----------------------------------------------------------------------------------------
+
+impl<meta N: int> lanes<bool, N> {
+    //~ A mask whose first `n` lanes are true: the tail of a loop.
+    fn firstN(n: int) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = i < n }
+        lanes { items: out }
+    }
+
+    //~ `a` where the lane is true, else `b`.
+    @inline_always
+    fn choose<U: lanenumber + clone>(self, a: lanes<U, N>, b: lanes<U, N>) -> lanes<U, N> {
+        var out = copy b.items
+        const m = rtAddrOf(self.items)
+        if !b.items[0].laneChoose(N, rtAddrOf(out), m, rtAddrOf(a.items), rtAddrOf(b.items)) {
+            for i in 0..N {
+                if self.items[i] { out[i] = copy a.items[i] }
+            }
+        }
+        lanes { items: out }
+    }
+
+    fn pick<U: clone>(self, a: [U; N], b: [U; N]) -> lanes<U, N> {
+        var out = copy b
+        for i in 0..N {
+            if self.items[i] { out[i] = copy a[i] }
+        }
+        lanes { items: out }
+    }
+
+    fn and(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] && b.items[i] }
+        lanes { items: out }
+    }
+
+    fn or(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] || b.items[i] }
+        lanes { items: out }
+    }
+
+    fn xor(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        lanes { items: out }
+    }
+
+    fn not(self) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = !self.items[i] }
+        lanes { items: out }
+    }
+
+    fn any(self) -> bool = self.first() != none
+
+    fn all(self) -> bool = self.countLive() == N
+
+    fn countLive(self) -> int {
+        var n = 0
+        for x in self.items {
+            if x { n += 1 }
+        }
+        n
+    }
+
+    //~ The first true lane.
+    fn first(self) -> int? {
+        for i in 0..N {
+            if self.items[i] { return i }
+        }
+        none
+    }
+
+    fn last(self) -> int? {
+        var i = N - 1
+        while i >= 0 {
+            if self.items[i] { return i }
+            i -= 1
+        }
+        none
+    }
+
+    //~ Live in `self` and not in `b`.
+    fn andNot(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] && !b.items[i] }
+        lanes { items: out }
+    }
+
+    //~ Live up to and including the first live lane; every lane when none is live.
+    fn upToFirst(self) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N {
+            out[i] = true
+            if self.items[i] { break }
+        }
+        lanes { items: out }
+    }
+
+    //~ Live before the first live lane.
+    fn beforeFirst(self) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N {
+            if self.items[i] { break }
+            out[i] = true
+        }
+        lanes { items: out }
+    }
+
+    //~ Lane `i` is bit `i` of `x`: `lanes<bool, 4>.fromBits(5)`.
+    fn fromBits(x: uint64) -> lanes<bool, N> {
+        var out = [false; N]
+        var rest = x
+        for i in 0..N {
+            out[i] = rest & 1 != 0
+            rest = rest >> 1
+        }
+        lanes { items: out }
+    }
+
+    //~ One bit per lane, lane 0 lowest.
+    fn bits(self) -> uint64 {
+        var out: uint64 = 0
+        var bit: uint64 = 1
+        for i in 0..N {
+            if self.items[i] { out |= bit }
+            bit = bit +% bit
+        }
+        out
+    }
+}
+
+//~ `print` shows the lanes: `lanes[1, 2, 3, 4]`.
+impl<T: show + clone, meta N: int> show for lanes<T, N> {
+    fn show(self) -> string {
+        var out = "lanes["
+        for i in 0..N {
+            if i > 0 { out += ", " }
+            out += "#(self.items[i])"
+        }
+        out + "]"
+    }
+}

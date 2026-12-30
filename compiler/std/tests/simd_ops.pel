@@ -1,0 +1,40 @@
+/// Operators, literals and indexing on lanes, with a number on either side.
+import std.simd
+import { lanes } = std.simd
+
+type ints = lanes<int32, 4>
+type floats = lanes<float, 2>
+
+fn loud(x: int32) -> int32 {
+    print("left")
+    x
+}
+
+fn quiet(v: ints) -> ints {
+    print("right")
+    v
+}
+
+fn main() {
+    const a: ints = [1, 2, 3, 4]
+    var b: ints = [10, 20, 30, 40]
+    print(a + b, a * b, b - a, b / a, b % a, -a)
+    print(a + 1, a - 1, a * 3, b / 5)
+    print(1 + a, 100 - a, 3 * a, 120 / a)
+    print(loud(7) - quiet(a))
+    print(a[0], a[3], b[1] + a[2])
+    print(a & b, a | b, a ^ b, a << 2, b >> 1)
+    print(a +% [2147483647, 0, 0, 0], a *% a)
+    print(a + [4, 3, 2, 1])
+    b += 1
+    b -= a
+    print(b)
+    const m = a.isGt(ints.splat(2))
+    const n = a.isLt(ints.splat(4))
+    print(m & n, m | n, m ^ n, !m, !(m & n))
+    const f: floats = [1.5, -2.0]
+    print(f * 2.0, 1.0 / f, f + [0.5, 0.5])
+    var sum = 0
+    for i in 0..ints.count() { sum += a[i] to int }
+    print(sum, !(sum == 10))
+}

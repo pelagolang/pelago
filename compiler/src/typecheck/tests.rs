@@ -2056,6 +2056,23 @@ fn pointer_arithmetic_needs_unsafe() {
 }
 
 #[test]
+fn a_function_without_self_is_called_on_its_type() {
+    clean(
+        "struct box<T> { v: T }\nimpl<T> box<T> { fn holding(sink x: T) -> box<T> = box { v: x } }\n\
+         fn t() { const a: box<int8> = box.holding(3)\n const b = box<string>.holding(\"s\") }",
+    );
+    let src = "struct pt { x: int }\nimpl pt { fn get(self) -> int = self.x\n fn zero() -> pt = pt { x: 0 } }\n";
+    for (call, message) in [
+        ("pt.get()", "call it on a value"),
+        ("pt.none2()", "has no function `none2`"),
+        ("pt.zero!()", "remove the mark"),
+    ] {
+        let e = run(&format!("{src}fn t() {{ {call} }}")).errors();
+        assert!(e.iter().any(|m| m.contains(message)), "{call}: {e:?}");
+    }
+}
+
+#[test]
 fn the_internal_functions_of_core_need_unsafe() {
     let needle = "is internal to the core library";
     flagged("fn main() { const p = rtAlloc(8)\n }", needle);
@@ -2064,4 +2081,31 @@ fn the_internal_functions_of_core_need_unsafe() {
     clean("unsafe fn f() { rtFree(rtAlloc(8)) }");
     clean("fn rtMine() {}\nfn main() { rtMine() }");
     clean("fn main() { const b = box(1)\n print(b) }");
+}
+
+#[test]
+fn lanes_that_cannot_exist() {
+    let base = "import std.simd\nimport { lanes } = std.simd\n";
+    let bad = |body: &str, what: &str| flagged(&format!("{base}fn t() {{\n{body}\n}}"), what);
+    bad(
+        "const a = lanes<int, 16>.splat(1)",
+        "is 128 bytes; the limit is 64",
+    );
+    bad("const a = lanes<int32, 3>.splat(1)", "a power of two");
+    bad("const a = lanes<string, 4>.splat(\"x\")", "not `string`");
+    bad(
+        "const a = lanes<float, 2>.splat(1.0)\nconst b = a & a",
+        "float lanes have no `&`",
+    );
+    bad(
+        "const a = lanes<float, 2>.splat(1.0)\nconst b = lanes<float, 4>.splat(1.0)\nconst c = a + b",
+        "do not match",
+    );
+    bad(
+        "const a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([0, 1, 2, 4])",
+        "a shuffle takes 4 constant indices below 4",
+    );
+    clean(&format!(
+        "{base}fn t() {{\nconst a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([3, 2, 1, 0])\n}}"
+    ));
 }

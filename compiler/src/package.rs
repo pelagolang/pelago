@@ -138,6 +138,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("json", include_str!("../std/json.pel")),
     ("regex", include_str!("../std/regex.pel")),
     ("regexunicode", include_str!("../std/regexunicode.pel")),
+    ("simd", include_str!("../std/simd.pel")),
 ];
 
 /// How the `std` modules are grouped for people: `(group id, title, what it holds, module paths)`, in the
@@ -273,7 +274,12 @@ pub const STD_GROUPS: &[(&str, &str, &str, &[&str])] = &[
             "net.ip", "net.tcp", "net.udp", "net.dns", "net.sys", "url", "http",
         ],
     ),
-    ("math", "Math", "numbers beyond the machine's", &["big"]),
+    (
+        "math",
+        "Math",
+        "numbers beyond the machine's, and many at once",
+        &["big", "simd"],
+    ),
 ];
 
 /// The `std` tree as text: each group with its modules, one per line.

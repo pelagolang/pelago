@@ -150,6 +150,35 @@ pub enum VAlu {
     And = 0xDB,
     Or = 0xEB,
     Xor = 0xEF,
+    AddB = 0xFC,
+    AddH = 0xFD,
+    AddS = 0xFE,
+    SubB = 0xF8,
+    SubH = 0xF9,
+    SubS = 0xFA,
+    QAddSB = 0xEC,
+    QAddSH = 0xED,
+    QAddUB = 0xDC,
+    QAddUH = 0xDD,
+    QSubSB = 0xE8,
+    QSubSH = 0xE9,
+    QSubUB = 0xD8,
+    QSubUH = 0xD9,
+    MulH = 0xD5,
+    UMinB = 0xDA,
+    UMaxB = 0xDE,
+    SMinH = 0xEA,
+    SMaxH = 0xEE,
+    EqB = 0x74,
+    EqH = 0x75,
+    EqS = 0x76,
+    GtB = 0x64,
+    GtH = 0x65,
+    GtS = 0x66,
+    PackH = 0x63,
+    PackS = 0x6B,
+    ZipB = 0x60,
+    ZipH = 0x61,
 }
 
 /// Scalar floating-point arithmetic.
@@ -159,6 +188,9 @@ pub enum Sse {
     Mul = 0x59,
     Sub = 0x5C,
     Div = 0x5E,
+    Sqrt = 0x51,
+    Min = 0x5D,
+    Max = 0x5F,
 }
 
 /// A scalar float operand: a register or memory.
@@ -1141,6 +1173,19 @@ impl Asm {
     /// Lane-wise 64-bit integer operation on two SSE registers (two lanes of an `i64`).
     pub fn valu(&mut self, op: VAlu, dst: Xmm, src: Xmm) {
         self.sse(Some(0x66), false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cmpps` (or with `double` `cmppd`): 0 equal, 1 less, 2 less or equal.
+    pub fn vfcmp(&mut self, kind: u8, double: bool, dst: Xmm, src: Xmm) {
+        let prefix = double.then_some(0x66);
+        self.sse(prefix, false, &[0x0F, 0xC2], dst.0, Rm::Reg(src.0));
+        self.bytes(&[kind]);
+    }
+
+    /// `addps`, `mulpd` and the like: four `f32`, or with `double` two `f64`.
+    pub fn vfloat(&mut self, op: Sse, double: bool, dst: Xmm, src: Xmm) {
+        let prefix = double.then_some(0x66);
+        self.sse(prefix, false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
     }
 
     /// Both 64-bit lanes shifted by a constant: left, or logically right.

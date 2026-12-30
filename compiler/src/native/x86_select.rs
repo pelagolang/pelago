@@ -1339,13 +1339,8 @@ impl<'m> Sel<'m> {
                     );
                     return;
                 }
-                let kind = match o {
-                    VBin::Add => op::VALU_ADD,
-                    VBin::Sub => op::VALU_SUB,
-                    VBin::And => op::VALU_AND,
-                    VBin::Or => op::VALU_OR,
-                    _ => op::VALU_XOR,
-                };
+                // The position of the operation in `VBin`, without `Build`.
+                let kind = *o as i64 - 1;
                 let sa = self.src(*a);
                 self.emit(MInst::copy(d, sa));
                 let rb = self.vr(*b);

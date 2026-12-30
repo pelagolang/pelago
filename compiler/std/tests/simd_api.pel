@@ -1,0 +1,65 @@
+/// The rest of the lane operations: memory, rearranging, bit counting, masks and `...Where` forms.
+import std.simd
+import { lanes } = std.simd
+
+type ints = lanes<int32, 4>
+type bytes = lanes<uint8, 4>
+type mask = lanes<bool, 4>
+
+fn main() {
+    const xs: [int32] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    const (a, b) = ints.load2(xs, 0)
+    print(a, b)
+    const (c, d, e) = ints.load3(xs, 0)
+    print(c, d, e)
+    var out: [int32] = [0, 0, 0, 0, 0, 0, 0, 0]
+    a.store2(b, out!, 0)
+    print(out)
+    const m = mask.fromBits(5)
+    print(ints.gatherWhere(m, xs, lanes<int, 4>.fromArray([0, 99, 2, 99]), -1))
+    a.scatterWhere(m, out!, lanes<int, 4>.fromArray([7, 99, 6, 99]))
+    print(out)
+
+    print(a.shuffle2(b, [0, 4, 3, 7]), a.evens(b), a.odds(b))
+    print(a.lookup2(b, lanes<int, 4>.fromArray([5, 0, 8, -1]), 0))
+    print(a.slideUp(b, 1), a.slideDown(b, 3))
+    print(a.expand(mask.fromBits(10), 0))
+    const (low, high) = a.interleave(b)
+    print(low, high)
+
+    print(m.andNot(mask.fromBits(1)).bits(), m.upToFirst().bits(), m.beforeFirst().bits())
+    print(
+        mask.fromBits(4).upToFirst().bits(),
+        mask.fromBits(4).beforeFirst().bits(),
+        mask.fromBits(0).upToFirst().bits(),
+    )
+
+    const s = ints.fromArray([-2147483647, -5, 0, 9])
+    print(s.neg(), s.abs())
+    print(s.negWhere(mask.fromBits(2)), s.absWhere(mask.fromBits(2)))
+    print(s.sumWide(), s.dotWide(a), s.sumWhere(m), a.productWhere(m, 1))
+    print(a.smallestWhere(m), a.largestWhere(m), a.smallestWhere(mask.fromBits(0)))
+
+    const p = bytes.fromArray([0, 1, 200, 255])
+    const q = bytes.fromArray([255, 2, 100, 255])
+    print(p.absDiff(q), p.average(q))
+    print(p.rotateLeft(1), p.rotateRight(1), p.rotateLeft(9))
+    print(p.popcount(), p.leadingZeros(), p.trailingZeros())
+    print(p.bitReverse(), p.byteSwap())
+    print(s.popcount(), s.byteSwap())
+    print(s.leadingZeros(), s.trailingZeros())
+    print(
+        p.addSatWhere(mask.fromBits(3), q),
+        p.subSatWhere(mask.fromBits(3), q),
+        p.wrappingAddWhere(mask.fromBits(12), q),
+    )
+    const low8: lanes<int8, 4> = p.wrapConvert()
+    print(p.shiftLeftWhere(mask.fromBits(3), 1), low8)
+
+    const f = lanes<float, 4>.fromArray([-2.5, -0.0, 1.5, 9.0])
+    print(f.neg(), f.abs(), f.trunc(), f.round())
+    print(f.copySign(lanes<float, 4>.fromArray([1.0, -1.0, -0.0, 0.0])), f.isFinite())
+    print(f.sqrtWhere(mask.fromBits(12)), f.dot(f), f.negWhere(mask.fromBits(3)))
+    const g = lanes<float32, 4>.fromArray([-2.5, -0.0, 1.5, 9.0])
+    print(g.neg(), g.abs(), g.round(), g.trunc())
+}

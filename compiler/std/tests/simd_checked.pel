@@ -1,0 +1,23 @@
+import std.simd
+import { lanes } = std.simd
+
+//~ Checked lane `+` and `-` up to the ends of every integer range. Lanes that do not fit are tested in
+//~ `lower/tests.rs`.
+fn main() {
+    const a: lanes<int8, 16> = lanes.counting(-60, 7)
+    print(a + lanes.splat(20), a - lanes.splat(20))
+    const u: lanes<uint8, 16> = lanes.counting(100, 3)
+    print(u + lanes.splat(100), u - lanes.splat(100))
+    const b: lanes<int16, 8> = lanes.counting(32700, 8)
+    print(b + lanes.splat(11), b - lanes.splat(-11))
+    const w: lanes<uint16, 8> = lanes.splat(65000)
+    print(w + lanes.splat(535), w - lanes.splat(65000))
+    const c: lanes<int32, 4> = lanes.counting(-2147483645, 1)
+    print(c + lanes.splat(-3), c - lanes.splat(3))
+    const x: lanes<uint32, 4> = lanes.splat(4294967290)
+    print(x + lanes.splat(5), x - lanes.splat(4294967290))
+    const d: lanes<int, 2> = lanes.splat(9223372036854775800)
+    print(d + lanes.splat(7), d - lanes.splat(-7))
+    const e: lanes<uint64, 2> = lanes.splat(9223372036854775808)
+    print(e + lanes.splat(9223372036854775807), e - lanes.splat(9223372036854775808))
+}
