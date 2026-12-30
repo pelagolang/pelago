@@ -411,6 +411,10 @@ impl<'a> Emitter<'a> {
                 ));
                 continue;
             }
+            // A zero-length array in the middle takes no room; glibc pads with them on some targets.
+            if matches!(f.ty.resolved(), Type::Array(_, Some(0))) {
+                continue;
+            }
             special |= f.bits.is_some() || f.packed || f.align.is_some();
             let mut field = match &f.name {
                 Some(n) => spell(n).ok_or("a field name Pelago cannot write")?,
@@ -678,9 +682,20 @@ impl<'a> Emitter<'a> {
 
     fn variable(&mut self, d: &Decl, ty: &Type, link: &[String]) -> Mapped<String> {
         let name = spell(&d.name).ok_or("a name Pelago cannot write")?;
-        let mapped = self.map(ty, true)?;
         let doc = c_type(self.unit, ty, d.name.clone());
         let symbol = d.symbol.clone().unwrap_or_else(|| d.name.clone());
+        // An array of unknown length has no type here: its first element is declared, and a function gives
+        // its address.
+        if let Type::Array(elem, None | Some(0)) = ty.resolved() {
+            let elem = self.map(elem, true)?;
+            let first = format!("{name}_first");
+            return Ok(format!(
+                "//~ `{doc}`\n{}pub ext \"C\" var {first}: {elem}\n\n//~ The start of C's array `{name}`.\n\
+                 pub unsafe fn {name}() -> ptr = ffi.address(inout {first})",
+                self.linkage(link, &first, &symbol)
+            ));
+        }
+        let mapped = self.map(ty, true)?;
         Ok(format!(
             "//~ `{doc}`\n{}pub ext \"C\" var {name}: {mapped}",
             self.linkage(link, &name, &symbol)

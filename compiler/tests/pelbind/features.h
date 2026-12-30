@@ -62,3 +62,4 @@ void f_set_flags(struct flags *f, unsigned count);
 int f_narrow_value(const struct narrow *n);
 struct packet *f_packet(unsigned n);
 void f_free(void *p);
+extern int pb_table[];

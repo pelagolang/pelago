@@ -196,6 +196,10 @@ pub fn isNull(p: ptr) -> bool = rtIsNull(p)
 //~ The address `bytes` past `p` (or before it, when negative). Nothing checks that it is inside a block.
 pub unsafe fn offset(p: ptr, bytes: int) -> ptr = rtOffset(p, bytes)
 
+//~ The address of a variable, such as an `ext "C" var`. It is valid while the variable lives, and nothing
+//~ checks what is read or written through it.
+pub unsafe fn address<T>(inout x: T) -> ptr = rtAddrOf(x)
+
 //~ The address of the first element of a list or a slice, for a C function that reads an array. It is valid
 //~ while the list lives and does not grow; C gets its length from you (`xs.len()`).
 pub unsafe fn data<T>(xs: slice<T>) -> ptr = rtLoadPtr(rtAddrOf(xs))
