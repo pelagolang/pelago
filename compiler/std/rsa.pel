@@ -291,3 +291,66 @@ pub fn signPss(key: privateKey, digest: [byte], entropy: [byte]) -> [byte]? {
     for b of em { whole.push!(b) }
     private(key, whole, entropy)
 }
+
+/// ---- Encryption (only for TLS 1.2's RSA key exchange) ------------------------------------------------
+
+//~ The PKCS #1 v1.5 encryption of `message` to the public key `(n, e)`, for protocols that demand it; nothing
+//~ new should use this padding. `entropy` is at least 32 fresh random bytes. `none` for a key, message or
+//~ entropy that does not fit.
+pub fn encryptPkcs1(n: [byte], e: [byte], message: [byte], entropy: [byte]) -> [byte]? {
+    const nn = trimmed(n)
+    const ee = trimmed(e)
+    if !goodKey(nn, ee) || entropy.len() < 32 || message.len() + 11 > nn.len() { return none }
+    const need = nn.len() - message.len() - 3
+    var em: [byte] = [0, 2]
+    var label = 16
+    while em.len() < 2 + need {
+        for b of expand(entropy, label, 64) { if b != 0 && em.len() < 2 + need { em.push!(b) } }
+        label += 1
+    }
+    em.push!(0)
+    for b of message { em.push!(b) }
+    const m = montgomery.new(nn)
+    const x = montgomery.fromBytes(em, montgomery.size(m))
+    const y = montgomery.leave(m, montgomery.powPublic(m, montgomery.enter(m, x), ee))
+    montgomery.toBytes(y, nn.len())
+}
+
+//~ The 48-byte secret of a TLS 1.2 RSA key exchange. Where the padding or the version in it is wrong the
+//~ answer is a secret made of `entropy` instead, taking the same time, so that nobody learns which it was
+//~ (Bleichenbacher's attack); the handshake then fails on its own. `none` only for a `sealed` that does not fit
+//~ the key, which anyone can see.
+pub fn decryptPremaster(
+    key: privateKey,
+    sealed: [byte],
+    version: [byte],
+    entropy: [byte],
+) -> [byte]? {
+    const nn = trimmed(key.n)
+    const size = nn.len()
+    if size < 256 ||
+        sealed.len() != size ||
+        version.len() != 2 ||
+        entropy.len() < 32 { return none }
+    const m = montgomery.new(nn)
+    if montgomery.less(
+        montgomery.fromBytes(sealed, montgomery.size(m)),
+        montgomery.value(m),
+    ) == 0 { return none }
+    const fallback = expand(entropy, 2, 48)
+    var em: [byte] = [0; size]
+    if private(key, sealed, entropy) is some(plain) {
+        for i of 0..size { em[i] = plain[i] }
+    }
+    const at = size - 48
+    var wrong = (em[0] to int) | ((em[1] to int) ^ 2) | (em[at - 1] to int)
+    wrong = wrong | ((em[at] ^ version[0]) to int) | ((em[at + 1] ^ version[1]) to int)
+    for i of 2..at - 1 { wrong = wrong | (((em[i] to int) - 1) >> 8) & 1 }
+    /// All ones when everything was right.
+    const keep = (wrong - 1) >> 8
+    var out: [byte] = []
+    for i of 0..48 {
+        out.push!((((em[at + i] to int) & keep) | ((fallback[i] to int) & (keep ^ -1))).wrapToByte())
+    }
+    out
+}
