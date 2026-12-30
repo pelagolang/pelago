@@ -300,7 +300,11 @@ fn main() -> void ! io_error {
         idle.push!(spawn([sink at] () ~> {
             var s = switch tcp.connect(at) {
                 case ok(c): c
-                case err(e): panic("no connect, code #(e.code): #e")
+                case err(e): {
+                    /// Standard error: the test throws standard output away, and a panic writes there.
+                    io.eprint("no connect, code #(e.code): #e")
+                    panic("no connect")
+                }
             }
             var buf: [byte] = [0, 0, 0, 0]
             switch s.read!(buf[..]!) {
