@@ -38,6 +38,7 @@ pub mod naming;
 pub mod native;
 pub mod package;
 pub mod parser;
+pub mod pelbind;
 pub mod profile;
 pub mod promises;
 mod regexdfa;

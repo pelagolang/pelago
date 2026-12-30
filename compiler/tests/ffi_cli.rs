@@ -451,6 +451,26 @@ import std.ffi
 ext "C" fn at_info(which: int32) -> int32
 
 @link("LIB")
+ext "C" fn at_offset(which: int32) -> int32
+
+@link("LIB")
+ext "C" fn at_address(p!: at_cell) -> int32
+
+@c struct at_cell {
+    v: uint64
+}
+
+open obj keeper {
+    x: uint8 = 1
+    @align(16) y: at_cell
+}
+
+obj heir: keeper {
+    z: uint8 = 3
+    @align(16) w: at_cell
+}
+
+@link("LIB")
 ext "C" fn at_next(v: at_eight) -> at_eight
 
 @link("LIB")
@@ -502,11 +522,26 @@ fn main() {
     var s = at_sixteen { a: 1, b: 2 }
     unsafe { at_sixteen_step(s!) }
     print(s.a, s.b)
+    print(ffi.offsetOf<at_eight>("y") == (unsafe { at_offset(0) } to int))
+    print(ffi.offsetOf<at_four>("c") == (unsafe { at_offset(1) } to int))
+    print(ffi.offsetOf<at_packed>("c") == (unsafe { at_offset(2) } to int))
+    print(ffi.offsetOf<at_sixteen>("b") == (unsafe { at_offset(3) } to int))
+    print(ffi.offsetOf<at_union>("b") == (unsafe { at_offset(4) } to int))
+    /// Fields of objects, the bases' included, sit where `@align` says.
+    var keep: [heir] = []
+    for i in 0..40 {
+        keep.push!(heir { y: at_cell { v: 2 }, w: at_cell { v: 4 } })
+    }
+    var off = 0
+    for h! in keep {
+        off += unsafe { at_address(h.y!) + at_address(h.w!) } to int
+    }
+    print(off, keep[39].x, keep[39].y.v, keep[39].z, keep[39].w.v)
 }
 "#;
 
 const FIELD_ALIGN_OUT: &str =
-    "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\n";
+    "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\ntrue\ntrue\ntrue\ntrue\ntrue\n0 1 3 3 5\n";
 
 const BITS: &str = r##"
 import std.ffi
