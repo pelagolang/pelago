@@ -3203,6 +3203,14 @@ fn native_big_frames_in_tasks() {
 /// Runaway recursion natively: a stop with exit status 1 on both systems, after the output so far. The
 /// second program has frames of 1.6 MB, bigger than the guard zone on Linux: the prologue touches every
 /// page of a big frame so it cannot step over the guard.
+/// What every program carries for its tasks' stacks must not make it one that uses the process: such a
+/// program is not run by the JIT or loaded into the compiler's own process.
+#[test]
+fn a_plain_program_does_not_use_the_process() {
+    let l = lowered("fn main() { print(\"hi\") }");
+    assert!(!crate::native::uses_process(&l.module));
+}
+
 #[test]
 fn native_runaway_recursion_stops_cleanly() {
     use crate::native::{exec, gen, Os};
