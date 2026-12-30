@@ -446,7 +446,8 @@ impl<'a> Lowerer<'a> {
         let mut ir_args: Vec<Value> = Vec::new();
         // Where a memory result goes.
         let mut ret_slot = None;
-        if sig.ret_pass == RetPass::Sret {
+        let by_address = matches!(sig.ret_pass, RetPass::Sret | RetPass::Vec);
+        if by_address {
             let d = match dst {
                 Some(d) => d,
                 None => self.slot_for(sig.ret),
@@ -493,7 +494,7 @@ impl<'a> Lowerer<'a> {
             (Some(fid), _) => self.emit(Op::Call(fid, ir_args), ret_ir, e.span),
             (None, Some(slot)) => {
                 // The method is looked up in a table at run time.
-                let at = usize::from(sig.ret_pass == RetPass::Sret);
+                let at = usize::from(by_address);
                 let recv = ir_args[at];
                 let table = if any_slot.is_some() {
                     // An `any`: the table is the second word, and `self` is the heap copy.
@@ -505,11 +506,11 @@ impl<'a> Lowerer<'a> {
                 };
                 let f = self.load_at(table, (slot * 8) as u32, IrTy::Ptr);
                 let tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
-                let result = self.emit(
-                    Op::CallPtr(tys, ret_ir.unwrap_or(IrTy::Void), f, ir_args),
-                    ret_ir,
-                    e.span,
-                );
+                let ret_ty = match sig.ret_pass {
+                    RetPass::Vec => IrTy::V2I64,
+                    _ => ret_ir.unwrap_or(IrTy::Void),
+                };
+                let result = self.emit(Op::CallPtr(tys, ret_ty, f, ir_args), ret_ir, e.span);
                 if let Some(key) = self.method_key(def, slot) {
                     let promised = self.promised_bits(def);
                     self.mark_dyn(if promised != 0 {
@@ -536,7 +537,7 @@ impl<'a> Lowerer<'a> {
                 None => Res::Never,
             },
             RetPass::Void => Res::Unit,
-            RetPass::Sret => {
+            RetPass::Sret | RetPass::Vec => {
                 if dst.is_none() {
                     // A temporary result, owned by the current scope.
                     if let Some(slot) = ret_slot {

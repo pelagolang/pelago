@@ -460,7 +460,8 @@ impl Lowerer<'_> {
         }
         let mut pieces = pieces.into_iter();
         let mut args = Vec::new();
-        let result_slot = (sig.ret_pass == RetPass::Sret).then(|| self.slot_for(ret));
+        let result_slot =
+            matches!(sig.ret_pass, RetPass::Sret | RetPass::Vec).then(|| self.slot_for(ret));
         args.extend(result_slot);
         let mut texts = Vec::new();
         for (p, (pass, _, _)) in params.iter().zip(&sig.params) {

@@ -273,6 +273,7 @@ impl<'a> Lowerer<'a> {
         }
         args.extend_from_slice(&ps[i..]);
         let ret_ty = match job.sig.ret_pass {
+            RetPass::Vec => Some(IrTy::V2I64),
             RetPass::Val(t) => Some(t),
             _ => None,
         };

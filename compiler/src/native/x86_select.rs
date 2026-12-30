@@ -153,20 +153,14 @@ fn class_of(t: IrTy) -> Class {
     }
 }
 
-/// Can the selector do this function? A vector is passed to a function but not returned by one, and a select
-/// moves integers only.
+/// Can the selector do this function? Not a select that moves vectors or floats.
 fn supported(f: &Func) -> bool {
-    let vec = |t: IrTy| t == IrTy::V2I64;
-    if vec(f.ret) {
-        return false;
-    }
     f.blocks
         .iter()
         .flat_map(|b| &b.insts)
         .all(|&i| match &f.insts[i].op {
             Op::Select(_, a, _) => class_of(f.ty(*a)) == Class::Int,
             Op::CheckedIf(_, _, Test::Cmp(_, x, _), ..) => !f.ty(*x).is_float(),
-            Op::CallPtr(_, ret, ..) => !vec(*ret),
             _ => true,
         })
 }
@@ -738,7 +732,11 @@ impl<'m> Sel<'m> {
             }
             Term::Return(Some(v)) => {
                 let s = self.src(*v);
-                let r = if f.ty(*v).is_float() { x::xmm(0) } else { RAX };
+                let r = if f.ty(*v).is_float() || f.ty(*v) == IrTy::V2I64 {
+                    x::xmm(0)
+                } else {
+                    RAX
+                };
                 self.emit(MInst::copy(Reg::Phys(r), s));
                 self.emit(MInst::new(op::RET, vec![Operand::use_(Reg::Phys(r))]).nofall());
             }
@@ -1602,7 +1600,7 @@ impl<'m> Sel<'m> {
         }
         if let Some(r) = res {
             let d = self.reg_of(r);
-            let from = if self.f.ty(r).is_float() {
+            let from = if self.f.ty(r).is_float() || self.f.ty(r) == IrTy::V2I64 {
                 x::xmm(0)
             } else {
                 RAX
@@ -1698,7 +1696,7 @@ impl<'m> Sel<'m> {
         self.emit(MInst::new(opc, ops).call(call_clobbers()));
         if let Some(r) = res {
             let d = self.reg_of(r);
-            let from = if self.f.ty(r).is_float() {
+            let from = if self.f.ty(r).is_float() || self.f.ty(r) == IrTy::V2I64 {
                 x::xmm(0)
             } else {
                 RAX

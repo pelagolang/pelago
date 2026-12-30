@@ -73,7 +73,7 @@ impl<'a> Lowerer<'a> {
         let ret_pass = match self.repr(ret) {
             Repr::Zst => RetPass::Void,
             Repr::Scalar(t) => RetPass::Val(t),
-            Repr::Mem(_) => RetPass::Sret,
+            Repr::Mem(l) => self.memory_return(ret, l.size),
         };
         let mut ir_params = Vec::new();
         if ret_pass == RetPass::Sret {
@@ -95,6 +95,7 @@ impl<'a> Lowerer<'a> {
         }
         let ir_ret = match ret_pass {
             RetPass::Val(t) => t,
+            RetPass::Vec => IrTy::V2I64,
             _ => IrTy::Void,
         };
         Some(Sig {
@@ -333,11 +334,7 @@ format!(
         self.f = state;
         let entry = self.f.func.entry();
         let ps = self.f.func.block_params(entry).to_vec();
-        let mut next = 0usize;
-        if sig.ret_pass == RetPass::Sret {
-            self.f.sret = Some(ps[0]);
-            next = 1;
-        }
+        let mut next = self.result_place(&Self::body_sig(&sig), &ps);
         let env = ps[next];
         next += 1;
         self.push_scope();
@@ -463,7 +460,8 @@ format!(
         }
         // The body.
         let ret = sig.ret;
-        let r = match sig.ret_pass {
+        let body = Self::body_sig(&sig);
+        let r = match body.ret_pass {
             RetPass::Sret => {
                 let d = self.f.sret.unwrap_or(Value(0));
                 self.into(&c.body, d, ret)
@@ -473,14 +471,18 @@ format!(
         if !self.failed() {
             // A body that is itself a `void ! E` value (`(x!) ~> save(inout x)`) is already in place,
             // error or not.
-            self.body_placed = sig.ret_pass == RetPass::Sret && self.is_result(&c.body);
-            self.finish_return(r, &sig, c.body.span);
+            self.body_placed = body.ret_pass == RetPass::Sret && self.is_result(&c.body);
+            self.finish_return(r, &body, c.body.span);
             self.body_placed = false;
         }
         let st = std::mem::replace(&mut self.f, FnState::empty(void));
+        let place = st.sret;
         match st.fail {
             None => {
                 let mut func = st.func;
+                if sig.ret_pass == RetPass::Vec {
+                    Self::return_in_register(&mut func, place);
+                }
                 func.compact();
                 self.module.funcs[job.id.0 as usize] = func;
             }
@@ -621,7 +623,7 @@ format!(
         let env = self.load_at(fv, 8, IrTy::Ptr);
         let mut ir_args: Vec<Value> = Vec::new();
         let mut ret_slot = None;
-        if sig.ret_pass == RetPass::Sret {
+        if matches!(sig.ret_pass, RetPass::Sret | RetPass::Vec) {
             let d = match dst {
                 Some(d) => d,
                 None => self.slot_for(sig.ret),
@@ -644,6 +646,7 @@ format!(
         let param_tys: Vec<IrTy> = ir_args.iter().map(|v| self.vty(*v)).collect();
         let (ret_ir, res_ty) = match sig.ret_pass {
             RetPass::Val(t) => (t, Some(t)),
+            RetPass::Vec => (IrTy::V2I64, None),
             _ => (IrTy::Void, None),
         };
         let result = self.emit(Op::CallPtr(param_tys, ret_ir, code, ir_args), res_ty, span);
@@ -658,7 +661,7 @@ format!(
                 None => Res::Never,
             },
             RetPass::Void => Res::Unit,
-            RetPass::Sret => {
+            RetPass::Sret | RetPass::Vec => {
                 if dst.is_none() {
                     if let Some(slot) = ret_slot {
                         self.own(slot, sig.ret, false);
