@@ -1,0 +1,30 @@
+
+fn product(a: ffi.cint, b: ffi.cint) -> ffi.cint = a * b
+
+fn main() {
+    print(F_LIMIT, F_BIG, F_NEGATIVE, F_HALF, F_NAME, F_SIZE)
+    print(F_QUOTES == "a\"b\#c\n", RED, GREEN, BLUE)
+    const t = type { fn_: 1, var_: 2, anon2: type_anon2 { word: 3 }, pair: type_pair { low: 4, high: 5 } }
+    print(t.fn_ + t.var_, t.pair.high)
+    unsafe {
+        const p = f_make(1, 2)
+        print(f_add(p, point { x: 3, y: 4 }), f_calls)
+        print(f_apply(product, 6, 7))
+        const values: [int32] = [1, 2, 3]
+        print(f_sum(ffi.data(values), 3))
+        const room = ffi.buffer(ffi.sizeOf<flags>())
+        f_set_flags(room.ptr(), 99)
+        const bits = ffi.read<flags>(room.ptr(), 0)
+        print(bits.ready, bits.count, bits.level)
+        const n = ffi.buffer(ffi.sizeOf<narrow>())
+        ffi.write<int8>(n.ptr(), 0, 1)
+        ffi.write<int32>(n.ptr(), 2, 40)
+        ffi.write<int8>(n.ptr(), 6, 1)
+        print(f_narrow_value(n.ptr()))
+        const k = f_packet(4)
+        print(packet_data_at(k, 3), packet_data_alloc_size(4))
+        packet_data_set(k, 3, 7)
+        print(packet_data_at(k, 3))
+        f_free(k)
+    }
+}

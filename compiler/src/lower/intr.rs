@@ -16,12 +16,13 @@ impl<'a> Lowerer<'a> {
         if !matches!(e.decl.body, FnBody::None) {
             return false;
         }
-        let in_core = self
-            .program
-            .package(self.program.module(e.file).package)
-            .name
-            == "core";
+        let module = self.program.module(e.file);
+        let package = &self.program.package(module.package).name;
+        let in_core = package == "core";
         let name = &self.res.def(def).name;
+        if package == "std" && module.path == "ffi" && name == "offsetOf" {
+            return true;
+        }
         in_core
             && (is_rt_name(name)
                 || matches!(
@@ -411,6 +412,30 @@ impl<'a> Lowerer<'a> {
                 };
                 self.wrap(Op::Cast(CastKind::FloatToInt, x, IrTy::I64), IrTy::I64, sp)
             }
+            // The checker saw that the type is a struct with a field of this name.
+            "offsetOf" => {
+                let found = self.intr_type(def, map).and_then(|t| {
+                    let TyKind::Adt(d, _) = self.kind(t) else {
+                        return None;
+                    };
+                    let ExprKind::Str(parts) = &args.first()?.value.kind else {
+                        return None;
+                    };
+                    let [StrPart::Text(s)] = parts.as_slice() else {
+                        return None;
+                    };
+                    let field = self.src_text(*s).to_string();
+                    let fields = &self.typed.adts.get(&d)?.fields;
+                    let at = fields
+                        .iter()
+                        .position(|&(f, _)| self.res.def(f).name == field)?;
+                    Some(self.struct_fields(t).get(at)?.off)
+                });
+                let Some(off) = found else {
+                    return self.unsupported(sp, "`offsetOf` of an unknown field");
+                };
+                Res::Val(self.i64c(off as i64))
+            }
             "rtSizeOf" => {
                 let Some(t) = self.intr_type(def, map) else {
                     return self.unsupported(sp, "`rtSizeOf` of an unknown type");
@@ -687,7 +712,18 @@ impl<'a> Lowerer<'a> {
             return self.unsupported(e.span, "an embedded file that was not read");
         };
         let d = dst.unwrap_or_else(|| self.slot_for(t));
-        let (p, n) = self.static_bytes(&found.data);
+        let (p, n) = if self.typed.stream_embeds && found.data.on_disk() {
+            let d = self.module.add_file(found.data.clone());
+            let p = self
+                .emit(Op::DataAddr(d), Some(IrTy::Ptr), e.span)
+                .unwrap_or(Value(0));
+            (p, self.i64c(found.data.len() as i64))
+        } else {
+            match found.data.read() {
+                Ok(bytes) => self.static_bytes(&bytes),
+                Err(why) => return self.unsupported(e.span, &why),
+            }
+        };
         self.store_at(d, 0, p);
         match found.kind {
             crate::embedfile::Kind::Dir => {}

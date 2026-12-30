@@ -22,6 +22,7 @@ mod exhaust;
 mod expr;
 mod iface;
 mod inherit;
+mod offsets;
 mod once;
 mod pat;
 mod plain;
@@ -164,6 +165,9 @@ pub struct Typed {
     /// The `const` texts that hold a copy of their own, as their source is changed while they are still
     /// used. Filled by `values::check`; lowering makes the copy.
     pub owned_views: std::sync::Mutex<std::collections::HashSet<DefId>>,
+    /// Variables a view outlives, with the outermost variable holding it: they are dropped with that one's
+    /// scope instead of their own. Filled by `values::check`.
+    pub kept_alive: std::sync::Mutex<std::collections::HashMap<DefId, DefId>>,
     /// Text arguments the value checker gives their own copy, because the same call changes or gives away
     /// what they point into. Filled by `values::check`.
     pub copied_args: std::sync::Mutex<std::collections::HashSet<(ModuleId, u32, u32)>>,
@@ -189,6 +193,8 @@ pub struct Typed {
     pub static_consts: std::collections::HashSet<DefId>,
     /// What each `embedText`, `embedBytes` and `embedDir` call reads, keyed by the call's file and span.
     pub embeds: HashMap<(ModuleId, u32, u32), std::sync::Arc<crate::embedfile::Embedded>>,
+    /// Lowering may leave large embedded files on disk, for the writer of the executable to copy.
+    pub stream_embeds: bool,
     /// For each interface: does it build on the library's `eq`, and on `hash`? (An `any` of such an
     /// interface keeps the matching function in its table.)
     pub iface_eq_hash: HashMap<DefId, (bool, bool)>,
@@ -587,6 +593,7 @@ pub(crate) struct Checker<'p> {
     derives: HashMap<DefId, Vec<String>>,
     /// Bounds to check once the types are known.
     pending_bounds: Vec<iface::PendingBound>,
+    pending_offsets: Vec<offsets::PendingOffset>,
     /// For a generic call, by where it starts: the argument that chose each type parameter.
     chosen_at: ChosenTypes,
     core_ifaces: HashMap<String, DefId>,
@@ -681,6 +688,7 @@ impl<'p> Checker<'p> {
             expr_tys: Vec::new(),
             asm_blocks: Vec::new(),
             pending_asm: Vec::new(),
+            pending_offsets: Vec::new(),
             file: ModuleId(0),
             scope: 0,
             self_ty: Vec::new(),
@@ -742,6 +750,7 @@ impl<'p> Checker<'p> {
         self.flush_sinks();
         self.flush_formats();
         self.flush_asm();
+        self.flush_offsets();
         let mut tys = HashMap::new();
         let entries = std::mem::take(&mut self.expr_tys);
         for (f, s, e, t) in entries {
@@ -803,6 +812,7 @@ impl<'p> Checker<'p> {
             .filter_map(|(d, n)| matches!(n, Node::Adt { .. }).then_some(*d))
             .collect();
         adt_defs.sort();
+        let adt_ids = adt_defs.clone();
         for d in adt_defs {
             let generics = self.adt_generics(d);
             let own = self.own_adt_ty(d);
@@ -835,6 +845,7 @@ impl<'p> Checker<'p> {
             }
             adts.insert(d, info);
         }
+        self.inherit_field_aligns(&adt_ids);
         self.check_finite_sizes(&adts);
         self.check_c_structs(&adts);
         self.check_inheritance(&adts);
@@ -894,6 +905,7 @@ impl<'p> Checker<'p> {
             passed_errors: self.passed_errors,
             moved_names: Default::default(),
             owned_views: Default::default(),
+            kept_alive: Default::default(),
             copied_args: Default::default(),
             linear,
             async_fns: {
@@ -920,6 +932,7 @@ impl<'p> Checker<'p> {
             member_uses: self.member_uses,
             static_consts,
             embeds: self.embeds,
+            stream_embeds: false,
             iface_eq_hash,
             implements: std::mem::take(&mut self.implements),
             tys,
@@ -1334,9 +1347,7 @@ impl<'p> Checker<'p> {
                 }
                 self.register_c_layout(file, def, &item.attrs);
                 self.check_field_layout_attrs(file, &d.members);
-                if matches!(item.kind, ItemKind::Struct(_)) {
-                    self.register_field_aligns(file, def, &d.members);
-                }
+                self.register_field_aligns(file, def, &d.members);
                 self.register_bit_fields(file, def, &d.members);
                 if item.mods.is_linear {
                     self.linear.insert(def);
@@ -1690,7 +1701,7 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `@align(n)` on a field of a struct: C's `aligned` on a member, which raises its alignment and never
+    /// `@align(n)` on a field of a struct or an obj: C's `aligned` on a member, which raises its alignment and never
     /// lowers it. A `@c struct` with a field aligned to 16 is itself an `@align(16)` one, which crosses by address.
     fn register_field_aligns(&mut self, file: ModuleId, def: DefId, members: &[Member]) {
         let aligns: Vec<u32> = members
@@ -1716,6 +1727,47 @@ impl<'p> Checker<'p> {
             layout.align = layout.align.max(16);
         }
         self.field_aligns.insert(def, aligns);
+    }
+
+    /// A field keeps its `@align` in the types that extend the one declaring it: the lists are made to
+    /// run over all the fields of a type, the bases' first, as `collect_fields` puts them.
+    fn inherit_field_aligns(&mut self, defs: &[DefId]) {
+        let own = self.field_aligns.clone();
+        for &d in defs {
+            if !matches!(self.def(d).kind, DefKind::Struct | DefKind::Obj) {
+                continue;
+            }
+            let all = self.chain_aligns(d, &own, 0);
+            if all.iter().any(|&n| n != 0) {
+                self.field_aligns.insert(d, all);
+            }
+        }
+    }
+
+    fn chain_aligns(&mut self, def: DefId, own: &HashMap<DefId, Vec<u32>>, depth: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        // A chain that goes on for ever is refused elsewhere.
+        if depth > 64 {
+            return out;
+        }
+        for b in self.bases_of(def) {
+            if let TyKind::Adt(bd, _) = self.kind_of(b) {
+                if matches!(self.def(bd).kind, DefKind::Obj | DefKind::Struct) {
+                    out.extend(self.chain_aligns(bd, own, depth + 1));
+                }
+            }
+        }
+        let fields = self
+            .def(def)
+            .members
+            .iter()
+            .filter(|&&m| self.def(m).kind == DefKind::Field)
+            .count();
+        match own.get(&def) {
+            Some(a) => out.extend_from_slice(a),
+            None => out.resize(out.len() + fields, 0),
+        }
+        out
     }
 
     /// `name: uint32 : 4`: the bit fields of a `@c struct`.

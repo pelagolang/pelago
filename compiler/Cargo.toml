@@ -21,3 +21,7 @@ path = "src/bin_runner.rs"
 [[bin]]
 name = "pelagoc"
 path = "src/bin_pelagoc.rs"
+
+[[bin]]
+name = "pelbind"
+path = "src/bin_pelbind.rs"

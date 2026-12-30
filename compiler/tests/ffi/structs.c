@@ -1,5 +1,6 @@
 /* The C side of the struct-by-value tests in `ffi_cli.rs`, built there by the system's C compiler. Every
  * function mixes up what it was given so that a wrong register or stack place shows in the result. */
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -179,6 +180,17 @@ API int32_t at_info(int32_t which) {
     default: return INFO(struct at_sixteen);
     }
 }
+API int32_t at_offset(int32_t which) {
+    switch (which) {
+    case 0: return (int32_t)offsetof(struct at_eight, y);
+    case 1: return (int32_t)offsetof(struct at_four, c);
+    case 2: return (int32_t)offsetof(struct at_packed, c);
+    case 3: return (int32_t)offsetof(struct at_sixteen, b);
+    default: return (int32_t)offsetof(union at_union, b);
+    }
+}
+struct at_cell { uint64_t v; };
+API int32_t at_address(struct at_cell *p) { p->v += 1; return (int32_t)((uintptr_t)p % 16); }
 API struct at_eight at_next(struct at_eight v) { v.x += 1; v.y += 1; return v; }
 API int64_t at_stacked(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, struct at_eight v) {
     return a + b + c + d + e + f + g + v.x * 1000 + (int64_t)v.y * 100000;

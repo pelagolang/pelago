@@ -433,12 +433,17 @@ fn run_inner(
     };
     let mut mem = vec![0u8; 16];
     let mut data_at = Vec::new();
-    for d in &m.data {
+    for (i, block) in m.data.iter().enumerate() {
+        // Only a module lowered for a build leaves files on disk, and nothing interprets one; read them all the same.
+        let d = match m.on_disk.get(&(i as u32)).map(|f| f.read()) {
+            Some(Ok(bytes)) => bytes,
+            _ => std::borrow::Cow::Borrowed(block.as_slice()),
+        };
         while !mem.len().is_multiple_of(16) {
             mem.push(0);
         }
         data_at.push(mem.len());
-        mem.extend_from_slice(d);
+        mem.extend_from_slice(&d);
     }
     while !mem.len().is_multiple_of(16) {
         mem.push(0);

@@ -79,16 +79,7 @@ pub fn textmate_grammar() -> String {
             "@DECLARATION@",
             hard_in(
                 Class::Declaration,
-                &[
-                    "fn",
-                    "struct",
-                    "enum",
-                    "interface",
-                    "impl",
-                    "obj",
-                    "mod",
-                    "pkg",
-                ],
+                &["fn", "struct", "enum", "interface", "impl", "obj", "mod"],
             )
             .join("|"),
         ),

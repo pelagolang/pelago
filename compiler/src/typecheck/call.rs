@@ -158,7 +158,13 @@ impl<'p> Checker<'p> {
     // ---- Fields -------------------------------------------------------------------------------------
 
     /// A field of a struct or obj (including its bases): its type, with type arguments filled in.
-    fn find_field(&mut self, def: DefId, args: &[Ty], name: &str, span: Span) -> Option<Ty> {
+    pub(super) fn find_field(
+        &mut self,
+        def: DefId,
+        args: &[Ty],
+        name: &str,
+        span: Span,
+    ) -> Option<Ty> {
         if let Some(f) = self.res.member(def, name) {
             if self.def(f).kind == DefKind::Field {
                 let d = self.def(f);
@@ -1020,6 +1026,10 @@ impl<'p> Checker<'p> {
                 let map = self.generic_map(&sig.generics, explicit, e.span);
                 self.note_call(e.span, def, &map);
                 let name = d.name.clone();
+                if name == "offsetOf" && self.is_ffi_def(def) {
+                    let of = sig.generics.first().and_then(|g| map.get(g).copied());
+                    self.note_offset_of(e, of);
+                }
                 self.match_args(&sig.params, &map, args, e.span, &name, Some(def));
                 let ret = self.tt.subst(sig.ret, &map);
                 if let Exp::Is(want) = exp {
@@ -1086,7 +1096,7 @@ impl<'p> Checker<'p> {
             self.nodes.get(&def),
             Some(Node::Fn { f, .. }) if matches!(f.body, FnBody::None)
         );
-        if outside && !core {
+        if outside && !core && !(name == "offsetOf" && self.is_ffi_def(def)) {
             self.err(
                 Code::NotAtCompileTime,
                 e.span,
@@ -1136,7 +1146,7 @@ impl<'p> Checker<'p> {
         };
         match crate::embedfile::load(self.program, self.file, kind, &path) {
             Ok(found) => {
-                self.embedded += found.data.len() as u64;
+                self.embedded += found.data.len();
                 if self.embedded > crate::embedfile::TOTAL_LIMIT {
                     self.err(
                         Code::BadEmbed,

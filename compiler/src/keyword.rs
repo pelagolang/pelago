@@ -97,8 +97,8 @@ keywords! {
     Type => "type", Soft;
     /// A module, usually one file.
     Mod => "mod", Hard;
-    /// Reserved: a bundle of modules that is built and shared together.
-    Pkg => "pkg", Hard;
+    /// Only in `pub pkg`: visible inside the package, not outside.
+    Pkg => "pkg", Soft;
     Import => "import", Hard;
     /// Alternative spelling of `pub` for re-exports.
     Export => "export", Hard;
