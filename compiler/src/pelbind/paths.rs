@@ -37,6 +37,9 @@ pub struct Search {
     pub user: Vec<String>,
     /// The target's system directories, searched after the builtin headers.
     pub system: Vec<String>,
+    /// Search them before the builtin headers: MSVC's headers and the Windows SDK bring their own `stddef.h`
+    /// and the rest, which differ from GCC's (`max_align_t` is a `double` there).
+    pub system_first: bool,
 }
 
 /// A header that was found.
@@ -50,8 +53,15 @@ pub struct Found {
 impl Search {
     fn dirs(&self) -> impl Iterator<Item = &str> {
         let user = self.user.iter().map(String::as_str);
-        user.chain([BUILTIN_DIR])
-            .chain(self.system.iter().map(String::as_str))
+        let system = self.system.iter().map(String::as_str);
+        let (before, after) = if self.system_first {
+            (None, Some(BUILTIN_DIR))
+        } else {
+            (Some(BUILTIN_DIR), None)
+        };
+        user.chain(before)
+            .chain(system)
+            .chain(after)
             .chain([FALLBACK_DIR])
     }
 

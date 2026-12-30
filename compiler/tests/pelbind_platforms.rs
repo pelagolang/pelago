@@ -44,17 +44,17 @@ fn assertions(header: &str, facts: &str) -> String {
     c
 }
 
-/// Binds `header`, type checks the result and lets `compiler` check the layouts.
-fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]) {
+/// Binds `header`, type checks the result and lets `compiler` check the layouts. Gives what went wrong, so
+/// that one run reports every header.
+fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]) -> String {
     let dir = scratch(&header.replace(['/', '.'], "-"));
     let out = dir.join("bindings.pel");
     let out = out.to_str().expect("a UTF-8 path");
     let bound = pelbind(&[&[header, "-o", out], options].concat());
-    assert!(
-        bound.status.success(),
-        "{header}: {}",
-        String::from_utf8_lossy(&bound.stderr)
-    );
+    let failed = |o: &Output| format!("{header}: {}\n", String::from_utf8_lossy(&o.stderr));
+    if !bound.status.success() {
+        return failed(&bound);
+    }
     // Bindings for another system are compiled for it: `ffi.clong` has that system's width there.
     let checked = if options.contains(&"--target") {
         let mut source = std::fs::read_to_string(out).expect("the bindings");
@@ -69,13 +69,13 @@ fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]
     } else {
         run(env!("CARGO_BIN_EXE_pelago"), &["check", out])
     };
-    assert!(
-        checked.status.success(),
-        "{header}: {}",
-        String::from_utf8_lossy(&checked.stderr)
-    );
+    if !checked.status.success() {
+        return failed(&checked);
+    }
     let layouts = pelbind(&[&[header, "--layouts"], options].concat());
-    assert!(layouts.status.success(), "{header}");
+    if !layouts.status.success() {
+        return failed(&layouts);
+    }
     let c = dir.join("layouts.c");
     std::fs::write(
         &c,
@@ -85,12 +85,11 @@ fn agrees(header: &str, options: &[&str], compiler: &str, compiler_args: &[&str]
     let mut args = compiler_args.to_vec();
     args.extend(["-fsyntax-only", "-w", c.to_str().expect("a UTF-8 path")]);
     let compiled = run(compiler, &args);
-    assert!(
-        compiled.status.success(),
-        "{header}: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
+    if !compiled.status.success() {
+        return failed(&compiled);
+    }
     let _ = std::fs::remove_dir_all(dir);
+    String::new()
 }
 
 const MINGW: &str = "/usr/x86_64-w64-mingw32";
@@ -105,12 +104,14 @@ fn mingw_headers() {
         return;
     }
     let windows = ["--target", "windows", "--sysroot", MINGW];
+    let mut failures = String::new();
     for header in ["stdio.h", "stdlib.h", "string.h"] {
-        agrees(header, &windows, gcc, &[]);
+        failures += &agrees(header, &windows, gcc, &[]);
     }
     for header in ["windows.h", "winsock2.h"] {
-        agrees(header, &[&windows[..], &["--allow", ""]].concat(), gcc, &[]);
+        failures += &agrees(header, &[&windows[..], &["--allow", ""]].concat(), gcc, &[]);
     }
+    assert!(failures.is_empty(), "{failures}");
 }
 
 #[test]
@@ -121,17 +122,20 @@ fn windows_sdk_headers() {
         eprintln!("skipped: clang is not installed");
         return;
     }
+    let mut failures = String::new();
     for header in ["stdio.h", "stdlib.h", "string.h"] {
-        agrees(header, &[], "clang", &[]);
+        failures += &agrees(header, &[], "clang", &[]);
     }
     for header in ["windows.h", "winsock2.h"] {
-        agrees(header, &["--allow", ""], "clang", &[]);
+        failures += &agrees(header, &["--allow", ""], "clang", &[]);
     }
+    assert!(failures.is_empty(), "{failures}");
 }
 
 #[test]
 #[cfg(target_os = "macos")]
 fn macos_sdk_headers() {
+    let mut failures = String::new();
     for header in [
         "stdio.h",
         "stdlib.h",
@@ -148,6 +152,7 @@ fn macos_sdk_headers() {
         "sqlite3.h",
         "zlib.h",
     ] {
-        agrees(header, &[], "clang", &[]);
+        failures += &agrees(header, &[], "clang", &[]);
     }
+    assert!(failures.is_empty(), "{failures}");
 }

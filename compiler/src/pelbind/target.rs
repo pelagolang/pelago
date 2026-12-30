@@ -134,6 +134,12 @@ impl Target {
                 ("__SSE2__", "1"),
             ]);
         }
+        // Darwin is not ELF, does not call itself Unix, and spells the 64-bit types `long long`.
+        let wide = if self.os == Os::MacOs {
+            ("long long int", "long long unsigned int")
+        } else {
+            ("long int", "long unsigned int")
+        };
         match self.os {
             Os::Linux | Os::MacOs => d.extend([
                 ("__GNUC__", "12"),
@@ -142,9 +148,6 @@ impl Target {
                 ("__GNUC_STDC_INLINE__", "1"),
                 ("__LP64__", "1"),
                 ("_LP64", "1"),
-                ("__ELF__", "1"),
-                ("__unix__", "1"),
-                ("__unix", "1"),
                 ("__LONG_MAX__", "0x7fffffffffffffffL"),
                 ("__SIZEOF_LONG__", "8"),
                 ("__SIZEOF_WCHAR_T__", "4"),
@@ -152,8 +155,8 @@ impl Target {
                 ("__SIZE_TYPE__", "long unsigned int"),
                 ("__PTRDIFF_TYPE__", "long int"),
                 ("__WINT_TYPE__", "unsigned int"),
-                ("__INT64_TYPE__", "long int"),
-                ("__UINT64_TYPE__", "long unsigned int"),
+                ("__INT64_TYPE__", wide.0),
+                ("__UINT64_TYPE__", wide.1),
                 ("__INTPTR_TYPE__", "long int"),
                 ("__UINTPTR_TYPE__", "long unsigned int"),
                 ("__INTMAX_TYPE__", "long int"),
@@ -178,10 +181,27 @@ impl Target {
             ]),
         }
         match (self.os, self.arch) {
-            (Os::Linux, _) => {
-                d.extend([("__linux__", "1"), ("__linux", "1"), ("__gnu_linux__", "1")])
+            (Os::Linux, _) => d.extend([
+                ("__linux__", "1"),
+                ("__linux", "1"),
+                ("__gnu_linux__", "1"),
+                ("__ELF__", "1"),
+                ("__unix__", "1"),
+                ("__unix", "1"),
+            ]),
+            (Os::MacOs, arch) => {
+                d.extend([
+                    ("__APPLE__", "1"),
+                    ("__MACH__", "1"),
+                    ("__LITTLE_ENDIAN__", "1"),
+                    // The oldest release Apple silicon runs; the SDK's availability marks read it.
+                    ("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "110000"),
+                ]);
+                // Apple's headers know the architecture by this name.
+                if arch == Arch::Aarch64 {
+                    d.extend([("__arm64__", "1"), ("__arm64", "1")]);
+                }
             }
-            (Os::MacOs, _) => d.extend([("__APPLE__", "1"), ("__MACH__", "1")]),
             (Os::Windows, _) if self.gnu => {}
             (Os::Windows, Arch::X86_64) => d.extend([("_M_X64", "100"), ("_M_AMD64", "100")]),
             (Os::Windows, Arch::Aarch64) => d.push(("_M_ARM64", "1")),
@@ -282,4 +302,28 @@ fn windows_dirs(sysroot: &str, include: Option<&str>) -> Vec<String> {
         );
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_silicon_is_named_as_apple_headers_ask() {
+        let mac = Target {
+            os: Os::MacOs,
+            arch: Arch::Aarch64,
+            gnu: false,
+        }
+        .predefined();
+        assert!(mac.contains("#define __arm64__ 1") && mac.contains("#define __APPLE__ 1"));
+        assert!(!mac.contains("__ELF__"));
+        let linux = Target {
+            os: Os::Linux,
+            arch: Arch::Aarch64,
+            gnu: false,
+        }
+        .predefined();
+        assert!(linux.contains("#define __ELF__ 1") && !linux.contains("__arm64__"));
+    }
 }
