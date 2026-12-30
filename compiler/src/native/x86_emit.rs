@@ -713,7 +713,13 @@ impl Em<'_, '_> {
             }
             op::MEMCOPY => {
                 let (to, from) = (self.mem(&ops[0]), self.mem(&ops[1]));
-                self.copy_bytes(to, from, imm(&ops[2]) as i32);
+                let n = imm(&ops[2]) as i32;
+                if n == 16 {
+                    self.env.a.movups_load(x86::Xmm(15), from);
+                    self.env.a.movups_store(to, x86::Xmm(15));
+                } else {
+                    self.copy_bytes(to, from, n);
+                }
             }
             op::REP_MOVSB => self.env.a.rep_movsb(),
             op::DATAADDR => {
