@@ -387,7 +387,7 @@ pub fn ir_or_run(
     }
     let resolved = crate::resolve::resolve(&program);
     timer.lap("resolve names");
-    let typed = crate::typecheck::check(&program, &resolved);
+    let mut typed = crate::typecheck::check(&program, &resolved);
     timer.lap("type check");
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
@@ -417,6 +417,9 @@ pub fn ir_or_run(
             std::process::exit(2);
         }
     }
+    // A plain build of an executable copies large embedded files straight into it.
+    typed.stream_embeds =
+        cmd == "build" && !flags.contains(&"--jit") && library_flag(flags).is_none();
     let lowered = crate::lower::lower_with(&program, &resolved, &typed, language_heap, concurrent);
     timer.lap("lower to IR");
     crate::diag::emit(&program, &lowered.diagnostics);
@@ -838,6 +841,50 @@ pub(crate) fn test_image(
     compile(module, "main", &opts).map_err(|e| e.to_string())
 }
 
+/// Writes the executable, putting the embedded files that code generation left out where they belong.
+fn write_image(
+    target: &std::path::Path,
+    image: &[u8],
+    module: &crate::ir::Module,
+) -> Result<(), String> {
+    use std::io::Write;
+    let hole = module.hole.load(std::sync::atomic::Ordering::Relaxed);
+    if hole == 0 {
+        return std::fs::write(target, image).map_err(|e| e.to_string());
+    }
+    let left_out = crate::native::used_files_on_disk(module);
+    // Writing over a file the program embeds would empty it before it was copied.
+    if module.on_disk.values().any(|f| f.reads(target)) {
+        return Err("the program embeds this file".to_string());
+    }
+    let written = (|| {
+        let io = |e: std::io::Error| e.to_string();
+        // A new file, not the old one emptied: ext4 writes an emptied and refilled file to the disk before
+        // closing it, which would cost more than the whole build.
+        if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+            std::fs::remove_file(target).map_err(io)?;
+        }
+        let mut out = std::fs::File::create(target).map_err(io)?;
+        out.write_all(&image[..hole]).map_err(io)?;
+        for (i, len) in left_out {
+            module.on_disk[&i].write_to(&mut out)?;
+            out.write_all(&[0; 16][..(len.next_multiple_of(16) - len) as usize])
+                .map_err(io)?;
+        }
+        out.write_all(&image[hole..]).map_err(io)?;
+        // A Mach-O file carries a signature over all of itself, which could not be made without the files.
+        if image.starts_with(&0xFEED_FACF_u32.to_le_bytes()) {
+            drop(out);
+            crate::native::macho::sign_file(target).map_err(io)?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    written
+}
+
 /// Builds a native executable (`build`) or builds it into a temporary file and runs it (`run --native`).
 #[allow(clippy::too_many_arguments)]
 fn native_build(
@@ -1127,7 +1174,7 @@ fn native_build(
             }
         )),
     };
-    if let Err(e) = std::fs::write(&target, &image) {
+    if let Err(e) = write_image(&target, &image, module) {
         eprintln!("cannot write `{}`: {e}", target.display());
         std::process::exit(2);
     }
@@ -1171,7 +1218,8 @@ fn native_build(
         return;
     }
     if build {
-        println!("wrote {} ({} bytes)", target.display(), image.len());
+        let size = std::fs::metadata(&target).map_or(image.len() as u64, |m| m.len());
+        println!("wrote {} ({size} bytes)", target.display());
         return;
     }
     run_built(&target, flags, prog_args, true);
