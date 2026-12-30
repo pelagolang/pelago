@@ -1,0 +1,135 @@
+//~ 32-byte lane operations: one instruction each under `--cpu=x86-64-v3`, two halves elsewhere.
+use std.simd.lanes
+
+fn check_int8() {
+    const x: lanes<int8, 32> = lanes<int8, 32>.counting(-30, 2)
+    const y: lanes<int8, 32> = lanes<int8, 32>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_uint8() {
+    const x: lanes<uint8, 32> = lanes<uint8, 32>.counting(40, 5)
+    const y: lanes<uint8, 32> = lanes<uint8, 32>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_int16() {
+    const x: lanes<int16, 16> = lanes<int16, 16>.counting(-30, 2)
+    const y: lanes<int16, 16> = lanes<int16, 16>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_uint16() {
+    const x: lanes<uint16, 16> = lanes<uint16, 16>.counting(40, 5)
+    const y: lanes<uint16, 16> = lanes<uint16, 16>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_int32() {
+    const x: lanes<int32, 8> = lanes<int32, 8>.counting(-30, 2)
+    const y: lanes<int32, 8> = lanes<int32, 8>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_uint32() {
+    const x: lanes<uint32, 8> = lanes<uint32, 8>.counting(40, 5)
+    const y: lanes<uint32, 8> = lanes<uint32, 8>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_int() {
+    const x: lanes<int, 4> = lanes<int, 4>.counting(-30, 2)
+    const y: lanes<int, 4> = lanes<int, 4>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_uint64() {
+    const x: lanes<uint64, 4> = lanes<uint64, 4>.counting(40, 5)
+    const y: lanes<uint64, 4> = lanes<uint64, 4>.counting(1, 1)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x & y, x | y, x ^ y)
+    print(x.wrappingAdd(y), x.wrappingSub(y))
+    print(x.addSat(y), x.subSat(y))
+}
+
+fn check_float32() {
+    const x: lanes<float32, 8> = lanes<float32, 8>.counting(-30.0, 2.5)
+    const y: lanes<float32, 8> = lanes<float32, 8>.counting(1.0, 1.0)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x * y)
+    print(x / y)
+    print(y.sqrt())
+}
+
+fn check_float() {
+    const x: lanes<float, 4> = lanes<float, 4>.counting(-30.0, 2.5)
+    const y: lanes<float, 4> = lanes<float, 4>.counting(1.0, 1.0)
+    print(x + y)
+    print(x - y)
+    print(x.min(y))
+    print(x.max(y))
+    print(x * y)
+    print(x / y)
+    print(y.sqrt())
+}
+
+fn main() {
+    check_int8()
+    check_uint8()
+    check_int16()
+    check_uint16()
+    check_int32()
+    check_uint32()
+    check_int()
+    check_uint64()
+    check_float32()
+    check_float()
+}

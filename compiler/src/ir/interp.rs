@@ -1924,6 +1924,8 @@ impl Machine<'_> {
                     }
                 }
             }
+            // Only `--cpu=x86-64-v3` builds make it, and the command line keeps that from the interpreter.
+            Op::VecWide(..) => return Err("a 32-byte vector operation".to_string()),
             Op::VBin(o, a, b) => {
                 let (x, y) = (get(a), get(b));
                 if let VBin::Build = o {

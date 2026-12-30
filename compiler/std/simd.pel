@@ -70,42 +70,42 @@ impl lanenumber for int8 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 16 { return false }
+        if n != 16 && n != 32 { return false }
         if op == 4 {
-            rtVecBin(5, out, b)
+            rtVecBinW(5, out, b, n == 32)
             return true
         }
         if op == 5 {
-            rtVecBin(8, out, b)
+            rtVecBinW(8, out, b, n == 32)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 32)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 32)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 32)
             return true
         }
         if op == 9 {
-            rtVecBin(19, out, b)
+            rtVecBinW(19, out, b, n == 32)
             return true
         }
         if op == 10 {
-            rtVecBin(23, out, b)
+            rtVecBinW(23, out, b, n == 32)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(2, out, b)
+            rtVecCheckedW(2, out, b, n == 32)
             return true
         }
         if op == 1 {
-            rtVecChecked(3, out, b)
+            rtVecCheckedW(3, out, b, n == 32)
             return true
         }
         false
@@ -172,54 +172,54 @@ impl lanenumber for int16 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 8 { return false }
+        if n != 8 && n != 16 { return false }
         if op == 4 {
-            rtVecBin(6, out, b)
+            rtVecBinW(6, out, b, n == 16)
             return true
         }
         if op == 5 {
-            rtVecBin(9, out, b)
+            rtVecBinW(9, out, b, n == 16)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 16)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 16)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 16)
             return true
         }
         if op == 9 {
-            rtVecBin(20, out, b)
+            rtVecBinW(20, out, b, n == 16)
             return true
         }
         if op == 10 {
-            rtVecBin(24, out, b)
+            rtVecBinW(24, out, b, n == 16)
             return true
         }
         if op == 11 {
-            rtVecBin(27, out, b)
+            rtVecBinW(27, out, b, n == 16)
             return true
         }
         if op == 13 {
-            rtVecBin(32, out, b)
+            rtVecBinW(32, out, b, n == 16)
             return true
         }
         if op == 14 {
-            rtVecBin(33, out, b)
+            rtVecBinW(33, out, b, n == 16)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(6, out, b)
+            rtVecCheckedW(6, out, b, n == 16)
             return true
         }
         if op == 1 {
-            rtVecChecked(7, out, b)
+            rtVecCheckedW(7, out, b, n == 16)
             return true
         }
         false
@@ -286,34 +286,34 @@ impl lanenumber for int32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 4 {
-            rtVecBin(7, out, b)
+            rtVecBinW(7, out, b, n == 8)
             return true
         }
         if op == 5 {
-            rtVecBin(10, out, b)
+            rtVecBinW(10, out, b, n == 8)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 8)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 8)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 8)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(10, out, b)
+            rtVecCheckedW(10, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecChecked(11, out, b)
+            rtVecCheckedW(11, out, b, n == 8)
             return true
         }
         false
@@ -380,34 +380,34 @@ impl lanenumber for int {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 4 {
-            rtVecBin(0, out, b)
+            rtVecBinW(0, out, b, n == 4)
             return true
         }
         if op == 5 {
-            rtVecBin(1, out, b)
+            rtVecBinW(1, out, b, n == 4)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 4)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 4)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 4)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(14, out, b)
+            rtVecCheckedW(14, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecChecked(15, out, b)
+            rtVecCheckedW(15, out, b, n == 4)
             return true
         }
         false
@@ -447,50 +447,50 @@ impl lanenumber for uint8 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 16 { return false }
+        if n != 16 && n != 32 { return false }
         if op == 4 {
-            rtVecBin(5, out, b)
+            rtVecBinW(5, out, b, n == 32)
             return true
         }
         if op == 5 {
-            rtVecBin(8, out, b)
+            rtVecBinW(8, out, b, n == 32)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 32)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 32)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 32)
             return true
         }
         if op == 9 {
-            rtVecBin(21, out, b)
+            rtVecBinW(21, out, b, n == 32)
             return true
         }
         if op == 10 {
-            rtVecBin(25, out, b)
+            rtVecBinW(25, out, b, n == 32)
             return true
         }
         if op == 13 {
-            rtVecBin(30, out, b)
+            rtVecBinW(30, out, b, n == 32)
             return true
         }
         if op == 14 {
-            rtVecBin(31, out, b)
+            rtVecBinW(31, out, b, n == 32)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(0, out, b)
+            rtVecCheckedW(0, out, b, n == 32)
             return true
         }
         if op == 1 {
-            rtVecChecked(1, out, b)
+            rtVecCheckedW(1, out, b, n == 32)
             return true
         }
         false
@@ -557,46 +557,46 @@ impl lanenumber for uint16 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 8 { return false }
+        if n != 8 && n != 16 { return false }
         if op == 4 {
-            rtVecBin(6, out, b)
+            rtVecBinW(6, out, b, n == 16)
             return true
         }
         if op == 5 {
-            rtVecBin(9, out, b)
+            rtVecBinW(9, out, b, n == 16)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 16)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 16)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 16)
             return true
         }
         if op == 9 {
-            rtVecBin(22, out, b)
+            rtVecBinW(22, out, b, n == 16)
             return true
         }
         if op == 10 {
-            rtVecBin(26, out, b)
+            rtVecBinW(26, out, b, n == 16)
             return true
         }
         if op == 11 {
-            rtVecBin(27, out, b)
+            rtVecBinW(27, out, b, n == 16)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(4, out, b)
+            rtVecCheckedW(4, out, b, n == 16)
             return true
         }
         if op == 1 {
-            rtVecChecked(5, out, b)
+            rtVecCheckedW(5, out, b, n == 16)
             return true
         }
         false
@@ -663,34 +663,34 @@ impl lanenumber for uint32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 4 {
-            rtVecBin(7, out, b)
+            rtVecBinW(7, out, b, n == 8)
             return true
         }
         if op == 5 {
-            rtVecBin(10, out, b)
+            rtVecBinW(10, out, b, n == 8)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 8)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 8)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 8)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(8, out, b)
+            rtVecCheckedW(8, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecChecked(9, out, b)
+            rtVecCheckedW(9, out, b, n == 8)
             return true
         }
         false
@@ -757,34 +757,34 @@ impl lanenumber for uint64 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 4 {
-            rtVecBin(0, out, b)
+            rtVecBinW(0, out, b, n == 4)
             return true
         }
         if op == 5 {
-            rtVecBin(1, out, b)
+            rtVecBinW(1, out, b, n == 4)
             return true
         }
         if op == 6 {
-            rtVecBin(2, out, b)
+            rtVecBinW(2, out, b, n == 4)
             return true
         }
         if op == 7 {
-            rtVecBin(3, out, b)
+            rtVecBinW(3, out, b, n == 4)
             return true
         }
         if op == 8 {
-            rtVecBin(4, out, b)
+            rtVecBinW(4, out, b, n == 4)
             return true
         }
         /// Checked: stops if a lane does not fit.
         if op == 0 {
-            rtVecChecked(12, out, b)
+            rtVecCheckedW(12, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecChecked(13, out, b)
+            rtVecCheckedW(13, out, b, n == 4)
             return true
         }
         false
@@ -837,33 +837,33 @@ impl lanenumber for float32 {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 4 { return false }
+        if n != 4 && n != 8 { return false }
         if op == 0 {
-            rtVecBin(11, out, b)
+            rtVecBinW(11, out, b, n == 8)
             return true
         }
         if op == 1 {
-            rtVecBin(12, out, b)
+            rtVecBinW(12, out, b, n == 8)
             return true
         }
         if op == 2 {
-            rtVecBin(13, out, b)
+            rtVecBinW(13, out, b, n == 8)
             return true
         }
         if op == 3 {
-            rtVecBin(14, out, b)
+            rtVecBinW(14, out, b, n == 8)
             return true
         }
         if op == 12 {
-            rtVecBin(28, out, b)
+            rtVecBinW(28, out, b, n == 8)
             return true
         }
         if op == 13 {
-            rtVecBin(34, out, b)
+            rtVecBinW(34, out, b, n == 8)
             return true
         }
         if op == 14 {
-            rtVecBin(35, out, b)
+            rtVecBinW(35, out, b, n == 8)
             return true
         }
         false
@@ -935,33 +935,33 @@ impl lanenumber for float {
 
     @inline_always
     fn laneVector(self, op: int, n: int, out: ptr, b: ptr) -> bool {
-        if n != 2 { return false }
+        if n != 2 && n != 4 { return false }
         if op == 0 {
-            rtVecBin(15, out, b)
+            rtVecBinW(15, out, b, n == 4)
             return true
         }
         if op == 1 {
-            rtVecBin(16, out, b)
+            rtVecBinW(16, out, b, n == 4)
             return true
         }
         if op == 2 {
-            rtVecBin(17, out, b)
+            rtVecBinW(17, out, b, n == 4)
             return true
         }
         if op == 3 {
-            rtVecBin(18, out, b)
+            rtVecBinW(18, out, b, n == 4)
             return true
         }
         if op == 12 {
-            rtVecBin(29, out, b)
+            rtVecBinW(29, out, b, n == 4)
             return true
         }
         if op == 13 {
-            rtVecBin(36, out, b)
+            rtVecBinW(36, out, b, n == 4)
             return true
         }
         if op == 14 {
-            rtVecBin(37, out, b)
+            rtVecBinW(37, out, b, n == 4)
             return true
         }
         false

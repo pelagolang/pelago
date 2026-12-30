@@ -81,6 +81,7 @@ fn candidates(f: &Func, dom: &Dom, lp: &Loop, home: &[u32], defs: &[Option<usize
                         | Op::CallPtr(..)
                         | Op::CallForeign(..)
                         | Op::MemCopy(..)
+                        | Op::VecWide(..)
                         | Op::Alloc(_)
                         | Op::Realloc(..)
                         | Op::Os(..)

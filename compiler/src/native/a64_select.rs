@@ -1133,6 +1133,7 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
+            Op::VecWide(..) => unreachable!("`--cpu` levels are x86-64 only"),
             Op::Asm(a, p) => {
                 let buf = self.vr(*p);
                 let id = self.mf.asm.len() as i64;

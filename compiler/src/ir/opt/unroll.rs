@@ -43,10 +43,12 @@ fn k_for(size: usize) -> usize {
 fn pays(f: &Func, params: &[Value], body: &Block, back: &Target, k: usize) -> bool {
     // A loop that writes memory is bound by the store port or the cache, not by its counter.
     if k < 2
-        || body
-            .insts
-            .iter()
-            .any(|i| matches!(f.insts[*i].op, Op::Store(..) | Op::MemCopy(..)))
+        || body.insts.iter().any(|i| {
+            matches!(
+                f.insts[*i].op,
+                Op::Store(..) | Op::MemCopy(..) | Op::VecWide(..)
+            )
+        })
     {
         return false;
     }

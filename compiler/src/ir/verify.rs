@@ -237,6 +237,7 @@ fn inputs(op: &Op) -> Vec<Value> {
         | Op::Store(a, b)
         | Op::PtrAdd(a, b)
         | Op::ScanSet(a, b)
+        | Op::VecWide(_, a, b)
         | Op::Realloc(a, b)
         | Op::CtxSwitch(a, b)
         | Op::Print(a, b) => {
@@ -297,6 +298,12 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
     let t = |x: Value| ty_of(f, x);
     let result_ty = inst.result.and_then(|r| ty_of(f, r));
     match &inst.op {
+        Op::VecWide(k, out, b) => {
+            let makes = (*k >= 64).then_some(IrTy::I64);
+            if t(*out) != Some(IrTy::Ptr) || t(*b) != Some(IrTy::Ptr) || result_ty != makes {
+                e.push("a 32-byte vector operation takes two pointers".to_string());
+            }
+        }
         Op::Asm(_, p) => {
             if t(*p) != Some(IrTy::Ptr) || result_ty.is_some() {
                 e.push("`asm` takes a ptr and makes nothing".to_string());

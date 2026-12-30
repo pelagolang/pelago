@@ -273,6 +273,12 @@ impl W<'_> {
                 }
                 self.val(*a);
             }
+            Op::VecWide(k, a, b) => {
+                tag(self, 35);
+                self.num(u64::from(*k));
+                self.val(*a);
+                self.val(*b);
+            }
             Op::VBin(o, a, b) => {
                 tag(self, 12);
                 put_vbin(self, *o);
@@ -601,6 +607,7 @@ impl<'a> R<'a> {
             7 => Op::Neg(self.val()?),
             8 => Op::FUn(get_fun(self)?, self.val()?),
             34 => Op::Bits(get_bits(self)?, self.val()?),
+            35 => Op::VecWide(u8::try_from(self.num()?).ok()?, self.val()?, self.val()?),
             31 => Op::ScanSet(self.val()?, self.val()?),
             9 => Op::Scan(get_scan(self)?, self.val()?),
             10 => Op::Not(self.val()?),

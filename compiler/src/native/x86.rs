@@ -1220,6 +1220,133 @@ impl Asm {
         self.bytes(&[order]);
     }
 
+    // ---- AVX2 (`--cpu=x86-64-v3`) ------------------------------------------------------------------
+
+    /// A 256-bit VEX instruction of the `0F` map: `dst = src1 op rm`. `pp` 0 none, 1 `66`, 2 `F3`. An
+    /// instruction with one source names register 0 as `src1`.
+    fn vex(&mut self, pp: u8, opcode: u8, dst: u8, src1: u8, rm: Rm) {
+        let (x, b) = match &rm {
+            Rm::Reg(r) => (0, *r >> 3),
+            Rm::Mem(m) => (m.index.map_or(0, |(i, _)| i.0 >> 3), m.base.0 >> 3),
+            _ => (0, 0),
+        };
+        self.byte(0xC4);
+        self.byte(((dst >> 3) ^ 1) << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | 1);
+        self.byte((!src1 & 15) << 3 | 1 << 2 | pp);
+        self.byte(opcode);
+        self.modrm(dst, rm, 0);
+    }
+
+    /// `Op::VecWide` on the 32 bytes at `[out]` and `[b]`, the result to `[out]`. Uses `ymm12` to `ymm15` and
+    /// ends with `vzeroupper`, so the SSE code around it pays nothing.
+    pub fn vec_wide(&mut self, k: u8, out: Reg, b: Reg, flags: Option<Reg>) {
+        const X: u8 = 12;
+        const Y: u8 = 13;
+        const R: u8 = 14;
+        const T: u8 = 15;
+        // `vmovdqu`
+        self.vex(2, 0x6F, X, 0, Rm::Mem(mem(out, 0)));
+        self.vex(2, 0x6F, Y, 0, Rm::Mem(mem(b, 0)));
+        if k < 64 {
+            const INT: [VAlu; 11] = [
+                VAlu::Add,
+                VAlu::Sub,
+                VAlu::And,
+                VAlu::Or,
+                VAlu::Xor,
+                VAlu::AddB,
+                VAlu::AddH,
+                VAlu::AddS,
+                VAlu::SubB,
+                VAlu::SubH,
+                VAlu::SubS,
+            ];
+            const FLOAT: [Sse; 4] = [Sse::Add, Sse::Sub, Sse::Mul, Sse::Div];
+            const MORE: [VAlu; 9] = [
+                VAlu::QAddSB,
+                VAlu::QAddSH,
+                VAlu::QAddUB,
+                VAlu::QAddUH,
+                VAlu::QSubSB,
+                VAlu::QSubSH,
+                VAlu::QSubUB,
+                VAlu::QSubUH,
+                VAlu::MulH,
+            ];
+            const MINMAX: [VAlu; 4] = [VAlu::UMinB, VAlu::UMaxB, VAlu::SMinH, VAlu::SMaxH];
+            let n = usize::from(k);
+            match k {
+                0..=10 => self.vex(1, INT[n] as u8, R, X, Rm::Reg(Y)),
+                // `ps` has no prefix, `pd` has `66`.
+                11..=18 => self.vex(
+                    u8::from(n >= 15),
+                    FLOAT[(n - 11) % 4] as u8,
+                    R,
+                    X,
+                    Rm::Reg(Y),
+                ),
+                19..=27 => self.vex(1, MORE[n - 19] as u8, R, X, Rm::Reg(Y)),
+                28 | 29 => self.vex(u8::from(k == 29), Sse::Sqrt as u8, R, 0, Rm::Reg(Y)),
+                30..=33 => self.vex(1, MINMAX[n - 30] as u8, R, X, Rm::Reg(Y)),
+                34..=37 => {
+                    let op = if k.is_multiple_of(2) {
+                        Sse::Min
+                    } else {
+                        Sse::Max
+                    };
+                    self.vex(u8::from(k >= 36), op as u8, R, X, Rm::Reg(Y));
+                }
+                _ => panic!("no AVX2 form of vector operation {k}"),
+            }
+            self.vex(2, 0x7F, R, 0, Rm::Mem(mem(out, 0)));
+        } else {
+            let kind = k - 64;
+            let (size, signed, subtract) = (kind / 4, kind & 2 != 0, kind & 1 != 0);
+            let op = [
+                [VAlu::AddB, VAlu::AddH, VAlu::AddS, VAlu::Add],
+                [VAlu::SubB, VAlu::SubH, VAlu::SubS, VAlu::Sub],
+            ][usize::from(subtract)][usize::from(size)];
+            let (and, or, xor) = (VAlu::And as u8, VAlu::Or as u8, VAlu::Xor as u8);
+            self.vex(1, op as u8, R, X, Rm::Reg(Y));
+            self.vex(2, 0x7F, R, 0, Rm::Mem(mem(out, 0)));
+            // The top bit of each lane of `T` ends up set when the lane did not fit.
+            if signed {
+                // add: `(x ^ r) & (y ^ r)`; sub: `(x ^ y) & (x ^ r)`.
+                self.vex(1, xor, T, X, Rm::Reg(if subtract { Y } else { R }));
+                self.vex(1, xor, Y, if subtract { X } else { Y }, Rm::Reg(R));
+                self.vex(1, and, T, T, Rm::Reg(Y));
+            } else {
+                // add: `(x & y) | ((x | y) & !r)`; sub: `(!x & y) | ((!x | y) & r)`.
+                if subtract {
+                    // `vpcmpeqd` gives all ones.
+                    self.vex(1, VAlu::EqS as u8, T, T, Rm::Reg(T));
+                    self.vex(1, xor, X, X, Rm::Reg(T));
+                }
+                self.vex(1, and, T, X, Rm::Reg(Y));
+                self.vex(1, or, X, X, Rm::Reg(Y));
+                // `vpandn` is `!first & second`.
+                let late = if subtract { and } else { 0xDF };
+                if subtract {
+                    self.vex(1, late, X, X, Rm::Reg(R));
+                } else {
+                    self.vex(1, late, X, R, Rm::Reg(X));
+                }
+                self.vex(1, or, T, T, Rm::Reg(X));
+            }
+            let flags = flags.expect("a checked operation has a result");
+            // `vpmovmskb`: the top bit of every byte; keep those that are the top of a lane.
+            self.vex(1, 0xD7, flags.0, 0, Rm::Reg(T));
+            let tops = [
+                -1i32,
+                0xAAAA_AAAAu32 as i32,
+                0x8888_8888u32 as i32,
+                0x8080_8080u32 as i32,
+            ];
+            self.alu_ri(Alu::And, flags, tops[usize::from(size)], 4);
+        }
+        self.bytes(&[0xC5, 0xF8, 0x77]);
+    }
+
     // ---- the 16-byte scan --------------------------------------------------------------------------
 
     /// `dst` = the number of the first of the 16 bytes at `[ptr]` that stops plain text (or, with

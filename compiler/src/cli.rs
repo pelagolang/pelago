@@ -364,6 +364,10 @@ pub fn ir_or_run(
     let mut timer = PhaseTimer::new(flags.contains(&"--timings"));
     let mut program = crate::serve::program_with_core();
     set_build_target(&mut program, flags);
+    if interp {
+        // The interpreter has no CPU levels.
+        program.target.cpu_level = 1;
+    }
     program.embed_outside = flags.contains(&"--allow-embed-outside");
     timer.lap("load core (read, lex, parse)");
     if let Err(e) = program.add_package_from_path(std::path::Path::new(path)) {

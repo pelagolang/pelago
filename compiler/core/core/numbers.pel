@@ -252,8 +252,11 @@ pub fn rtCpuHas(bits: int) -> bool {
 
 /// What `x86-64-v2` adds that leaf 1 of `cpuid` reports: SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2 and POPCNT.
 const cpu_v2 = 9970177
-/// The same with what `x86-64-v3` adds there: FMA, MOVBE, OSXSAVE, AVX and F16C.
-const cpu_v3 = 953692673
+/// BMI1, AVX2 and BMI2, bits 3, 5 and 8 of leaf 7's `ebx`.
+const cpu_leaf7 = 296
+/// The same with what `x86-64-v3` adds there: FMA, MOVBE, OSXSAVE, AVX and F16C, and above bit 31 of
+/// `rtCpuBits` what leaf 7 reports.
+const cpu_v3 = 953692673 | (cpu_leaf7 << 32)
 
 //~ Stops a program built with `--cpu` on a processor that lacks the level. The generated `main` calls it first.
 pub fn rtCheckCpu() {

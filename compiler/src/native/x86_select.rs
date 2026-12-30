@@ -1363,6 +1363,23 @@ impl<'m> Sel<'m> {
                         .clobbering(RegSet::of(&[x::RAX, x::xmm(13), x::xmm(14), x::xmm(15)])),
                 );
             }
+            Op::VecWide(k, out, b) => {
+                let (out, b) = (self.vr(*out), self.vr(*b));
+                let mut operands = vec![
+                    Operand::use_(out),
+                    Operand::use_(b),
+                    Operand::Imm(i64::from(*k)),
+                ];
+                if let Some(r) = res {
+                    operands.push(Operand::def(self.reg_of(r)));
+                }
+                self.emit(MInst::new(op::VECWIDE, operands).clobbering(RegSet::of(&[
+                    x::xmm(12),
+                    x::xmm(13),
+                    x::xmm(14),
+                    x::xmm(15),
+                ])));
+            }
             Op::Bits(o, a) => {
                 let d = self.reg_of(res.unwrap());
                 let s = self.vr(*a);

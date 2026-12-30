@@ -1082,6 +1082,13 @@ impl Em<'_, '_> {
                     }
                 }
             }
+            op::VECWIDE => {
+                let out = gpr(phys(&ops[0]));
+                let b = gpr(phys(&ops[1]));
+                let k = imm(&ops[2]) as u8;
+                let flags = (k >= 64).then(|| gpr(phys(&ops[3])));
+                self.env.a.vec_wide(k, out, b, flags);
+            }
             op::REP_STOS => self.env.a.rep_stos(imm(&ops[3]) as u8),
             o => panic!("the x86-64 emitter does not know opcode {o}"),
         }

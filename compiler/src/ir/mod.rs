@@ -941,6 +941,10 @@ pub enum Op {
     PtrAdd(Value, Value),
     /// Copy this many bytes from the second address to the first (the areas do not overlap).
     MemCopy(Value, Value, Value),
+    /// `VecWide(k, out, b)`: a lane operation on 32 bytes with AVX2 (`--cpu=x86-64-v3`). `k` below 64 is the number
+    /// of a `VBin` in `rtVecBin`: `*out = *out op *b`. From 64 on it is 64 plus a kind of `rtVecChecked`, and the
+    /// result is not 0 when a lane did not fit.
+    VecWide(u8, Value, Value),
     /// The address of the n-th piece of static data (a string literal, a table).
     DataAddr(u32),
     /// The address of a function, for a call through a pointer.
