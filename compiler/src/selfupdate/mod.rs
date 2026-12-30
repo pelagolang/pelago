@@ -337,9 +337,13 @@ fn update(args: &[String]) -> Result<(), String> {
             ));
         }
         install(&new_bin, &exe)?;
-        // The compiler and the `build --tiered` runner travel with the driver: update the ones installed,
-        // and add a runner where an older version had none.
-        for (name, add) in [("pelagoc", false), (crate::embed::RUNNER, true)] {
+        // The compiler, the `build --jit` runner and `pelbind` travel with the driver: update the ones
+        // installed, and add those an older version did not have.
+        for (name, add) in [
+            ("pelagoc", false),
+            (crate::embed::RUNNER, true),
+            ("pelbind", true),
+        ] {
             let name = if cfg!(windows) && !name.ends_with(".exe") {
                 format!("{name}.exe")
             } else {
