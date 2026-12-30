@@ -276,7 +276,7 @@ impl<'a> Emitter<'a> {
                 };
                 if self.taken.insert(name.into()) {
                     self.types.push(format!(
-                        "@c struct {name} {{\n    re: {part}\n    im: {part}\n}}"
+                        "@c pub struct {name} {{\n    pub re: {part}\n    pub im: {part}\n}}"
                     ));
                 }
                 Ok(name.into())
@@ -499,9 +499,10 @@ impl<'a> Emitter<'a> {
             self.by_address.insert(id);
         }
         let union = if r.union { " @union" } else { "" };
-        let mut text = format!("@c{union}{attributes} struct {name} {{\n");
+        let mut text = format!("@c{union}{attributes} pub struct {name} {{\n");
         for (n, t) in &fields {
-            text.push_str(&format!("    {n}: {t}\n"));
+            let access = if n == "_" { "" } else { "pub " };
+            text.push_str(&format!("    {access}{n}: {t}\n"));
         }
         text.push('}');
         self.types.push(text);
