@@ -195,3 +195,103 @@ fn a_dependency_embeds_from_its_own_folder_only() {
     let (ok, got) = pelago(&dir, &["check", "apps/a"]);
     assert!(!ok && got.contains("leaves the package"), "{got}");
 }
+
+/// Bytes that differ from place to place, so that a shifted or cut block shows.
+fn noise(n: usize) -> Vec<u8> {
+    (0..n as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+/// Files this large are copied into the executable from disk, not through the compiler.
+#[test]
+fn large_files_arrive_whole_in_a_build() {
+    let dir = folder("large");
+    let a = noise(200_001);
+    let text = "é\u{1F600}".repeat(40_000);
+    write(&dir, "app/web/a.bin", &a);
+    write(&dir, "app/web/t.txt", text.as_bytes());
+    write(&dir, "app/web/none", b"");
+    let sum = |b: &[u8]| b.iter().map(|&x| u64::from(x)).sum::<u64>();
+    let program = r#"const web: assets = meta embedDir("web")
+const a: [byte..] = meta embedBytes("web/a.bin")
+const t: str = meta embedText("web/t.txt")
+const again: [byte..] = meta embedBytes("web/a.bin")
+var counted = 0
+
+fn sum(w: [byte..]) -> int {
+    var s: int = 0
+    for x of w { s += x to int }
+    s
+}
+
+fn main() {
+    counted += 1
+    print(a.len(), sum(a), sum(again), t.len(), counted)
+    for i of 0..web.len() { print(web.path(i), web.bytesAt(i).len(), sum(web.bytesAt(i))) }
+}
+"#;
+    write(&dir, "app/m.pel", program.as_bytes());
+    let mut want = format!("200001 {s} {s} {} 1\n", text.len(), s = sum(&a));
+    for (name, bytes) in [
+        ("a.bin", a.clone()),
+        ("index.html", b"hello\nworld\n".to_vec()),
+        ("none", Vec::new()),
+        ("sub/b.bin", b"\x00\x01\xff".to_vec()),
+        ("t.txt", text.clone().into_bytes()),
+    ] {
+        want += &format!("{name} {} {}\n", bytes.len(), sum(&bytes));
+    }
+    let exe = format!("m{}", std::env::consts::EXE_SUFFIX);
+    for flags in [&[][..], &["--symbols"], &["--no-opt"]] {
+        let mut args = vec!["build", "-o", &exe];
+        args.extend(flags);
+        args.push("m.pel");
+        let (ok, got) = pelago(&dir, &args);
+        assert!(ok, "{got}");
+        let out = Command::new(dir.join("app").join(&exe)).output().unwrap();
+        assert!(out.status.success(), "{flags:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace('\r', ""), want);
+    }
+    // Writing the executable over a file it embeds would empty the file first.
+    let (ok, got) = pelago(&dir, &["build", "-o", "web/a.bin", "m.pel"]);
+    assert!(!ok && got.contains("the program embeds this file"), "{got}");
+    assert_eq!(std::fs::read(dir.join("app/web/a.bin")).unwrap(), a);
+    // A character cut in two by the end of a piece that was read is still one; a broken one is found.
+    let mut bad = "é".repeat(100_000).into_bytes();
+    bad[150_001] = b'x';
+    write(&dir, "app/web/t.txt", &bad);
+    let (ok, got) = pelago(&dir, &["check", "m.pel"]);
+    assert!(!ok && got.contains("not UTF-8 (byte 150000)"), "{got}");
+}
+
+#[test]
+fn hostile_files_are_refused_without_being_read() {
+    let dir = folder("hostile");
+    let big = std::fs::File::create(dir.join("app/big")).unwrap();
+    big.set_len((256 << 20) + 1).unwrap();
+    let check = |source: &str| {
+        write(&dir, "app/m.pel", source.as_bytes());
+        pelago(&dir, &["check", "m.pel"])
+    };
+    let (ok, got) = check("const a: [byte..] = meta embedBytes(\"big\")\nfn main() {}\n");
+    assert!(!ok && got.contains("256 MiB"), "{got}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        assert!(Command::new("mkfifo")
+            .arg(dir.join("app/pipe"))
+            .status()
+            .unwrap()
+            .success());
+        let (ok, got) = check("const a: [byte..] = meta embedBytes(\"pipe\")\nfn main() {}\n");
+        assert!(!ok && got.contains("regular file"), "{got}");
+        symlink(dir.join("outside.txt"), dir.join("app/web/out")).unwrap();
+        let (ok, got) = check("const a: assets = meta embedDir(\"web\")\nfn main() {}\n");
+        assert!(!ok && got.contains("leaves the package"), "{got}");
+        std::fs::remove_file(dir.join("app/web/out")).unwrap();
+        symlink(dir.join("app/web"), dir.join("app/web/sub/loop")).unwrap();
+        let (ok, got) = check("const a: assets = meta embedDir(\"web\")\nfn main() {}\n");
+        assert!(!ok && got.contains("leads back"), "{got}");
+    }
+}

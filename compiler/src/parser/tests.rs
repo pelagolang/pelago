@@ -1369,3 +1369,35 @@ fn asm_blocks() {
     assert_eq!(all(src).len(), 2);
     assert!(!errors("asm x86_64 { mov }").is_empty());
 }
+
+#[test]
+fn pkg_is_a_name_except_after_pub() {
+    assert_eq!(one("pub pkg fn pkg() { }"), "(fn pub pkg pkg () (block))");
+    assert_eq!(
+        one("struct s { pub pkg: int }"),
+        "(struct s (field pub pkg : int))"
+    );
+    assert_eq!(
+        one("struct s { pub pkg pkg: int }"),
+        "(struct s (field pub pkg pkg : int))"
+    );
+}
+
+#[test]
+fn a_reserved_word_used_as_a_name_says_so() {
+    for src in [
+        "fn f() { var mod = 1 }",
+        "fn f(mod: int) { }",
+        "struct s { mod: int }",
+        "fn mod() { }",
+    ] {
+        let (out, _) = parse_source(src);
+        let errors = out.errors;
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("`mod` is a reserved word")),
+            "{src}: {errors:?}"
+        );
+    }
+}

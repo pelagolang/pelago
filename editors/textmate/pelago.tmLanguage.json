@@ -281,7 +281,7 @@
         },
         {
           "name": "storage.type.pelago",
-          "match": "(?<![.\\w])(?:fn|struct|enum|interface|impl|obj|mod|pkg)\\b"
+          "match": "(?<![.\\w])(?:fn|struct|enum|interface|impl|obj|mod)\\b"
         },
         {
           "name": "keyword.declaration.pelago",
@@ -348,6 +348,10 @@
         {
           "name": "keyword.other.soft.pelago",
           "match": "^\\s*(?:pub\\s+|priv\\s+)?(?:type|ext|union|static|operator|open|abstract|override|final|linear|test)(?=\\s+(?:fn|struct|enum|obj|interface|impl|[a-z_]+|\"))"
+        },
+        {
+          "name": "keyword.other.soft.pelago",
+          "match": "(?<=\\bpub )pkg(?=\\s+[a-z_])"
         },
         {
           "name": "keyword.other.soft.pelago",

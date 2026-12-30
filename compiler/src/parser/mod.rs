@@ -532,6 +532,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Like `error_expected`, where a name was wanted: says so when the word found is reserved.
+    fn error_name(&mut self, what: &str) {
+        let t = self.tok();
+        match t.kind {
+            TokenKind::Keyword(k) => self.error(
+                Code::ExpectedSyntax,
+                t.span,
+                format!(
+                    "expected {what}, found `{0}`: `{0}` is a reserved word and can't be used as a name",
+                    k.as_str()
+                ),
+            ),
+            _ => self.error_expected(what),
+        }
+    }
+
     fn error_expected(&mut self, what: &str) {
         let t = self.tok();
         // The lexer has already said what is wrong with this one.
@@ -674,7 +690,7 @@ impl<'a> Parser<'a> {
                 span: self.bump().span,
             }
         } else {
-            self.error_expected(what);
+            self.error_name(what);
             let s = self.tok().span.start;
             crate::ast::Ident {
                 span: Span::new(s, s),

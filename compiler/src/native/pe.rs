@@ -47,7 +47,7 @@ fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
 }
 
-struct W(Vec<u8>);
+struct W(Vec<u8>, usize);
 
 impl W {
     fn u8(&mut self, v: u8) {
@@ -62,8 +62,22 @@ impl W {
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn len(&self) -> usize {
+        self.0.len() + self.1
+    }
+
+    /// Writes a blob of data, noting where its tail goes.
+    fn blob(&mut self, b: &Blob) {
+        self.0.extend_from_slice(&b.bytes);
+        if b.tail > 0 {
+            b.hole
+                .store(self.0.len(), std::sync::atomic::Ordering::Relaxed);
+            self.1 += b.tail as usize;
+        }
+    }
+
     fn pad_to(&mut self, n: usize) {
-        while self.0.len() < n {
+        while self.len() < n {
             self.0.push(0);
         }
     }
@@ -94,7 +108,7 @@ fn idata(rva: u32, list: &[(String, String)]) -> (Vec<u8>, u32, u32) {
     let advapi_rva = rva + names_at + names.len() as u32;
     names.extend_from_slice(b"ADVAPI32.dll\0");
 
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     // Import descriptor: lookup table, time stamp, forwarder chain, library name, address table.
     for (lookup, dll, iat) in [(lookup_k, kernel_rva, iat_k), (lookup_a, advapi_rva, iat_a)] {
         w.u32(rva + lookup);
@@ -149,7 +163,7 @@ fn idata(rva: u32, list: &[(String, String)]) -> (Vec<u8>, u32, u32) {
         extra.extend_from_slice(g.dll.as_bytes());
         extra.push(0);
     }
-    let mut t = W(Vec::new());
+    let mut t = W(Vec::new(), 0);
     let mut at = tables_at;
     let mut descs: Vec<(u32, u32, u32)> = Vec::new(); // lookup, name, address
     for (g, &dll) in groups.iter().zip(&dll_rvas) {
@@ -169,7 +183,7 @@ fn idata(rva: u32, list: &[(String, String)]) -> (Vec<u8>, u32, u32) {
         w.0.push(0);
     }
     let dir_at = w.0.len() as u32;
-    let mut d = W(Vec::new());
+    let mut d = W(Vec::new(), 0);
     for (lookup, dll, iat) in [
         (rva + lookup_k, kernel_rva, rva + iat_k),
         (rva + lookup_a, advapi_rva, rva + iat_a),
@@ -281,7 +295,7 @@ fn edata(rva: u32, text_rva: u32, dll: &Dll) -> Vec<u8> {
         strings.extend_from_slice(text.as_bytes());
         strings.push(0);
     }
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     for word in [
         0,
         0,
@@ -350,8 +364,8 @@ fn write_with(
 ) -> Result<Vec<u8>, String> {
     let text_rva = SECT_ALIGN;
     let ro_rva = align_up(text_rva + code_len as u64, SECT_ALIGN);
-    let data_rva = align_up(ro_rva + (rodata.bytes.len() as u64).max(1), SECT_ALIGN);
-    let data_mem = data.bytes.len() as u64 + bss as u64;
+    let data_rva = align_up(ro_rva + (rodata.len() as u64).max(1), SECT_ALIGN);
+    let data_mem = data.len() as u64 + bss as u64;
     let id_rva = align_up(data_rva + data_mem.max(1), SECT_ALIGN);
     let (id, dir_at, dir_len) = idata(id_rva as u32, imports);
     // The system moves the image (ARM64 requires it): the import section ends with a relocation table. Our code is position independent and the loader fills in the import table, so only
@@ -391,10 +405,10 @@ fn write_with(
     // Raw file layout.
     let text_raw = HEADERS;
     let ro_raw = text_raw + align_up(text.len() as u64, FILE_ALIGN);
-    let data_raw = ro_raw + align_up(rodata.bytes.len() as u64, FILE_ALIGN);
-    let id_raw = data_raw + align_up(data.bytes.len() as u64, FILE_ALIGN);
+    let data_raw = ro_raw + align_up(rodata.len() as u64, FILE_ALIGN);
+    let id_raw = data_raw + align_up(data.len() as u64, FILE_ALIGN);
 
-    let mut w = W(Vec::new());
+    let mut w = W(Vec::new(), 0);
     // DOS header: "MZ" and the offset of the PE header at 0x3C.
     w.u16(0x5A4D);
     w.pad_to(0x3C);
@@ -420,8 +434,8 @@ fn write_with(
     w.u8(0);
     w.u32(align_up(text.len() as u64, FILE_ALIGN) as u32); // size of code
     w.u32(
-        (align_up(rodata.bytes.len() as u64, FILE_ALIGN)
-            + align_up(data.bytes.len() as u64, FILE_ALIGN)
+        (align_up(rodata.len() as u64, FILE_ALIGN)
+            + align_up(data.len() as u64, FILE_ALIGN)
             + id.len() as u64) as u32,
     );
     w.u32(bss as u32);
@@ -502,9 +516,9 @@ fn write_with(
     section(
         &mut w,
         b".rdata",
-        rodata.bytes.len() as u64,
+        rodata.len() as u64,
         ro_rva,
-        align_up(rodata.bytes.len() as u64, FILE_ALIGN),
+        align_up(rodata.len() as u64, FILE_ALIGN),
         ro_raw,
         0x4000_0040,
     );
@@ -513,7 +527,7 @@ fn write_with(
         b".data",
         data_mem,
         data_rva,
-        align_up(data.bytes.len() as u64, FILE_ALIGN),
+        align_up(data.len() as u64, FILE_ALIGN),
         data_raw,
         0xC000_0040,
     );
@@ -531,7 +545,7 @@ fn write_with(
     w.pad_to(ro_raw as usize);
     w.0.extend_from_slice(&rodata.bytes);
     w.pad_to(data_raw as usize);
-    w.0.extend_from_slice(&data.bytes);
+    w.blob(data);
     w.pad_to(id_raw as usize);
     w.0.extend_from_slice(&id);
     w.pad_to((id_raw + align_up(id.len() as u64, FILE_ALIGN)) as usize);
@@ -542,7 +556,7 @@ fn write_with(
 fn relocation_blocks(text_rva: u32, data_rva: u32, rebases: &[u32]) -> Vec<u8> {
     let mut at: Vec<u32> = rebases.iter().map(|&o| data_rva + o).collect();
     at.sort_unstable();
-    let mut b = W(Vec::new());
+    let mut b = W(Vec::new(), 0);
     if at.is_empty() {
         b.u32(text_rva); // page
         b.u32(12); // size of the block

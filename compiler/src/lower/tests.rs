@@ -7,7 +7,13 @@ use crate::resolve::resolve;
 use crate::typecheck::check;
 
 fn lowered(src: &str) -> Lowered {
+    lowered_for(src, &crate::meta::Target::host().arch)
+}
+
+/// `core` picks its system call numbers by architecture, so code run for another one is lowered for it.
+fn lowered_for(src: &str, arch: &str) -> Lowered {
     let mut program = Program::with_core();
+    program.target.arch = arch.to_string();
     program.add_package("app", &[("main", src)]);
     let res = resolve(&program);
     let typed = check(&program, &res);
@@ -3219,12 +3225,7 @@ fn native_runaway_recursion_stops_cleanly() {
                 "{os:?} in {src}"
             );
         }
-        // The module is lowered for this machine, and a worker's thread names its signal stack by a system call
-        // whose number differs between architectures.
-        if src.contains("workers") && !cfg!(target_arch = "aarch64") {
-            continue;
-        }
-        if let Some(r) = exec::build_and_run_a64(&l.module, false) {
+        if let Some(r) = exec::build_and_run_a64(&lowered_for(src, "aarch64").module, false) {
             assert_eq!(
                 (r.out.trim_end(), r.err.trim_end(), r.code),
                 ("before", "stopped: stack overflow", 1),
