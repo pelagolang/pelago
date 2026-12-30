@@ -240,8 +240,12 @@ fn lower_inner(
     debug: bool,
 ) -> Lowered {
     let mut types = typed.types.clone();
-    // A scalable vector is as wide as the baseline CPUs' registers.
-    types.scalable_bytes = 16;
+    // A scalable vector is as wide as the vector registers of the level: AVX2 under `x86-64-v3`.
+    types.scalable_bytes = if program.target.cpu_level >= 3 {
+        32
+    } else {
+        16
+    };
     let void = types.void;
     let mut lw = Lowerer {
         program,
