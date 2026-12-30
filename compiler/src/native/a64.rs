@@ -937,6 +937,11 @@ impl Asm {
         self.word(0xDAC0_1000 | rn << 5 | rd);
     }
 
+    /// `rev xd, xn`: the eight bytes in the other order.
+    pub fn rev(&mut self, rd: u8, rn: u8) {
+        self.word(0xDAC0_0C00 | u32::from(rn) << 5 | u32::from(rd));
+    }
+
     pub fn fsqrt(&mut self, d: bool, vd: V, vn: V) {
         self.fp2(0x1E21_C000, d, vd, vn);
     }

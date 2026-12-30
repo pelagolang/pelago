@@ -94,7 +94,7 @@ unit_enum!(
 );
 unit_enum!(put_scan, get_scan, Scan, Text, Space);
 unit_enum!(put_fun, get_fun, FUn, Sqrt, Floor, Ceil);
-unit_enum!(put_bits, get_bits, BitFn, Ones, HighZeros, LowZeros);
+unit_enum!(put_bits, get_bits, BitFn, Ones, HighZeros, LowZeros, ByteSwap);
 
 struct W<'a> {
     out: Vec<u8>,

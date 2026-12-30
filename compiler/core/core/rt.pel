@@ -11,6 +11,8 @@ pub ext fn rtOnes(a: int) -> int
 pub ext fn rtHighZeros(a: int) -> int
 //~ Zero bits below the lowest set bit of `a`, which is not zero.
 pub ext fn rtLowZeros(a: int) -> int
+//~ The eight bytes of `a` in the other order.
+pub ext fn rtByteSwap(a: int) -> int
 
 pub ext fn rtNull() -> ptr
 pub ext fn rtAlloc(size: int) -> ptr

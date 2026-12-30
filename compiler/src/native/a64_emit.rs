@@ -1040,7 +1040,10 @@ impl Em<'_, '_> {
             }
             op::BITS => {
                 let (d, s) = (r(&ops[0]), r(&ops[1]));
-                self.a().zeros(imm(&ops[2]) == 2, d.0, s.0);
+                match imm(&ops[2]) {
+                    3 => self.a().rev(d.0, s.0),
+                    k => self.a().zeros(k == 2, d.0, s.0),
+                }
             }
             op::FUN => {
                 let (d, s, dbl) = (vr(phys(&ops[0])), vr(phys(&ops[1])), imm(&ops[3]) == 1);

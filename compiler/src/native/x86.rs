@@ -1119,7 +1119,13 @@ impl Asm {
                 self.sse(None, true, &[0x0F, 0xBD], dst.0, Rm::Reg(src.0));
                 self.alu_ri(Alu::Xor, dst, 63, 8);
             }
-            _ => self.sse(None, true, &[0x0F, 0xBC], dst.0, Rm::Reg(src.0)),
+            2 => self.sse(None, true, &[0x0F, 0xBC], dst.0, Rm::Reg(src.0)),
+            _ => {
+                // `bswap` works in place.
+                self.mov_rr(dst, src, 8);
+                self.byte(0x48 | (dst.0 >> 3));
+                self.bytes(&[0x0F, 0xC8 + (dst.0 & 7)]);
+            }
         }
     }
 

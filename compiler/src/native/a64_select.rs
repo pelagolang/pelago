@@ -1234,6 +1234,7 @@ impl<'m> Sel<'m> {
                     BitFn::Ones => 0,
                     BitFn::HighZeros => 1,
                     BitFn::LowZeros => 2,
+                    BitFn::ByteSwap => 3,
                 };
                 self.emit(MInst::new(
                     op::BITS,

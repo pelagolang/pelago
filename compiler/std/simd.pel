@@ -803,13 +803,8 @@ impl lanenumber for uint64 {
     fn laneNeg(self) -> uint64 = 0 - self
     fn laneAbs(self) -> uint64 = self
     fn laneBits(self) -> int {
-        var out = 0
-        var bit: uint64 = 1
-        for i in 0..64 {
-            if self & bit != 0 { out |= 1 << i }
-            bit = bit +% bit
-        }
-        out
+        var v = self
+        rtRead<int>(rtAddrOf(v))
     }
 }
 
@@ -1862,15 +1857,7 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
     fn byteSwap(self) -> lanes<T, N> {
         var out = copy self.items
         const w = widthOf(self.items[0])
-        for i in 0..N {
-            var r: T = 0
-            const x = self.items[i]
-            for b in 0..w {
-                const to = (w / 8 - 1 - b / 8) * 8 + b % 8
-                r = r | bitAt(x, b, to)
-            }
-            out[i] = r
-        }
+        for i in 0..N { out[i] = rtWrap<T>(rtByteSwap(self.items[i].laneBits()) >> (64 - w)) }
         lanes { items: out }
     }
 

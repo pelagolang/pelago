@@ -601,6 +601,8 @@ pub enum BitFn {
     HighZeros,
     /// Zero bits below the lowest set bit, of a value that is not zero.
     LowZeros,
+    /// The eight bytes in the other order.
+    ByteSwap,
 }
 
 impl BitFn {
@@ -609,15 +611,17 @@ impl BitFn {
             BitFn::Ones => "ones",
             BitFn::HighZeros => "highzeros",
             BitFn::LowZeros => "lowzeros",
+            BitFn::ByteSwap => "byteswap",
         }
     }
 
     pub fn apply(self, x: u64) -> u64 {
-        u64::from(match self {
-            BitFn::Ones => x.count_ones(),
-            BitFn::HighZeros => x.leading_zeros(),
-            BitFn::LowZeros => x.trailing_zeros(),
-        })
+        match self {
+            BitFn::Ones => u64::from(x.count_ones()),
+            BitFn::HighZeros => u64::from(x.leading_zeros()),
+            BitFn::LowZeros => u64::from(x.trailing_zeros()),
+            BitFn::ByteSwap => x.swap_bytes(),
+        }
     }
 }
 

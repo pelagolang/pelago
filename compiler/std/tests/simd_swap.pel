@@ -1,0 +1,16 @@
+//~ `byteSwap` on every lane width.
+use std.simd.lanes
+
+fn main() {
+    const a: lanes<int8, 4> = lanes<int8, 4>.counting(-2, 1)
+    const b: lanes<uint16, 4> = lanes<uint16, 4>.counting(256, 1)
+    const c: lanes<int16, 4> = lanes<int16, 4>.splat(128)
+    const d: lanes<uint32, 4> = lanes<uint32, 4>.counting(16909060, 1)
+    const e: lanes<int32, 4> = lanes<int32, 4>.splat(-2)
+    const f: lanes<uint64, 2> = lanes<uint64, 2>.counting(72623859790382856, 1)
+    const g: lanes<int, 2> = lanes<int, 2>.splat(1)
+    print(a.byteSwap(), b.byteSwap(), c.byteSwap())
+    print(d.byteSwap(), e.byteSwap())
+    print(f.byteSwap(), g.byteSwap())
+    print(f.popcount(), f.leadingZeros())
+}
