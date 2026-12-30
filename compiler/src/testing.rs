@@ -382,7 +382,7 @@ struct Built {
 }
 
 impl Built {
-    fn new(image: &[u8]) -> std::io::Result<Built> {
+    fn new(image: &[u8], module: &crate::ir::Module) -> Result<Built, String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -392,15 +392,16 @@ impl Built {
         // The temporary directory is shared: nobody else may put a file in this folder.
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
-        maker.create(&folder)?;
+        maker.create(&folder).map_err(|e| e.to_string())?;
         let exe = folder.join(if cfg!(windows) { "test.exe" } else { "test" });
         let built = Built { folder, exe };
-        std::fs::write(&built.exe, image)?;
+        crate::cli::write_image(&built.exe, image, module)?;
         #[cfg(unix)]
         std::fs::set_permissions(
             &built.exe,
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         Ok(built)
     }
 
@@ -614,7 +615,7 @@ pub fn command(args: &[String]) -> i32 {
     }
     // Check and lower the whole package once.
     let resolved = crate::resolve::resolve(&program);
-    let typed = crate::typecheck::check(&program, &resolved);
+    let mut typed = crate::typecheck::check(&program, &resolved);
     let mut diags = typed.diagnostics.clone();
     diags.extend(crate::values::check(&program, &resolved, &typed));
     crate::diag::emit(&program, diags.iter().filter(|d| d.is_error()));
@@ -629,6 +630,8 @@ pub fn command(args: &[String]) -> i32 {
     // The interpreter has its own allocator; a native build may bring the language's.
     let native_heap =
         engine != Engine::Interp && crate::cli::language_heap(&program.target.os, true, &[]);
+    // A native build copies large embedded files into its executable.
+    typed.stream_embeds = engine == Engine::Native;
     let lowered = crate::lower::lower(&program, &resolved, &typed);
     crate::diag::emit(
         &program,
@@ -644,7 +647,7 @@ pub fn command(args: &[String]) -> i32 {
         let mut own =
             crate::lower::lower_with(&program, &resolved, &typed, native_heap, false).module;
         let image = crate::cli::test_image(&mut own, path, optimise, native_heap);
-        match image.and_then(|i| Built::new(&i).map_err(|e| e.to_string())) {
+        match image.and_then(|i| Built::new(&i, &own)) {
             Ok(b) => Some(b),
             Err(e) => {
                 eprintln!(
