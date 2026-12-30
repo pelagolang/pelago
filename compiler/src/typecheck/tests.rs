@@ -2111,6 +2111,10 @@ fn lanes_that_cannot_exist() {
     );
     bad("const a: lanes<int32> = [1, 2, 3, 4]", "has no literal");
     bad("const a: [lanes<int32>] = []", "cannot be a list element");
+    bad(
+        "const a = lanes<int32>.splat(1)\nconst f = (i: int) ~> a[i]",
+        "cannot be captured by a closure",
+    );
     clean(&format!(
         "{base}fn t() {{\nconst a = lanes<int32, 4>.splat(1)\nconst b = a.shuffle([3, 2, 1, 0])\n}}"
     ));

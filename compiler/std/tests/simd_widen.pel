@@ -1,0 +1,15 @@
+/// Widening halves the number of lanes and narrowing doubles it.
+import std.simd
+import { lanes } = std.simd
+
+fn main() {
+    const a: lanes<int8, 4> = [1, -2, 3, -4]
+    const lo: lanes<int16, 2> = a.widenLow()
+    const hi: lanes<int16, 2> = a.widenHigh()
+    const back: lanes<int8, 4> = lo.narrow(hi)
+    print(lo, hi, back)
+    const v = lanes<int8>.splat(-3)
+    const w: lanes<int16> = v.widenLow()
+    const n: lanes<int8> = w.narrow(w)
+    print(w[0], n[0])
+}

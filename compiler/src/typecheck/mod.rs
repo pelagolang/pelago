@@ -2709,6 +2709,15 @@ impl<'p> Checker<'p> {
 
     pub(crate) fn builtin_type(&mut self, name: &str, args: &'p [GenericArg], span: Span) -> Ty {
         let lowered = self.lower_generic_args(args);
+        if matches!(name, "list" | "set" | "map" | "box") {
+            let what = match name {
+                "box" => "boxed",
+                _ => "an element of a collection",
+            };
+            for &t in &lowered {
+                self.not_stored(t, span, what);
+            }
+        }
         let want = |c: &mut Self, n: usize| -> bool {
             if lowered.len() == n {
                 true
@@ -3219,6 +3228,7 @@ impl<'p> Checker<'p> {
             (None, Some(t)) => t,
             (None, None) => self.tt.unknown,
         };
+        self.not_stored(ty, self.def(def).span, "a module value");
         if let (true, Some(t)) = (self.foreign_vars.contains(&def), decl.ty.as_ref()) {
             if ty != self.tt.unknown && !self.c_field_ok(ty) {
                 self.err(Code::BadForeignType,

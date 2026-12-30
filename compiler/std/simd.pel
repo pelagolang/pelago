@@ -1935,6 +1935,33 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
         total
     }
 
+    //~ The lower half of the lanes, each converted to `U`; stops when a value does not fit. The result has half
+    //~ as many lanes (`M`), and stops otherwise: annotate it, as in `const w: lanes<int16, 8> = v.widenLow()`.
+    fn widenLow<U: integer, meta M: int>(self) -> lanes<U, M> {
+        if M * 2 != N { panic("widening gives half as many lanes") }
+        var out = [self.items[0] to U; M]
+        for i in 1..M { out[i] = self.items[i] to U }
+        lanes { items: out }
+    }
+
+    //~ The same for the upper half.
+    fn widenHigh<U: integer, meta M: int>(self) -> lanes<U, M> {
+        if M * 2 != N { panic("widening gives half as many lanes") }
+        var out = [self.items[M] to U; M]
+        for i in 1..M { out[i] = self.items[M + i] to U }
+        lanes { items: out }
+    }
+
+    //~ The lanes of `self` then of `b`, each converted to `U`; stops when a value does not fit. The result has
+    //~ twice as many lanes (`M`).
+    fn narrow<U: integer, meta M: int>(self, b: lanes<T, N>) -> lanes<U, M> {
+        if M != N * 2 { panic("narrowing gives twice as many lanes") }
+        var out = [self.items[0] to U; M]
+        for i in 1..N { out[i] = self.items[i] to U }
+        for i in 0..N { out[N + i] = b.items[i] to U }
+        lanes { items: out }
+    }
+
     //~ Lane by lane `x to U`; stops when a value does not fit.
     fn convert<U: integer>(self) -> lanes<U, N> {
         var out = [self.items[0] to U; N]
