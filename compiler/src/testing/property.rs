@@ -6,9 +6,11 @@
 //! choices are edited and run again, which needs no knowledge of the types.
 
 use super::{json_str, Run};
-use crate::ast::{Expr, ExprKind, ItemKind, StmtKind, Type, TypeKind};
+use crate::ast::{Expr, ExprKind, ItemKind, StmtKind, Type};
+use crate::draw::Drawer;
 use crate::lexer::tokenize;
 use crate::token::{Punct, TokenKind};
+use std::collections::HashSet;
 
 /// What the lines a test process prints for the runner start with.
 const MARK: &str = "~gen~ ";
@@ -24,6 +26,12 @@ pub struct Property {
     end: usize,
     pub name: String,
     params: Vec<(String, Option<Type>, Option<Expr>)>,
+    /// `@cases(n)`.
+    pub cases: Option<u32>,
+    /// The token of each `@replay("...")`.
+    pub replays: Vec<String>,
+    /// Where those attributes are.
+    attrs: Vec<(usize, usize)>,
 }
 
 /// The parameterised blocks of a file. A file that does not parse has none: checking the rewritten
@@ -48,8 +56,26 @@ pub fn find(src: &str) -> Vec<Property> {
         if params.is_empty() {
             continue;
         }
+        let (mut cases, mut replays, mut attrs) = (None, Vec::new(), Vec::new());
+        for a in &item.attrs {
+            let word = text(a.name.span.start, a.name.span.end);
+            let arg = a.args.first().map(|e| text(e.span.start, e.span.end));
+            match (word.as_str(), arg) {
+                ("cases", arg) => cases = arg.and_then(|n| n.replace('_', "").parse().ok()),
+                ("replay", Some(token)) => replays.push(token.trim_matches('"').to_string()),
+                _ => continue,
+            }
+            let at = src[..a.name.span.start as usize].rfind('@').unwrap_or(0);
+            attrs.push((at, a.span.end as usize));
+        }
         found.push(Property {
-            start: item.span.start as usize,
+            cases,
+            replays,
+            attrs,
+            // The `test` word, which attributes may come before.
+            start: src[..name.span.start as usize]
+                .rfind("test")
+                .unwrap_or(item.span.start as usize),
             open: body.span.start as usize,
             end: body.span.end as usize,
             name: text(name.span.start, name.span.end)
@@ -92,6 +118,9 @@ pub fn edits(src: &str, func: &str, p: &Property) -> Vec<(usize, usize, String)>
     .replace('\n', " ");
     head.push_str(&"\n".repeat(src[p.start..p.open].matches('\n').count()));
     let mut edits = vec![(p.start, p.open, head)];
+    for &(from, to) in &p.attrs {
+        edits.push((from, to, "\n".repeat(src[from..to].matches('\n').count())));
+    }
     let body = &src[p.open..p.end];
     let lex = tokenize(body);
     let toks: Vec<_> = lex.tokens.iter().filter(|t| !t.kind.is_trivia()).collect();
@@ -130,25 +159,29 @@ pub fn edits(src: &str, func: &str, p: &Property) -> Vec<(usize, usize, String)>
 #[derive(Default)]
 pub struct Appended {
     code: String,
-    made: usize,
+    /// The types whose `<name>Arbitrary` the drivers call.
+    custom: Vec<String>,
 }
 
 impl Appended {
-    pub fn text(&self) -> String {
+    /// What goes after the file's own text. A type that the file imports brings its generator along.
+    pub fn text(&self, src: &str) -> String {
         if self.code.is_empty() {
-            String::new()
-        } else {
-            format!("\nimport {GEN} = std.gen\n{}", self.code)
+            return String::new();
         }
+        let mut imports = format!("\nimport {GEN} = std.gen\n");
+        imports.push_str(&generator_imports(src, &self.custom));
+        format!("{imports}{}", self.code)
     }
 
-    pub fn add(&mut self, src: &str, func: &str, p: &Property) {
+    pub fn add(&mut self, src: &str, func: &str, p: &Property, functions: &HashSet<String>) {
+        let mut drawer = Drawer::new(GEN, func.to_string());
         let mut draws = String::new();
         let mut names = String::new();
         for (name, ty, from) in &p.params {
             let value = match (from, ty) {
-                (Some(e), _) => narrowed(src, e),
-                (None, Some(t)) => self.draw(src, func, t),
+                (Some(e), _) => narrowed(src, e, functions),
+                (None, Some(t)) => drawer.draw(src, t),
                 // A parameter without a type is refused by the check of the block itself.
                 (None, None) => "0".to_string(),
             };
@@ -163,77 +196,78 @@ impl Appended {
             .iter()
             .map(|(name, ..)| format!("        {GEN}.note(\"{name}\", \"#{name}\")\n"))
             .collect();
+        self.code.push_str(&drawer.code);
+        self.custom.append(&mut drawer.custom);
         self.code.push_str(&format!(
             "fn {func}__one(inout tp__: {GEN}.tape, report__: bool) {{\n{draws}    if report__ {{\n{notes}    }}\n    {func}__case(inout tp__{names})\n}}\n\
              pub fn {func}(args__: [string]) {{\n    var run__ = {GEN}.open(args__)\n    while run__.more() {{\n        var tp__ = run__.take!()\n        {func}__one(inout tp__, run__.reporting())\n        run__.done!(tp__)\n    }}\n    run__.finish()\n}}\n"
         ));
     }
+}
 
-    /// The expression that draws one value of type `t`, adding the functions it needs.
-    fn draw(&mut self, src: &str, func: &str, t: &Type) -> String {
-        let written = &src[t.span.start as usize..t.span.end as usize];
-        match &t.kind {
-            TypeKind::Path { .. } => match written {
-                "int" | "int64" => "tp__.whole!()".into(),
-                "int8" => "tp__.between!(-128, 127).wrapToInt8()".into(),
-                "int16" => "tp__.between!(-32768, 32767).wrapToInt16()".into(),
-                "int32" => "tp__.between!(-2147483648, 2147483647).wrapToInt32()".into(),
-                "uint8" | "byte" => "tp__.between!(0, 255).wrapToByte()".into(),
-                "uint16" => "tp__.between!(0, 65535).wrapToUint16()".into(),
-                "uint32" => "tp__.between!(0, 4294967295).wrapToUint32()".into(),
-                "bool" => "tp__.boolean!()".into(),
-                "float" | "float64" => "tp__.real!()".into(),
-                "char" => "tp__.letter!()".into(),
-                "string" => "tp__.text!()".into(),
-                // No generator: a name that does not exist, so that the check says which type it is.
-                _ => format!("{GEN}.no_generator_for_{}()", plain(written)),
-            },
-            TypeKind::List(item) => {
-                let item = self.draw(src, func, item);
-                self.helper(
-                    func,
-                    written,
-                    &format!(
-                        "    var xs: {written} = []\n    while tp__.another!(xs.len()) {{ xs.push!({item}) }}\n    xs\n"
-                    ),
-                )
+/// `import { pointArbitrary } = ..geo` for each drawn type that came in with `import { point } = ..geo`.
+fn generator_imports(src: &str, custom: &[String]) -> String {
+    let (parsed, _) = crate::parser::parse_source(src);
+    let text = |s: crate::span::Span| &src[s.start as usize..s.end as usize];
+    let mut done: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    for stmt in &parsed.file.stmts {
+        let StmtKind::Item(item) = &stmt.kind else {
+            continue;
+        };
+        if !matches!(item.kind, ItemKind::Import(_)) {
+            continue;
+        }
+        let line = text(item.span);
+        let Some((head, from)) = line.split_once('=') else {
+            continue;
+        };
+        let names: Vec<&str> = head
+            .trim_start_matches("pub")
+            .trim()
+            .trim_start_matches("import")
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .split(',')
+            .map(str::trim)
+            .collect();
+        for name in &names {
+            let generator = format!("{name}Arbitrary");
+            if head.contains('{')
+                && custom.iter().any(|c| c == name)
+                && !names.contains(&generator.as_str())
+                && done.insert(generator.clone())
+            {
+                out.push_str(&format!("import {{ {generator} }} ={from}\n"));
             }
-            TypeKind::Option(inner) => {
-                let inner = self.draw(src, func, inner);
-                self.helper(
-                    func,
-                    written,
-                    &format!("    if !tp__.present!() {{ return none }}\n    {inner}\n"),
-                )
-            }
-            TypeKind::Tuple(items) => {
-                let items: Vec<String> = items.iter().map(|i| self.draw(src, func, i)).collect();
-                format!("({})", items.join(", "))
-            }
-            _ => format!("{GEN}.no_generator_for_{}()", plain(written)),
         }
     }
+    out
+}
 
-    fn helper(&mut self, func: &str, ty: &str, body: &str) -> String {
-        let name = format!("{func}__draw{}", self.made);
-        self.made += 1;
-        self.code.push_str(&format!(
-            "fn {name}(inout tp__: {GEN}.tape) -> {ty} {{\n{body}}}\n"
-        ));
-        format!("{name}(inout tp__)")
+/// The names of the top-level functions of a file, so that `from name` can tell a generator from a list.
+pub fn functions(src: &str, into: &mut HashSet<String>) {
+    let (parsed, _) = crate::parser::parse_source(src);
+    for stmt in &parsed.file.stmts {
+        if let StmtKind::Item(item) = &stmt.kind {
+            if let ItemKind::Fn(f) = &item.kind {
+                into.insert(src[f.name.span.start as usize..f.name.span.end as usize].to_string());
+            }
+        }
     }
 }
 
-/// A type's text as part of a name.
-fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect()
-}
-
-/// The expression for `from e`: a number in a range, or one of a list.
-fn narrowed(src: &str, e: &Expr) -> String {
+/// The expression for `from e`: a number in a range, one of a list, or what a generator function makes.
+fn narrowed(src: &str, e: &Expr, functions: &HashSet<String>) -> String {
     let text = |e: &Expr| src[e.span.start as usize..e.span.end as usize].to_string();
+    let written = text(e);
+    let last = written.rsplit('.').next().unwrap_or_default();
+    let is_path = written
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if is_path && functions.contains(last) {
+        return format!("{written}(inout tp__)");
+    }
     match &e.kind {
         ExprKind::Range {
             start: Some(lo),
@@ -554,6 +588,7 @@ pub fn run(
     seed: Option<u64>,
     count: u32,
     replay: Option<&Replay>,
+    kept: &[String],
     execute: impl Fn(&[String]) -> Run,
 ) -> (Run, Report) {
     // Without `--seed` the label gives the seed, so two runs of unchanged code are equal.
@@ -601,6 +636,30 @@ pub fn run(
                 .push_str(" (the replay token no longer matches this test's parameters)");
         }
         return (run, report);
+    }
+
+    // The cases kept with `@replay` come first.
+    for token in kept {
+        let Some(replay) = Replay::parse(token).filter(|r| r.names(label)) else {
+            return (
+                Run {
+                    passed: false,
+                    message: format!("`@replay(\"{token}\")` is not a token of this test"),
+                    at: None,
+                    output: String::new(),
+                },
+                Report::default(),
+            );
+        };
+        if let Some(found) = alone(0, Some(&replay.choices)) {
+            let report = Report {
+                cases: Some(1),
+                shrunk: 0,
+                token: Some(token.clone()),
+                values: found.values,
+            };
+            return (found.run, report);
+        }
     }
 
     let mut all = start(0, count, false, None);

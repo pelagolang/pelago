@@ -1,0 +1,24 @@
+/// Hundreds of tasks, each on a stack of its own, wait at once; thousands more are left when `main` ends.
+fn wait(sink rx: receiver<int>) -> int = rx.recv() ?? 0
+
+fn main() {
+    var held: [task<int>] = []
+    var senders: [sender<int>] = []
+    for _ of 0..200 {
+        const (tx, rx) = chan<int>(1)
+        senders.push!(sink tx)
+        held.push!(spawn([sink rx] () ~> wait(rx!!)))
+    }
+    yield_now()
+    for tx of senders { tx.send(1) }
+    var sum = 0
+    while held.len() > 0 {
+        switch held.pop!() {
+            case some(t): sum += t.join!!()
+            case none:
+        }
+    }
+    print(sum)
+    for _ of 0..2000 { held.push!(spawn(() ~> 1)) }
+    print(held.len())
+}

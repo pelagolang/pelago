@@ -956,6 +956,10 @@ pub struct Module {
     pub c_types: Vec<String>,
     /// Static data, such as string literals.
     pub data: Vec<Vec<u8>>,
+    /// The blocks of `data` that are embedded files still on disk; their entry there is empty.
+    pub on_disk: std::collections::BTreeMap<u32, std::sync::Arc<crate::embedfile::Data>>,
+    /// Where in the built image the writer left those files out (0: it did not).
+    pub hole: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The number of the zeroed data block that holds the words of `rtDataWord`, once a function asks.
     pub words: Option<u32>,
     /// The source files that locations (`Span::at`) name: file number `n` is `files[n - 1]`, written as a
@@ -992,7 +996,9 @@ impl Module {
 
     /// Adds static data and gives its number (equal data is shared).
     pub fn add_data(&mut self, bytes: &[u8]) -> u32 {
-        if let Some(i) = self.data.iter().position(|d| d == bytes) {
+        let same =
+            |(i, d): (usize, &Vec<u8>)| d == bytes && !self.on_disk.contains_key(&(i as u32));
+        if let Some(i) = self.data.iter().enumerate().position(same) {
             return i as u32;
         }
         self.data.push(bytes.to_vec());
@@ -1006,6 +1012,17 @@ impl Module {
         }
         let i = self.add_zeroed_data(DATA_WORDS * 8);
         self.words = Some(i);
+        i
+    }
+
+    /// Adds an embedded file as static data without reading it.
+    pub fn add_file(&mut self, file: std::sync::Arc<crate::embedfile::Data>) -> u32 {
+        if let Some((i, _)) = self.on_disk.iter().find(|(_, f)| **f == file) {
+            return *i;
+        }
+        let i = self.data.len() as u32;
+        self.data.push(Vec::new());
+        self.on_disk.insert(i, file);
         i
     }
 

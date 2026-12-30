@@ -103,6 +103,8 @@ pub(crate) struct FnState<'a> {
     /// The type arguments of this instance.
     pub subst: HashMap<DefId, Ty>,
     pub locals: HashMap<DefId, Local>,
+    /// The scope each variable was declared in.
+    pub decl_scopes: HashMap<DefId, usize>,
     pub scopes: Vec<Vec<ScopeItem<'a>>>,
     /// Index of the scope that must own a `string` made for a `str` view inside a conditional arm:
     /// the view outlives the arm, so the temporary has to as well.
@@ -161,6 +163,7 @@ impl<'a> FnState<'a> {
             cur: None,
             subst: HashMap::new(),
             locals: HashMap::new(),
+            decl_scopes: HashMap::new(),
             scopes: Vec::new(),
             hoist: None,
             no_ref: None,

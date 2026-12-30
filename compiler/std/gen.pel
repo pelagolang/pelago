@@ -25,6 +25,8 @@ pub struct tape {
     /// Whether each choice is printed as it is made.
     recording: bool,
     rejected: bool,
+    /// How many derived values are being made inside one another.
+    depth: int,
 }
 
 /// One process's share of a property test: which cases to run.
@@ -79,7 +81,7 @@ impl run {
         self.next = k + 1
         var rng = random.seeded(self.seed +% k *% 6364136223846793005)
         rng.next!()
-        tape { rng, size: k % 40 + 2, given: copy self.given, fixed: self.fixed, used: 0, recording: self.verbose, rejected: false }
+        tape { rng, size: k % 40 + 2, given: copy self.given, fixed: self.fixed, used: 0, recording: self.verbose, rejected: false, depth: 0 }
     }
 
     //~ Counts a case that `assume` threw away.
@@ -108,6 +110,38 @@ fn fold(v: int) -> int = (v << 1) ^ (v >> 63)
 fn unfold(c: int) -> int = ((c >> 1) & 9223372036854775807) ^ (0 -% (c & 1))
 
 impl tape {
+    //~ Whether values are nested so far that recursive types should stop growing.
+    fn deep(self) -> bool = self.depth >= 4
+
+    //~ Call before and after making the parts of a value that may hold values of its own type.
+    fn enter(inout self) { self.depth += 1 }
+
+    fn leave(inout self) { self.depth -= 1 }
+
+    //~ One of the values of `xs`, the first being the simplest.
+    fn oneOf<T>(inout self, xs: [T]) -> T = copy xs[self.below!(xs.len())]
+
+    //~ An index into `weights`, chosen in proportion to them. The simplest is the first.
+    fn weighted(inout self, weights: [int]) -> int {
+        var total = 0
+        for w of weights { total += w }
+        var at = self.below!(total)
+        var i = 0
+        while at >= weights[i] {
+            at -= weights[i]
+            i += 1
+        }
+        i
+    }
+
+    //~ A list of `lo` to `hi` values, each made by `item`.
+    fn list<T>(inout self, lo: int, hi: int, item: fn(inout tape) -> T) -> [T] {
+        const n = self.between!(lo, hi)
+        var xs: [T] = []
+        for _ of 0..n { xs.push!(item(inout self)) }
+        xs
+    }
+
     //~ Marks the case as thrown away (`assume`).
     fn reject(inout self) { self.rejected = true }
 
@@ -183,7 +217,7 @@ impl tape {
 
     //~ Whether a list or string that has `count` items gets another.
     fn another(inout self, count: int) -> bool {
-        const fresh = count < 100 && self.rng.between!(0, self.size / 2) > 0 ? 1 : 0
+        const fresh = count < 100 && !self.deep() && self.rng.between!(0, self.size / 2) > 0 ? 1 : 0
         const more = self.choose!(fresh) == 1 && count < 100
         self.record(more ? 1 : 0)
         more
@@ -191,7 +225,7 @@ impl tape {
 
     //~ Whether an optional value is there.
     fn present(inout self) -> bool {
-        const fresh = self.rng.between!(0, 3) > 0 ? 1 : 0
+        const fresh = !self.deep() && self.rng.between!(0, 3) > 0 ? 1 : 0
         const there = self.choose!(fresh) == 1
         self.record(there ? 1 : 0)
         there
