@@ -234,8 +234,8 @@ impl<'a> Walker<'a> {
                     for q in held {
                         out.add(q.clone());
                     }
-                } else if self.is_window(want)
-                    && (self.local_owns(p.root) || self.points_inside(want))
+                } else if self.owned.contains(&p.root)
+                    || self.is_window(want) && (self.local_owns(p.root) || self.points_inside(want))
                 {
                     out.add(p);
                 }
