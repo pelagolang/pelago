@@ -28,11 +28,11 @@ jobs:
           RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
         run: bash tools/ci/check_subjects.sh
       - name: Install pelago and islet
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://pelagolang.github.io/install.sh | sh -s -- --channel nightly
-          curl -fsSL https://pelagolang.github.io/islet/install.sh | sh -s -- --channel nightly
-          echo "$HOME/.pelago/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          bash tools/ci/install_nightly.sh pelago
+          bash tools/ci/install_nightly.sh islet
       - name: Check, build and format
         run: |
           islet lock .
