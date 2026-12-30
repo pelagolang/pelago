@@ -49,8 +49,8 @@ mod wide;
 use crate::ast::*;
 use crate::codes::Code;
 use crate::ir::{
-    BinOp, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target, Term,
-    Value,
+    BinOp, BitFn, BlockId, CastKind, CmpOp, Const, FUn, Func, FuncId, IrTy, Module, Op, Target,
+    Term, Value,
 };
 use crate::package::{Diagnostic, ModuleId, Program};
 use crate::resolve::{DefId, DefKind, Resolved};

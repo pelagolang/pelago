@@ -172,7 +172,8 @@ pub mod op {
     /// The 16-byte scan: `[d Def, p Use, Imm kind (0 text, 1 space)]`; clobbers `v29` to `v31`.
     pub const SCAN: u16 = B + 57;
     pub const SCANSET: u16 = B + 58;
-    pub const COUNT: u16 = B + 60;
+    pub const BITS: u16 = B + 61;
+    pub const COUNT: u16 = B + 62;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

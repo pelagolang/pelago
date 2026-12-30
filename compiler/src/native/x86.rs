@@ -1110,6 +1110,19 @@ impl Asm {
         self.sse(Some(p), false, &[0x0F, op as u8], dst.0, Rm::Reg(src.0));
     }
 
+    /// A bit count of the 64-bit `src`: 0 the bits set (`popcnt`), 1 the zeroes above the highest set bit and
+    /// 2 those below the lowest (`bsr` and `bsf`, for a value that is not zero).
+    pub fn bits(&mut self, kind: u8, dst: Reg, src: Reg) {
+        match kind {
+            0 => self.sse(Some(0xF3), true, &[0x0F, 0xB8], dst.0, Rm::Reg(src.0)),
+            1 => {
+                self.sse(None, true, &[0x0F, 0xBD], dst.0, Rm::Reg(src.0));
+                self.alu_ri(Alu::Xor, dst, 63, 8);
+            }
+            _ => self.sse(None, true, &[0x0F, 0xBC], dst.0, Rm::Reg(src.0)),
+        }
+    }
+
     /// `dst = sqrt(src)` (`sqrtsd` / `sqrtss`), correctly rounded.
     pub fn fsqrt(&mut self, dst: Xmm, src: Xmm, double: bool) {
         let p = if double { 0xF2 } else { 0xF3 };

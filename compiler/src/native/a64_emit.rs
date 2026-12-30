@@ -1038,6 +1038,10 @@ impl Em<'_, '_> {
                 let (d, s) = (vr(phys(&ops[0])), vr(phys(&ops[1])));
                 self.a().fcvt(imm(&ops[2]) == 1, d, s);
             }
+            op::BITS => {
+                let (d, s) = (r(&ops[0]), r(&ops[1]));
+                self.a().zeros(imm(&ops[2]) == 2, d.0, s.0);
+            }
             op::FUN => {
                 let (d, s, dbl) = (vr(phys(&ops[0])), vr(phys(&ops[1])), imm(&ops[3]) == 1);
                 match imm(&ops[2]) {

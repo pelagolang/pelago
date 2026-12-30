@@ -356,6 +356,7 @@ impl Op {
             }
             Op::Neg(a)
             | Op::FUn(_, a)
+            | Op::Bits(_, a)
             | Op::Scan(_, a)
             | Op::Not(a)
             | Op::VUn(_, a)
@@ -417,6 +418,7 @@ impl Op {
             }
             Op::Neg(a)
             | Op::FUn(_, a)
+            | Op::Bits(_, a)
             | Op::Scan(_, a)
             | Op::Not(a)
             | Op::VUn(_, a)
@@ -452,6 +454,7 @@ impl Op {
             | Op::Fma(..)
             | Op::Neg(_)
             | Op::FUn(..)
+            | Op::Bits(..)
             | Op::Scan(..)
             | Op::ScanSet(..)
             | Op::Not(_)

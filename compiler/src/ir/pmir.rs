@@ -94,6 +94,7 @@ unit_enum!(
 );
 unit_enum!(put_scan, get_scan, Scan, Text, Space);
 unit_enum!(put_fun, get_fun, FUn, Sqrt, Floor, Ceil);
+unit_enum!(put_bits, get_bits, BitFn, Ones, HighZeros, LowZeros);
 
 struct W<'a> {
     out: Vec<u8>,
@@ -235,6 +236,11 @@ impl W<'_> {
             Op::FUn(o, a) => {
                 tag(self, 8);
                 put_fun(self, *o);
+                self.val(*a);
+            }
+            Op::Bits(o, a) => {
+                tag(self, 34);
+                put_bits(self, *o);
                 self.val(*a);
             }
             Op::ScanSet(a, b) => {
@@ -594,6 +600,7 @@ impl<'a> R<'a> {
             }
             7 => Op::Neg(self.val()?),
             8 => Op::FUn(get_fun(self)?, self.val()?),
+            34 => Op::Bits(get_bits(self)?, self.val()?),
             31 => Op::ScanSet(self.val()?, self.val()?),
             9 => Op::Scan(get_scan(self)?, self.val()?),
             10 => Op::Not(self.val()?),

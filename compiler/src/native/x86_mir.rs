@@ -194,7 +194,8 @@ pub mod op {
     pub const FLDT: u16 = B + 67;
     /// Pop it into memory, `[Mem]`.
     pub const FSTPT: u16 = B + 68;
-    pub const COUNT: u16 = B + 70;
+    pub const BITS: u16 = B + 72;
+    pub const COUNT: u16 = B + 73;
 }
 
 /// Symbols: the shared stop routines, then the functions of the module.

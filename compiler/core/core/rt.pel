@@ -5,6 +5,13 @@
 /// The library below is written in the language over these few operations. `ptr` is a raw address;
 /// nothing here is checked, so only this file uses them.
 
+//~ Bits set in `a`. On x86-64 it is the `popcnt` instruction: only where `target.cpu_level` is 2 or more.
+pub ext fn rtOnes(a: int) -> int
+//~ Zero bits above the highest set bit of `a`, which is not zero.
+pub ext fn rtHighZeros(a: int) -> int
+//~ Zero bits below the lowest set bit of `a`, which is not zero.
+pub ext fn rtLowZeros(a: int) -> int
+
 pub ext fn rtNull() -> ptr
 pub ext fn rtAlloc(size: int) -> ptr
 pub ext fn rtFree(p: ptr)

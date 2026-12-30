@@ -941,6 +941,10 @@ impl Em<'_, '_> {
                 let (d, x) = (xr(phys(&ops[0])), xr(phys(&ops[1])));
                 self.env.a.cvt_float_resize(d, x, imm(&ops[2]) == 1);
             }
+            op::BITS => {
+                let (d, s) = (gpr(phys(&ops[0])), gpr(phys(&ops[1])));
+                self.env.a.bits(imm(&ops[2]) as u8, d, s);
+            }
             op::FUN => {
                 let (d, s, dbl) = (xr(phys(&ops[0])), xr(phys(&ops[1])), imm(&ops[3]) == 1);
                 match imm(&ops[2]) {

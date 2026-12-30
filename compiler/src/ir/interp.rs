@@ -1890,6 +1890,10 @@ impl Machine<'_> {
                 }),
                 other => other,
             },
+            Op::Bits(o, a) => match get(a) {
+                Val::Int(x) => Val::Int(u128::from(o.apply(x as u64))),
+                other => other,
+            },
             Op::Not(a) => match get(a) {
                 Val::Bool(b) => Val::Bool(!b),
                 Val::Int(n) => Val::Int(mask(!n, bits_of(ty(a)))),

@@ -592,7 +592,36 @@ impl Scan {
 
 /// One-operand float operations that the hardware does exactly: the result is the correctly rounded
 /// (square root) or exact (rounding to a whole number) value, the same on every target.
+/// A count of the bits of a 64-bit integer (see [`Op::Bits`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BitFn {
+    /// How many bits are set.
+    Ones,
+    /// Zero bits above the highest set bit, of a value that is not zero.
+    HighZeros,
+    /// Zero bits below the lowest set bit, of a value that is not zero.
+    LowZeros,
+}
+
+impl BitFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            BitFn::Ones => "ones",
+            BitFn::HighZeros => "highzeros",
+            BitFn::LowZeros => "lowzeros",
+        }
+    }
+
+    pub fn apply(self, x: u64) -> u64 {
+        u64::from(match self {
+            BitFn::Ones => x.count_ones(),
+            BitFn::HighZeros => x.leading_zeros(),
+            BitFn::LowZeros => x.trailing_zeros(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FUn {
     /// Square root; a negative number gives NaN.
     Sqrt,
@@ -893,6 +922,8 @@ pub enum Op {
     Neg(Value),
     /// A float square root or rounding to a whole number (see `FUn`).
     FUn(FUn, Value),
+    /// A count of the bits of an `i64`, as an `i64`.
+    Bits(BitFn, Value),
     /// Looks at the 16 bytes at a pointer together and gives the number of the first one that `Scan` picks, or 16.
     Scan(Scan, Value),
     /// `(p, table)`: the number of the first of the 16 places from `p` where the four bytes from there match one

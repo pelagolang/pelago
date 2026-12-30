@@ -1831,22 +1831,29 @@ impl<T: integer + lanenumber + clone, meta N: int> lanes<T, N> {
 
     fn popcount(self) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = onesOf(self.items[i]) }
+        const mask = laneMask(self.items[0])
+        for i in 0..N { out[i] = rtCountOnes(self.items[i].laneBits() & mask) to T }
         lanes { items: out }
     }
 
     fn leadingZeros(self) -> lanes<T, N> {
         var out = copy self.items
-        for i in 0..N { out[i] = zerosAbove(self.items[i]) }
+        const w = widthOf(self.items[0])
+        const mask = laneMask(self.items[0])
+        for i in 0..N {
+            const x = self.items[i].laneBits() & mask
+            out[i] = (x == 0 ? w : rtHighZeros(x) - (64 - w)) to T
+        }
         lanes { items: out }
     }
 
     fn trailingZeros(self) -> lanes<T, N> {
         var out = copy self.items
-        const one: T = 1
+        const w = widthOf(self.items[0])
+        const mask = laneMask(self.items[0])
         for i in 0..N {
-            const x = self.items[i]
-            out[i] = onesOf(~x & (x -% one))
+            const x = self.items[i].laneBits() & mask
+            out[i] = (x == 0 ? w : rtLowZeros(x)) to T
         }
         lanes { items: out }
     }
@@ -2009,29 +2016,10 @@ fn rotated<T: integer>(x: T, n: int) -> T {
     r
 }
 
-fn onesOf<T: integer>(x: T) -> T {
-    const zero: T = 0
-    const one: T = 1
-    var rest = x
-    var n = zero
-    while rest != zero {
-        rest = rest & (rest -% one)
-        n = n +% one
-    }
-    n
-}
-
-fn zerosAbove<T: integer>(x: T) -> T {
-    const zero: T = 0
-    const one: T = 1
+/// The bits a lane of `x`'s type has, within the 64 that `laneBits` gives.
+fn laneMask<T: integer>(x: T) -> int {
     const w = widthOf(x)
-    var n = zero
-    var b = w - 1
-    while b >= 0 && x & powerOf(x, b) == zero {
-        n = n +% one
-        b -= 1
-    }
-    n
+    w == 64 ? -1 : (1 << w) - 1
 }
 
 /// Whether `T` has a sign shows in `0 - 1`, which wraps to the highest value when it has none.

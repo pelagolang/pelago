@@ -927,6 +927,16 @@ impl Asm {
         self.word(base | (vn.0 as u32) << 5 | vd.0 as u32);
     }
 
+    /// `clz xd, xn`, after `rbit xd, xn` when the zeroes below are wanted.
+    pub fn zeros(&mut self, below: bool, rd: u8, rn: u8) {
+        let (rd, mut rn) = (u32::from(rd), u32::from(rn));
+        if below {
+            self.word(0xDAC0_0000 | rn << 5 | rd);
+            rn = rd;
+        }
+        self.word(0xDAC0_1000 | rn << 5 | rd);
+    }
+
     pub fn fsqrt(&mut self, d: bool, vd: V, vn: V) {
         self.fp2(0x1E21_C000, d, vd, vn);
     }

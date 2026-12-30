@@ -443,6 +443,17 @@ impl<'a> Lowerer<'a> {
                 };
                 self.wrap(Op::Fma(a, b, c), IrTy::F64, sp)
             }
+            "rtOnes" | "rtHighZeros" | "rtLowZeros" => {
+                let Some(x) = self.arg_scalar(args, 0) else {
+                    return Res::Never;
+                };
+                let o = match name.as_str() {
+                    "rtOnes" => BitFn::Ones,
+                    "rtHighZeros" => BitFn::HighZeros,
+                    _ => BitFn::LowZeros,
+                };
+                self.wrap(Op::Bits(o, x), IrTy::I64, sp)
+            }
             "rtSqrt" | "rtFloor" | "rtCeil" => {
                 let Some(x) = self.arg_scalar(args, 0) else {
                     return Res::Never;

@@ -265,6 +265,21 @@ pub fn rtCheckCpu() {
     }
 }
 
+//~ Bits set in the 64 bits of `x`.
+pub fn rtCountOnes(x: int) -> int {
+    meta if target.cpu_level >= 2 {
+        rtOnes(x)
+    } else {
+        var rest = x
+        var n = 0
+        while rest != 0 {
+            rest = rest & (rest -% 1)
+            n += 1
+        }
+        n
+    }
+}
+
 //~ `floor` without SSE4.1. From 2^52 up, and for NaN and the infinities, a float is its own floor; zero keeps its sign.
 pub fn softFloor(x: float) -> float {
     if x == 0.0 || !(x < 4503599627370496.0 && x > -4503599627370496.0) { return x }

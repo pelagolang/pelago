@@ -247,6 +247,7 @@ fn inputs(op: &Op) -> Vec<Value> {
         Op::Os(k, a, b, c) => [*a, *b, *c][..k.arity()].to_vec(),
         Op::Neg(a)
         | Op::FUn(_, a)
+        | Op::Bits(_, a)
         | Op::Scan(_, a)
         | Op::Not(a)
         | Op::VUn(_, a)
@@ -404,6 +405,11 @@ fn check_inst(f: &Func, m: Option<&Module>, inst: &Inst) -> Vec<String> {
         Op::FUn(_, a) => {
             if !t(*a).is_some_and(|x| x.is_float()) || result_ty != t(*a) {
                 e.push("a float operation needs a float and makes the same type".to_string());
+            }
+        }
+        Op::Bits(_, a) => {
+            if t(*a) != Some(IrTy::I64) || result_ty != Some(IrTy::I64) {
+                e.push("a bit count needs an i64 and makes an i64".to_string());
             }
         }
         Op::Not(a) => {
