@@ -171,6 +171,26 @@ fn map_data(base: u64, data: &Blob, bss: usize) -> Result<(u64, u64, u64), Strin
 /// that a call knows what its callee writes; direct calls), and gives the address of its start. Nothing
 /// runs. This is what a `build --jit` executable does when it starts. `process` is as in [`JitOptions`].
 pub fn load_whole(m: &Module, base: u64, process: bool) -> Result<usize, String> {
+    load_whole_with(m, base, process, &[], |_, _| Ok(()))
+}
+
+/// Where the files of a program are aligned to, in the window and in the executable that carries them, so that
+/// their pages can be mapped from it.
+pub const FILE_ALIGN: u64 = if cfg!(target_arch = "aarch64") {
+    0x1_0000
+} else {
+    PAGE
+};
+
+/// [`load_whole`] for a program whose embedded files are elsewhere: `files` gives the number and length of each
+/// such data block, and `fill` puts the contents of the block at `files[i]` at the address it gets.
+pub fn load_whole_with(
+    m: &Module,
+    base: u64,
+    process: bool,
+    files: &[(u32, u64)],
+    mut fill: impl FnMut(usize, u64) -> Result<(), String>,
+) -> Result<usize, String> {
     if !process && super::uses_process(m) {
         return Err(super::PROCESS_REFUSED.to_string());
     }
@@ -199,7 +219,23 @@ pub fn load_whole(m: &Module, base: u64, process: bool) -> Result<usize, String>
         &used_files(m),
     );
     g.rt = Some(rt);
-    let bss = g.place_data(!cfg!(windows));
+    let mut bss = g.place_data(!cfg!(windows));
+    // The files go after everything else, each on pages of its own.
+    let mut end = g.data.bytes.len() as u64 + bss as u64;
+    let mut at = Vec::with_capacity(files.len());
+    for &(block, len) in files {
+        let start = up(end, FILE_ALIGN);
+        end = start
+            .checked_add(len)
+            .filter(|&e| e < WINDOW_SIZE && len < WINDOW_SIZE)
+            .ok_or("the program's data does not fit its window")?;
+        let off = g.data_off.get_mut(block as usize).ok_or("no such data")?;
+        *off = u32::try_from(start).map_err(|_| "the program's data does not fit its window")?;
+        at.push(start);
+    }
+    if !files.is_empty() {
+        bss = (up(end, FILE_ALIGN) - g.data.bytes.len() as u64) as usize;
+    }
     let mut sets: Vec<Option<super::mir::RegSet>> = vec![None; m.funcs.len()];
     let mut mfuncs: Vec<Option<super::mir::MFunc>> = (0..m.funcs.len()).map(|_| None).collect();
     for i in super::clobber::order(m) {
@@ -221,6 +257,9 @@ pub fn load_whole(m: &Module, base: u64, process: bool) -> Result<usize, String>
         return Err("out of room for constants".into());
     }
     let (data_at, idata_at, code_at) = map_data(base, &g.data, bss)?;
+    for (i, &start) in at.iter().enumerate() {
+        fill(i, data_at + start)?;
+    }
     // SAFETY: the constants' pages are writable and large enough (checked above).
     unsafe {
         std::ptr::copy_nonoverlapping(g.ro.bytes.as_ptr(), base as *mut u8, g.ro.bytes.len());

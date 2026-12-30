@@ -8,6 +8,7 @@
 //! There are no tiers here: the program is complete and optimised at build time, so compiling it again
 //! while it runs could only give worse code for longer.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MARK: &[u8; 8] = b"PELAGOTR";
@@ -92,35 +93,50 @@ fn runner() -> Result<PathBuf, String> {
     }
 }
 
-/// Data blocks and what goes into each.
-type Files<'a> = Vec<(u32, &'a [u8])>;
+/// A file that follows the program image: its data block, where it starts in the executable and its length.
+struct Carried {
+    block: u32,
+    at: u64,
+    len: u64,
+}
 
-/// The program image and the embedded files that follow it, which were never read by the build: each with the
-/// number of its data block. After them come the number and length of each, how many there are, and the length of
-/// the image.
-fn unpack(payload: &[u8]) -> Option<(&[u8], Files<'_>)> {
-    fn last(b: &[u8]) -> Option<(&[u8], usize)> {
-        let (rest, n) = b.split_last_chunk::<8>()?;
-        Some((rest, usize::try_from(u64::from_le_bytes(*n)).ok()?))
+/// Reads a payload of `size` bytes that starts at `start` in `file`: the program image and where each embedded
+/// file is. The files were never read by the build and are not read here. After the image come the files, each
+/// starting on a page of the executable; then the number, position and length of each, how many there are, and the
+/// length of the image.
+fn unpack(file: &mut (impl Read + Seek), start: u64, size: u64) -> Option<(Vec<u8>, Vec<Carried>)> {
+    fn word(file: &mut (impl Read + Seek), at: u64) -> Option<u64> {
+        let mut b = [0; 8];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
     }
-    let (rest, image_len) = last(payload)?;
-    let (mut rest, count) = last(rest)?;
-    let mut table = Vec::new();
-    for _ in 0..count {
-        let (r, len) = last(rest)?;
-        let (r, block) = last(r)?;
-        table.push((u32::try_from(block).ok()?, len));
-        rest = r;
+    let mut end = start.checked_add(size.checked_sub(16)?)?;
+    let image_len = word(file, end + 8)?;
+    let count = word(file, end)?;
+    let table = end.checked_sub(count.checked_mul(24)?)?;
+    let images_end = start.checked_add(image_len)?;
+    if images_end > table {
+        return None;
     }
-    let image = rest.get(..image_len)?;
-    let mut at = image_len;
+    end = table;
     let mut files = Vec::new();
-    for &(block, len) in table.iter().rev() {
-        let end = at.checked_add(len)?;
-        files.push((block, rest.get(at..end)?));
-        at = end;
+    let mut after = images_end;
+    for i in 0..count {
+        let entry = table + i * 24;
+        let block = u32::try_from(word(file, entry)?).ok()?;
+        let at = word(file, entry + 8)?;
+        let len = word(file, entry + 16)?;
+        if at < after || at % crate::native::jit::FILE_ALIGN != 0 {
+            return None;
+        }
+        after = at.checked_add(len).filter(|&e| e <= end)?;
+        files.push(Carried { block, at, len });
     }
-    (at == rest.len()).then_some((image, files))
+    let mut image = vec![0; usize::try_from(image_len).ok()?];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(&mut image).ok()?;
+    Some((image, files))
 }
 
 /// Writes `runner + program` to `out`, copying in the files `module` left on disk.
@@ -134,23 +150,29 @@ pub fn write_executable(
     if payload(&file).is_some() {
         return Err(format!("{} already holds a program", runner.display()));
     }
+    let start = file.len() as u64;
     file.extend_from_slice(program);
     let left_out = crate::native::used_files_on_disk(module);
     let mut trailer = Vec::new();
+    let mut end = file.len() as u64;
+    let mut pads = Vec::new();
     for &(block, len) in &left_out {
-        trailer.extend_from_slice(&u64::from(block).to_le_bytes());
-        trailer.extend_from_slice(&len.to_le_bytes());
+        let at = end.next_multiple_of(crate::native::jit::FILE_ALIGN);
+        pads.push((at - end) as usize);
+        end = at + len;
+        for word in [u64::from(block), at, len] {
+            trailer.extend_from_slice(&word.to_le_bytes());
+        }
     }
     trailer.extend_from_slice(&(left_out.len() as u64).to_le_bytes());
     trailer.extend_from_slice(&(program.len() as u64).to_le_bytes());
-    let files: u64 = left_out.iter().map(|f| f.1).sum();
-    let payload = program.len() as u64 + files + trailer.len() as u64;
+    let payload = end - start + trailer.len() as u64;
     trailer.extend_from_slice(&payload.to_le_bytes());
     trailer.extend_from_slice(MARK);
     if module.on_disk.values().any(|f| f.reads(out)) {
         return Err("the program embeds the file it would be written to".to_string());
     }
-    let size = file.len() as u64 + files + trailer.len() as u64;
+    let size = end + trailer.len() as u64;
     // A new file, so one that is running is replaced and not written into.
     let _ = std::fs::remove_file(out);
     let written = (|| {
@@ -158,7 +180,8 @@ pub fn write_executable(
         let io = |e: std::io::Error| format!("{}: {e}", out.display());
         let mut made = std::fs::File::create(out).map_err(io)?;
         made.write_all(&file).map_err(io)?;
-        for (block, _) in &left_out {
+        for ((block, _), pad) in left_out.iter().zip(&pads) {
+            made.write_all(&vec![0; *pad]).map_err(io)?;
             module.on_disk[block].write_to(&mut made)?;
         }
         made.write_all(&trailer).map_err(io)
@@ -184,28 +207,86 @@ pub fn run_self() -> String {
     } else {
         std::env::current_exe()
     };
-    let file = match this.and_then(std::fs::read) {
+    let mut file = match this.and_then(std::fs::File::open) {
         Ok(f) => f,
         Err(e) => return format!("cannot read this executable: {e}"),
     };
-    let Some(program) = payload(&file) else {
-        return "this is the pelago runner; `pelago build --jit` uses it".to_string();
+    let (start, size) = match find(&mut file) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return "this is the pelago runner; `pelago build --jit` uses it".to_string();
+        }
+        Err(e) => return format!("cannot read this executable: {e}"),
     };
-    let Some((image, files)) = unpack(program) else {
+    let Some((image, files)) = unpack(&mut file, start, size) else {
         return "the program in this executable is damaged".to_string();
     };
-    match crate::ir::image::read(image) {
-        Ok(mut module) => {
-            for (block, bytes) in files {
-                let Some(data) = module.data.get_mut(block as usize) else {
-                    return "the program in this executable is damaged".to_string();
-                };
-                *data = bytes.to_vec();
+    match crate::ir::image::read(&image) {
+        Ok(module) => {
+            let empty = |f: &Carried| module.data.get(f.block as usize).is_some_and(Vec::is_empty);
+            if !files.iter().all(empty) {
+                return "the program in this executable is damaged".to_string();
             }
-            run(&module)
+            run(&module, &file, &files)
         }
         Err(e) => e,
     }
+}
+
+/// Where the program of an executable starts and how long it is, if it has one: [`payload`] without reading
+/// the file.
+fn find(file: &mut (impl Read + Seek)) -> std::io::Result<Option<(u64, u64)>> {
+    let whole = file.seek(SeekFrom::End(0))?;
+    let Some(tail) = whole.checked_sub(16) else {
+        return Ok(None);
+    };
+    let mut end = [0; 16];
+    file.seek(SeekFrom::Start(tail))?;
+    file.read_exact(&mut end)?;
+    if &end[8..] != MARK {
+        return Ok(None);
+    }
+    let mut len = [0; 8];
+    len.copy_from_slice(&end[..8]);
+    let len = u64::from_le_bytes(len);
+    Ok(tail.checked_sub(len).map(|at| (at, len)))
+}
+
+/// Puts a carried file at `to`, which is on a page boundary in writable memory of at least `len` bytes: by
+/// mapping its pages from the executable where the system can, so that a page takes memory only once used.
+///
+/// # Safety
+/// `to` must be such memory, used for nothing else.
+unsafe fn place(file: &std::fs::File, f: &Carried, to: u64) -> Result<(), String> {
+    let len = usize::try_from(f.len).map_err(|e| e.to_string())?;
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::c_void;
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut c_void;
+        }
+        // Read and write; private and at this address: the same numbers on Linux and macOS.
+        let at = to as *mut c_void;
+        let got = mmap(at, len, 1 | 2, 0x02 | 0x10, file.as_raw_fd(), f.at as i64);
+        if got == at {
+            return Ok(());
+        }
+    }
+    let mut file = file;
+    file.seek(SeekFrom::Start(f.at))
+        .and_then(|_| file.read_exact(std::slice::from_raw_parts_mut(to as *mut u8, len)))
+        .map_err(|e| format!("cannot read this executable: {e}"))
 }
 
 #[cfg(any(
@@ -216,8 +297,8 @@ pub fn run_self() -> String {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
-fn run(module: &crate::ir::Module) -> String {
-    let entry = match load(module) {
+fn run(module: &crate::ir::Module, file: &std::fs::File, files: &[Carried]) -> String {
+    let entry = match load(module, Some(file), files) {
         Ok(entry) => entry,
         Err(e) => return e,
     };
@@ -235,7 +316,11 @@ fn run(module: &crate::ir::Module) -> String {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
-fn load(module: &crate::ir::Module) -> Result<usize, String> {
+fn load(
+    module: &crate::ir::Module,
+    file: Option<&std::fs::File>,
+    files: &[Carried],
+) -> Result<usize, String> {
     const DAMAGED: &str = "the program in this executable is damaged";
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -244,7 +329,14 @@ fn load(module: &crate::ir::Module) -> Result<usize, String> {
             return Err(DAMAGED.to_string());
         }
         let base = crate::native::load::reserve()?;
-        crate::native::jit::load_whole(module, base, PROCESS)
+        let sizes: Vec<(u32, u64)> = files.iter().map(|f| (f.block, f.len)).collect();
+        crate::native::jit::load_whole_with(module, base, PROCESS, &sizes, |i, to| {
+            match file {
+                // SAFETY: the loader gives each file writable pages of its own.
+                Some(file) => unsafe { place(file, &files[i], to) },
+                None => Err(DAMAGED.to_string()),
+            }
+        })
     });
     std::panic::set_hook(hook);
     loaded.unwrap_or_else(|_| Err(DAMAGED.to_string()))
@@ -258,7 +350,7 @@ fn load(module: &crate::ir::Module) -> Result<usize, String> {
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64"),
 )))]
-fn run(_module: &crate::ir::Module) -> String {
+fn run(_module: &crate::ir::Module, _file: &std::fs::File, _files: &[Carried]) -> String {
     "this system has no JIT runner".to_string()
 }
 
@@ -368,6 +460,37 @@ mod tests {
     }
 
     #[test]
+    fn carried_files_are_found_and_a_bad_table_is_refused() {
+        let align = crate::native::jit::FILE_ALIGN;
+        let payload = |block: u64, at: u64, len: u64| {
+            let mut file = vec![0; align as usize];
+            file[..5].copy_from_slice(b"image");
+            file.extend_from_slice(b"contents");
+            for word in [block, at, len, 1, 5] {
+                file.extend_from_slice(&word.to_le_bytes());
+            }
+            let size = file.len() as u64;
+            file.extend_from_slice(&size.to_le_bytes());
+            file.extend_from_slice(MARK);
+            let mut file = std::io::Cursor::new(file);
+            let (start, size) = find(&mut file).unwrap().unwrap();
+            unpack(&mut file, start, size)
+        };
+        let (image, files) = payload(3, align, 8).unwrap();
+        assert_eq!(image, b"image");
+        assert_eq!((files[0].block, files[0].at, files[0].len), (3, align, 8));
+        for (block, at, len) in [
+            (3, align, 9),
+            (3, align + 1, 1),
+            (3, 0, 1),
+            (3, align, u64::MAX),
+            (u64::MAX, align, 8),
+        ] {
+            assert!(payload(block, at, len).is_none(), "{block} {at} {len}");
+        }
+    }
+
+    #[test]
     fn a_program_reads_back_and_damage_is_refused() {
         let mut program = crate::package::Program::with_core();
         program.add_package(
@@ -439,7 +562,7 @@ mod tests {
             let sum = crate::ir::image::fnv_all(&bad);
             bad.extend_from_slice(&sum.to_le_bytes());
             if let Ok(module) = crate::ir::image::read(&bad) {
-                if let Ok(entry) = load(&module) {
+                if let Ok(entry) = load(&module, None, &[]) {
                     assert!(entry != 0);
                 }
             }
