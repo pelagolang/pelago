@@ -63,6 +63,7 @@ fn float_layout(f: Float, t: Target) -> Layout {
         Float::Float => 4,
         Float::Double => 8,
         Float::Float128 => 16,
+        Float::LongDouble if t.gnu => 16,
         Float::LongDouble => match (t.os, t.arch) {
             (Os::Windows, _) | (Os::MacOs, Arch::Aarch64) => 8,
             _ => 16,

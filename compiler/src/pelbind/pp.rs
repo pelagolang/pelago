@@ -66,6 +66,8 @@ pub struct Preprocessor {
     expansions: usize,
     counter: u32,
     depth: usize,
+    /// Whether an `#if` line is being expanded: a macro may produce `defined`, whose operand stays as written.
+    in_condition: bool,
     /// `#line` moves what `__LINE__` and `__FILE__` say.
     line_shift: i64,
     file_name: Option<Rc<str>>,
@@ -118,6 +120,7 @@ impl Preprocessor {
             expansions: 0,
             counter: 0,
             depth: 0,
+            in_condition: false,
             line_shift: 0,
             file_name: None,
         }
@@ -249,6 +252,16 @@ impl Preprocessor {
     fn consider(&mut self, t: Token) -> Result<(), String> {
         if t.kind != Kind::Ident {
             return self.emit(t);
+        }
+        if self.in_condition && &*t.text == "defined" {
+            self.emit(t)?;
+            let paren = self.pending.front().is_some_and(|t| t.is("("));
+            for _ in 0..if paren { 3 } else { 1 } {
+                if let Some(t) = self.pending.pop_front() {
+                    self.emit(t)?;
+                }
+            }
+            return Ok(());
         }
         if &*t.text == "_Pragma" && self.pragma_operator(&t)? {
             return Ok(());
@@ -671,7 +684,10 @@ impl Preprocessor {
             return Ok(self.is_defined(&n.text) != name.text.ends_with("ndef"));
         }
         let line = self.answer_queries(line)?;
-        let expanded = self.expand_list(&line)?;
+        self.in_condition = true;
+        let expanded = self.expand_list(&line);
+        self.in_condition = false;
+        let expanded = expanded?;
         // A macro may produce `defined` or `__has_...` itself.
         let expanded = self.answer_queries(expanded)?;
         Ok(cond::evaluate(&expanded)?.truthy())
@@ -1114,6 +1130,12 @@ mod tests {
         assert!(fails("#if 1\n").contains("no `#endif`"));
         assert!(fails("#else\n").contains("without `#if`"));
         assert!(fails("#error bad thing\n").starts_with("#error bad thing"));
+    }
+
+    #[test]
+    fn defined_from_a_macro_keeps_its_operand() {
+        let src = "#define HAS_f\n#define P(n) !defined(HAS_##n)\n#if P(f)\nno\n#else\nyes\n#endif\n#if P(g)\ng\n#endif";
+        assert_eq!(expand(src), "yes g");
     }
 
     #[test]

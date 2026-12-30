@@ -13,7 +13,43 @@ use crate::token::{Punct, Token, TokenKind};
 
 const MAX_PASSES: usize = 10_000;
 
+/// Breaking a line only rewrites that line, so each long line is worked on by itself. Lexing the whole file
+/// again after every break would take quadratic time on a large one.
 pub fn wrap(src: &str, config: &FmtConfig) -> String {
+    let tokens = tokenize(src).tokens;
+    let mut next = 0;
+    let mut start = 0;
+    let mut out = String::with_capacity(src.len());
+    for (i, line) in src.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let end = start + line.len();
+        while tokens
+            .get(next)
+            .is_some_and(|t| (t.span.end as usize) <= start)
+        {
+            next += 1;
+        }
+        // A line that a token runs into or out of is left alone.
+        let crossed = tokens[next..]
+            .iter()
+            .take_while(|t| (t.span.start as usize) < end)
+            .any(|t| {
+                t.kind != TokenKind::Newline
+                    && ((t.span.start as usize) < start || (t.span.end as usize) > end)
+            });
+        start = end + 1;
+        if line.chars().count() <= config.width || crossed {
+            out.push_str(line);
+        } else {
+            out.push_str(&wrap_piece(line, config));
+        }
+    }
+    out
+}
+
+fn wrap_piece(src: &str, config: &FmtConfig) -> String {
     let mut text = src.to_string();
     // Lines that no group could shorten, by start offset; skipped on later passes.
     let mut stuck: Vec<usize> = Vec::new();
