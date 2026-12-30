@@ -9,7 +9,7 @@ use super::ctype::*;
 use super::emit::Literal;
 use super::layout;
 use super::lex::{Kind, Token};
-use super::target::{Os, Target};
+use super::target::{Arch, Os, Target};
 use std::collections::HashMap;
 
 const MAX_DEPTH: u32 = 200;
@@ -586,6 +586,14 @@ impl<'a> Parser<'a> {
                     body = Some((start, self.at.min(self.tokens.len())));
                 }
                 let has_body = body.is_some();
+                let bit_body = body.is_some_and(|(from, to)| {
+                    self.tokens[from..to].iter().any(|t| t.is("_BitInt"))
+                });
+                let bit_signature = matches!(&ty, Type::Function(s) if bit_int_width(&s.result).is_some()
+                    || s.params.iter().any(|p| bit_int_width(&p.ty).is_some()));
+                if has_body && (bit_body || bit_signature) {
+                    self.unit.untranslatable.push(name.clone());
+                }
                 self.define(&name, Name::Object(ty.clone()));
                 decl.kind = DeclKind::Function {
                     ty,
@@ -672,6 +680,7 @@ impl<'a> Parser<'a> {
                     | "__int32"
                     | "__int64"
                     | "__int128"
+                    | "_BitInt"
                     | "typeof"
                     | "__typeof__"
                     | "__typeof"
@@ -796,6 +805,7 @@ impl<'a> Parser<'a> {
         let mut s = Specifiers::default();
         let (mut longs, mut short, mut signedness, mut complex) = (0, false, None, false);
         let mut basic: Option<&str> = None;
+        let mut bit_int: Option<u32> = None;
         loop {
             let word = self.peek();
             match word {
@@ -813,6 +823,19 @@ impl<'a> Parser<'a> {
                 | "__int16" | "__int32" | "__int64" | "__int128" | "_Float16" | "_Float32"
                 | "_Float64" | "_Float128" | "_Float32x" | "_Float64x" | "__float128"
                 | "__fp16" | "__bf16" | "__ibm128" => basic = Some(word),
+                "_BitInt" => {
+                    self.at += 1;
+                    self.expect("(")?;
+                    let n = self.constant()?;
+                    self.expect(")")?;
+                    bit_int = Some(
+                        u32::try_from(n)
+                            .ok()
+                            .filter(|n| (1..=65535).contains(n))
+                            .ok_or("a `_BitInt` of no size C allows")?,
+                    );
+                    continue;
+                }
                 "struct" | "union" => {
                     self.at += 1;
                     s.ty = Some(self.record(word == "union", &mut s.attributes)?);
@@ -897,6 +920,9 @@ impl<'a> Parser<'a> {
             }
             self.at += 1;
         }
+        if let Some(n) = bit_int {
+            s.ty = Some(self.bit_int(n, signedness != Some(false)));
+        }
         if s.ty.is_none() {
             let unsigned = signedness == Some(false);
             let int = |signed, plain| Type::Int(if unsigned { plain } else { signed });
@@ -934,6 +960,52 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(s)
+    }
+
+    /// `_BitInt(n)`. Up to 64 bits it is the integer that holds it, under its C name. A wider one is a struct of
+    /// 64-bit words, which has the same layout and crosses a call the same way.
+    fn bit_int(&mut self, n: u32, signed: bool) -> Type {
+        let sign = if signed { "" } else { "unsigned " };
+        let name = format!("{sign}_BitInt({n})");
+        if n <= 64 {
+            let (s, u) = match n {
+                0..=8 => (Int::SChar, Int::UChar),
+                9..=16 => (Int::Short, Int::UShort),
+                17..=32 => (Int::Int, Int::UInt),
+                _ => (Int::LongLong, Int::ULongLong),
+            };
+            let kind = Type::Int(if signed { s } else { u });
+            return Type::Named(name, Box::new(kind), None);
+        }
+        if let Some(t) = self.tags.get(&name) {
+            return t.clone();
+        }
+        // AArch64 aligns them to 16 bytes, x86-64 to 8.
+        let wide_align = self.target.arch == Arch::Aarch64;
+        let mut words = u64::from(n.div_ceil(64));
+        if wide_align {
+            words = words.next_multiple_of(2);
+        }
+        let (file, line) = self.position();
+        let id = self.unit.records.len();
+        let word = Type::Int(Int::ULongLong);
+        self.unit.records.push(Record {
+            tag: Some(format!("{}bitint{n}", if signed { "" } else { "u" })),
+            complete: true,
+            align: wide_align.then_some(16),
+            fields: vec![Field {
+                name: Some("words".into()),
+                ty: Type::Array(Box::new(word), Some(words)),
+                bits: None,
+                align: None,
+                packed: false,
+            }],
+            file,
+            line,
+            ..Record::default()
+        });
+        self.tags.insert(name, Type::Record(id));
+        Type::Record(id)
     }
 
     fn record(&mut self, union: bool, outer: &mut Attributes) -> Parsed<Type> {

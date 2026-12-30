@@ -686,3 +686,52 @@ fn thread_local_variables_are_bound() {
     let text = String::from_utf8_lossy(&bound.stdout);
     assert!(!text.contains("@threadLocal"), "{text}");
 }
+
+#[test]
+fn big_integers_cross_by_value() {
+    let tmp = scratch("bitint");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pelbind");
+    let library = tmp.join(if cfg!(target_os = "macos") {
+        "libbitint.dylib"
+    } else {
+        "libbitint.so"
+    });
+    // Only clang has `_BitInt` on every architecture this runs on.
+    let built = std::process::Command::new("clang")
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(dir.join("bitint.c"))
+        .output();
+    if cfg!(windows) || !built.is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let out = tmp.join("bitint.pel");
+    let header = dir.join("bitint.h");
+    let bound = pelbind(&[
+        header.to_str().unwrap(),
+        "--link",
+        library.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let mut program = std::fs::read_to_string(&out).unwrap();
+    program.push_str(
+        "\nfn main() {\n    unsafe {\n        print(narrow(2047), low(63))\n        \
+         print(twice(bitint128 { words: [21, 0] }).words[0])\n        \
+         const big = wide(5, ubitint200 { words: [1, 2, 3, 4] })\n        \
+         print(big.words[0], big.words[3])\n    }\n}\n",
+    );
+    std::fs::write(&out, program).unwrap();
+    let ran = pelago(&["run", "--native", out.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "-2048 31\n42\n6 4\n");
+}

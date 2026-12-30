@@ -156,4 +156,22 @@ pub struct Unit {
     pub decls: Vec<Decl>,
     /// Attributes that were not understood and may matter, with where.
     pub unknown: Vec<String>,
+    /// Functions whose bodies compute with `_BitInt`, which no Pelago type does.
+    pub untranslatable: Vec<String>,
+}
+
+/// The width and signedness of a `_BitInt` of at most 64 bits, through any typedefs.
+pub fn bit_int_width(t: &Type) -> Option<(u32, bool)> {
+    let mut t = t;
+    while let Type::Named(name, inner, _) = t {
+        let (signed, rest) = match name.strip_prefix("unsigned ") {
+            Some(rest) => (false, rest),
+            None => (true, name.as_str()),
+        };
+        if let Some(n) = rest.strip_prefix("_BitInt(") {
+            return n.trim_end_matches(')').parse().ok().map(|n| (n, signed));
+        }
+        t = inner;
+    }
+    None
 }

@@ -739,6 +739,7 @@ impl<'a> Emitter<'a> {
             returned = self.describe(&s.result, ty.clone());
             format!(" -> {ty}")
         };
+        let result_type = returned.ty.clone();
         if !s.variadic {
             self.bound.push(Bound {
                 c_name: d.name.clone(),
@@ -753,6 +754,30 @@ impl<'a> Emitter<'a> {
             d.name.clone(),
         );
         let symbol = d.symbol.clone().unwrap_or_else(|| d.name.clone());
+        // C may leave anything above the top bit of a `_BitInt` it returns.
+        let unclean = bit_int_width(&s.result).filter(|(n, _)| !matches!(n, 8 | 16 | 32 | 64));
+        if let (Some((n, signed)), false) = (unclean, s.variadic) {
+            let raw = format!("{name}_raw");
+            let names: Vec<&str> = params
+                .iter()
+                .filter_map(|p| p.split_once(':').map(|p| p.0))
+                .collect();
+            let call = format!("{raw}({})", names.join(", "));
+            let ty = &result_type;
+            let width = if n < 8 { 8 } else { n.next_power_of_two() };
+            let clean = if signed {
+                let up = width - n;
+                format!("(unsafe {{ {call} }} << {up}) >> {up}")
+            } else {
+                format!("unsafe {{ {call} }} & {:#x}", (1u64 << n) - 1)
+            };
+            return Ok(format!(
+                "{}ext \"C\" fn {raw}({}){result}\n\n//~ `{doc}`\n{notes}pub unsafe fn {name}({}) -> {ty} = {clean}",
+                self.linkage(link, &raw, &symbol),
+                params.join(", "),
+                params.join(", ")
+            ));
+        }
         Ok(format!(
             "//~ `{doc}`\n{notes}{}pub ext \"C\" fn {name}({}){result}",
             self.linkage(link, &name, &symbol),
@@ -973,6 +998,13 @@ pub fn emit(
     }
     let mut bound = HashSet::new();
     for (_, d) in &chosen {
+        if unit.untranslatable.contains(&d.name) && e.inlines.contains_key(&d.name) {
+            e.skipped.push(format!(
+                "{}: computes with `_BitInt`, which no Pelago type does",
+                d.name
+            ));
+            continue;
+        }
         if e.inlines.contains_key(&d.name) {
             if let Err(why) = e.inline(&d.name) {
                 e.skipped.push(format!("{}: {why}", d.name));
