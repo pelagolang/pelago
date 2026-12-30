@@ -215,7 +215,7 @@ impl<'a> Lowerer<'a> {
                     return Res::Never;
                 };
                 match self.vector_checked(kind as u32, out, b, sp) {
-                    Some(v) => Res::Val(v),
+                    Some(()) => Res::Unit,
                     None => Res::Never,
                 }
             }
@@ -966,10 +966,10 @@ pub(crate) fn is_rt_name(name: &str) -> bool {
 }
 
 impl Lowerer<'_> {
-    /// Adds or subtracts the lanes, finds overflow from the sign bits, and stores only when there is none:
+    /// Adds or subtracts the lanes, stops if the sign bits show that one overflowed, else stores:
     /// signed overflow is `(x ^ r) & (y ^ r)` for `+` and `(x ^ y) & (x ^ r)` for `-`; an unsigned carry is
     /// `(x & y) | ((x | y) & !r)` and a borrow `(!x & y) | ((!x | y) & r)`.
-    fn vector_checked(&mut self, kind: u32, out: Value, b: Value, sp: Span) -> Option<Value> {
+    fn vector_checked(&mut self, kind: u32, out: Value, b: Value, sp: Span) -> Option<()> {
         use crate::ir::{VBin, VUn};
         let (width, signed, subtract) = (8u32 << (kind / 4), kind & 2 != 0, kind & 1 != 0);
         let v = IrTy::V2I64;
@@ -1021,14 +1021,9 @@ impl Lowerer<'_> {
         let any = self.emit(Op::VUn(VUn::ReduceAdd, flags), Some(IrTy::I64), sp)?;
         let zero = self.i64c(0);
         let overflowed = self.emit(Op::Cmp(CmpOp::Ne, any, zero), Some(IrTy::Bool), sp)?;
-        let store = self.new_block(&[]);
-        let done = self.new_block(&[]);
-        self.branch(overflowed, done, store);
-        self.start(store);
+        self.stop_if(overflowed, "arithmetic overflow");
         self.emit(Op::Store(out, r), None, sp);
-        self.jump(done, vec![]);
-        self.start(done);
-        Some(overflowed)
+        Some(())
     }
 }
 

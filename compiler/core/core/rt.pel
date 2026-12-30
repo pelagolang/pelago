@@ -130,10 +130,9 @@ pub ext fn rtScanText(p: ptr) -> int
 //~ `*out = *out op *b` on the 16 bytes at each address, one vector instruction. `op` is a number literal: see
 //~ `vector_op` in `lower/intr.rs`.
 pub ext fn rtVecBin(op: int, out: ptr, b: ptr)
-//~ `*out = *out + b` (or `-`) on the lanes of 16 bytes, unless a lane would overflow: then `true`, and `out` is
-//~ left as it was. `kind` is a number literal:
-//~ `4 * log2(lane bytes) + 2 * signed + subtract`.
-pub ext fn rtVecChecked(kind: int, out: ptr, b: ptr) -> bool
+//~ `*out = *out + b` (or `-`) on the lanes of 16 bytes; stops with `arithmetic overflow` if any lane does not
+//~ fit. `kind` is a number literal: `4 * log2(lane bytes) + 2 * signed + subtract`.
+pub ext fn rtVecChecked(kind: int, out: ptr, b: ptr)
 //~ The number of the first of the 16 places from `p` whose next four bytes match one of the groups of `table`
 //~ (for each of the four positions, 16 bytes by the low half of a byte and 16 by the high half, one bit for
 //~ each group), or 16. Reads 19 bytes.
