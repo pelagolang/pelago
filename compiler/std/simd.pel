@@ -4,7 +4,7 @@
 //~ `+ - *` stop when any lane overflows, `wrappingAdd` and its like wrap, and `...Where` forms never stop on the lanes
 //~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
 //~
-//~ 128-bit `+ - * /` on floats, wrapping and saturating
+//~ 128-bit `+ - * /` on floats, checked `+ -` on integers, wrapping and saturating
 //~ `+ -`, 16-bit wrapping `*`, `sqrt`, `min` and `max` (floats, `uint8`,
 //~ `int16`) and bit operations are one vector instruction on x86-64
 //~ and ARM64; the rest runs lane by lane, with the same results.
@@ -82,6 +82,9 @@ impl lanenumber for int8 {
             rtVecBin(23, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(2, out, b) }
+        if op == 1 { return !rtVecChecked(3, out, b) }
         false
     }
 }
@@ -145,6 +148,9 @@ impl lanenumber for int16 {
             rtVecBin(33, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(6, out, b) }
+        if op == 1 { return !rtVecChecked(7, out, b) }
         false
     }
 }
@@ -188,6 +194,9 @@ impl lanenumber for int32 {
             rtVecBin(4, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(10, out, b) }
+        if op == 1 { return !rtVecChecked(11, out, b) }
         false
     }
 }
@@ -231,6 +240,9 @@ impl lanenumber for int {
             rtVecBin(4, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(14, out, b) }
+        if op == 1 { return !rtVecChecked(15, out, b) }
         false
     }
 }
@@ -290,6 +302,9 @@ impl lanenumber for uint8 {
             rtVecBin(31, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(0, out, b) }
+        if op == 1 { return !rtVecChecked(1, out, b) }
         false
     }
 }
@@ -345,6 +360,9 @@ impl lanenumber for uint16 {
             rtVecBin(27, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(4, out, b) }
+        if op == 1 { return !rtVecChecked(5, out, b) }
         false
     }
 }
@@ -388,6 +406,9 @@ impl lanenumber for uint32 {
             rtVecBin(4, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(8, out, b) }
+        if op == 1 { return !rtVecChecked(9, out, b) }
         false
     }
 }
@@ -431,6 +452,9 @@ impl lanenumber for uint64 {
             rtVecBin(4, out, b)
             return true
         }
+        /// Checked: on overflow nothing is stored, and the loop of the caller stops at the lane.
+        if op == 0 { return !rtVecChecked(12, out, b) }
+        if op == 1 { return !rtVecChecked(13, out, b) }
         false
     }
 }

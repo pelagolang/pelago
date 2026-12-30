@@ -201,6 +201,23 @@ impl<'a> Lowerer<'a> {
                 self.emit(Op::Store(out, r), None, sp);
                 Res::Unit
             }
+            "rtVecChecked" => {
+                let k = args.first().and_then(|a| match a.value.kind {
+                    ExprKind::Int => crate::typecheck::literal_value(self.src_text(a.value.span)),
+                    _ => None,
+                });
+                let Some(kind) = k.filter(|k| (0..16).contains(k)) else {
+                    return self.unsupported(sp, "`rtVecChecked` needs the number of an operation");
+                };
+                let (Some(out), Some(b)) = (self.arg_scalar(args, 1), self.arg_scalar(args, 2))
+                else {
+                    return Res::Never;
+                };
+                match self.vector_checked(kind as u32, out, b, sp) {
+                    Some(v) => Res::Val(v),
+                    None => Res::Never,
+                }
+            }
             "rtScanSet" => {
                 let (Some(p), Some(table)) = (self.arg_scalar(args, 0), self.arg_scalar(args, 1))
                 else {
@@ -921,6 +938,73 @@ pub(crate) fn is_rt_name(name: &str) -> bool {
     name.strip_prefix("rt")
         .and_then(|rest| rest.chars().next())
         .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+impl Lowerer<'_> {
+    /// Adds or subtracts the lanes, finds overflow from the sign bits, and stores only when there is none:
+    /// signed overflow is `(x ^ r) & (y ^ r)` for `+` and `(x ^ y) & (x ^ r)` for `-`; an unsigned carry is
+    /// `(x & y) | ((x | y) & !r)` and a borrow `(!x & y) | ((!x | y) & r)`.
+    fn vector_checked(&mut self, kind: u32, out: Value, b: Value, sp: Span) -> Option<Value> {
+        use crate::ir::{VBin, VUn};
+        let (width, signed, subtract) = (8u32 << (kind / 4), kind & 2 != 0, kind & 1 != 0);
+        let v = IrTy::V2I64;
+        let x = self.emit(Op::Load(v, out), Some(v), sp)?;
+        let y = self.emit(Op::Load(v, b), Some(v), sp)?;
+        let op = match (width, subtract) {
+            (8, false) => VBin::AddB,
+            (16, false) => VBin::AddH,
+            (32, false) => VBin::AddS,
+            (_, false) => VBin::Add,
+            (8, true) => VBin::SubB,
+            (16, true) => VBin::SubH,
+            (32, true) => VBin::SubS,
+            (_, true) => VBin::Sub,
+        };
+        let r = self.emit(Op::VBin(op, x, y), Some(v), sp)?;
+        let bin =
+            |s: &mut Self, o: VBin, a: Value, b: Value| s.emit(Op::VBin(o, a, b), Some(v), sp);
+        let splat = |s: &mut Self, word: u64| {
+            let k = s.i64c(word as i64);
+            s.emit(Op::VUn(VUn::Splat, k), Some(v), sp)
+        };
+        let flags = if signed {
+            let first = bin(self, VBin::Xor, x, if subtract { y } else { r })?;
+            let second = bin(self, VBin::Xor, if subtract { x } else { y }, r)?;
+            bin(self, VBin::And, first, second)?
+        } else {
+            let ones = splat(self, u64::MAX)?;
+            let x = if subtract {
+                bin(self, VBin::Xor, x, ones)?
+            } else {
+                x
+            };
+            let r = if subtract {
+                r
+            } else {
+                bin(self, VBin::Xor, r, ones)?
+            };
+            let both = bin(self, VBin::And, x, y)?;
+            let either = bin(self, VBin::Or, x, y)?;
+            let late = bin(self, VBin::And, either, r)?;
+            bin(self, VBin::Or, both, late)?
+        };
+        // The top bit of every lane; shifted down by one so that adding the two halves cannot wrap to 0.
+        let tops = (0..64 / width).fold(0u64, |m, i| m | 1 << (i * width + width - 1));
+        let tops = splat(self, tops)?;
+        let flags = bin(self, VBin::And, flags, tops)?;
+        let flags = self.emit(Op::VUn(VUn::UShr(1), flags), Some(v), sp)?;
+        let any = self.emit(Op::VUn(VUn::ReduceAdd, flags), Some(IrTy::I64), sp)?;
+        let zero = self.i64c(0);
+        let overflowed = self.emit(Op::Cmp(CmpOp::Ne, any, zero), Some(IrTy::Bool), sp)?;
+        let store = self.new_block(&[]);
+        let done = self.new_block(&[]);
+        self.branch(overflowed, done, store);
+        self.start(store);
+        self.emit(Op::Store(out, r), None, sp);
+        self.jump(done, vec![]);
+        self.start(done);
+        Some(overflowed)
+    }
 }
 
 /// The operation `rtVecBin` names by number; `std.simd` writes these numbers.

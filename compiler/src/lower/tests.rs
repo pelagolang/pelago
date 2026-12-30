@@ -4929,3 +4929,36 @@ fn main() {{
         .unwrap_or(0);
     assert!(most < 16, "{most} stores: a table is still built in place");
 }
+
+/// Checked lane `+` and `-` are vector instructions with an overflow test: a single lane that does not fit, the
+/// last one, must stop for every width, signed and unsigned.
+#[test]
+fn one_lane_that_overflows_stops_the_vector_form() {
+    let cases = [
+        ("int8", 16, "127", "-128"),
+        ("uint8", 16, "255", "0"),
+        ("int16", 8, "32767", "-32768"),
+        ("uint16", 8, "65535", "0"),
+        ("int32", 4, "2147483647", "-2147483648"),
+        ("uint32", 4, "4294967295", "0"),
+        ("int", 2, "9223372036854775807", "-9223372036854775808"),
+        ("uint64", 2, "18446744073709551615", "0"),
+    ];
+    for (t, n, top, bottom) in cases {
+        for (edge, op) in [(top, "+"), (bottom, "-")] {
+            let last = n - 1;
+            let src = format!(
+                "import std.simd\nimport {{ lanes }} = std.simd\nfn main() {{\n    var a: lanes<{t}, {n}> = lanes.splat(9)\n    \
+                 a = a.with({last}, {edge})\n    const one: lanes<{t}, {n}> = lanes.splat(1)\n    const zero: lanes<{t}, {n}> = lanes.splat(0)\n    \
+                 print((a {op} zero).at({last}))\n    print(a {op} one)\n}}"
+            );
+            let o = run_main(&src);
+            assert_eq!(o.output, format!("{edge}\n"), "{t} {op}");
+            assert!(
+                format!("{:?}", o.result).contains("arithmetic overflow"),
+                "{t} {op}: {:?}",
+                o.result
+            );
+        }
+    }
+}
