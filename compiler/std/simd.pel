@@ -1,0 +1,824 @@
+//~ `lanes<T, N>`: `N` numbers of one type, operated on together. A plain value that copies like `[T; N]`.
+//~
+//~ `T` is `int8` to `int64`, `uint8` to `uint64`, `int`, `float32` or `float`; `lanes<bool, N>` is a mask. Integer
+//~ `+ - *` stop when any lane overflows, `wrappingAdd` and its like wrap, and `...Where` forms never stop on the lanes
+//~ the mask leaves out. Comparisons are methods that give a mask; `==` compares the whole value.
+//~
+//~ This version runs lane by lane on every target; vector instructions come next, with the same results.
+
+@derive(clone, eq, hash)
+pub struct lanes<T, meta N: int> {
+    items: [T; N]
+}
+
+//~ What the number lanes need beyond the operators: an exact or fixed-order sum and product.
+pub interface lanenumber {
+    fn laneSum(self, items: [Self..]) -> Self
+    fn laneProduct(self, items: [Self..]) -> Self
+}
+
+//~ What float lanes need of their element.
+pub interface lanefloat {
+    fn laneSqrt(self) -> Self
+    fn laneFloor(self) -> Self
+    fn laneCeil(self) -> Self
+    fn laneFma(self, b: Self, c: Self) -> Self
+    fn laneWide(self) -> float
+}
+
+impl lanenumber for int8 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int8..]) -> int8 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int8..]) -> int8 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for int16 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int16..]) -> int16 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int16..]) -> int16 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for int32 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int32..]) -> int32 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int32..]) -> int32 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for int {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [int..]) -> int {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [int..]) -> int {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for uint8 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint8..]) -> uint8 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint8..]) -> uint8 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for uint16 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint16..]) -> uint16 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint16..]) -> uint16 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for uint32 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint32..]) -> uint32 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint32..]) -> uint32 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for uint64 {
+    /// The exact total; it stops only when the total does not fit.
+    fn laneSum(self, items: [uint64..]) -> uint64 {
+        var total: int256 = 0
+        for x in items { total += x to int256 }
+        narrow(total)
+    }
+
+    fn laneProduct(self, items: [uint64..]) -> uint64 {
+        for x in items {
+            if x == 0 { return 0 }
+        }
+        var total: int256 = 1
+        for x in items { total *= x to int256 }
+        narrow(total)
+    }
+}
+
+impl lanenumber for float32 {
+    /// The upper half is added onto the lower until one lane is left: the same bits on every target.
+    fn laneSum(self, items: [float32..]) -> float32 {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] += part[i + n] }
+        }
+        part[0]
+    }
+
+    fn laneProduct(self, items: [float32..]) -> float32 {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] *= part[i + n] }
+        }
+        part[0]
+    }
+}
+
+impl lanenumber for float {
+    /// The upper half is added onto the lower until one lane is left: the same bits on every target.
+    fn laneSum(self, items: [float..]) -> float {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] += part[i + n] }
+        }
+        part[0]
+    }
+
+    fn laneProduct(self, items: [float..]) -> float {
+        var part = items.toList()
+        var n = part.len()
+        while n > 1 {
+            n /= 2
+            for i in 0..n { part[i] *= part[i + n] }
+        }
+        part[0]
+    }
+}
+
+fn narrow<T: integer>(x: int256) -> T = x to T
+
+impl lanefloat for float32 {
+    fn laneSqrt(self) -> float32 = self.sqrt()
+    fn laneFloor(self) -> float32 = self.floor()
+    fn laneCeil(self) -> float32 = self.ceil()
+
+    /// The product of two `float32` is exact in `float`; the sum is rounded to odd first, so that rounding it to
+    /// `float32` rounds only once.
+    fn laneFma(self, b: float32, c: float32) -> float32 {
+        const p = (self to float) * (b to float)
+        const q = c to float
+        const s = p + q
+        const v = s - p
+        const low = (p - (s - v)) + (q - v)
+        if low == 0.0 || low != low || s - s != 0.0 { return s.toFloat32() }
+        var bits = rtFloatToBits(s)
+        if bits & 1 == 0 {
+            bits = (low > 0.0) == (s > 0.0) ? bits +% 1 : bits -% 1
+        }
+        rtFloatFromBits(bits).toFloat32()
+    }
+
+    fn laneWide(self) -> float = self to float
+}
+
+impl lanefloat for float {
+    fn laneSqrt(self) -> float = self.sqrt()
+    fn laneFloor(self) -> float = self.floor()
+    fn laneCeil(self) -> float = self.ceil()
+    fn laneFma(self, b: float, c: float) -> float = self.fma(b, c)
+    fn laneWide(self) -> float = self
+}
+
+/// ---- Making ---------------------------------------------------------------------------------------
+
+//~ Every lane `x`: `const v: lanes<int32, 4> = simd.splat(1)`.
+pub fn splat<T: clone, meta N: int>(x: T) -> lanes<T, N> = lanes { items: [copy x; N] }
+
+//~ The lanes of an array: `simd.fromArray([1, 2, 3, 4])`.
+pub fn fromArray<T: clone, meta N: int>(items: [T; N]) -> lanes<T, N> = lanes { items: copy items }
+
+//~ `start`, `start + step`, `start + 2 * step`, ...
+pub fn counting<T: add + clone, meta N: int>(start: T, step: T) -> lanes<T, N> {
+    var out = [copy start; N]
+    for i in 1..N { out[i] = out[i - 1] + step }
+    lanes { items: out }
+}
+
+//~ A mask whose first `n` lanes are true: the tail of a loop.
+pub fn firstLanes<meta N: int>(n: int) -> lanes<bool, N> {
+    var out = [false; N]
+    for i in 0..N { out[i] = i < n }
+    lanes { items: out }
+}
+
+/// ---- Memory ---------------------------------------------------------------------------------------
+
+fn outside(n: int, at: int, len: int) {
+    panic("simd: #n elements from index #at of #len")
+}
+
+//~ `N` elements of `xs` from `at`; stops when they are not all there.
+pub fn load<T: clone, meta N: int>(xs: [T..], at: int) -> lanes<T, N> {
+    if at < 0 || at > xs.len() - N { outside(N, at, xs.len()) }
+    var out = [copy xs[at]; N]
+    for i in 1..N { out[i] = copy xs[at + i] }
+    lanes { items: out }
+}
+
+//~ Like `load`, but elements past the end are `fill`, and the mask says which lanes are real.
+pub fn loadPart<T: clone, meta N: int>(
+    xs: [T..],
+    at: int,
+    fill: T,
+) -> (lanes<T, N>, lanes<bool, N>) {
+    if at < 0 { outside(N, at, xs.len()) }
+    var out = [copy fill; N]
+    var live = [false; N]
+    for i in 0..N {
+        if at + i < xs.len() {
+            out[i] = copy xs[at + i]
+            live[i] = true
+        }
+    }
+    (lanes { items: out }, lanes { items: live })
+}
+
+//~ Reads only the lanes `m` keeps; the others are `fill`.
+pub fn loadWhere<T: clone, meta N: int>(m: lanes<bool, N>, xs: [T..], at: int, fill: T) -> lanes<T, N> {
+    var out = [copy fill; N]
+    for i in 0..N {
+        if m.items[i] {
+            if at + i < 0 || at + i >= xs.len() { outside(N, at, xs.len()) }
+            out[i] = copy xs[at + i]
+        }
+    }
+    lanes { items: out }
+}
+
+//~ The elements of `xs` at the positions in `at`.
+pub fn gather<T: clone, meta N: int>(xs: [T..], at: lanes<int, N>) -> lanes<T, N> {
+    var out = [copy xs[at.items[0]]; N]
+    for i in 1..N { out[i] = copy xs[at.items[i]] }
+    lanes { items: out }
+}
+
+impl<T: clone, meta N: int> lanes<T, N> {
+    //~ How many lanes there are.
+    fn len(self) -> int = N
+
+    //~ One lane; stops when `i` is out of range.
+    fn at(self, i: int) -> T = copy self.items[i]
+
+    //~ A copy with lane `i` replaced.
+    fn with(self, i: int, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        out[i] = copy x
+        lanes { items: out }
+    }
+
+    fn toArray(self) -> [T; N] = copy self.items
+
+    //~ Writes all lanes to `out` from `at`; stops when they do not all fit.
+    fn store(self, inout out: [T..], at: int) {
+        if at < 0 || at > out.len() - N { outside(N, at, out.len()) }
+        for i in 0..N { out[at + i] = copy self.items[i] }
+    }
+
+    //~ Writes only the lanes `m` keeps.
+    fn storeWhere(self, m: lanes<bool, N>, inout out: [T..], at: int) {
+        for i in 0..N {
+            if m.items[i] {
+                if at + i < 0 || at + i >= out.len() { outside(N, at, out.len()) }
+                out[at + i] = copy self.items[i]
+            }
+        }
+    }
+
+    //~ Writes each lane to its position in `to`, in lane order, so a repeated position keeps the last.
+    fn scatter(self, inout out: [T..], to: lanes<int, N>) {
+        for i in 0..N { out[to.items[i]] = copy self.items[i] }
+    }
+
+    //~ Lane `i` of the result is lane `order[i]` of `self`; stops when an index is out of range.
+    fn shuffle(self, order: [int; N]) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = copy self.items[order[i]] }
+        lanes { items: out }
+    }
+
+    //~ Like `shuffle` with indices known only at run time, where one out of range gives `fill`.
+    fn lookup(self, at: lanes<int, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        for i in 0..N {
+            const k = at.items[i]
+            if k >= 0 && k < N { out[i] = copy self.items[k] }
+        }
+        lanes { items: out }
+    }
+
+    fn reverse(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = copy self.items[N - 1 - i] }
+        lanes { items: out }
+    }
+
+    //~ `a0, b0, a1, b1, ...` from the lower halves.
+    fn zipLow(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[2 * i] = copy self.items[i]
+            out[2 * i + 1] = copy b.items[i]
+        }
+        lanes { items: out }
+    }
+
+    //~ The same from the upper halves.
+    fn zipHigh(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N / 2 {
+            out[2 * i] = copy self.items[N / 2 + i]
+            out[2 * i + 1] = copy b.items[N / 2 + i]
+        }
+        lanes { items: out }
+    }
+
+    //~ The live lanes of `m` moved to the front, `fill` after them.
+    fn compress(self, m: lanes<bool, N>, fill: T) -> lanes<T, N> {
+        var out = [copy fill; N]
+        var n = 0
+        for i in 0..N {
+            if m.items[i] {
+                out[n] = copy self.items[i]
+                n += 1
+            }
+        }
+        lanes { items: out }
+    }
+}
+
+impl<T: eq + clone, meta N: int> lanes<T, N> {
+    fn isEq(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] == b.items[i] }
+        lanes { items: out }
+    }
+    fn isNe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        lanes { items: out }
+    }
+}
+
+impl<T: order + clone, meta N: int> lanes<T, N> {
+    fn isLt(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] < b.items[i] }
+        lanes { items: out }
+    }
+    fn isLe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] <= b.items[i] }
+        lanes { items: out }
+    }
+    fn isGt(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] > b.items[i] }
+        lanes { items: out }
+    }
+    fn isGe(self, b: lanes<T, N>) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] >= b.items[i] }
+        lanes { items: out }
+    }
+    //~ The smaller of each pair, as the scalar `min`.
+    fn min(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        lanes { items: out }
+    }
+    fn max(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        lanes { items: out }
+    }
+    fn minWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] < b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn maxWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] > b.items[i] ? copy self.items[i] : copy b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn clamp(self, low: lanes<T, N>, high: lanes<T, N>) -> lanes<T, N> = self.max(low).min(high)
+}
+
+impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T, N> {
+    fn add(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] + b.items[i] }
+        lanes { items: out }
+    }
+    fn addWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] + b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn sub(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] - b.items[i] }
+        lanes { items: out }
+    }
+    fn subWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] - b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn mul(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] * b.items[i] }
+        lanes { items: out }
+    }
+    fn mulWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] * b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn div(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] / b.items[i] }
+        lanes { items: out }
+    }
+    fn divWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] / b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn plus(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] + x }
+        lanes { items: out }
+    }
+    fn minus(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] - x }
+        lanes { items: out }
+    }
+    fn times(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] * x }
+        lanes { items: out }
+    }
+    fn over(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] / x }
+        lanes { items: out }
+    }
+    //~ Integers: the exact total, stopping only when it does not fit. Floats: halves added until one is left.
+    fn sum(self) -> T = self.items[0].laneSum(self.items)
+
+    fn product(self) -> T = self.items[0].laneProduct(self.items)
+
+    //~ Lane 0 to lane `N - 1`, the order of a plain loop.
+    fn sumInOrder(self) -> T {
+        var total = copy self.items[0]
+        for i in 1..N { total = total + self.items[i] }
+        total
+    }
+
+    fn smallest(self) -> T {
+        var best = copy self.items[0]
+        for i in 1..N { best = self.items[i] < best ? copy self.items[i] : best }
+        best
+    }
+
+    fn largest(self) -> T {
+        var best = copy self.items[0]
+        for i in 1..N { best = self.items[i] > best ? copy self.items[i] : best }
+        best
+    }
+}
+
+impl<T: integer + clone, meta N: int> lanes<T, N> {
+    fn wrappingAdd(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] +% b.items[i] }
+        lanes { items: out }
+    }
+    fn wrappingSub(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] -% b.items[i] }
+        lanes { items: out }
+    }
+    fn wrappingMul(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] *% b.items[i] }
+        lanes { items: out }
+    }
+    fn bitAnd(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] & b.items[i] }
+        lanes { items: out }
+    }
+    fn bitOr(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] | b.items[i] }
+        lanes { items: out }
+    }
+    fn bitXor(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] ^ b.items[i] }
+        lanes { items: out }
+    }
+    fn rem(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] % b.items[i] }
+        lanes { items: out }
+    }
+    fn remWhere(self, m: lanes<bool, N>, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N {
+            if m.items[i] { out[i] = self.items[i] % b.items[i] }
+        }
+        lanes { items: out }
+    }
+    fn bitNot(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = ~self.items[i] }
+        lanes { items: out }
+    }
+
+    //~ Every lane shifted by `n` bits; stops when `n` is the width or more.
+    fn shiftLeft(self, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] << n }
+        lanes { items: out }
+    }
+
+    fn shiftRight(self, n: int) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] >> n }
+        lanes { items: out }
+    }
+
+    //~ Clamped to the range of `T` instead of overflowing.
+    fn addSat(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        const zero: T = 0
+        for i in 0..N {
+            const x = self.items[i]
+            const y = b.items[i]
+            const s = x +% y
+            var r = s
+            if y > zero && s < x { r = highest(x) }
+            if y < zero && s > x { r = lowest(x) }
+            out[i] = r
+        }
+        lanes { items: out }
+    }
+
+    fn subSat(self, b: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        const zero: T = 0
+        for i in 0..N {
+            const x = self.items[i]
+            const y = b.items[i]
+            const s = x -% y
+            var r = s
+            if y > zero && s > x { r = lowest(x) }
+            if y < zero && s < x { r = highest(x) }
+            out[i] = r
+        }
+        lanes { items: out }
+    }
+
+    //~ Lane by lane `x to U`; stops when a value does not fit.
+    fn convert<U: integer>(self) -> lanes<U, N> {
+        var out = [self.items[0] to U; N]
+        for i in 1..N { out[i] = self.items[i] to U }
+        lanes { items: out }
+    }
+
+    fn toFloats(self) -> lanes<float, N> {
+        var out = [self.items[0] to float; N]
+        for i in 1..N { out[i] = self.items[i] to float }
+        lanes { items: out }
+    }
+}
+
+/// Whether `T` has a sign shows in `0 - 1`, which wraps to the highest value when it has none.
+fn highest<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    const all = zero -% one
+    if all > zero { return all }
+    var top = one
+    while top << 1 > zero { top = top << 1 }
+    top -% one +% top
+}
+
+fn lowest<T: integer>(x: T) -> T {
+    const zero: T = 0
+    const one: T = 1
+    if zero -% one > zero { return zero }
+    highest(x) +% one
+}
+
+impl<T: floating + lanefloat + clone, meta N: int> lanes<T, N> {
+    fn sqrt(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneSqrt() }
+        lanes { items: out }
+    }
+    fn floor(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneFloor() }
+        lanes { items: out }
+    }
+    fn ceil(self) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneCeil() }
+        lanes { items: out }
+    }
+    //~ `self * b + c`, rounded once in every lane.
+    fn fma(self, b: lanes<T, N>, c: lanes<T, N>) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i].laneFma(b.items[i], c.items[i]) }
+        lanes { items: out }
+    }
+
+    fn isNaN(self) -> lanes<bool, N> {
+        var out = [false; N]
+        for i in 0..N { out[i] = self.items[i] != self.items[i] }
+        lanes { items: out }
+    }
+
+    fn toWide(self) -> lanes<float, N> {
+        var out = [self.items[0].laneWide(); N]
+        for i in 1..N { out[i] = self.items[i].laneWide() }
+        lanes { items: out }
+    }
+}
+
+/// ---- Masks ----------------------------------------------------------------------------------------
+
+impl<meta N: int> lanes<bool, N> {
+    //~ `a` where the lane is true, else `b`.
+    fn choose<U: clone>(self, a: lanes<U, N>, b: lanes<U, N>) -> lanes<U, N> {
+        var out = copy b.items
+        for i in 0..N {
+            if self.items[i] { out[i] = copy a.items[i] }
+        }
+        lanes { items: out }
+    }
+
+    fn and(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] && b.items[i] }
+        lanes { items: out }
+    }
+
+    fn or(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] || b.items[i] }
+        lanes { items: out }
+    }
+
+    fn xor(self, b: lanes<bool, N>) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = self.items[i] != b.items[i] }
+        lanes { items: out }
+    }
+
+    fn not(self) -> lanes<bool, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = !self.items[i] }
+        lanes { items: out }
+    }
+
+    fn any(self) -> bool = self.first() != none
+
+    fn all(self) -> bool = self.countLive() == N
+
+    fn countLive(self) -> int {
+        var n = 0
+        for x in self.items {
+            if x { n += 1 }
+        }
+        n
+    }
+
+    //~ The first true lane.
+    fn first(self) -> int? {
+        for i in 0..N {
+            if self.items[i] { return i }
+        }
+        none
+    }
+
+    fn last(self) -> int? {
+        var i = N - 1
+        while i >= 0 {
+            if self.items[i] { return i }
+            i -= 1
+        }
+        none
+    }
+
+    //~ One bit per lane, lane 0 lowest.
+    fn bits(self) -> uint64 {
+        var out: uint64 = 0
+        var bit: uint64 = 1
+        for i in 0..N {
+            if self.items[i] { out |= bit }
+            bit = bit +% bit
+        }
+        out
+    }
+}
+
+//~ `print` shows the lanes: `lanes[1, 2, 3, 4]`.
+impl<T: show + clone, meta N: int> show for lanes<T, N> {
+    fn show(self) -> string {
+        var out = "lanes["
+        for i in 0..N {
+            if i > 0 { out += ", " }
+            out += "#(self.items[i])"
+        }
+        out + "]"
+    }
+}

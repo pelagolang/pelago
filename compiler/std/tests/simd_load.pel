@@ -1,0 +1,10 @@
+import std.simd
+import { lanes } = std.simd
+
+fn main() {
+    const xs = [1, 2, 3, 4, 5]
+    const a: lanes<int, 4> = simd.load(xs, 1)
+    print(a)
+    const b: lanes<int, 4> = simd.load(xs, 2)
+    print(b)
+}

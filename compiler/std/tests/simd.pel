@@ -1,0 +1,37 @@
+import std.simd
+import { lanes } = std.simd
+
+fn main() {
+    const a: lanes<int32, 4> = simd.fromArray([1, 2, 3, 4])
+    const b: lanes<int32, 4> = simd.splat(10)
+    const c = a * b + a
+    print(c.toArray(), c.sum(), c.product(), c.largest())
+    const m = c.isGt(b.times(2))
+    print(m.bits(), m.countLive(), m.choose(a, b).toArray())
+    print(a.addWhere(m, b).toArray())
+    const f: lanes<float32, 4> = simd.splat(2.0)
+    print(f.sqrt().toArray(), f.fma(f, f).toArray(), f.sum())
+    const g: lanes<float, 2> = simd.counting(1.5, 1.0)
+    print(g.floor().toArray(), g.sum())
+    const u: lanes<uint8, 4> = simd.splat(200)
+    print(u.addSat(u).toArray(), u.wrappingAdd(u).toArray())
+    const s: lanes<int8, 4> = simd.splat(-100)
+    print(s.addSat(s).toArray(), s.subSat(simd.splat(100)).toArray(), a.shiftLeft(2).toArray())
+    const xs = [5, 6, 7, 8, 9]
+    const (v, live): (lanes<int, 4>, lanes<bool, 4>) = simd.loadPart(xs, 2, 0)
+    print(v.toArray(), live.bits(), v == v)
+    var out = [0; 6]
+    v.store(inout out, 1)
+    print(out)
+    print(a, c == a, c)
+    const h: lanes<float32, 4> = simd.splat(0.1)
+    print(
+        h.fma(h, simd.splat(-0.01)),
+        a.reverse(),
+        a.zipLow(b),
+        a.compress(m, 0),
+        a.lookup(simd.fromArray([3, 9, 0, 1]), -1),
+    )
+    const w: lanes<int, 4> = a.convert()
+    print(w.toFloats().sum(), w.smallest(), m.not().first(), m.last(), simd.firstLanes(3) == m)
+}
