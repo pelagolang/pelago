@@ -1092,7 +1092,7 @@ impl Em<'_, '_> {
                     // scratch register and pick (`bsl`).
                     let scratch = hw::V(31);
                     let greater = if k >= 36 { 0x6EE0_E400 } else { 0x6EA0_E400 };
-                    let (hi, lo) = if k % 2 == 0 { (y, x) } else { (x, y) };
+                    let (hi, lo) = if k.is_multiple_of(2) { (y, x) } else { (x, y) };
                     self.a().vec3(greater, scratch, hi, lo);
                     self.a().vec3(0x6E60_1C00, scratch, x, y);
                     self.a().vec3(0x4EA0_1C00, d, scratch, scratch);

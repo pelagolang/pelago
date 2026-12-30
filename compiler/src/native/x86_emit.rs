@@ -1007,7 +1007,11 @@ impl Em<'_, '_> {
                     }
                     // `minps` and `maxps` give the source unless the destination wins: `a < b ? a : b`.
                     _ => {
-                        let op = if k % 2 == 0 { Sse::Min } else { Sse::Max };
+                        let op = if k.is_multiple_of(2) {
+                            Sse::Min
+                        } else {
+                            Sse::Max
+                        };
                         self.env.a.vfloat(op, k >= 36, d, s);
                     }
                 }
