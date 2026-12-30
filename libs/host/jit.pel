@@ -1,0 +1,5 @@
+/// The tiered runtime's engine (x86-64 Linux first): a program compiled function by function into
+/// executable memory it owns, calling its functions through a table so a function can be replaced by
+/// better code without touching the code that calls it.
+///
+/// Ports `compiler/src/native/jit.rs`. Not written yet.

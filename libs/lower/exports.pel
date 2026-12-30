@@ -1,0 +1,5 @@
+/// `@export`: the functions of a shared library. Each gets a wrapper that C calls (`CAbi` says where C puts
+/// what): it takes the library's lock, turns C's values into Pelago's, calls the function and turns the
+/// result back.
+///
+/// Ports `compiler/src/lower/export.rs`. Not written yet.

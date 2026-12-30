@@ -1,0 +1,3 @@
+/// Patterns, used by `switch`, `is`, `guard`, `for`, declarations and closure parameters.
+///
+/// Ports `compiler/src/parser/pattern.rs`. Not written yet.

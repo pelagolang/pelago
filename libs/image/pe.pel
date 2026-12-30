@@ -1,0 +1,4 @@
+/// Writes a Windows executable (PE32+, console subsystem) for x86-64 or ARM64 that imports a few
+/// functions from `kernel32.dll` and `SystemFunction036` (`RtlGenRandom`) from `advapi32.dll`.
+///
+/// Ports `compiler/src/native/pe.rs`. Not written yet.

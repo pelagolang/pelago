@@ -1,0 +1,4 @@
+/// Puts the linked C code and data ([`crate::link`]) into the program's blobs, and relocates them once the
+/// writer of the executable has decided the addresses.
+///
+/// Ports `compiler/src/native/place.rs`. Not written yet.

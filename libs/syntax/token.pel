@@ -1,0 +1,3 @@
+/// Tokens: the pieces the lexer cuts source text into.
+///
+/// Ports `compiler/src/token.rs`. Not written yet.

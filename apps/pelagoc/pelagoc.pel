@@ -1,13 +1,4 @@
-//~ The `pelagoc` compiler.
-
-import source.span
-import syntax.lexer
-import semantics.resolve
-import ir.lower
-import codegen.native
+/// The `pelagoc` compiler.
 
 fn main() {
-    for name in [span.stage(), lexer.stage(), resolve.stage(), lower.stage(), native.stage()] {
-        print("#name: not built yet")
-    }
 }

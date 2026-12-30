@@ -1,0 +1,3 @@
+/// `@regex("pattern")`: a pattern checked and compiled while the program is compiled.
+///
+/// Ports `compiler/src/regexgen.rs`. Not written yet.

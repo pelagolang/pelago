@@ -1,0 +1,3 @@
+/// `core` and `std` as embedded data, from `.library/core` and `.library/std`.
+///
+/// The sources and the two constants arrive with step 2 of the port, once file embedding is on `main`.

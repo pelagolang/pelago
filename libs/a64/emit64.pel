@@ -1,0 +1,3 @@
+/// From allocated AArch64 MIR to bytes.
+///
+/// Ports `compiler/src/native/a64_emit.rs`. Not written yet.

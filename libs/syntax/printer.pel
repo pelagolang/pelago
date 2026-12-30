@@ -1,0 +1,3 @@
+/// Prints a syntax tree as s-expressions, for tests and for `pelago parse`.
+///
+/// Ports `compiler/src/ast_print.rs`. Not written yet.

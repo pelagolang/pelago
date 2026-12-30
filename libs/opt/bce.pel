@@ -1,0 +1,3 @@
+/// Index tests settled once, in front of the loop. In
+///
+/// Ports `compiler/src/ir/opt/bce.rs`. Not written yet.

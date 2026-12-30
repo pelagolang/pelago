@@ -1,0 +1,4 @@
+/// Files put into a program while it is compiled: `meta embedText(..)`, `meta embedBytes(..)` and
+/// `meta embedDir(..)`. (Not to be confused with `embed.rs`, which puts Pelago into other programs.)
+///
+/// Ports `compiler/src/embedfile.rs`. Not written yet.

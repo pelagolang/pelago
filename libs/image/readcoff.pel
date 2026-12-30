@@ -1,0 +1,3 @@
+/// COFF objects (x86-64 and ARM64) and the short records of Windows import libraries.
+///
+/// Ports `compiler/src/link/coff.rs`. Not written yet.

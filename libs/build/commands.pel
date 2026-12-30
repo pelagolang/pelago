@@ -1,0 +1,3 @@
+/// The compile commands shared by the `pelago` driver and the `pelagoc` compiler binary.
+///
+/// Ports `compiler/src/cli.rs`. Not written yet.

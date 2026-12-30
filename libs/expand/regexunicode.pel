@@ -1,0 +1,3 @@
+/// Unicode for `@regex`: sets of code points and their UTF-8 byte sequences (`(?u)` mode).
+///
+/// Ports `compiler/src/regexunicode.rs`. Not written yet.

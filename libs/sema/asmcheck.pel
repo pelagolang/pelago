@@ -1,0 +1,3 @@
+/// `asm` blocks: what may be an operand, and assembling the block (see `asm/mod.rs`).
+///
+/// Ports `compiler/src/typecheck/asm.rs`. Not written yet.

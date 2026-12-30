@@ -1,0 +1,3 @@
+/// Types for lowering: how each source type is stored, and how big it is.
+///
+/// Ports `compiler/src/lower/ty.rs`. Not written yet.

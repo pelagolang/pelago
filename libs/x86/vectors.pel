@@ -1,0 +1,4 @@
+/// The SSE and AVX instructions, as one table: each row is the old two-operand form and, with `v` in
+/// front, the AVX form with a separate destination (on `xmm` or `ymm` registers).
+///
+/// Ports `compiler/src/asm/x86_vec.rs`. Not written yet.

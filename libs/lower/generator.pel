@@ -1,0 +1,3 @@
+/// Lowering generators (`yield`, see `crate::generator`).
+///
+/// Ports `compiler/src/lower/generator.rs`. Not written yet.

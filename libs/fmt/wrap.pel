@@ -1,0 +1,9 @@
+/// Line breaking. A line longer than the width is broken at the rightmost outermost `( )` or
+/// `[ ]` group that holds a comma: each element goes on its own line, indented one level, with
+/// a trailing comma, and the closing bracket gets its own line. Lines that are still too long
+/// are broken again, element by element. Lines with comments or with a token that spans lines
+/// (a long string) are left alone, and so are lines no group can shorten. A group is not
+/// broken when its commas might not separate elements: a `;` or `of` at its top level
+/// (comprehensions, array types) or an unbalanced `<` or `>` (generic arguments).
+///
+/// Ports `compiler/src/fmt/wrap.rs`. Not written yet.

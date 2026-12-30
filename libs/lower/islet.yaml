@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://pelagolang.github.io/schema/islet/1.json
+format: 1
+
+package:
+  name: lower
+  version: 0.1.0
+  license: MIT OR Apache-2.0
+  publish: false
+
+dependencies:
+  base: 0.1.0
+  syntax: 0.1.0
+  modules: 0.1.0
+  sema: 0.1.0
+  ir: 0.1.0

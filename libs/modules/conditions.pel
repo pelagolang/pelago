@@ -1,0 +1,4 @@
+/// Compile-time code (`meta`). Stage M1: `meta if` and the `target` record; stage M2:
+/// values as generic parameters (`meta N: int`), whose arithmetic is evaluated here too.
+///
+/// Ports `compiler/src/meta.rs`. Not written yet.

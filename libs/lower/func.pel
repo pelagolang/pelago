@@ -1,0 +1,4 @@
+/// The state of the function being lowered, and the small operations on it: blocks, memory access,
+/// scopes with their drops, and early exits.
+///
+/// Ports `compiler/src/lower/func.rs`. Not written yet.

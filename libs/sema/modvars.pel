@@ -1,0 +1,3 @@
+/// What a call can change among the module variables.
+///
+/// Ports `compiler/src/values/modvars.rs`. Not written yet.

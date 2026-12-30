@@ -1,0 +1,5 @@
+/// A handle from another epoch of an arena is checked by a call, which can return only when some
+/// arena is released to a mark. In a program that never releases one, the code after that call is
+/// dead: saying so keeps `arena.get` what it was, with a failed check ending in a stop.
+///
+/// Ports `compiler/src/ir/opt/marks.rs`. Not written yet.

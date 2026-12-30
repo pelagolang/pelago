@@ -1,0 +1,4 @@
+/// Building aggregates: tuples, structs, enum cases, `option` and `result` values, and the
+/// implicit conversions that put a value into a differently shaped destination.
+///
+/// Ports `compiler/src/lower/agg.rs`. Not written yet.

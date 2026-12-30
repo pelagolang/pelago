@@ -1,0 +1,4 @@
+/// Small routines of our own that a C object may call (so that it needs no C library for them), and the
+/// stub that reaches a library function. The bytes are what the assembler gives for the listings above each.
+///
+/// Ports `compiler/src/link/routines.rs`. Not written yet.

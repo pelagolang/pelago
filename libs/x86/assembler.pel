@@ -1,0 +1,3 @@
+/// x86-64 assembly in Intel order (destination first), for the instructions listed in `instruction`.
+///
+/// Ports `compiler/src/asm/x86.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// `pelago capabilities <dir>`: what a package's source can reach (network, files, processes, ...).
+///
+/// Ports `compiler/src/capabilities.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Which closures can be called only once.
+///
+/// Ports `compiler/src/typecheck/once.rs`. Not written yet.

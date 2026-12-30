@@ -1,0 +1,4 @@
+/// `ar` archives: the common form with GNU long names, the BSD form (macOS) and the Windows one. The
+/// symbol index is not read; the linker reads the members' own symbol tables.
+///
+/// Ports `compiler/src/link/ar.rs`. Not written yet.

@@ -1,0 +1,7 @@
+/// Inlining: a call to a small function, or to one called from a single place, is replaced by a copy
+/// of its body. Functions are visited callees first, so a body is already tidy when it is copied.
+/// Recursive functions are never inlined into other functions; `recursive_once` copies a small one into
+/// itself, one level. Slots of the callee become slots of the caller, so
+/// promotion can then turn them into registers.
+///
+/// Ports `compiler/src/ir/opt/inline.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Lowering the checked program to the IR.
+///
+/// Ports `compiler/src/lower/mod.rs`. Not written yet.

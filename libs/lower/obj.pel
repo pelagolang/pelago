@@ -1,0 +1,3 @@
+/// Objects (`obj`): a heap block with a table pointer first, then the fields (the base's fields first).
+///
+/// Ports `compiler/src/lower/obj.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Patterns: `switch`, `is`, `guard`, destructuring, and conditions that bind names.
+///
+/// Ports `compiler/src/lower/pat.rs`. Not written yet.

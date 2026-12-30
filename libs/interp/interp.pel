@@ -1,0 +1,4 @@
+/// A small interpreter for the IR (IR2). It runs a function and returns its result or the message of a
+/// stop. Lowering is tested by running programs through it, and it will later run `meta` code.
+///
+/// Ports `compiler/src/ir/interp.rs`. Not written yet.

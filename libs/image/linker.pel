@@ -1,0 +1,3 @@
+/// Links C object files and static libraries into the executable, inside the compiler.
+///
+/// Ports `compiler/src/link/mod.rs`. Not written yet.

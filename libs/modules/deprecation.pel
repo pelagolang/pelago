@@ -1,0 +1,3 @@
+/// `@deprecated`: warnings at the uses of names that are going away.
+///
+/// Ports `compiler/src/deprecation/mod.rs`. Not written yet.

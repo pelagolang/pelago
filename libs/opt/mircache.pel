@@ -1,0 +1,3 @@
+/// The module cache: what the optimiser made of each function, kept in one `.pmir` file per module.
+///
+/// Ports `compiler/src/mircache.rs`. Not written yet.

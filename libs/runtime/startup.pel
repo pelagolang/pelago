@@ -1,0 +1,4 @@
+/// The runtime the generated code links against, written as machine code: process start, output,
+/// the stop routine, and the allocator.
+///
+/// Ports `compiler/src/native/rt.rs`. Not written yet.

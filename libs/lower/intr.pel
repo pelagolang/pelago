@@ -1,0 +1,4 @@
+/// Functions the compiler supplies: the `rt*` intrinsics the library is written over, and the
+/// built-in `print`, `assert`, `panic`, `todo` and `unreachable`.
+///
+/// Ports `compiler/src/lower/intr.rs`. Not written yet.

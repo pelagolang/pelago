@@ -1,0 +1,3 @@
+/// Name resolution: what every name in the program refers to.
+///
+/// Ports `compiler/src/resolve/mod.rs`. Not written yet.

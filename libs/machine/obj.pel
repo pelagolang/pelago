@@ -1,0 +1,4 @@
+/// Writes a static library: the program as one relocatable object (ELF, COFF or Mach-O) in an `ar` archive,
+/// for a C toolchain to link.
+///
+/// Ports `compiler/src/native/obj.rs`. Not written yet.

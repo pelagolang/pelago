@@ -1,0 +1,3 @@
+/// `pelago self update`: find the newest release on a channel, check it, replace this binary.
+///
+/// Ports `compiler/src/selfupdate/mod.rs`. Not written yet.

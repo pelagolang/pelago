@@ -1,0 +1,4 @@
+/// `pelago api <dir>`: the public interface of a package, one declaration per line, so that two versions can be
+/// compared as sets of lines.
+///
+/// Ports `compiler/src/api.rs`. Not written yet.

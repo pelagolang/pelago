@@ -1,0 +1,3 @@
+/// Runs a built executable: written to a temporary file, started, removed.
+///
+/// Ports `compiler/src/native/exec.rs`. Not written yet.

@@ -1,0 +1,4 @@
+/// `pelago-runner`: the start of a `build --jit` executable.
+
+fn main() {
+}

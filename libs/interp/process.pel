@@ -1,0 +1,5 @@
+/// Running other programs for `std.process`. The interpreter makes no system calls for the program it
+/// runs, so it starts them itself: the library asks through `rtOsFs` with the operations 20 to 23 (natively
+/// those numbers are unknown there, which is how the library tells the two apart).
+///
+/// Ports `compiler/src/ir/interp/process.rs`. Not written yet.

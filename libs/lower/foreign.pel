@@ -1,0 +1,5 @@
+/// Calls to foreign functions (`ext "C" fn`): the call is one `Op::CallForeign` naming an entry of the module's
+/// foreign table, with every piece of every argument as a scalar operand and the place (`abi`) it travels in.
+/// The system's loader finds the function when the program starts; nothing here knows how.
+///
+/// Ports `compiler/src/lower/foreign.rs`. Not written yet.

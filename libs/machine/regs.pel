@@ -1,0 +1,5 @@
+/// What the instruction selectors share: the memory-operand folds (`folds`), the compare-and-branch
+/// fusion (`fused_cmp`), the operands an instruction reads and the successors of a terminator. The
+/// register assignment itself is `ralloc.rs`, working on the machine IR.
+///
+/// Ports `compiler/src/native/regs.rs`. Not written yet.

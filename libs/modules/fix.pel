@@ -1,0 +1,3 @@
+/// The quick fix of a deprecated use, read from the old declaration's own body.
+///
+/// Ports `compiler/src/deprecation/fix.rs`. Not written yet.

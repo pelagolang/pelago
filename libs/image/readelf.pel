@@ -1,0 +1,3 @@
+/// ELF64 relocatable objects, x86-64 and AArch64.
+///
+/// Ports `compiler/src/link/elf.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// `pelago fmt`: the source formatter.
+///
+/// Ports `compiler/src/fmt/mod.rs`. Not written yet.

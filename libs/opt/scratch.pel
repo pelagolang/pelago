@@ -1,0 +1,3 @@
+/// Scratch memory: a small heap block that never leaves its function lives on the stack instead.
+///
+/// Ports `compiler/src/ir/opt/scratch.rs`. Not written yet.

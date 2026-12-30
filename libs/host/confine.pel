@@ -1,0 +1,5 @@
+/// What the operating system itself refuses a sandboxed run (`run --sandbox`): a second layer under the
+/// interpreter's own rules, for the day the interpreter has a bug. It is applied by the child to itself
+/// and cannot be taken back.
+///
+/// Ports `compiler/src/native/confine.rs`. Not written yet.

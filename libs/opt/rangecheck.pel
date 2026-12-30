@@ -1,0 +1,6 @@
+/// Range tests and boolean selects. `c >= 'a' && c <= 'z'` arrives here as a select of two compares
+/// (the second only matters where the first holds); the same set of values is one subtraction and one
+/// unsigned compare, `c - 'a' < 26`, with no flag to make and no second compare. Also `select(a, a, b)`
+/// of bools (`a || b`) is `a | b`, and `select(a, b, a)` (`a && b`) is `a & b`.
+///
+/// Ports `compiler/src/ir/opt/rangecheck.rs`. Not written yet.

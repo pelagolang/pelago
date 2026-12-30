@@ -1,0 +1,3 @@
+/// Generators: a function whose body says `yield` and returns `iter<T>`.
+///
+/// Ports `compiler/src/generator.rs`. Not written yet.

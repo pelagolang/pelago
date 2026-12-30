@@ -1,0 +1,3 @@
+/// Floats the machine has no instructions for: `float16`, `float128` and `float256`.
+///
+/// Ports `compiler/src/lower/softf.rs`. Not written yet.

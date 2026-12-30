@@ -1,0 +1,3 @@
+/// Bit fields of a `@c struct`: where C puts them, and how they are read and written.
+///
+/// Ports `compiler/src/lower/bits.rs`. Not written yet.

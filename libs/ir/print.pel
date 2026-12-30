@@ -1,0 +1,3 @@
+/// The text form of the IR. It is also the format of the IR tests.
+///
+/// Ports `compiler/src/ir/print.rs`. Not written yet.

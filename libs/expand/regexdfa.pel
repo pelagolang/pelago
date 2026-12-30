@@ -1,0 +1,4 @@
+/// Automata built while the program is compiled, for `@regex` patterns without lookahead or a budgeted
+/// search (see `regexgen`, which writes the tables into the module).
+///
+/// Ports `compiler/src/regexdfa.rs`. Not written yet.

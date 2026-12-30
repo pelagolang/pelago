@@ -1,0 +1,3 @@
+/// Positions in source text.
+///
+/// Ports `compiler/src/span.rs`. Not written yet.

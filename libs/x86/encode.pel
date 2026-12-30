@@ -1,0 +1,3 @@
+/// An x86-64 instruction encoder: only the forms the code generator uses.
+///
+/// Ports `compiler/src/native/x86.rs`. Not written yet.

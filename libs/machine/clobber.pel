@@ -1,0 +1,3 @@
+/// What a call destroys, function by function.
+///
+/// Ports `compiler/src/native/clobber.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Wide integers and soft floats as `for` ranges and as `switch` patterns.
+///
+/// Ports `compiler/src/lower/memnum.rs`. Not written yet.

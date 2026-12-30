@@ -1,0 +1,3 @@
+/// The parser: tokens to syntax tree.
+///
+/// Ports `compiler/src/parser/mod.rs`. Not written yet.

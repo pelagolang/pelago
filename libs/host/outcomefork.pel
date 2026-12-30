@@ -1,0 +1,4 @@
+/// The Linux way to run a program for an outcome: map the image here, fork, and run it in the child
+/// (see `outcome.rs` for what the outcome is).
+///
+/// Ports `compiler/src/native/outcome_fork.rs`. Not written yet.

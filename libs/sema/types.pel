@@ -1,0 +1,3 @@
+/// Types, as the checker sees them.
+///
+/// Ports `compiler/src/types.rs`. Not written yet.

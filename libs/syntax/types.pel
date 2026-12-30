@@ -1,0 +1,3 @@
+/// Types: `int`, `[T]`, `[T; N]`, `(A, B)`, `T?`, `T ! E`, `map<K, V>`, `fn(int) -> int`.
+///
+/// Ports `compiler/src/parser/ty.rs`. Not written yet.

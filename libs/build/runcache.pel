@@ -1,0 +1,4 @@
+/// The run cache (`pelago run --cache`): the executable of a program that was run before is kept and run
+/// again without checking, lowering or generating code.
+///
+/// Ports `compiler/src/runcache.rs`. Not written yet.

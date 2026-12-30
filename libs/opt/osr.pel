@@ -1,0 +1,3 @@
+/// On-stack replacement for the tiered runtime: lets a loop that is hot inside one call move to optimised code.
+///
+/// Ports `compiler/src/ir/opt/osr.rs`. Not written yet.

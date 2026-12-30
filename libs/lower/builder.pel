@@ -1,0 +1,4 @@
+/// Builders: `[x of xs if x > 0 ~> x * 2]`, `set { ... }`, `map { ... }` and the lazy form (made eagerly
+/// here, as a list). The clauses become nested loops and tests; the innermost step adds one item.
+///
+/// Ports `compiler/src/lower/builder.rs`. Not written yet.

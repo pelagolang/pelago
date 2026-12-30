@@ -1,0 +1,5 @@
+/// The assembler behind `asm` blocks. A block is assembled while it is checked, so every mistake in it
+/// is a compile error, and what reaches the backends is finished machine code with the list of
+/// registers that carry operands in and out.
+///
+/// Ports `compiler/src/asm/mod.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// Phase 3: walking function bodies, blocks, patterns and types, looking every name up.
+///
+/// Ports `compiler/src/resolve/body.rs`. Not written yet.

@@ -1,0 +1,4 @@
+/// `asm` blocks. The block is already machine code (the checker assembled it); lowering puts the
+/// operands' values in a buffer, runs the block over it (`Op::Asm`) and reads the changed ones back.
+///
+/// Ports `compiler/src/lower/asm.rs`. Not written yet.

@@ -1,0 +1,4 @@
+/// What the tree knows about indentation that brackets do not show: a `switch` arm's body is
+/// not inside brackets, so its statements sit one level deeper than the `case` line.
+///
+/// Ports `compiler/src/fmt/levels.rs`. Not written yet.

@@ -1,0 +1,3 @@
+/// From allocated x86-64 MIR to bytes.
+///
+/// Ports `compiler/src/native/x86_emit.rs`. Not written yet.

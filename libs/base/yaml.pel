@@ -1,0 +1,4 @@
+/// A copy of the reader in Islet (`islet/src/yaml.rs`), minus its writer: the same grammar, so
+/// `pelago.yaml` and Islet's files mean the same thing. Change the two together.
+///
+/// Ports `compiler/src/yaml.rs`. Not written yet.

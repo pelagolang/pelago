@@ -1,0 +1,5 @@
+/// Tables of constants. A module `const` (or a literal) of numbers is built where it is used: one
+/// store per element into a slot, on every use. The bytes are all known, so they go into the
+/// program's static data once.
+///
+/// Ports `compiler/src/ir/opt/consttable.rs`. Not written yet.

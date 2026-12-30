@@ -1,0 +1,4 @@
+/// NEON (Advanced SIMD) instructions on `v` registers with an arrangement (`v0.4s`), and the loads
+/// and stores of the whole `q` registers.
+///
+/// Ports `compiler/src/asm/a64_vec.rs`. Not written yet.

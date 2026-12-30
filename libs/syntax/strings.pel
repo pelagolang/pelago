@@ -1,0 +1,3 @@
+/// Strings: splitting one `Str` token into text and `#name` / `#(expr)` parts.
+///
+/// Ports `compiler/src/parser/string.rs`. Not written yet.

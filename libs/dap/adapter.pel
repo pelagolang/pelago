@@ -1,0 +1,5 @@
+/// `pelago dap`: a debug adapter (Debug Adapter Protocol, over standard input and output) that runs
+/// a program in the IR interpreter and lets an editor set breakpoints, step, read the call stack and
+/// look at the variables of the innermost function.
+///
+/// Ports `compiler/src/dap.rs`. Not written yet.

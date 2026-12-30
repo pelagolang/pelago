@@ -1,0 +1,4 @@
+/// Stage 5 of the checker: value semantics. What the types cannot say: who may change what, and
+/// when a value is gone.
+///
+/// Ports `compiler/src/values/mod.rs`. Not written yet.

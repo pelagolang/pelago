@@ -1,0 +1,3 @@
+/// Framing of the messages the language server, debug adapter and compile server exchange.
+///
+/// Ports part of `compiler/src/lsp/mod.rs`. Not written yet.

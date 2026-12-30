@@ -1,0 +1,4 @@
+/// `@noalloc`, `@nowait` and `@pure`: the check that a function and everything it calls never allocates or
+/// frees, never waits, or never touches the outside world or shared state.
+///
+/// Ports `compiler/src/ir/effects.rs`. Not written yet.

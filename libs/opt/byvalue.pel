@@ -1,0 +1,5 @@
+/// One-word values in registers. A struct such as `aref<T>`, or any wrapper of one word, lives in
+/// memory and is handed over by address. Where that address is only a way to move eight bytes, the
+/// call moves the bytes themselves:
+///
+/// Ports `compiler/src/ir/opt/byvalue.rs`. Not written yet.

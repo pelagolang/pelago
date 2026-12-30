@@ -1,0 +1,6 @@
+/// Profile-guided builds. `run --profile-out=<file>` runs a program in the interpreter and writes how often
+/// each function called each other one; `build --profile-use=<file>` gives that to the inliner, which then
+/// copies a somewhat larger function into a caller that calls it often. A profile never changes what a
+/// program does: a missing, stale or wrong one only changes which calls are inlined.
+///
+/// Ports `compiler/src/profile.rs`. Not written yet.

@@ -1,0 +1,5 @@
+/// Sorts the names inside `import { b, a: x, ... } = path`: alphabetical by the imported name,
+/// `...` last. Statements with a comment inside the braces are left alone. The order of names
+/// does not change what the import means.
+///
+/// Ports `compiler/src/fmt/imports.rs`. Not written yet.

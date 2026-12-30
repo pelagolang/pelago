@@ -1,0 +1,3 @@
+/// Executables that carry their program as IR and compile it when they start (`build --jit`).
+///
+/// Ports `compiler/src/embed.rs`. Not written yet.

@@ -1,0 +1,4 @@
+/// Test blocks with parameters. Each becomes two functions: the block itself, taking the values, and
+/// a driver that draws the values of one case after another from `std.gen` and calls it.
+///
+/// Ports `compiler/src/testing/property.rs`. Not written yet.

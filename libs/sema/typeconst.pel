@@ -1,0 +1,3 @@
+/// Constants that belong to a built-in number type: `int.MAX`, `uint8.MIN`, `int32.BITS`, `float.EPSILON`.
+///
+/// Ports `compiler/src/typeconst.rs`. Not written yet.
