@@ -985,6 +985,15 @@ impl<'p> Checker<'p> {
     }
 
     fn list_expr(&mut self, e: &'p Expr, items: &'p [ListItem], exp: Exp) -> Ty {
+        // A literal where lanes are expected is those lanes.
+        if let Some(t) = exp.ty() {
+            if let Some(array) = self.lanes_array(t) {
+                if !items.iter().any(|i| i.spread) {
+                    self.list_expr(e, items, Exp::Is(array));
+                    return t;
+                }
+            }
+        }
         let want = self.expected_elem(exp);
         let elem = self.elements(items, want, e.span);
         // A literal where a fixed array is expected is that array.
@@ -1240,7 +1249,10 @@ impl<'p> Checker<'p> {
 
     fn index_expr(&mut self, e: &'p Expr, base: &'p Expr, index: &'p Expr) -> Ty {
         let bt = self.check_expr(base, Exp::Any);
-        let bt = self.peel_boxes(bt);
+        let mut bt = self.peel_boxes(bt);
+        if let Some(a) = self.lanes_array(bt) {
+            bt = a;
+        }
         let k = self.kind_of(bt);
         match k {
             TyKind::List(elem) | TyKind::Array(elem, _) | TyKind::Slice(elem) => {
@@ -1449,7 +1461,11 @@ impl<'p> Checker<'p> {
                 t
             }
             Punct::Bang => {
-                self.check_coerce(operand, self.tt.bool_);
+                let t = self.check_expr(operand, Exp::Is(self.tt.bool_));
+                if self.lanes_array(t).is_some() {
+                    return self.lanes_method(e, t, "not", None);
+                }
+                self.coerce_at(t, self.tt.bool_, operand.span, "the operand of `!`");
                 self.tt.bool_
             }
             _ => {
@@ -1509,6 +1525,9 @@ impl<'p> Checker<'p> {
             Punct::PipeGt => self.pipe(e, lhs, rhs),
             Punct::Shl | Punct::Shr => {
                 let lt = self.check_expr(lhs, self.operand_exp(exp));
+                if let Some(t) = self.lanes_binary(e, op, lt, rhs) {
+                    return t;
+                }
                 let rt = self.check_expr(rhs, Exp::Any);
                 if !self.is_int_like(lt) || !self.is_int_like(rt) {
                     self.err(
@@ -1572,6 +1591,11 @@ impl<'p> Checker<'p> {
     fn arith(&mut self, e: &'p Expr, op: Punct, lhs: &'p Expr, rhs: &'p Expr, exp: Exp) -> Ty {
         let operand = self.operand_exp(exp);
         let lt = self.check_expr(lhs, operand);
+        if self.lanes_array(lt).is_some() {
+            if let Some(t) = self.lanes_binary(e, op, lt, rhs) {
+                return t;
+            }
+        }
         // On a `T: integer`, the operators that no interface names are the integers' own.
         let builtin = Self::is_int_only(op) && self.is_int_param(lt);
         if !builtin
@@ -1600,6 +1624,9 @@ impl<'p> Checker<'p> {
         }
         let rt = self.check_expr(rhs, Exp::Is(lt));
         if !self.tt.unify(lt, rt) {
+            if let Some(t) = self.scalar_then_lanes(e, op, lt, rt) {
+                return t;
+            }
             let (a, b) = (self.show(lt), self.show(rt));
             if !self.tt.is_unknown(lt) && !self.tt.is_unknown(rt) {
                 let hint = self.mismatch_hint(rt, lt);
@@ -1641,6 +1668,90 @@ impl<'p> Checker<'p> {
             );
         }
         lt
+    }
+
+    /// Calls the method `name` of the lanes type `lt` for the operator at `e`.
+    fn lanes_method(&mut self, e: &'p Expr, lt: Ty, name: &str, rhs: Option<&'p Expr>) -> Ty {
+        let Some(m) = self.lookup_method(lt, name, e.span) else {
+            let s = self.show(lt);
+            self.err(
+                Code::OperatorNotSupported,
+                e.span,
+                format!("this operator cannot be used on `{s}`"),
+            );
+            return self.tt.unknown;
+        };
+        self.note_call(e.span, m.def, &m.map);
+        if let (Some(rhs), Some(p)) = (rhs, m.sig.params.first()) {
+            let want = self.tt.subst(p.ty, &m.map);
+            self.check_coerce(rhs, want);
+        }
+        self.tt.subst(m.sig.ret, &m.map)
+    }
+
+    /// `& | ^` on masks and bits, and a number on the right of `+ - * /` on lanes. `None` leaves the operator to
+    /// the usual rules.
+    fn lanes_binary(&mut self, e: &'p Expr, op: Punct, lt: Ty, rhs: &'p Expr) -> Option<Ty> {
+        let array = self.lanes_array(lt)?;
+        let TyKind::Array(elem, _) = self.kind_of(array) else {
+            return None;
+        };
+        let mask = matches!(self.kind_of(elem), TyKind::Bool);
+        let name = match op {
+            Punct::Amp if mask => "and",
+            Punct::Pipe if mask => "or",
+            Punct::Caret if mask => "xor",
+            Punct::Amp => "bitAnd",
+            Punct::Pipe => "bitOr",
+            Punct::Caret => "bitXor",
+            Punct::Shl => "shiftLeft",
+            Punct::Shr => "shiftRight",
+            Punct::PlusPercent => "wrappingAdd",
+            Punct::MinusPercent => "wrappingSub",
+            Punct::StarPercent => "wrappingMul",
+            Punct::Plus | Punct::Minus | Punct::Star | Punct::Slash => {
+                let scalar = match &rhs.kind {
+                    ExprKind::Int | ExprKind::Float => true,
+                    ExprKind::List(_) => false,
+                    _ => {
+                        let rt = self.check_expr(rhs, Exp::Is(lt));
+                        self.lanes_array(rt).is_none()
+                            && !matches!(self.kind_of(rt), TyKind::Adt(..))
+                    }
+                };
+                if !scalar {
+                    return None;
+                }
+                let name = match op {
+                    Punct::Plus => "plus",
+                    Punct::Minus => "minus",
+                    Punct::Star => "times",
+                    _ => "over",
+                };
+                return Some(self.lanes_method(e, lt, name, Some(rhs)));
+            }
+            _ => return None,
+        };
+        Some(self.lanes_method(e, lt, name, Some(rhs)))
+    }
+
+    /// A number on the left of lanes: `x + v` calls `v.plus(x)`, `x - v` `v.minusFrom(x)` and so on.
+    fn scalar_then_lanes(&mut self, e: &'p Expr, op: Punct, lt: Ty, rt: Ty) -> Option<Ty> {
+        let array = self.lanes_array(rt)?;
+        let TyKind::Array(elem, _) = self.kind_of(array) else {
+            return None;
+        };
+        let name = match op {
+            Punct::Plus => "plus",
+            Punct::Minus => "minusFrom",
+            Punct::Star => "times",
+            Punct::Slash => "under",
+            _ => return None,
+        };
+        if !self.tt.unify(lt, elem) {
+            return None;
+        }
+        Some(self.lanes_method(e, rt, name, None))
     }
 
     fn comparison(&mut self, e: &'p Expr, op: Punct, lhs: &'p Expr, rhs: &'p Expr) -> Ty {
@@ -1848,7 +1959,11 @@ impl<'p> Checker<'p> {
                     _ => Punct::StarPercent,
                 };
                 let builtin = Self::is_int_only(base) && self.is_int_param(lt);
-                if !builtin
+                if self.lanes_array(lt).is_some() {
+                    if self.lanes_binary(e, base, lt, rhs).is_none() {
+                        self.user_binary(e, base, lt, rhs);
+                    }
+                } else if !builtin
                     && matches!(
                         self.kind_of(lt),
                         TyKind::Adt(..) | TyKind::Param(_) | TyKind::Any(_)

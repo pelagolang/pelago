@@ -389,6 +389,22 @@ impl<'p> Checker<'p> {
         Some(found)
     }
 
+    /// For `std.simd.lanes<T, N>`, the `[T; N]` it holds: indexing, literals and the operators see through it.
+    pub(crate) fn lanes_array(&mut self, t: Ty) -> Option<Ty> {
+        let t = self.tt.shallow(t);
+        let TyKind::Adt(d, args) = self.kind_of(t) else {
+            return None;
+        };
+        let def = self.def(d);
+        let in_std = def
+            .file
+            .is_some_and(|f| self.program.package(self.program.module(f).package).name == "std");
+        if def.name != "lanes" || !in_std {
+            return None;
+        }
+        self.field_types_of(d, &args).first().copied()
+    }
+
     pub(crate) fn is_core_def(&self, d: DefId) -> bool {
         self.def(d)
             .file

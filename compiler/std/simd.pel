@@ -1558,6 +1558,20 @@ impl<T: add + sub + mul + div + order + lanenumber + clone, meta N: int> lanes<T
         for i in 0..N { out[i] = self.items[i] / x }
         lanes { items: out }
     }
+    //~ `x - self`, what `x - v` calls.
+    fn minusFrom(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = x - self.items[i] }
+        lanes { items: out }
+    }
+
+    //~ `x / self`, what `x / v` calls.
+    fn under(self, x: T) -> lanes<T, N> {
+        var out = copy self.items
+        for i in 0..N { out[i] = x / self.items[i] }
+        lanes { items: out }
+    }
+
     //~ Integers: the exact total, stopping only when it does not fit. Floats: halves added until one is left.
     fn sum(self) -> T = self.items[0].laneSum(self.items)
 

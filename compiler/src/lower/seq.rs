@@ -786,6 +786,7 @@ impl<'a> Lowerer<'a> {
         dst: Value,
         t: Ty,
     ) -> Res {
+        let t = self.through_lanes(t);
         if let TyKind::Array(elem, _) = self.kind(t) {
             let esize = self.layout(elem).size;
             return self.building(|s, held| {
