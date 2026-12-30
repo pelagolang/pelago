@@ -1156,6 +1156,13 @@ impl<'a> Walker<'a> {
                         .map(|p| p.root)
                         .filter(|d| self.is_local(*d)),
                 );
+                // A written `copy` of a `str` is the constant's own text.
+                if matches!(Self::strip(init).kind, ExprKind::Copy(_))
+                    && self.can_copy(def)
+                    && !self.owned.contains(&def)
+                {
+                    self.wants_copy.insert(def);
+                }
                 if self.owned.contains(&def) {
                     into.clear();
                 }

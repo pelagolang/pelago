@@ -556,11 +556,8 @@ fn a_kept_str_view_stops_being_usable_when_its_text_changes() {
     clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1]\n print(w)\n s = \"x\"\n w = s[0..1]\n print(w) }");
     clean("fn t() { var s = \"a\" + \"b\"\n var o = \"c\"\n var w = s[0..1]\n o = \"d\"\n print(w, o) }");
     clean("struct p { a: string\n b: string }\nfn t() { var x = p { a: \"a\", b: \"b\" }\n var w = x.a[0..1]\n x.b = \"z\"\n print(w) }");
-    // `copy` of a `str` is another `str` on the same text; `to string` makes a text of its own.
-    flagged(
-        "fn t() { var s = \"a\" + \"b\"\n var w = copy s[0..1]\n s = \"x\"\n print(w) }",
-        stale,
-    );
+    // `copy` and `to string` make a text of its own.
+    clean("fn t() { var s = \"a\" + \"b\"\n var w = copy s[0..1]\n s = \"x\"\n print(w) }");
     clean("fn t() { var s = \"a\" + \"b\"\n var w = s[0..1] to string\n s = \"x\"\n print(w) }");
 }
 
@@ -1070,5 +1067,16 @@ fn a_source_in_an_inner_block_lives_as_long_as_its_view() {
     ] {
         let e = errors(&format!("{PRE}fn t() {{ {body} }}"));
         assert!(!e.is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn a_copy_of_a_str_owns_its_text() {
+    const PRE: &str = "fn mk() -> string = \"a\" + \"b\"\n";
+    for body in [
+        "var s = mk()\n var o = copy s[0..]\n s = mk()\n o += \"!\"\n print(o)",
+        "var s = mk()\n const o: str = copy s[0..]\n s = mk()\n print(o)",
+    ] {
+        clean(&format!("{PRE}fn t() {{ {body} }}"));
     }
 }

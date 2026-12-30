@@ -283,6 +283,20 @@ impl<'a> Lowerer<'a> {
         let Some(t) = self.ty_of(e) else {
             return self.unsupported(e.span, "`copy` of a value of unknown type");
         };
+        // Text copied out of a view: the result owns its bytes, the source does not say how.
+        if t == self.types.string && self.ty_of(inner).is_some_and(|i| i == self.types.str_) {
+            return self.with_dst(dst, t, |s, d| {
+                let zero = s.i64c(0);
+                for off in [0, 8, 16] {
+                    s.store_at(d, off, zero);
+                }
+                if s.show_expr(inner, d) {
+                    Res::Unit
+                } else {
+                    Res::Never
+                }
+            });
+        }
         match self.repr(t) {
             Repr::Mem(_) => {
                 let Res::Val(src) = self.expr(inner) else {

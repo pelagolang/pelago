@@ -384,6 +384,10 @@ impl<'p> Checker<'p> {
                 if let TyKind::Slice(el) = self.kind_of(t) {
                     return self.tt.list(el);
                 }
+                // Copying text gives a `string`, unless a `str` is asked for.
+                if matches!(self.kind_of(t), TyKind::Str) && matches!(exp, Exp::Any) {
+                    return self.tt.string;
+                }
                 // A type parameter may always be copied: each instance knows its type and copies the right way.
                 let generic =
                     matches!(self.kind_of(t), TyKind::Param(g) if !self.linear.contains(&g));
