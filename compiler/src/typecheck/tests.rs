@@ -1946,6 +1946,31 @@ fn the_debug_format_needs_debug() {
 }
 
 #[test]
+fn offset_of_asks_for_a_field_of_a_written_struct() {
+    let head = "import std.ffi\n@c struct head { a: uint32 : 3, b: uint32 }\n";
+    let of = |e: &str| format!("{head}fn main() {{ const n = \"b\"\n print({e}) }}");
+    clean(&of("ffi.offsetOf<head>(\"b\")"));
+    for (e, message) in [
+        (
+            "ffi.offsetOf<head>(\"a\")",
+            "`a` is a bit field, which has no offset",
+        ),
+        ("ffi.offsetOf<head>(\"c\")", "`head` has no field `c`"),
+        ("ffi.offsetOf<head>(n)", "as a plain text literal"),
+        (
+            "ffi.offsetOf<int>(\"b\")",
+            "takes a struct that is written out, not `int`",
+        ),
+    ] {
+        flagged(&of(e), message);
+    }
+    flagged(
+        &format!("{head}fn f<T>() -> int = ffi.offsetOf<T>(\"b\")"),
+        "not `T`",
+    );
+}
+
+#[test]
 fn packed_and_aligned_c_structs() {
     let packed = "@c @packed\nstruct p { a: uint8, b: uint64 }\n";
     let by_value = "does not cross by value";
@@ -2045,4 +2070,15 @@ fn a_function_without_self_is_called_on_its_type() {
         let e = run(&format!("{src}fn t() {{ {call} }}")).errors();
         assert!(e.iter().any(|m| m.contains(message)), "{call}: {e:?}");
     }
+}
+
+#[test]
+fn the_internal_functions_of_core_need_unsafe() {
+    let needle = "is internal to the core library";
+    flagged("fn main() { const p = rtAlloc(8)\n }", needle);
+    flagged("fn main() { const f = rtFree\n }", needle);
+    clean("fn main() { unsafe { rtFree(rtAlloc(8)) } }");
+    clean("unsafe fn f() { rtFree(rtAlloc(8)) }");
+    clean("fn rtMine() {}\nfn main() { rtMine() }");
+    clean("fn main() { const b = box(1)\n print(b) }");
 }

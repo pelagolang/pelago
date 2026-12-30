@@ -244,6 +244,7 @@ pub fn fused_cmp(f: &Func, bi: usize, uses: &[u32]) -> Option<usize> {
 pub(super) fn inst_uses(op: &Op, out: &mut Vec<Value>) {
     match op {
         Op::Const(..) | Op::Slot(..) | Op::DataAddr(_) | Op::FuncAddr(_) | Op::ForeignAddr(_) => {}
+        Op::Asm(_, p) => out.push(*p),
         Op::Neg(a)
         | Op::FUn(_, a)
         | Op::Scan(_, a)

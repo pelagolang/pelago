@@ -517,6 +517,31 @@ impl Printer<'_> {
             ExprKind::Scope { name, body } => list("scope", vec![self.id(name), self.block(body)]),
             ExprKind::Block(b) => self.block(b),
             ExprKind::Unsafe(b) => list("unsafe", vec![self.block(b)]),
+            ExprKind::Asm(x) => {
+                let mut items = vec![self.id(&x.arch)];
+                for o in &x.operands {
+                    let mut op = Vec::new();
+                    if let Some(n) = &o.name {
+                        op.push(list("name", vec![self.id(n)]));
+                    }
+                    op.push(self.expr(&o.value));
+                    if o.changed {
+                        op.push(atom("changed"));
+                    }
+                    if let Some(r) = &o.register {
+                        op.push(list("in", vec![self.id(r)]));
+                    }
+                    items.push(list("operand", op));
+                }
+                if !x.clobbers.is_empty() {
+                    let regs = x.clobbers.iter().map(|r| self.id(r)).collect();
+                    items.push(list("clobbers", regs));
+                }
+                for (_, line) in &x.lines {
+                    items.push(atom(format!("{line:?}")));
+                }
+                list("asm", items)
+            }
             ExprKind::Loop(b) => list("loop", vec![self.block(b)]),
             ExprKind::While { cond, body } => {
                 list("while", vec![self.expr(cond), self.block(body)])
@@ -961,10 +986,25 @@ impl Printer<'_> {
                 v.push(self.ty(ty));
                 list("type", v)
             }
-            ItemKind::Test { name, body } => {
+            ItemKind::Test {
+                name,
+                params,
+                from,
+                body,
+            } => {
                 let mut v = Vec::new();
                 if let Some(n) = name {
                     v.push(self.expr(n));
+                }
+                for (p, from) in params.iter().zip(from) {
+                    let mut one = vec![atom(self.text(p.name.span))];
+                    if let Some(t) = &p.ty {
+                        one.push(self.ty(t));
+                    }
+                    if let Some(e) = from {
+                        one.push(list("from", vec![self.expr(e)]));
+                    }
+                    v.push(list("param", one));
                 }
                 v.push(self.block(body));
                 list("test", v)

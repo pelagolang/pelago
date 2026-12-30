@@ -41,13 +41,15 @@ ext "C" fn toupper(c: int32) -> int32
 ext "C" fn strlen(s: ptr) -> int
 
 fn cstr(s: str) -> ptr {
-    const p = rtAlloc(s.len() + 1)
-    var i = 0
-    for b in s.bytes() {
-        rtStoreByte(rtOffset(p, i), b)
-        i += 1
+    unsafe {
+        const p = rtAlloc(s.len() + 1)
+        var i = 0
+        for b in s.bytes() {
+            rtStoreByte(rtOffset(p, i), b)
+            i += 1
+        }
+        p
     }
-    p
 }
 
 fn main() {
@@ -69,23 +71,27 @@ ext "C" fn snprintf(buf: ptr, n: uint64, fmt: ptr, ...) -> int32
 ext "C" fn printf(fmt: ptr, ...) -> int32
 
 fn cstr(s: str) -> ptr {
-    const p = rtAlloc(s.len() + 1)
-    var i = 0
-    for b in s.bytes() {
-        rtStoreByte(rtOffset(p, i), b)
-        i += 1
+    unsafe {
+        const p = rtAlloc(s.len() + 1)
+        var i = 0
+        for b in s.bytes() {
+            rtStoreByte(rtOffset(p, i), b)
+            i += 1
+        }
+        p
     }
-    p
 }
 
 fn main() {
-    const buf = rtAlloc(64)
-    const n = unsafe { snprintf(buf, 64, cstr("v=%d %.2f %s"), 42, 2.5, cstr("ok")) }
-    print(n)
-    print(rtLoadByte(rtOffset(buf, 0)) to int)
-    print(rtLoadByte(rtOffset(buf, 3)) to int)
-    print(rtLoadByte(rtOffset(buf, 11)) to int)
-    unsafe { printf(cstr("from C\n")) }
+    unsafe {
+        const buf = rtAlloc(64)
+        const n = unsafe { snprintf(buf, 64, cstr("v=%d %.2f %s"), 42, 2.5, cstr("ok")) }
+        print(n)
+        print(rtLoadByte(rtOffset(buf, 0)) to int)
+        print(rtLoadByte(rtOffset(buf, 3)) to int)
+        print(rtLoadByte(rtOffset(buf, 11)) to int)
+        unsafe { printf(cstr("from C\n")) }
+    }
 }
 "#;
 
@@ -445,6 +451,26 @@ import std.ffi
 ext "C" fn at_info(which: int32) -> int32
 
 @link("LIB")
+ext "C" fn at_offset(which: int32) -> int32
+
+@link("LIB")
+ext "C" fn at_address(p!: at_cell) -> int32
+
+@c struct at_cell {
+    v: uint64
+}
+
+open obj keeper {
+    x: uint8 = 1
+    @align(16) y: at_cell
+}
+
+obj heir: keeper {
+    z: uint8 = 3
+    @align(16) w: at_cell
+}
+
+@link("LIB")
 ext "C" fn at_next(v: at_eight) -> at_eight
 
 @link("LIB")
@@ -496,11 +522,26 @@ fn main() {
     var s = at_sixteen { a: 1, b: 2 }
     unsafe { at_sixteen_step(s!) }
     print(s.a, s.b)
+    print(ffi.offsetOf<at_eight>("y") == (unsafe { at_offset(0) } to int))
+    print(ffi.offsetOf<at_four>("c") == (unsafe { at_offset(1) } to int))
+    print(ffi.offsetOf<at_packed>("c") == (unsafe { at_offset(2) } to int))
+    print(ffi.offsetOf<at_sixteen>("b") == (unsafe { at_offset(3) } to int))
+    print(ffi.offsetOf<at_union>("b") == (unsafe { at_offset(4) } to int))
+    /// Fields of objects, the bases' included, sit where `@align` says.
+    var keep: [heir] = []
+    for i in 0..40 {
+        keep.push!(heir { y: at_cell { v: 2 }, w: at_cell { v: 4 } })
+    }
+    var off = 0
+    for h! in keep {
+        off += unsafe { at_address(h.y!) + at_address(h.w!) } to int
+    }
+    print(off, keep[39].x, keep[39].y.v, keep[39].z, keep[39].w.v)
 }
 "#;
 
 const FIELD_ALIGN_OUT: &str =
-    "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\n";
+    "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n4 10\n903028\n30201\n15.5\n2 3 4\n2 3 4\n42\n2 3\ntrue\ntrue\ntrue\ntrue\ntrue\n0 1 3 3 5\n";
 
 const BITS: &str = r##"
 import std.ffi
@@ -635,32 +676,34 @@ fn fill(k: int32) {
 }
 
 fn main() {
-    const xs = rtAlloc(20)
-    var i = 0
-    for v in [30, 10, 50, 20, 40] {
-        unsafe { ffi.write<int32>(xs, i * 4, v to int32) }
-        i += 1
+    unsafe {
+        const xs = rtAlloc(20)
+        var i = 0
+        for v in [30, 10, 50, 20, 40] {
+            unsafe { ffi.write<int32>(xs, i * 4, v to int32) }
+            i += 1
+        }
+        unsafe { qsort(xs, 5, 4, ascending) }
+        for k in 0..5 {
+            print(unsafe { ffi.read<int32>(xs, k * 4) })
+        }
+        print(unsafe { apply(sub, 9, 4) })
+        print(unsafe { churn(busy, 100) })
+        print(unsafe { mixed_args(blend) })
+        print(unsafe { count_if(even, 11) })
+        const sum = rtAlloc(8)
+        unsafe { ffi.write<int64>(sum, 0, 0) }
+        unsafe { each(total, sum, 100) }
+        print(unsafe { ffi.read<int64>(sum, 0) })
+        print(unsafe { many(weigh) })
+        unsafe { threads_start(fill, 500) }
+        for n in 0..2000 {
+            fill((100 + n % 3).wrapToInt32())
+        }
+        unsafe { threads_join() }
+        unsafe { threads_churn(fill, 200) }
+        print("threads done")
     }
-    unsafe { qsort(xs, 5, 4, ascending) }
-    for k in 0..5 {
-        print(unsafe { ffi.read<int32>(xs, k * 4) })
-    }
-    print(unsafe { apply(sub, 9, 4) })
-    print(unsafe { churn(busy, 100) })
-    print(unsafe { mixed_args(blend) })
-    print(unsafe { count_if(even, 11) })
-    const sum = rtAlloc(8)
-    unsafe { ffi.write<int64>(sum, 0, 0) }
-    unsafe { each(total, sum, 100) }
-    print(unsafe { ffi.read<int64>(sum, 0) })
-    print(unsafe { many(weigh) })
-    unsafe { threads_start(fill, 500) }
-    for n in 0..2000 {
-        fill((100 + n % 3).wrapToInt32())
-    }
-    unsafe { threads_join() }
-    unsafe { threads_churn(fill, 200) }
-    print("threads done")
 }
 "##;
 
@@ -1609,27 +1652,31 @@ ext "C" fn __stdio_common_vsprintf(opts: uint64, buf: ptr, n: uint64, fmt: ptr, 
 ext "C" fn _open(path: ptr, flags: int32, ...) -> int32
 
 fn cstr(s: str) -> ptr {
-    const p = rtAlloc(s.len() + 1)
-    var i = 0
-    for b in s.bytes() {
-        rtStoreByte(rtOffset(p, i), b)
-        i += 1
+    unsafe {
+        const p = rtAlloc(s.len() + 1)
+        var i = 0
+        for b in s.bytes() {
+            rtStoreByte(rtOffset(p, i), b)
+            i += 1
+        }
+        p
     }
-    p
 }
 
 fn main() {
-    const buf = rtAlloc(64)
-    const va = rtAlloc(24)
-    rtStoreInt(va, 42)
-    rtStoreFloat(rtOffset(va, 8), 2.5)
-    rtStorePtr(rtOffset(va, 16), cstr("ok"))
-    const n = unsafe { __stdio_common_vsprintf(0, buf, 64, cstr("v=%d %.2f %s"), rtNull(), va) }
-    print(n)
-    print(rtLoadByte(rtOffset(buf, 0)) to int)
-    print(rtLoadByte(rtOffset(buf, 3)) to int)
-    print(rtLoadByte(rtOffset(buf, 11)) to int)
-    print(unsafe { _open(cstr("no-such-dir\\no-such-file"), 0, 0) })
+    unsafe {
+        const buf = rtAlloc(64)
+        const va = rtAlloc(24)
+        rtStoreInt(va, 42)
+        rtStoreFloat(rtOffset(va, 8), 2.5)
+        rtStorePtr(rtOffset(va, 16), cstr("ok"))
+        const n = unsafe { __stdio_common_vsprintf(0, buf, 64, cstr("v=%d %.2f %s"), rtNull(), va) }
+        print(n)
+        print(rtLoadByte(rtOffset(buf, 0)) to int)
+        print(rtLoadByte(rtOffset(buf, 3)) to int)
+        print(rtLoadByte(rtOffset(buf, 11)) to int)
+        print(unsafe { _open(cstr("no-such-dir\\no-such-file"), 0, 0) })
+    }
 }
 "#;
         let (out, err, code, _) = pelago(&["run"], src);

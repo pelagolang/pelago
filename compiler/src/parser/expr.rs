@@ -581,6 +581,124 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether `asm` here starts an inline assembly block: the next word names an architecture.
+    pub(super) fn at_asm(&self) -> bool {
+        self.at_word("asm") && {
+            let next = self.peek_sig(1);
+            next.kind == TokenKind::Ident
+                && matches!(
+                    self.text(next),
+                    "x86_64" | "aarch64" | "arm64" | "x86" | "amd64"
+                )
+        }
+    }
+
+    fn parse_asm(&mut self) -> Expr {
+        let start = self.bump().span; // `asm`
+        let arch = self.ident("an architecture");
+        let mut operands = Vec::new();
+        if self.at(Punct::LParen) {
+            self.bump();
+            self.enter_brackets();
+            while !self.at(Punct::RParen) && !self.at_eof() {
+                let before = self.pos;
+                operands.push(self.parse_asm_operand());
+                if !self.eat(Punct::Comma) {
+                    break;
+                }
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            self.leave_brackets();
+            self.expect(Punct::RParen);
+        }
+        let mut clobbers = Vec::new();
+        if self.at_word("clobbers") {
+            self.bump();
+            self.expect(Punct::LParen);
+            self.enter_brackets();
+            while !self.at(Punct::RParen) && !self.at_eof() {
+                clobbers.push(self.ident("a register"));
+                if !self.eat(Punct::Comma) {
+                    break;
+                }
+            }
+            self.leave_brackets();
+            self.expect(Punct::RParen);
+        }
+        let mut lines = Vec::new();
+        self.expect(Punct::LBrace);
+        self.enter_brackets();
+        while self.kind() == TokenKind::Str {
+            let t = self.bump();
+            lines.push((t.span, asm_line(self.text(t))));
+        }
+        self.leave_brackets();
+        let end = self.expect(Punct::RBrace);
+        Expr {
+            span: start.to(end),
+            kind: ExprKind::Asm(Box::new(AsmExpr {
+                arch,
+                operands,
+                clobbers,
+                lines,
+            })),
+        }
+    }
+
+    fn parse_asm_operand(&mut self) -> AsmArg {
+        let name = if self.kind() == TokenKind::Ident
+            && self.peek_sig(1).kind == TokenKind::Punct(Punct::Eq)
+        {
+            let n = self.ident("an operand name");
+            self.bump(); // `=`
+            Some(n)
+        } else {
+            None
+        };
+        // `in x` is `x`; `out x` and `inout x` are `x!`.
+        let written = if self.at_kw(Keyword::In) {
+            self.bump();
+            false
+        } else if (self.at_word("out") || self.at_kw(Keyword::Inout))
+            && self.peek_sig(1).kind == TokenKind::Ident
+        {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        // `x!` is read here, so that the `!` is not taken for a call's mark.
+        let marked = self.kind() == TokenKind::Ident
+            && self.peek_sig(1).kind == TokenKind::Punct(Punct::Bang);
+        let (value, changed) = if marked || written {
+            let n = self.ident("a variable");
+            if marked {
+                self.bump(); // `!`
+            }
+            let value = Expr {
+                kind: ExprKind::Name(n),
+                span: n.span,
+            };
+            (value, true)
+        } else {
+            (self.parse_bin(LEVEL_CMP + 1), false)
+        };
+        let register = if self.at_kw(Keyword::In) {
+            self.bump();
+            Some(self.ident("a register"))
+        } else {
+            None
+        };
+        AsmArg {
+            name,
+            value,
+            changed,
+            register,
+        }
+    }
+
     fn parse_arg(&mut self) -> Arg {
         // `inout n ~> ...`: the mode belongs to the closure's parameter, not to the argument.
         if matches!(
@@ -778,6 +896,7 @@ impl Parser<'_> {
                     span: t.span,
                 }
             }
+            TokenKind::Ident if self.at_asm() => self.parse_asm(),
             TokenKind::Ident => self.parse_ident_primary(),
             TokenKind::Punct(Punct::LParen) => self.parse_paren(),
             TokenKind::Punct(Punct::LBracket) => self.parse_bracket(),
@@ -1627,4 +1746,26 @@ fn expr_to_type(e: &Expr) -> Option<Type> {
             })
         }
     }
+}
+
+/// The text of one line of an `asm` block: the string's content with `\\` escapes undone and every
+/// `#` kept, since `#name` is an operand there.
+fn asm_line(literal: &str) -> String {
+    let inner = literal
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or("");
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match (c, c == '\\') {
+            (_, true) => match chars.next() {
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            _ => out.push(c),
+        }
+    }
+    out
 }

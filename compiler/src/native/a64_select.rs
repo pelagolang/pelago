@@ -1079,6 +1079,25 @@ impl<'m> Sel<'m> {
                 let (a, b) = (self.src(*p), self.src(*n));
                 self.runtime(op::RT_REALLOC, vec![(x::x(0), a), (x::x(1), b)], res);
             }
+            Op::Asm(a, p) => {
+                let buf = self.vr(*p);
+                let id = self.mf.asm.len() as i64;
+                self.mf.asm.push((**a).clone());
+                // The registers the block destroys: the allocator keeps live values out of them, or saves
+                // them around it.
+                let mut used = super::mir::RegSet::default();
+                for n in 0..32u8 {
+                    if n < 29 && a.int_used & 1 << n != 0 {
+                        used.insert(x::x(n));
+                    }
+                    if a.float_used & 1 << n != 0 {
+                        used.insert(x::v(n));
+                    }
+                }
+                self.emit(
+                    MInst::new(op::ASM, vec![Operand::Imm(id), Operand::use_(buf)]).call(used),
+                );
+            }
             Op::ForeignAddr(id) => {
                 let d = self.reg_of(res.unwrap());
                 self.emit(MInst::new(

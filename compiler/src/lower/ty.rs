@@ -228,6 +228,31 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// What `@align` asks of the field that `e` names; 0 when it names none that asks.
+    pub(crate) fn place_align(&mut self, e: &Expr) -> u32 {
+        let ExprKind::Field { base, name, .. } = &e.kind else {
+            return match &e.kind {
+                ExprKind::Paren(inner) => self.place_align(inner),
+                _ => 0,
+            };
+        };
+        let Some(mut t) = self.ty_of(base) else {
+            return 0;
+        };
+        t = self.peel_box(t);
+        let TyKind::Adt(d, _) = self.kind(t) else {
+            return 0;
+        };
+        let wanted = self.src_text(name.span).to_string();
+        let at = self.typed.adts.get(&d).and_then(|a| {
+            a.fields
+                .iter()
+                .position(|&(f, _)| self.res.def(f).name == wanted)
+        });
+        at.and_then(|i| self.field_aligns(t).get(i).copied())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn fields_layout(&mut self, fields: &[Field]) -> Layout {
         let mut size = 0;
         let mut align = 1;
@@ -356,6 +381,14 @@ impl<'a> Lowerer<'a> {
                     f
                 })
                 .collect()
+        } else if let Some(header) = self.obj_def(t).map(|_| super::obj::OBJ_HEADER) {
+            // The fields of an object sit after its header, and `@align` is about where they are in
+            // memory, so they are placed from the start of the block.
+            let mut fields = self.place_aligned(header, &tys, &least);
+            for f in &mut fields {
+                f.off -= header;
+            }
+            fields
         } else {
             self.place_aligned(0, &tys, &least)
         };

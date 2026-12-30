@@ -409,8 +409,43 @@
     (field version : uint8 : 4 = 4)
     (field _ : uint8 : 0)
     (field total : uint16))
+  (meta-if
+    (== (. target arch) x86_64)
+    (block
+      (fn
+        ticks
+        ()
+        ->
+        uint64
+        (block
+          (var lo (: uint64) 0)
+          (var hi (: uint64) 0)
+          (unsafe
+            (block
+              (tail
+                (asm x86_64 (operand lo changed (in rax)) (operand hi changed (in rdx)) "rdtsc"))))
+          (tail (| lo (paren (<< hi 32))))))
+      (fn
+        exit_now
+        ((code : int))
+        (block
+          (tail
+            (unsafe
+              (block
+                (tail
+                  (asm
+                    x86_64
+                    (operand (name nr) 60 (in rax))
+                    (operand code (in rdi))
+                    (clobbers rax rcx r11)
+                    "syscall")))))))))
   (fn unsafe raw_poke ((p : ptr)) (block))
   (test (str "addition works") (block (tail (call assert (== (call add 1 2) 3)))))
+  (test
+    (str "sorting keeps the length")
+    (param xs (list int))
+    (param n int (from (..= 0 9)))
+    (block (call assume (< n (call (. xs len)))) (tail (call assert (> (call (. xs len)) n)))))
   (meta-if
     (== (. target os) linux)
     (block (fn platform () -> string = (str "linux")))

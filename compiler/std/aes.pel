@@ -1,4 +1,4 @@
-/// AES (FIPS 197) with 128, 192 or 256-bit keys, in counter mode and as AES-GCM.
+/// AES (FIPS 197) with 128, 192 or 256-bit keys, in counter mode, as AES-GCM and in CBC mode.
 ///
 /// ```
 /// import std.aes
@@ -160,6 +160,22 @@ fn substitute(inout q: [uint64; 8]) {
     q[0] = s7
 }
 
+/// The inverse of the S-box's affine step, on all 64 bytes held in `q`.
+fn unaffine(inout q: [uint64; 8]) {
+    const b = q
+    for i of 0..8 { q[i] = b[(i + 2) % 8] ^ b[(i + 5) % 8] ^ b[(i + 7) % 8] }
+    q[0] = q[0] ^ ones
+    q[2] = q[2] ^ ones
+}
+
+/// The inverse S-box. The S-box is the affine step after inversion in the field, so undoing that step on both
+/// sides of it leaves the inversion's own inverse.
+fn unsubstitute(inout q: [uint64; 8]) {
+    unaffine(q!)
+    substitute(q!)
+    unaffine(q!)
+}
+
 /// Spreads up to 64 bytes over the eight words: byte `n` becomes bit `n` of each.
 fn slice(bytes: [byte]) -> [uint64; 8] {
     var q: [uint64; 8] = [0; 8]
@@ -193,6 +209,8 @@ fn shiftRows(w: uint64) -> uint64 {
     const three = ((row3 >> 12) & 0x000f000f000f000f) | ((row3 << 4) & 0xfff0fff0fff0fff0)
     row0 | one | two | three
 }
+
+fn unshiftRows(w: uint64) -> uint64 = shiftRows(shiftRows(shiftRows(w)))
 
 /// Every byte takes the value of the one a row further down its column.
 fn nextRow(w: uint64) -> uint64 = ((w >> 1) & 0x7777777777777777) | ((w << 3) & 0x8888888888888888)
@@ -278,6 +296,25 @@ pub struct cipher {
         substitute(q!)
         for i of 0..8 { q[i] = shiftRows(q[i]) }
         self.addKey(q!, self.rounds)
+        unslice(q, blocks.len())
+    }
+
+    /// The inverse of `encryptBlocks`. Mixing the columns four times changes nothing, so three times undoes it.
+    fn decryptBlocks(self, blocks: [byte]) -> [byte] {
+        assert(blocks.len() % 16 == 0 && blocks.len() <= 64)
+        var q = slice(blocks)
+        self.addKey(q!, self.rounds)
+        for i of 0..8 { q[i] = unshiftRows(q[i]) }
+        unsubstitute(q!)
+        var r = self.rounds - 1
+        while r > 0 {
+            self.addKey(q!, r)
+            for n of 0..3 { mixColumns(q!) }
+            for i of 0..8 { q[i] = unshiftRows(q[i]) }
+            unsubstitute(q!)
+            r -= 1
+        }
+        self.addKey(q!, 0)
         unslice(q, blocks.len())
     }
 
@@ -409,4 +446,44 @@ pub fn open(key: [byte], nonce: [byte], sealed: [byte], aad: [byte]) -> [byte]? 
     const c = cipher.new(key)
     if !hash.equalConstTime(tag(c, counterBlock(nonce, 1), aad, body), given) { return none }
     c.ctr(counterBlock(nonce, 2), body)
+}
+
+//~ AES-CBC of whole blocks under a 16-byte `iv` that nobody can guess before the data is chosen. It hides but
+//~ does not detect changes: protocols that need it add a MAC, and `seal` is the better choice for new ones.
+pub fn cbcEncrypt(key: [byte], iv: [byte], plain: [byte]) -> [byte] {
+    assert(iv.len() == 16 && plain.len() % 16 == 0)
+    const c = cipher.new(key)
+    var out: [byte] = []
+    out.reserve!(plain.len())
+    var last: [byte] = copy iv
+    var at = 0
+    while at < plain.len() {
+        var block: [byte] = []
+        for i of 0..16 { block.push!(plain[at + i] ^ last[i]) }
+        last = c.encryptBlocks(block)
+        for b of last { out.push!(b) }
+        at += 16
+    }
+    out
+}
+
+//~ The inverse of `cbcEncrypt`.
+pub fn cbcDecrypt(key: [byte], iv: [byte], sealed: [byte]) -> [byte] {
+    assert(iv.len() == 16 && sealed.len() % 16 == 0)
+    const c = cipher.new(key)
+    var out: [byte] = []
+    out.reserve!(sealed.len())
+    var at = 0
+    while at < sealed.len() {
+        const n = sealed.len() - at > 64 ? 64 : sealed.len() - at
+        var blocks: [byte] = []
+        for i of 0..n { blocks.push!(sealed[at + i]) }
+        const plain = c.decryptBlocks(blocks)
+        for i of 0..n {
+            const j = at + i
+            out.push!(plain[i] ^ (j < 16 ? iv[j] : sealed[j - 16]))
+        }
+        at += n
+    }
+    out
 }

@@ -27,4 +27,6 @@ fn main() {
     print(ys[0].tag, ys[0].value, ys[1].value)
     const q = pair<string> { tag: 3, value: "kept" }
     print(q.tag, q.value)
+    print(ffi.offsetOf<plain>("x"), ffi.offsetOf<plain>("y"), ffi.offsetOf<plain>("z"))
+    print(ffi.offsetOf<pair<string>>("value"), meta ffi.offsetOf<plain>("z"))
 }

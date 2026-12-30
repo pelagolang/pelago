@@ -1,6 +1,7 @@
 //! The ownership checker, both ways, over every pairing of a way to hold a view with a way to end what it
 //! points into. A program that reads through the view afterwards must be rejected; the same program reading
-//! only before must compile, run without leaking and print the original text.
+//! only before must compile, run without leaking and print the original text. A `const` text may instead be
+//! accepted and given its own copy, and then reading it afterwards must print the original text too.
 
 use std::process::Command;
 
@@ -138,6 +139,7 @@ fn about_ownership(diagnostics: &str) -> bool {
     .any(|s| diagnostics.contains(s))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge(
     dir: &Dir,
     name: &str,
@@ -145,10 +147,19 @@ fn judge(
     good: &str,
     want: &str,
     native: bool,
+    may_copy: bool,
     failures: &mut Vec<String>,
 ) {
-    let (accepted, said) = dir.check(&format!("{name}-bad"), bad);
-    if accepted {
+    let bad_name = format!("{name}-bad");
+    let (accepted, said) = dir.check(&bad_name, bad);
+    if accepted && may_copy {
+        if native {
+            match dir.run(&bad_name) {
+                Ok(out) if out == want => {}
+                other => failures.push(format!("{name}: copied text gave {other:?}\n{bad}")),
+            }
+        }
+    } else if accepted {
         failures.push(format!("{name}: accepted an unsafe program\n{bad}"));
     } else if !about_ownership(&said) {
         failures.push(format!(
@@ -200,6 +211,7 @@ fn a_view_is_rejected_after_its_source_ends_and_accepted_before() {
                 &body(&show, ""),
                 &format!("{TEXT}\n"),
                 NATIVE,
+                make.contains("const h"),
                 &mut failures,
             );
         }
@@ -233,6 +245,7 @@ fn a_view_may_not_outlive_the_block_of_its_source() {
             &good,
             &format!("{TEXT}\n"),
             NATIVE,
+            false,
             &mut failures,
         );
     }
@@ -255,6 +268,7 @@ fn a_view_may_not_outlive_the_block_of_its_source() {
             &good,
             &format!("{TEXT}\n"),
             NATIVE,
+            false,
             &mut failures,
         );
     }
@@ -293,6 +307,7 @@ fn what_a_running_loop_or_task_uses_cannot_be_changed_under_it() {
                 &good,
                 &format!("{TEXT}\n"),
                 NATIVE,
+                false,
                 &mut failures,
             );
         }
