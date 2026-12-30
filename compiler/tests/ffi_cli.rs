@@ -901,18 +901,24 @@ fn main() {
 /// Builds the C library in a fresh directory and gives the directory, or `None` when this machine has no C
 /// compiler for the target (never on CI).
 fn c_library(cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
+    c_library_of("structs.c", cc, file)
+}
+
+fn c_library_of(source: &str, cc: &[&str], file: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::temp_dir().join(format!(
         "pelago-ffi-c-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ffi/structs.c");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/ffi")
+        .join(source);
     for compiler in cc {
         let built = Command::new(compiler)
             .args(["-shared", "-O1", "-o"])
             .arg(dir.join(file))
-            .arg(source)
+            .arg(&source)
             .args(if cfg!(windows) {
                 &[][..]
             } else {
@@ -1867,10 +1873,6 @@ fn bit_fields_are_checked() {
             "@c struct s {\n    a: uint32 : 4\n}\nfn f(x!: uint32) {}\nfn g() {\n    var v = s { a: 1 }\n    f(v.a!)\n}",
             "a bit field has no address",
         ),
-        (
-            "@c struct s {\n    a: uint32 : 4\n}\next \"C\" fn take(x: s)",
-            "does not cross by value",
-        ),
     ] {
         let (out, err, code, _) = pelago(&["check"], &format!("{body}\nfn main() {{}}\n"));
         assert!(code != 0 && format!("{out}{err}").contains(want), "{body}: {out}{err}");
@@ -1897,4 +1899,136 @@ fn an_export_that_cannot_be_built_is_an_error() {
         );
         assert!(!dir.join("liblost.so").exists() && !std::path::Path::new("liblost.so").exists());
     }
+}
+
+/// Packed, over-aligned, union and bit-field structs by value, against what the C compiler does with them.
+const ODD: &str = r##"
+use std.ffi
+
+@c @packed struct packed_small {
+    tag: uint8
+    n: uint32
+}
+
+@c @packed struct packed_large {
+    tag: uint8
+    n: uint64
+    m: uint16
+}
+
+@c @align(16) struct wide {
+    a: float32
+}
+
+@c struct paired {
+    @align(16) a: int64
+}
+
+@c @union struct word {
+    n: uint32
+    f: float32
+}
+
+@c @union struct floats {
+    f: [float32; 2]
+    g: float32
+}
+
+@c @union struct either {
+    n: [int64; 2]
+    d: float
+}
+
+@c struct flags {
+    a: uint32 : 3
+    b: uint32 : 13
+    c: uint16
+}
+
+@link("odd")
+ext "C" fn odd_small(v: packed_small, k: int32) -> packed_small
+ext "C" fn odd_large(k: int32, v: packed_large) -> packed_large
+ext "C" fn odd_wide(v: wide, k: float32) -> wide
+ext "C" fn odd_paired(k: int32, v: paired, j: int32) -> int64
+ext "C" fn odd_word(v: word) -> word
+ext "C" fn odd_floats(v: floats, k: float32) -> floats
+ext "C" fn odd_either(v: either) -> either
+ext "C" fn odd_flags(v: flags) -> flags
+ext "C" fn odd_many(a: uint64, b: uint64, c: uint64, d: uint64, e: uint64, p: paired, s: packed_small, w: word, f: flags, last: int32) -> uint64
+ext "C" fn odd_callback(take: fn(packed_small, word, flags) -> uint32) -> uint32
+
+fn take(s: packed_small, w: word, f: flags) -> uint32 = s.n + w.n + (f.b to uint32)
+
+fn main() {
+    unsafe {
+        const s = odd_small(packed_small { tag: 1, n: 100 }, 5)
+        print(s.tag, s.n)
+        const l = odd_large(7, packed_large { tag: 2, n: 1000, m: 3 })
+        print(l.tag, l.n, l.m)
+        print(odd_wide(wide { a: 1.5 }, 2.0).a)
+        print(odd_paired(3, paired { a: 4 }, 5))
+        print(odd_word(word { n: 41 }).n)
+        const f = odd_floats(floats { f: [1.0, 2.0] }, 0.5)
+        print(f.f[0], f.f[1])
+        const e = odd_either(either { n: [10, 20] })
+        print(e.n[0], e.n[1])
+        const g = odd_flags(flags { a: 1, b: 2, c: 3 })
+        print(g.a, g.b, g.c)
+        print(odd_many(1, 1, 1, 1, 1, paired { a: 6 }, packed_small { tag: 1, n: 7 }, word { n: 8 }, flags { a: 1, b: 9, c: 1 }, 10))
+        print(odd_callback(take))
+    }
+}
+"##;
+
+const ODD_OUT: &str = "2 105\n3 1007 5\n3.5\n435\n42\n1.5 3\n11 22\n2 4 6\n5006007008009010\n820\n";
+
+#[test]
+fn odd_structs_cross_by_value() {
+    let file = if cfg!(windows) {
+        "odd.dll"
+    } else if cfg!(target_os = "macos") {
+        "libodd.dylib"
+    } else {
+        "libodd.so"
+    };
+    let cc: &[&str] = if cfg!(windows) {
+        &["clang", "gcc"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+    let Some(dir) = c_library_of("odd.c", cc, file) else {
+        assert!(std::env::var_os("CI").is_none(), "CI has a C compiler");
+        return;
+    };
+    let source = dir.join("odd.pel");
+    std::fs::write(&source, ODD).unwrap();
+    let exe = dir.join(if cfg!(windows) { "odd.exe" } else { "odd" });
+    for opt in [None, Some("--no-opt")] {
+        let built = Command::new(env!("CARGO_BIN_EXE_pelago"))
+            .arg("build")
+            .args(opt)
+            .arg(format!("--lib-path={}", dir.display()))
+            .arg("-o")
+            .arg(&exe)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let ran = Command::new(&exe)
+            .env("LD_LIBRARY_PATH", &dir)
+            .env("DYLD_LIBRARY_PATH", &dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            ODD_OUT,
+            "{opt:?}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

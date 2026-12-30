@@ -1973,17 +1973,12 @@ fn offset_of_asks_for_a_field_of_a_written_struct() {
 #[test]
 fn packed_and_aligned_c_structs() {
     let packed = "@c @packed\nstruct p { a: uint8, b: uint64 }\n";
-    let by_value = "does not cross by value";
     clean(&format!("{packed}ext \"C\" fn f(x!: p)"));
+    clean(&format!("{packed}ext \"C\" fn f(x: p)"));
+    clean(&format!("{packed}ext \"C\" fn f() -> p"));
     clean(&format!(
-        "{packed}@c struct w {{ x: p }}\next \"C\" fn f(x!: w)"
+        "{packed}@c struct w {{ x: p }}\next \"C\" fn f(x: w)"
     ));
-    flagged(&format!("{packed}ext \"C\" fn f(x: p)"), by_value);
-    flagged(&format!("{packed}ext \"C\" fn f() -> p"), by_value);
-    flagged(
-        &format!("{packed}@c struct w {{ x: p }}\next \"C\" fn f(x: w)"),
-        by_value,
-    );
     flagged(
         "@packed\nstruct s { a: uint8 }",
         "`@packed` goes on a `@c struct`",
@@ -2010,10 +2005,7 @@ fn c_unions() {
         "{u}fn main() {{ const x = u {{ b: 1.0 }}\n const n = x.a }}"
     ));
     clean(&format!("{u}ext \"C\" fn f(x!: u)"));
-    flagged(
-        &format!("{u}ext \"C\" fn f(x: u)"),
-        "does not cross by value",
-    );
+    clean(&format!("{u}ext \"C\" fn f(x: u)"));
     flagged(
         &format!("{u}fn main() {{ const x = u {{}} }}"),
         "exactly one",

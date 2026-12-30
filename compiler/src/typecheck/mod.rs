@@ -42,8 +42,6 @@ use std::collections::HashMap;
 
 const C_FN_TYPES: &str = "a C function pointer takes and gives numbers, `bool`s, `char`s, `ptr`s, `@c struct`s and other C function pointers (the result may be nothing)";
 
-const ODD_BY_VALUE: &str = "a `@packed`, `@align` or `@union` struct, or one with bit fields, does not cross by value: take it with `inout`, which gives C its address";
-
 /// A parameter of a function, as the lowering needs it.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
@@ -1906,27 +1904,6 @@ impl<'p> Checker<'p> {
             .any(|m| m.width.is_some() && m.field.is_some() && m.field == position)
     }
 
-    /// Whether a struct has, or holds, a `@packed` or `@align` layout. C's conventions for passing those by
-    /// value differ between targets and are not built, so they cross by address only.
-    fn odd_layout(&mut self, t: Ty) -> bool {
-        self.odd_within(t, 0)
-    }
-
-    fn odd_within(&mut self, t: Ty, depth: u32) -> bool {
-        match self.tt.kind_of(t).clone() {
-            TyKind::Array(e, _) => self.odd_within(e, depth),
-            // (The depth limit is for a struct that holds itself, which is refused elsewhere.)
-            TyKind::Adt(d, args) if depth < 32 && self.c_structs.contains(&d) => {
-                self.c_layouts.contains_key(&d)
-                    || self
-                        .collect_fields(d, &args)
-                        .into_iter()
-                        .any(|(_, t)| self.odd_within(t, depth + 1))
-            }
-            _ => false,
-        }
-    }
-
     /// What a `@c struct` may hold: numbers, `bool`, `char`, `ptr`, other `@c struct`s and fixed arrays of
     /// these. It has no type parameters and nothing to run when it goes away.
     fn check_c_structs(&mut self, adts: &HashMap<DefId, AdtInfo>) {
@@ -2068,7 +2045,7 @@ impl<'p> Checker<'p> {
     /// and no value.
     fn ffi_type_ok(&mut self, t: Ty, result: bool) -> bool {
         match self.tt.kind_of(t) {
-            TyKind::Adt(d, _) => self.c_structs.contains(d) && !self.odd_layout(t),
+            TyKind::Adt(d, _) => self.c_structs.contains(d),
             TyKind::Int(k) => k.bits() <= 128,
             TyKind::Float(FloatKind::F32 | FloatKind::F64 | FloatKind::F128) => true,
             TyKind::Bool | TyKind::Char | TyKind::Ptr | TyKind::CFn(..) => true,
@@ -2109,16 +2086,8 @@ impl<'p> Checker<'p> {
                         "a callback takes numbers, `bool`s, `char`s, `ptr`s or `@c struct`s by value and gives one of these or nothing",
                     );
                 }
-            } else if !self.ffi_type_ok(sp.ty, false)
-                && !(p.mode == Some(Mode::Inout)
-                    && self.c_field_ok(sp.ty)
-                    && self.odd_layout(sp.ty))
-            {
-                if self.odd_layout(sp.ty) {
-                    self.err(Code::BadForeignType, at, ODD_BY_VALUE);
-                } else {
-                    self.err(Code::BadForeignType, at, what);
-                }
+            } else if !self.ffi_type_ok(sp.ty, false) {
+                self.err(Code::BadForeignType, at, what);
             } else if variadic
                 && p.mode != Some(Mode::Inout)
                 && matches!(self.tt.kind_of(sp.ty), TyKind::Adt(..))
@@ -2132,12 +2101,7 @@ impl<'p> Checker<'p> {
         }
         if let Some(t) = &f.ret {
             if !self.ffi_type_ok(ret, true) {
-                let odd = self.odd_layout(ret);
-                self.err(
-                    Code::BadForeignType,
-                    t.span,
-                    if odd { ODD_BY_VALUE } else { what },
-                );
+                self.err(Code::BadForeignType, t.span, what);
             }
         }
     }

@@ -127,9 +127,19 @@ impl<'a> Lowerer<'a> {
                 self.leaves(t, 0, &mut leaves);
             }
         }
+        let align = self.layout(t).align;
+        let natural = if self.c_layout(t).packed {
+            1
+        } else {
+            let asked = self.field_aligns(t).into_iter().max().unwrap_or(0);
+            let widest = leaves.iter().map(|(_, s)| s.size()).max().unwrap_or(1);
+            widest.max(asked).min(align)
+        };
         abi::StructDesc {
             class,
             size,
+            align,
+            natural,
             leaves,
         }
     }
@@ -144,7 +154,15 @@ impl<'a> Lowerer<'a> {
             }
         } else {
             for f in self.struct_fields(t) {
-                self.leaves(f.ty, off + f.off, out);
+                match f.bits {
+                    // To C's conventions a bit field is an integer in the bytes it covers.
+                    Some(b) => {
+                        for byte in b.pos / 8..(b.pos + u32::from(b.width)).div_ceil(8) {
+                            out.push((off + byte, IrTy::Int(8)));
+                        }
+                    }
+                    None => self.leaves(f.ty, off + f.off, out),
+                }
             }
         }
     }
@@ -153,7 +171,8 @@ impl<'a> Lowerer<'a> {
     /// bytes, and C reads a vector or an `__int128` there with instructions that need it aligned.
     fn arg_slot(&mut self, desc: &abi::StructDesc) -> Value {
         match desc.class {
-            abi::Class::Struct => self.word_slot(desc.size),
+            abi::Class::Struct if desc.align <= 8 => self.word_slot(desc.size),
+            abi::Class::Struct => self.slot_bytes(super::ty::align_up(desc.size, 8), desc.align),
             _ => self.slot_bytes(desc.size, 16),
         }
     }

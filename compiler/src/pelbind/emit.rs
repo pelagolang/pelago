@@ -52,7 +52,7 @@ struct Emitter<'a> {
     aliases: HashMap<String, String>,
     records: HashMap<usize, Mapped<String>>,
     enums: HashMap<usize, String>,
-    /// Records by-value crossing is refused for.
+    /// Records by-value crossing is refused for: padding written as fields would mislead the call.
     by_address: HashSet<usize>,
     types: Vec<String>,
     helpers: Vec<String>,
@@ -330,7 +330,9 @@ impl<'a> Emitter<'a> {
         if let Type::Record(id) = t.resolved() {
             self.record(*id)?;
             if self.by_address.contains(id) {
-                return Err("passes a packed, aligned, union or bit-field struct by value".into());
+                return Err(
+                    "passes by value a struct whose padding the call would take for data".into(),
+                );
             }
         }
         Ok(())
@@ -415,7 +417,7 @@ impl<'a> Emitter<'a> {
         let mut fields: Vec<(String, String)> = Vec::new();
         let mut names = HashSet::new();
         let mut flexible = None;
-        let mut special = r.union || r.packed || r.align.is_some() || r.pack.is_some();
+        let mut misleading = false;
         for (i, f) in r.fields.iter().enumerate() {
             if let (Type::Array(elem, None | Some(0)), true) = (f.ty.resolved(), i + 1 == count) {
                 flexible = Some((
@@ -429,7 +431,6 @@ impl<'a> Emitter<'a> {
             if matches!(f.ty.resolved(), Type::Array(_, Some(0))) {
                 continue;
             }
-            special |= f.bits.is_some() || f.packed || f.align.is_some();
             let mut field = match &f.name {
                 Some(n) => spell(n).ok_or("a field name Pelago cannot write")?,
                 None if f.bits.is_some() => "_".into(),
@@ -455,7 +456,7 @@ impl<'a> Emitter<'a> {
                 _ => self.map(&f.ty, true)?,
             };
             if let Type::Record(child) = inner.resolved() {
-                special |= self.by_address.contains(child);
+                misleading |= self.by_address.contains(child);
             }
             if let Some(w) = f.bits {
                 // A bit field names a sized type, not a C alias.
@@ -489,9 +490,12 @@ impl<'a> Emitter<'a> {
             for (index, bytes) in padding.into_iter().rev() {
                 fields.insert(index, (format!("pad{index}_"), format!("[uint8; {bytes}]")));
             }
-            special = true;
+            // Bytes of padding count as integers. That changes how a call passes the floats beside them,
+            // and which registers a 16-byte aligned struct takes.
+            misleading |=
+                want.layout.align >= 16 || r.fields.iter().any(|f| holds_float(unit, &f.ty));
         }
-        if special {
+        if misleading {
             self.by_address.insert(id);
         }
         let union = if r.union { " @union" } else { "" };
@@ -959,5 +963,18 @@ pub fn emit(
     Output {
         source,
         skipped: e.skipped,
+    }
+}
+
+/// Whether there is a floating-point number anywhere inside a value of this type.
+fn holds_float(unit: &Unit, t: &Type) -> bool {
+    match t.resolved() {
+        Type::Float(_) => true,
+        Type::Array(e, _) => holds_float(unit, e),
+        Type::Record(id) => unit.records[*id]
+            .fields
+            .iter()
+            .any(|f| holds_float(unit, &f.ty)),
+        _ => false,
     }
 }

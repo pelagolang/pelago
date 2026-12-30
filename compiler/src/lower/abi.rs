@@ -41,6 +41,10 @@ pub(crate) enum Class {
 pub(crate) struct StructDesc {
     pub class: Class,
     pub size: u32,
+    /// The alignment of the whole, `@align` included.
+    pub align: u32,
+    /// The alignment its members ask for, which is what AAPCS64 goes by: 1 in a packed struct.
+    pub natural: u32,
     pub leaves: Vec<(u32, IrTy)>,
 }
 
@@ -49,12 +53,32 @@ impl StructDesc {
     fn hfa(&self) -> Option<(IrTy, u32)> {
         let (_, first) = *self.leaves.first()?;
         let n = self.leaves.len() as u32;
-        let same = first.is_float() && self.leaves.iter().all(|(_, t)| *t == first);
-        (same && n <= 4 && n * first.size() == self.size).then_some((first, n))
+        if !first.is_float() || !self.leaves.iter().all(|(_, t)| *t == first) {
+            return None;
+        }
+        // The members of a union lie over each other: what counts is the places that hold a float.
+        let mut places: Vec<u32> = self.leaves.iter().map(|(o, _)| *o).collect();
+        places.sort_unstable();
+        places.dedup();
+        let n = if places.len() == n as usize {
+            n
+        } else {
+            places.len() as u32
+        };
+        (n <= 4 && n * first.size() == self.size).then_some((first, n))
     }
 
     fn eightbytes(&self) -> u32 {
         self.size.div_ceil(8)
+    }
+
+    /// System V: whether anything lies in this eightbyte. One that holds only padding is not passed at all.
+    fn used(&self, k: u32) -> bool {
+        self.class != Class::Struct
+            || self
+                .leaves
+                .iter()
+                .any(|(o, t)| o / 8 <= k && k <= (o + t.size() - 1) / 8)
     }
 
     /// System V: an eightbyte is passed in a vector register only when everything in it is a float.
@@ -64,8 +88,14 @@ impl StructDesc {
         }
         self.leaves
             .iter()
-            .filter(|(o, _)| o / 8 == k)
+            .filter(|(o, t)| o / 8 <= k && k <= (o + t.size() - 1) / 8)
             .all(|(_, t)| t.is_float())
+    }
+
+    /// System V: passed in memory, because it is large or has a member off its own alignment (`@packed`).
+    fn in_memory(&self) -> bool {
+        self.size > 16
+            || self.class == Class::Struct && self.leaves.iter().any(|(o, t)| o % t.size() != 0)
     }
 }
 
@@ -183,13 +213,13 @@ fn return_place(cc: Cc, r: &StructDesc, st: &mut State) -> RetPlace {
     }
     match cc {
         Cc::SysV => {
-            if r.size > 16 {
+            if r.in_memory() {
                 st.int = 1;
                 return RetPlace::Indirect(AbiLoc::Int(0));
             }
             let (mut int, mut float) = (0, 0);
             let mut v = Vec::new();
-            for k in 0..r.eightbytes() {
+            for k in (0..r.eightbytes()).filter(|&k| r.used(k)) {
                 if r.sse(k) {
                     v.push((AbiLoc::Float(float), 8 * k, IrTy::F64));
                     float += 1;
@@ -268,14 +298,21 @@ fn sysv(st: &mut State, out: &mut Vec<Placed>, arg: usize, a: &ArgKind) {
         }
         ArgKind::Struct(s) => {
             let n = s.eightbytes();
-            let floats = (0..n).filter(|&k| s.sse(k)).count() as u8;
-            let ints = n as u8 - floats.min(n as u8);
+            let memory = s.in_memory();
+            let used = |k: &u32| memory || s.used(*k);
+            let floats = (0..n).filter(|k| used(k) && s.sse(*k)).count() as u32;
+            let ints = (0..n).filter(used).count() as u32 - floats;
             // A struct goes wholly in registers or wholly on the stack.
-            let fits = s.size <= 16 && st.int + ints <= 6 && st.float + floats <= 8;
-            for k in 0..n {
-                let ty = if s.sse(k) { IrTy::F64 } else { IrTy::I64 };
+            let fits =
+                !memory && u32::from(st.int) + ints <= 6 && u32::from(st.float) + floats <= 8;
+            for k in (0..n).filter(used) {
+                let ty = if s.sse(k) && s.used(k) {
+                    IrTy::F64
+                } else {
+                    IrTy::I64
+                };
                 let loc = if !fits {
-                    st.stack_slot(8, 8)
+                    st.stack_slot(8, if k == 0 && s.align >= 16 { 16 } else { 8 })
                 } else if ty.is_float() {
                     st.float += 1;
                     AbiLoc::Float(st.float - 1)
@@ -404,6 +441,15 @@ fn aapcs(
                 push(Part::Addr, loc);
             } else {
                 let n = s.eightbytes();
+                if s.natural >= 16 {
+                    // An even-numbered pair of registers, or a stack slot at a multiple of 16.
+                    if !apple {
+                        st.int = st.int.next_multiple_of(2);
+                    }
+                    if u32::from(st.int) + n > 8 {
+                        st.stack = st.stack.next_multiple_of(16);
+                    }
+                }
                 let fits = u32::from(st.int) + n <= 8;
                 if !fits {
                     st.int = 8;
@@ -440,6 +486,8 @@ mod tests {
         StructDesc {
             class: Class::Struct,
             size,
+            align: 8,
+            natural: 8,
             leaves: leaves.to_vec(),
         }
     }
@@ -554,6 +602,8 @@ mod tests {
         StructDesc {
             class,
             size: 16,
+            align: 16,
+            natural: 16,
             leaves: Vec::new(),
         }
     }
@@ -610,5 +660,21 @@ mod tests {
         );
         let (_, ret) = plan(Cc::SysV, &[], 0, false, Some(&struct_of(Class::LongDouble)));
         assert_eq!(ret, RetPlace::Regs(vec![(AbiLoc::X87, 0, IrTy::V2I64)]));
+    }
+
+    #[test]
+    fn packed_structs_and_unions() {
+        // struct __attribute__((packed)) { char c; int n; }: off its alignment, so in memory on System V.
+        let packed = st(5, &[(0, IrTy::Int(8)), (1, IrTy::I32)]);
+        assert_eq!(locs(Cc::SysV, &[ArgKind::Struct(packed)]), [at(0, 8)]);
+        // union { float f[2]; float g; } is two floats to AAPCS64.
+        let union = st(8, &[(0, IrTy::F32), (4, IrTy::F32), (0, IrTy::F32)]);
+        assert_eq!(
+            locs(LINUX_ARM, &[ArgKind::Struct(union)]),
+            [Float(0), Float(1)]
+        );
+        // Padding that fills the second eightbyte takes no register.
+        let padded = st(16, &[(0, IrTy::F32)]);
+        assert_eq!(locs(Cc::SysV, &[ArgKind::Struct(padded)]), [Float(0)]);
     }
 }

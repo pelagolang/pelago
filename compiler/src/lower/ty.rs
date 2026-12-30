@@ -213,7 +213,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// What `@packed` and `@align` ask of a type.
-    fn c_layout(&mut self, t: Ty) -> crate::typecheck::CLayout {
+    pub(super) fn c_layout(&mut self, t: Ty) -> crate::typecheck::CLayout {
         match self.kind(t) {
             TyKind::Adt(d, _) => self.typed.c_layouts.get(&d).copied().unwrap_or_default(),
             _ => Default::default(),
@@ -221,7 +221,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// What `@align` on the fields asks, in their order; empty when none does.
-    fn field_aligns(&mut self, t: Ty) -> Vec<u32> {
+    pub(super) fn field_aligns(&mut self, t: Ty) -> Vec<u32> {
         match self.kind(t) {
             TyKind::Adt(d, _) => self.typed.field_aligns.get(&d).cloned().unwrap_or_default(),
             _ => Vec::new(),
