@@ -1,0 +1,17 @@
+/// A task given a bigger stack can recurse past what the usual 256 KiB holds, and its stack is not reused.
+fn down(n: int) -> int {
+    if n == 0 { return 0 }
+    const a = down(n - 1)
+    const b = down(if a > 1000000000 { n - 1 } else { 0 })
+    (a ^ n) + b
+}
+
+fn main() {
+    for _ of 0..3 {
+        print(spawn(~> down(15000), stack: 1 << 20).join!!())
+        print(spawn(~> down(1000)).join!!())
+    }
+    scope s {
+        print(s.spawn(~> down(15000), stack: 1 << 20).join!!())
+    }
+}

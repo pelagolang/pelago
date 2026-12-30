@@ -50,6 +50,11 @@ const STACK_WIN: i64 = 1 << 28;
 /// and raises an exception that the system can still deliver on the committed room below, which an
 /// inaccessible zone would not allow (the frame of the exception is built at the stack pointer).
 const GUARD_WIN: i64 = 256 * 1024;
+/// Windows: where the thread block keeps StackBase, StackLimit, DeallocationStack and the guaranteed bytes, in
+/// the reverse of that order, with the width of each.
+const TEB_STACK: [(i32, u8); 4] = [(0x1748, 4), (0x1478, 8), (0x10, 8), (0x8, 8)];
+/// What `tasks.pel` reserves below a stack (`RT_GUARD`): the room in which an overflow is reported.
+const STACK_BELOW: i64 = 16384;
 /// The stack the Windows fault handler runs on.
 const HANDLER_STACK_WIN: i64 = 64 * 1024;
 /// The lowest 1 MiB of our stack is mapped inaccessible, so running into it is a fault.
@@ -1431,6 +1436,13 @@ pub fn emit_for(
             a.ldr(X11, X10, 0, 8);
             a.cbz(X11, keep);
             a.mov_to_sp(X11);
+            // The thread block still names the stack that faulted, a task's perhaps: what runs from
+            // here on (the system's stack probes on the way out) has to find this one.
+            a.str(X11, Reg(18), 0x8, 8);
+            a.mov_ri(X12, HANDLER_STACK_WIN);
+            a.sub_rr(X11, X11, X12);
+            a.str(X11, Reg(18), 0x10, 8);
+            a.str(X11, Reg(18), 0x1478, 8);
             a.bind(keep);
         }
         a.lea_sect(X0, Sect::Rodata, msg_invalid);
@@ -1443,6 +1455,13 @@ pub fn emit_for(
             a.ldr(X11, X10, 0, 8);
             a.cbz(X11, keep);
             a.mov_to_sp(X11);
+            // The thread block still names the stack that faulted, a task's perhaps: what runs from
+            // here on (the system's stack probes on the way out) has to find this one.
+            a.str(X11, Reg(18), 0x8, 8);
+            a.mov_ri(X12, HANDLER_STACK_WIN);
+            a.sub_rr(X11, X11, X12);
+            a.str(X11, Reg(18), 0x10, 8);
+            a.str(X11, Reg(18), 0x1478, 8);
             a.bind(keep);
         }
         a.lea_sect(X0, Sect::Rodata, msg_overflow);
@@ -1696,9 +1715,25 @@ pub fn emit_for(
         a.stp(X25, X26, SP, 48);
         a.stp(X27, X28, SP, 64);
         a.stp(FP, LR, SP, 80);
+        // Windows: the thread block's words about the stack belong to the context (see `rt.rs`), below the
+        // registers in the order guarantee, DeallocationStack, StackLimit, StackBase. `x18` is the block.
+        if win {
+            a.sub_ri(SP, SP, 32);
+            for (k, (at, size)) in TEB_STACK.iter().enumerate() {
+                a.ldr(X9, Reg(18), *at, *size);
+                a.str(X9, SP, 8 * k as i32, 8);
+            }
+        }
         a.mov_from_sp(X9);
         a.str(X9, X0, 0, 8);
         a.mov_to_sp(X1);
+        if win {
+            for (k, (at, size)) in TEB_STACK.iter().enumerate() {
+                a.ldr(X9, SP, 8 * k as i32, 8);
+                a.str(X9, Reg(18), *at, *size);
+            }
+            a.add_ri(SP, SP, 32);
+        }
         a.ldp(FP, LR, SP, 80);
         a.ldp(X27, X28, SP, 64);
         a.ldp(X25, X26, SP, 48);
@@ -1712,6 +1747,40 @@ pub fn emit_for(
         a.add_rr(X9, X0, X1);
         a.mov_ri(X10, -16);
         a.and_rr(X9, X9, X10);
+        if win {
+            // The word 16 bytes below the top, as on x86-64 (see `rt.rs`).
+            let (whole, known) = (a.new_label(), a.new_label());
+            a.sub_ri(X9, X9, 16);
+            a.ldr(X11, X9, 0, 8);
+            a.and_ri(X10, X11, 4094);
+            a.cbnz(X10, whole);
+            a.cmp_rr(X11, X0);
+            a.b_cond(Cond::Ls, whole);
+            a.cmp_rr(X11, X9);
+            a.b_cond(Cond::Hs, whole);
+            a.and_ri(X10, X11, 1);
+            a.cbz(X10, known);
+            a.sub_ri(X11, X11, 1);
+            a.str(X11, X9, 0, 8);
+            a.stp_pre(X0, X1, SP, -64);
+            a.stp(X2, X3, SP, 16);
+            a.stp(X9, X11, SP, 32);
+            a.stp(FP, LR, SP, 48);
+            a.mov_ri(X10, 4096);
+            a.sub_rr(X0, X11, X10);
+            a.mov_ri(X1, 4096);
+            a.mov_ri(X2, 0x104); // read and write, guard page
+            state(a, X3, 160);
+            win_call(a, IMP_VIRTUAL_PROTECT);
+            a.ldp(FP, LR, SP, 48);
+            a.ldp(X9, X11, SP, 32);
+            a.ldp(X2, X3, SP, 16);
+            a.ldp_post(X0, X1, SP, 64);
+            a.b(known);
+            a.bind(whole);
+            a.mov_rr(X11, X0);
+            a.bind(known);
+        }
         a.sub_ri(X9, X9, 96);
         for k in 0..6 {
             a.stp(XZR, XZR, X9, 16 * k);
@@ -1720,6 +1789,17 @@ pub fn emit_for(
         a.str(X2, X9, 8, 8); // x20: the code
         a.lea_label(X10, ctramp);
         a.str(X10, X9, 88, 8); // x30: where the first switch returns
+        if win {
+            // Guarantee, DeallocationStack, StackLimit, StackBase.
+            a.sub_ri(X9, X9, 32);
+            a.mov_ri(X10, STACK_BELOW);
+            a.str(X10, X9, 0, 8);
+            a.sub_rr(X12, X0, X10);
+            a.str(X12, X9, 8, 8);
+            a.str(X11, X9, 16, 8);
+            a.add_rr(X12, X0, X1);
+            a.str(X12, X9, 24, 8);
+        }
         a.mov_rr(X0, X9);
         a.ret();
         a.bind(ctramp);
@@ -3116,7 +3196,7 @@ fn emit_os(
         a.mov_rr(X1, X0);
         a.mov_ri(X0, 0);
         a.mov_ri(X2, 0x2000); // reserve
-        a.mov_ri(X3, 1); // no access
+        a.mov_ri(X3, 4); // read and write, for the pages a stack grows into (see `rt.rs`)
         win_call(a, IMP_VIRTUAL_ALLOC);
         a.cbz(X0, nomem);
         finish(a);
