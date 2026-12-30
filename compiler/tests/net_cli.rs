@@ -637,6 +637,21 @@ fn ending_with_workers_is_clean() {
         let marked = format!("    io.eprint(\"{reached}\")\n{before}");
         program = program.replacen(before, &marked, 1);
     }
+    // A mark for each client that connected and each one accepted, and why one did not connect: a client that
+    // gives up leaves `main` waiting for it for good.
+    for (at, marked) in [
+        (
+            "                case err(_): return 0\n            }\n",
+            "                case err(e): {\n                    io.eprint(\"no connect: #e\")\n                    return 0\n                }\n            }\n            io.eprint(\"c\")\n",
+        ),
+        (
+            "{ held.push!(server.accept!()?) }\n",
+            "{\n        held.push!(server.accept!()?)\n        io.eprint(\"a\")\n    }\n",
+        ),
+    ] {
+        assert!(program.contains(at), "{at}");
+        program = program.replacen(at, marked, 1);
+    }
     let dir = std::env::temp_dir().join(format!("pelago-net-exit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prog.pel"), program).unwrap();
