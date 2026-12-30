@@ -336,6 +336,8 @@ import { list, map: dict } = std.collections
 import fmt = std.io
 import { ... } = std.math
 import { helper } = .util
+import std.simd
+import { lanes } = std.simd
 import ..shared.strings
 pub import { read } = std.io
 use std.io
@@ -382,6 +384,13 @@ impl<T> show for stack<T> where T: show {
 
 fn largest<T>(xs: [T]) -> T? where T: ordered, T: eq { none }
 fn sized<meta N: int>() -> [int; N] { [0; N] }
+/// `lanes`: several numbers in one vector register. A number on either side applies to every lane.
+fn brighten(px: lanes<uint8, 16>, by: uint8) -> lanes<uint8, 16> {
+    const more = px.addSat(lanes<uint8, 16>.splat(by))
+    const dark = px.isLt(lanes<uint8, 16>.splat(128))
+    dark.choose(more, px)
+}
+fn corners(v: lanes<float32, 4>) -> float32 = (v * 2.0).shuffle([3, 2, 1, 0]).sum()
 /// A generator: `yield` gives the next value. A `for` over the call runs the body in place.
 fn evens(limit: int) -> iter<int> {
     for i of 0..limit { yield i * 2 }
