@@ -251,6 +251,18 @@ fn condition(s: &str) -> Option<u8> {
 fn fixed(name: &str) -> Option<(&'static [u8], &'static [u8])> {
     Some(match name {
         "nop" => (&[0x90], &[]),
+        "insb" => (&[0x6c], &[RDI]),
+        "insw" => (&[0x66, 0x6d], &[RDI]),
+        "insd" => (&[0x6d], &[RDI]),
+        "outsb" => (&[0x6e], &[RSI]),
+        "outsw" => (&[0x66, 0x6f], &[RSI]),
+        "outsd" => (&[0x6f], &[RSI]),
+        "rep insb" => (&[0xf3, 0x6c], &[RCX, RDI]),
+        "rep insw" => (&[0x66, 0xf3, 0x6d], &[RCX, RDI]),
+        "rep insd" => (&[0xf3, 0x6d], &[RCX, RDI]),
+        "rep outsb" => (&[0xf3, 0x6e], &[RCX, RSI]),
+        "rep outsw" => (&[0x66, 0xf3, 0x6f], &[RCX, RSI]),
+        "rep outsd" => (&[0xf3, 0x6f], &[RCX, RSI]),
         "pause" => (&[0xf3, 0x90], &[]),
         "mfence" => (&[0x0f, 0xae, 0xf0], &[]),
         "lfence" => (&[0x0f, 0xae, 0xe8], &[]),
@@ -670,6 +682,14 @@ fn instruction(out: &mut Out, name: &str, args: &[Arg], line: usize) -> Result<(
             };
             out.modrm(&[], false, &[0x0f, opcode], n, d, false);
         }
+        // Port input and output: the port is `dx` or a number up to 255.
+        ("in", [d @ Reg(RAX, size), port]) if *size <= 4 => {
+            port_io(out, 0xe4, *size, port).ok_or_else(bad)?;
+            out.writes(d);
+        }
+        ("out", [port, Reg(RAX, size)]) if *size <= 4 => {
+            port_io(out, 0xe6, *size, port).ok_or_else(bad)?;
+        }
         ("bswap", [d @ Reg(r, size)]) if *size >= 4 => {
             let rex = 0x40 | u8::from(*size == 8) << 3 | r >> 3;
             if rex != 0x40 {
@@ -746,6 +766,24 @@ fn instruction(out: &mut Out, name: &str, args: &[Arg], line: usize) -> Result<(
         }
     }
     Ok(())
+}
+
+/// `in` (`base` e4) or `out` (e6) through `al`, `ax` or `eax`.
+fn port_io(out: &mut Out, base: u8, size: u8, port: &Arg) -> Option<()> {
+    let wide = u8::from(size > 1);
+    let (opcode, number) = match port {
+        Arg::Reg(RDX, 2) => (base + 8 + wide, None),
+        Arg::Imm(v @ 0..=255) => (base + wide, Some(*v)),
+        _ => return None,
+    };
+    if size == 2 {
+        out.code.push(0x66);
+    }
+    out.code.push(opcode);
+    if let Some(v) = number {
+        out.imm(v, 1);
+    }
+    Some(())
 }
 
 fn unknown(name: &str) -> String {

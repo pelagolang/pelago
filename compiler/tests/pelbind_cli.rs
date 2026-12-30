@@ -469,6 +469,60 @@ fn translated_inline_functions_behave_as_in_c() {
     let _ = std::fs::remove_dir_all(tmp);
 }
 
+/// GNU assembly in AT&T order becomes `asm` blocks in Intel order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn inline_assembly_is_translated() {
+    let tmp = scratch("asm");
+    let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pelbind/assembly.h");
+    let out = tmp.join("assembly.pel");
+    let bound = pelbind(&[header.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let mut program = std::fs::read_to_string(&out).unwrap();
+    assert!(!program.contains("Left out"), "{program}");
+    // A `use` comes before the declarations.
+    let declarations = program.find("pub ").expect("a declaration");
+    program.insert_str(declarations, "use std.ffi\n\n");
+    program.push_str(
+        "\nfn main() {\n    var xs: [uint32; 3] = [7, 9, 11]\n    unsafe {\n        pause_twice()\n        \
+         print(swap32(0x01020304), addx(40, 2), load(ffi.address(inout xs[0])), ticks() > 0)\n    }\n}\n",
+    );
+    std::fs::write(&out, program).unwrap();
+    let ran = pelago(&["run", "--native", out.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "67305985 42 9 true\n");
+    // Port input and output need privileges to run, so these are only checked.
+    let out = tmp.join("io.pel");
+    let bound = pelbind(&["sys/io.h", "-o", out.to_str().unwrap()]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let mut ports = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        ports.contains("\"in #t1, #t2\"") && ports.contains("\"rep insb\""),
+        "{ports}"
+    );
+    ports.push_str("\nfn main() {}\n");
+    std::fs::write(&out, ports).unwrap();
+    let checked = pelago(&["check", out.to_str().unwrap()]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 /// Function-like macros become functions, typed by their casts or by `pelbind.yaml`.
 #[test]
 fn macros_are_translated_with_hints() {

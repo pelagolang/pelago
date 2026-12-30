@@ -48,6 +48,24 @@ pub enum Stmt {
     Return(Option<Expr>),
     Break,
     Continue,
+    Asm(Box<Asm>),
+}
+
+/// GNU inline assembly: `__asm__("template" : outputs : inputs : clobbers)`.
+#[derive(Clone, Debug)]
+pub struct Asm {
+    pub template: String,
+    pub outputs: Vec<AsmOperand>,
+    pub inputs: Vec<AsmOperand>,
+    pub clobbers: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmOperand {
+    /// The `[name]` the template may use in place of the number.
+    pub name: Option<String>,
+    pub constraint: String,
+    pub value: Expr,
 }
 
 const BINARY: &[(&str, u8)] = &[
@@ -289,7 +307,7 @@ impl<'a> Parser<'a> {
                 out.push(Stmt::Continue);
             }
             w @ ("switch" | "goto" | "case" | "default") => return Err(format!("`{w}`")),
-            "asm" | "__asm" | "__asm__" => return Err("inline assembly".into()),
+            "asm" | "__asm" | "__asm__" => out.push(Stmt::Asm(Box::new(self.asm()?))),
             "__try" | "__leave" => return Err("structured exception handling".into()),
             w if self.starts_type(w) => self.declarations(out)?,
             _ => {
@@ -299,6 +317,97 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn asm(&mut self) -> Result<Asm, String> {
+        self.skip_one();
+        while self.peek() != "(" {
+            match self.peek() {
+                "volatile" | "__volatile__" | "__volatile" | "inline" | "__inline__" => {
+                    self.skip_one()
+                }
+                _ => return Err("inline assembly that jumps (`asm goto`)".into()),
+            }
+        }
+        self.expect("(")?;
+        let mut asm = Asm {
+            template: self.string()?,
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            clobbers: Vec::new(),
+        };
+        // The list being read: 1 outputs, 2 inputs, 3 clobbers.
+        let mut list = 0;
+        while self.peek() != ")" {
+            match self.peek() {
+                ":" => list += 1,
+                "::" => list += 2,
+                "," => {}
+                _ if list == 3 => {
+                    asm.clobbers.push(self.string()?);
+                    continue;
+                }
+                _ if list == 1 || list == 2 => {
+                    let name = if self.peek() == "[" {
+                        self.skip_one();
+                        let name = self.peek().to_string();
+                        self.skip_one();
+                        self.expect("]")?;
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    let constraint = self.string()?;
+                    self.expect("(")?;
+                    let value = self.comma()?;
+                    self.expect(")")?;
+                    let operand = AsmOperand {
+                        name,
+                        constraint,
+                        value,
+                    };
+                    if list == 1 {
+                        asm.outputs.push(operand);
+                    } else {
+                        asm.inputs.push(operand);
+                    }
+                    continue;
+                }
+                _ => return Err("inline assembly that pelbind cannot read".into()),
+            }
+            self.skip_one();
+        }
+        self.expect(")")?;
+        self.expect(";")?;
+        Ok(asm)
+    }
+
+    /// String literals side by side, joined, with their escapes undone.
+    fn string(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        let mut any = false;
+        while self.peek().starts_with('"') {
+            let text = self.peek();
+            let mut chars = text[1..text.len() - 1].chars();
+            while let Some(c) = chars.next() {
+                out.push(match c {
+                    '\\' => match chars.next() {
+                        Some('n') => '\n',
+                        Some('t') => '\t',
+                        Some(c @ ('\\' | '"')) => c,
+                        _ => return Err("an escape in inline assembly".into()),
+                    },
+                    c => c,
+                });
+            }
+            self.skip_one();
+            any = true;
+        }
+        if any {
+            Ok(out)
+        } else {
+            Err("inline assembly that pelbind cannot read".into())
+        }
     }
 
     fn declarations(&mut self, out: &mut Vec<Stmt>) -> Result<(), String> {

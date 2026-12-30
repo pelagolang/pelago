@@ -7,6 +7,9 @@ use super::{spell, Emitter, Mapped};
 use crate::pelbind::body::{bit_count, pointee, Expr, Stmt, E};
 use crate::pelbind::ctype::*;
 use crate::pelbind::layout;
+#[path = "translate_asm.rs"]
+mod asm;
+
 use std::collections::{HashMap, HashSet};
 
 /// A function written in a header, or a function-like macro with the types it was given.
@@ -153,6 +156,13 @@ fn assigned(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match s {
             Stmt::Expr(e) => expr(e, out),
+            Stmt::Asm(a) => {
+                for o in &a.outputs {
+                    if let E::Local(n) = &o.value.kind {
+                        out.insert(n.clone());
+                    }
+                }
+            }
             Stmt::Local(_, _, e) | Stmt::Return(e) => {
                 if let Some(e) = e {
                     expr(e, out);
@@ -1173,6 +1183,7 @@ impl Emitter<'_> {
                 }
                 f.line("return");
             }
+            Stmt::Asm(a) => self.asm(f, a)?,
             Stmt::Break => f.line("break"),
             Stmt::Continue => f.line("continue"),
         }
