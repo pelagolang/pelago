@@ -487,7 +487,7 @@ fn macros_are_translated_with_hints() {
     program.push_str(
         "\nfn main() {\n    var a: int32 = 1\n    var b: int32 = 2\n    SWAP(inout a, inout b)\n    \
          var c: int32 = 5\n    print(HTONS(4660), SQUARE(-7), MAKE_ID(1, 2), a, b, INC(inout c), c, \
-         CLAMP(12, 0, 10))\n}\n",
+         CLAMP(12, 0, 10))\n    const big: uint32 = 16877\n    print(MIN(c, a), IS_DIR(big), IS_DIR(a))\n}\n",
     );
     std::fs::write(&out, program).unwrap();
     let ran = pelago(&["run", "--native", out.to_str().unwrap()]);
@@ -498,7 +498,7 @@ fn macros_are_translated_with_hints() {
     );
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout),
-        "13330 49 65538 2 1 5 6 10\n"
+        "13330 49 65538 2 1 5 6 10\n2 true false\n"
     );
     let _ = std::fs::remove_dir_all(tmp);
 }

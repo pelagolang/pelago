@@ -258,6 +258,7 @@ fn macro_inline<'a>(parser: &mut parse::Parser<'a>, m: &'a FunctionMacro) -> emi
         result: ctype::Type::Void,
         body: Err(why.to_string()),
         is_macro: true,
+        generic: false,
     };
     let params: Option<Vec<ctype::Type>> = match &m.hint {
         Some(h) if h.params.len() != m.params.len() => {
@@ -275,11 +276,8 @@ fn macro_inline<'a>(parser: &mut parse::Parser<'a>, m: &'a FunctionMacro) -> emi
             types
         }
     };
-    let Some(params) = params else {
-        return fail(
-            "a macro whose parameters have no types; give them under `types` in pelbind.yaml",
-        );
-    };
+    let generic = params.is_none();
+    let params = params.unwrap_or_else(|| vec![ctype::Type::Int(ctype::Int::Int); m.params.len()]);
     let params: Vec<(String, ctype::Type)> = m.params.iter().cloned().zip(params).collect();
     let statements = matches!(&*m.expansion[0].text, "{" | "do");
     let (result, body) = if statements {
@@ -307,6 +305,7 @@ fn macro_inline<'a>(parser: &mut parse::Parser<'a>, m: &'a FunctionMacro) -> emi
         result,
         body,
         is_macro: true,
+        generic,
     }
 }
 
@@ -350,6 +349,7 @@ fn inline_functions<'a>(
                 result: s.result,
                 body,
                 is_macro: false,
+                generic: false,
             };
             (name, inline)
         })

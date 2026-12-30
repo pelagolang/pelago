@@ -7,3 +7,5 @@
 #define CLAMP(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
 #define NAME(x) #x
 #define DECL(x) int x##_var
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define IS_DIR(m) (((m) & 0xF000) == 0x4000)

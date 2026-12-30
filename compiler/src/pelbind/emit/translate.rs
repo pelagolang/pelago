@@ -16,6 +16,9 @@ pub struct Inline {
     pub body: Result<Vec<Stmt>, String>,
     /// A macro changes its caller's variable, so such a parameter is `inout`; a function changes a copy.
     pub is_macro: bool,
+    /// A macro whose parameters nothing gives a type: it takes any one integer type, when what it does with
+    /// them means the same at every width.
+    pub generic: bool,
 }
 
 /// What a C type is in the output.
@@ -197,6 +200,85 @@ fn continues(s: &Stmt) -> bool {
     }
 }
 
+const NO_TYPE: &str =
+    "a macro whose parameters have no types; give them under `types` in pelbind.yaml";
+
+/// `MIN`, `WIFEXITED` and their like. Comparing, choosing, `&`, `|`, `^` and `>>` give what C's promotions
+/// would give at any width; adding or shifting left does not, so such a macro needs a hint.
+fn generic(name: &str, inline: &Inline, to: &str) -> Mapped<String> {
+    let Ok([Stmt::Return(Some(e))]) = inline.body.as_deref() else {
+        return Err(NO_TYPE.into());
+    };
+    let mut names = HashMap::new();
+    let mut signature = Vec::new();
+    for (c_name, _) in &inline.params {
+        let spelled = spell(c_name).ok_or("a parameter name Pelago cannot write")?;
+        signature.push(format!("{spelled}: T"));
+        names.insert(c_name.as_str(), spelled);
+    }
+    let spelled = spell(name).ok_or("a name Pelago cannot write")?;
+    // `MACRO(x)` that gives `x` back only decorates a declaration.
+    if matches!(e.kind, E::Local(_)) {
+        return Err(NO_TYPE.into());
+    }
+    let (text, truth) = generic_expr(e, &names, to)?;
+    // A comparison of constants alone would have no `T` in it.
+    let uses = |p: &String| {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == p)
+    };
+    if names.is_empty() || !names.values().all(uses) {
+        return Err(NO_TYPE.into());
+    }
+    let result = if truth { "bool" } else { "T" };
+    Ok(format!(
+        "pub fn {spelled}<T: integer>({}) -> {result} = {text}",
+        signature.join(", ")
+    ))
+}
+
+/// The text of an expression, and whether it is a truth value.
+fn generic_expr(e: &Expr, names: &HashMap<&str, String>, to: &str) -> Mapped<(String, bool)> {
+    let no = || NO_TYPE.to_string();
+    let number = |e: &Expr| -> Mapped<String> {
+        match generic_expr(e, names, to)? {
+            (text, false) => Ok(text),
+            _ => Err(NO_TYPE.into()),
+        }
+    };
+    let truth = |e: &Expr| -> Mapped<String> {
+        Ok(match generic_expr(e, names, to)? {
+            (text, true) => text,
+            (text, false) => format!("({text} != 0)"),
+        })
+    };
+    Ok(match &e.kind {
+        E::Local(n) => (names.get(n.as_str()).ok_or_else(no)?.clone(), false),
+        // A generic literal must fit every width; a larger one is converted, which stops if `T` is too small.
+        E::Int(i) if (0..128).contains(i) => (i.to_string(), false),
+        E::Int(i) if *i > 0 && *i <= i128::from(i64::MAX) => (format!("{to}<T, int>({i})"), false),
+        E::Unary("!", a) => (format!("!{}", truth(a)?), true),
+        E::Binary(op @ ("==" | "!=" | "<" | ">" | "<=" | ">="), a, b) => {
+            (format!("({} {op} {})", number(a)?, number(b)?), true)
+        }
+        E::Binary(op @ ("&&" | "||"), a, b) => {
+            (format!("({} {op} {})", truth(a)?, truth(b)?), true)
+        }
+        E::Binary(op @ ("&" | "|" | "^" | ">>"), a, b) => {
+            (format!("({} {op} {})", number(a)?, number(b)?), false)
+        }
+        E::Choose(c, a, b) => {
+            let c = truth(c)?;
+            let (x, y) = (generic_expr(a, names, to)?, generic_expr(b, names, to)?);
+            if x.1 != y.1 {
+                return Err(no());
+            }
+            (format!("({c} ? {} : {})", x.0, y.0), x.1)
+        }
+        _ => return Err(no()),
+    })
+}
+
 fn bit_helper(op: &str, bits: u32) -> String {
     let (start, condition, step) = match op {
         "popcount" => ("0", "v != 0", "v = v & (v -% 1)\n        n += 1"),
@@ -256,11 +338,16 @@ impl Emitter<'_> {
         claimed
     }
 
+    /// A function that converts between integer types, stopping when the value does not fit.
+    fn converter(&mut self) -> String {
+        self.helper_once("c_to", || {
+            "priv fn NAME<T: integer, S: integer>(x: S) -> T = x to T".into()
+        })
+    }
+
     /// A function that gives the low bits of an integer as `to`, as C converts.
     fn wrap_to(&mut self, bits: u32, signed: bool) -> String {
-        let to = self.helper_once("c_to", || {
-            "priv fn NAME<T: integer, S: integer>(x: S) -> T = x to T".into()
-        });
+        let to = self.converter();
         let wide = self.helper_once("c_uint64", || {
             format!("priv fn NAME<S: integer>(x: S) -> uint64 = x >= 0 ? {to}<uint64, S>(x) : ~{to}<uint64, S>(~x)")
         });
@@ -1088,6 +1175,10 @@ impl Emitter<'_> {
     fn translate(&mut self, name: &str) -> Mapped<(String, bool)> {
         let inlines = self.inlines;
         let inline = &inlines[name];
+        if inline.generic {
+            let to = self.converter();
+            return generic(name, inline, &to).map(|text| (text, false));
+        }
         let body = inline.body.as_ref().map_err(Clone::clone)?;
         let spelled = spell(name).ok_or("a name Pelago cannot write")?;
         let result = self.kind(&inline.result)?;
